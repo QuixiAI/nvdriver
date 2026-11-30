@@ -1,7 +1,11 @@
 ROOT := $(abspath ../..)
 include $(ROOT)/utils.mk
-# Direct invocations without the top-level Makefile build the default 580 ABI.
+# Direct invocations without the top-level Makefile build the default 580 ABI;
+# an empty value passed down from modinfo discovery is normalized too.
 STOCK_ABI ?= 580
+ifeq ($(strip $(STOCK_ABI)),)
+override STOCK_ABI := 580
+endif
 # Stock NVIDIA release whose UVM/modeset C ABI the Rust core emits (580 default,
 # 620 = 620.73.04). The matching companion bridge must be built with the same value.
 RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes

@@ -21,8 +21,8 @@ import os,shutil
 # Honor an explicit RUSTC (build_guest_test.sh does), then fall back to rustup.
 if os.environ.get('RUSTC'):
  env_compiler=os.environ['RUSTC']
- # A bare command name must be resolved through PATH; only an explicit path is used as-is.
- env_compiler=shutil.which(env_compiler) or env_compiler
+ # Resolve bare names through PATH and make relative paths independent of cwd.
+ env_compiler=os.path.abspath(shutil.which(env_compiler) or env_compiler)
 else:
  rustup=shutil.which('rustup') or str(Path(os.environ.get('CARGO_HOME',str(Path.home()/'.cargo')))/'bin'/'rustup')
  if Path(rustup).exists():env_compiler=run(rustup,'which','rustc').strip()
