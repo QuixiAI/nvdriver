@@ -5,21 +5,28 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 args=sys.argv[1:];obj=Path(args[0]) if args else root/'kernel-open/nvidia/nv-rust.o_binary';module=Path(args[1]) if len(args)>1 else root/'kernel-open/nvidia_rs.ko';object_only='--object-only' in args;committed_run=not args
 def run(*args):return subprocess.check_output(args,text=True)
-EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF=4,2,2,4,9,0
+EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF,SHN_LORESERVE,SHN_XINDEX,SHT_SYMTAB_SHNDX=4,2,2,4,9,0,0xff00,0xffff,18
 # A relocation target's identity comes from the ELF tables, not from the names a tool prints: a
 # printed string can be another entity's 256-character truncation, so it attributes nothing. objdump
 # is still the source of instruction boundaries, and a disassembly header whose printed form belongs
 # to more than one section cannot be attributed, so every target in it is refused as ambiguous.
-raw=obj.read_bytes();eh=struct.unpack('<16sHHIQQQIHHHHHH',raw[:64]);shnum=eh[12];shstrndx=eh[13]
+raw=obj.read_bytes();eh=struct.unpack('<16sHHIQQQIHHHHHH',raw[:64])
 def sh(i):return struct.unpack('<IIQQQQIIQQ',raw[eh[6]+i*64:eh[6]+i*64+64])
 def blob(i):s=sh(i);return raw[s[4]:s[4]+s[5]]
 def cstr(t,o):return t[o:].split(b'\0',1)[0].decode()
+h0=sh(0)
+shnum=eh[12] if eh[12] and eh[12]<SHN_LORESERVE else h0[5]
+shstrndx=eh[13] if eh[13]<SHN_LORESERVE else h0[6]
 shlist=[sh(i) for i in range(shnum)];sections=[(cstr(blob(shstrndx),s[0]),s[2],s[7]) for s in shlist]
 elf_symbols={}
 for i,s in enumerate(shlist):
  if s[1]==SYMTAB:
   body=blob(i);names=blob(s[6])
-  for k in range(s[5]//(s[9] or 1)):e=struct.unpack('<IBBHQQ',body[k*s[9]:k*s[9]+s[9]]);elf_symbols[k]=(e[3],e[4],cstr(names,e[0]))
+  shndx=next((blob(j) for j,t in enumerate(shlist) if t[1]==SHT_SYMTAB_SHNDX and t[6]==i),None)
+  for k in range(s[5]//(s[9] or 1)):
+   e=struct.unpack('<IBBHQQ',body[k*s[9]:k*s[9]+s[9]]);idx=e[3]
+   if idx==SHN_XINDEX:idx=struct.unpack('<I',shndx[k*4:k*4+4])[0] if shndx else None
+   elf_symbols[k]=(idx,e[4],cstr(names,e[0]))
   break
 export_names={n for shndx,_,n in elf_symbols.values() if n and shndx!=SHN_UNDEF}
 elf_relocs=[]
@@ -61,6 +68,7 @@ for sec,sym,off,addend in elf_relocs:
   e=elf_symbols.get(sym)
   if not e:continue
   target,value,name=e
+  if target is None:unresolved.append((name,value+addend));continue
   if target>=shnum:continue
   name=name or sections[target][0]
  if not sections[target][1]&EXEC:continue

@@ -2,6 +2,7 @@
 """Assemble each gate fixture and assert what the checker reports for that case alone."""
 import json
 import os
+import struct
 import subprocess
 import sys
 import unittest
@@ -11,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests/kernel-module-gate"
 OUT = ROOT / "target/kernel-module-gate"
 CHECKER = ROOT / "tools/check_kernel_module.py"
+SHN_XINDEX = 0xffff
+SHT_SYMTAB_SHNDX = 18  # spec Table 3.2
 
 # Cases whose result does not depend on how a tool prints a name, because the checker takes the
 # target's identity from the ELF tables. Every case states the counts, so a fixture that produces no
@@ -97,6 +100,44 @@ def case_object(name):
     return object_path
 
 
+def craft_extended_object(with_shndx_table=True):
+    # ELF64 relocatable object with extended section numbering, which as and ld cannot emit: e_shnum is 0
+    # with the real count in sh_size of header 0, and e_shstrndx is the escape value SHN_XINDEX with the
+    # real string table index in sh_link of header 0 (spec Table 3.5). The .text entry is a ret, so the
+    # two data relocations are code targets that are not entry pads. The second symbol's st_shndx is
+    # SHN_XINDEX, so its section index exists only in the associated SHT_SYMTAB_SHNDX section.
+    OUT.mkdir(parents=True, exist_ok=True)
+    names = [".text", ".rodata", ".rela.rodata", ".symtab", ".strtab", ".shstrtab"]
+    if with_shndx_table:
+        names.append(".symtab_shndx")
+    blob = b"\0" + b"".join(n.encode() + b"\0" for n in names)
+    nameoff = {n: blob.find(n.encode()) for n in names}
+    strtab = b"\0symEntry\0symXindex\0"
+    symtab = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0),
+              struct.pack("<IBBHQQ", strtab.find(b"symEntry"), 17, 0, 1, 0, 1),
+              struct.pack("<IBBHQQ", strtab.find(b"symXindex"), 17, 0, SHN_XINDEX, 0, 1)]
+    parts = [(1, b"\xc3"), (2, b"\0" * 16),
+             (3, struct.pack("<QQq", 0, (1 << 32) | 1, 0) + struct.pack("<QQq", 8, (2 << 32) | 1, 0)),
+             (4, b"".join(symtab)), (5, strtab), (6, blob)]
+    if with_shndx_table:
+        parts.append((7, b"".join(struct.pack("<I", i) for i in (0, 0, 1))))
+    types = {1: 1, 2: 1, 3: 4, 4: 2, 5: 3, 6: 3, 7: SHT_SYMTAB_SHNDX}
+    flags = {1: 6, 2: 3}
+    base, size = 64, sum(len(p[1]) for p in parts)
+    table = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, len(names) + 1, 6, 0, 0, 0)]
+    cursor = base
+    for i, (idx, content) in enumerate(parts):
+        table.append(struct.pack("<IIQQQQIIQQ", nameoff[names[i]], types[idx], flags.get(idx, 0), 0, cursor,
+                                 len(content), 4 if idx in (3, 7) else (5 if idx == 4 else 0),
+                                 2 if idx in (2, 3) else 3 if idx == 4 else 0, 8, 24 if idx in (3, 4) else 0))
+        cursor += len(content)
+    header = (b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack("<HHIQQQ", 1, 62, 0, 0, 0, base + size)
+              + struct.pack("<IHHHHHH", 0, 64, 0, 0, 64, 0, SHN_XINDEX))
+    object_path = OUT / ("extended-%s.o" % ("with-table" if with_shndx_table else "without-table"))
+    object_path.write_bytes(header + b"".join(p[1] for p in parts) + b"".join(table))
+    return object_path
+
+
 def observed_printing(fixture, object_path):
     names = [l.split('"')[1] for l in fixture.read_text().splitlines() if l.startswith('.section "')]
     prefix = "Disassembly of section "
@@ -147,6 +188,29 @@ class KernelModuleGate(unittest.TestCase):
             self.assertEqual(report["unattributable_duplicate_names"], 1)
             self.assertFalse(report["checks"]["data_relocation_targets_resolve_to_instructions"])
             CASES_RUN.append("duplicate-section-name-without-configuration")
+
+    def test_extended_section_numbering_is_read_from_the_escape_fields(self):
+        # Before the fix e_shnum and e_shstrndx were read straight from the header, so on this object the
+        # checker saw no sections and reported green over an empty set although both data relocations point
+        # at a ret entry: 0 recorded, 0 unresolved, the ENDBR rule green.
+        with self.subTest(case="extended-section-numbering"):
+            report = check(craft_extended_object())
+            self.assertEqual(report["data_relocations_to_code"], 2)
+            self.assertEqual(report["data_relocation_targets_without_endbr"], 2)
+            self.assertEqual(report["unresolved_code_targets"], 0)
+            self.assertFalse(report["checks"]["endbr64_at_data_relocation_targets"])
+            CASES_RUN.append("extended-section-numbering")
+        with self.subTest(case="extended-section-numbering-no-shndx-table"):
+            # An escape value with no associated table names no section, so this cannot report green: the
+            # resolver marks the symbol unresolvable, and objdump itself refuses the object, which is what
+            # happens first here (measured: "symbol number 2 references nonexistent SHT_SYMTAB_SHNDX
+            # section"), so the run exits nonzero instead of passing over an empty set.
+            result = subprocess.run([sys.executable, str(CHECKER), str(craft_extended_object(with_shndx_table=False)),
+                                    "--object-only"], capture_output=True, text=True,
+                                    env=dict(os.environ, NV_RS_KERNEL_IBT="1"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("nonexistent SHT_SYMTAB_SHNDX", result.stderr + result.stdout)
+            CASES_RUN.append("extended-section-numbering-no-shndx-table")
 
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with
