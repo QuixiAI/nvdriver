@@ -13,20 +13,28 @@ CHECKER = ROOT / "tools/check_kernel_module.py"
 
 # Cases whose result does not depend on how a tool prints a name, because the checker takes the
 # target's identity from the ELF tables. Every case states the counts, so a fixture that produces no
-# relocation at all cannot pass vacuously.
+# relocation at all cannot pass vacuously. Every case states the export set too, so a case that exports
+# nothing asserts that it exports nothing instead of passing on whatever the checker happened to see.
 CASES = {
-    "entry": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
-    "long-name": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
-    "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True),
+    "entry": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False),
+    "long-name": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False),
+    "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False),
     # objdump shows one symbol per address, so the alias name is not in its output. Resolved through
     # the symbol table both targets are recorded: the alias at the entry is an entry pad, the alias
     # inside the instruction is recorded as a target that is not one. Resolved by name both were
     # dropped, so the ENDBR rule passed over an empty set.
-    "alias": dict(resolves=True, unresolved=0, ambiguous=0, recorded=2, not_entry_pad=1, endbr_rule=False),
+    "alias": dict(resolves=True, unresolved=0, ambiguous=0, recorded=2, not_entry_pad=1, endbr_rule=False, exports=False),
     # Two symbol names share their first 256 characters, one of them exactly 256 long. The relocation
     # names the longer one, whose entry is the endbr64, so not_entry_pad 0 means it resolved to the
     # entity the fixture names; the first symbol, a ret, is the wrong answer.
-    "duplicate-symbol-prefix": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
+    "duplicate-symbol-prefix": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False),
+    # The export set is built from the symbol table, so an entry for a name that is only referenced
+    # (st_shndx == SHN_UNDEF) must not count as an export. This fixture references all nine protocol
+    # names and defines none: before the fix the check passed on an object that exports nothing, which
+    # is what the nm --defined-only check it replaced rejected. defined-exports.s is the control - the
+    # same nine names, defined, still count.
+    "undefined-exports": dict(resolves=True, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False),
+    "defined-exports": dict(resolves=True, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=True),
 }
 # The section case is the one place a printed name still decides something: the target's identity is
 # known from the ELF section table, but objdump's disassembly has to be attributed to a section, and a
@@ -37,8 +45,8 @@ CASES = {
 # whichever branch applies.
 SHARED_PREFIX = {
     "duplicate-prefix": {
-        "full": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=1, endbr_rule=False),
-        "shared": dict(resolves=False, unresolved=0, ambiguous=1, recorded=0, not_entry_pad=0, endbr_rule=True),
+        "full": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=1, endbr_rule=False, exports=False),
+        "shared": dict(resolves=False, unresolved=0, ambiguous=1, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False),
     },
 }
 PRINTING = {}
@@ -51,7 +59,8 @@ def rule(report):
                 ambiguous=report["ambiguous_truncated_names"],
                 recorded=report["data_relocations_to_code"],
                 not_entry_pad=report["data_relocation_targets_without_endbr"],
-                endbr_rule=report["checks"]["endbr64_at_data_relocation_targets"])
+                endbr_rule=report["checks"]["endbr64_at_data_relocation_targets"],
+                exports=report["checks"]["protocol_exports_present"])
 
 
 # The checker is not executable in the tree, so call it through the running interpreter. Object-only

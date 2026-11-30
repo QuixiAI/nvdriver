@@ -5,7 +5,7 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 args=sys.argv[1:];obj=Path(args[0]) if args else root/'kernel-open/nvidia/nv-rust.o_binary';module=Path(args[1]) if len(args)>1 else root/'kernel-open/nvidia_rs.ko';object_only='--object-only' in args;committed_run=not args
 def run(*args):return subprocess.check_output(args,text=True)
-EXEC,ALLOC,SYMTAB,RELA,REL=4,2,2,4,9
+EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF=4,2,2,4,9,0
 # A relocation target's identity comes from the ELF tables, not from the names a tool prints: a
 # printed string can be another entity's 256-character truncation, so it attributes nothing. objdump
 # is still the source of instruction boundaries, and a disassembly header whose printed form belongs
@@ -21,7 +21,7 @@ for i,s in enumerate(shlist):
   body=blob(i);names=blob(s[6])
   for k in range(s[5]//(s[9] or 1)):e=struct.unpack('<IBBHQQ',body[k*s[9]:k*s[9]+s[9]]);elf_symbols[k]=(e[3],e[4],cstr(names,e[0]))
   break
-export_names={n for _,_,n in elf_symbols.values()}
+export_names={n for shndx,_,n in elf_symbols.values() if n and shndx!=SHN_UNDEF}
 elf_relocs=[]
 for i,s in enumerate(shlist):
  if s[1] in (RELA,REL):
