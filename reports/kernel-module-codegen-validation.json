@@ -2,6 +2,7 @@
   "passed": true,
   "checks": {
     "data_relocation_targets_resolve_to_instructions": true,
+    "module_present": true,
     "no_SIMD_x87_registers": true,
     "no_Rust_unwind_sections": true,
     "bounded_fixed_function_stack": true,
@@ -224,5 +225,6 @@
     "                 U __x86_indirect_thunk_rcx",
     "                 U __x86_return_thunk"
   ],
+  "module_checks_run": true,
   "scope": "Static codegen/export checks for the current diagnostic module only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity."
 }
