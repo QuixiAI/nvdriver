@@ -18,12 +18,15 @@ usage={f:n+pushes.get(f,0) for f,n in frames.items()};maximum=max(usage.values()
 dynamic=bool(re.search(r'\bsub\s+%[^,]+,%rsp',assembly))
 checks={'no_unsupported_GOT_relocations':'GOT' not in relocations,'no_SIMD_x87_registers':not re.search(r'%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))',assembly),'no_Rust_unwind_sections':not re.search(r'\.eh_frame|\.gcc_except_table',sections),'bounded_fixed_function_stack':maximum<=1024,'no_dynamic_RSP_subtraction':not dynamic,'entrypoint_present':'vm_rust_backing' in run('nm','--defined-only',str(obj))}
 import os,shutil
-rustup=shutil.which('rustup') or str(Path(os.environ.get('CARGO_HOME',str(Path.home()/'.cargo')))/'bin'/'rustup')
-if Path(rustup).exists():env_compiler=run(rustup,'which','rustc').strip()
-else:
- env_compiler=os.environ.get('RUSTC') or shutil.which('rustc') or 'rustc'
+# Honor an explicit RUSTC (build_guest_test.sh does), then fall back to rustup.
+if os.environ.get('RUSTC'):
+ env_compiler=os.environ['RUSTC']
  # A bare command name must be resolved through PATH; only an explicit path is used as-is.
  env_compiler=shutil.which(env_compiler) or env_compiler
+else:
+ rustup=shutil.which('rustup') or str(Path(os.environ.get('CARGO_HOME',str(Path.home()/'.cargo')))/'bin'/'rustup')
+ if Path(rustup).exists():env_compiler=run(rustup,'which','rustc').strip()
+ else:env_compiler=shutil.which('rustc') or 'rustc'
 compiler=Path(env_compiler);flags=next(l.split('=',1)[1].strip('"') for l in (R/'tools/vm/build_guest_test.sh').read_text().splitlines() if l.startswith('RUSTFLAGS='))
 d={'passed':all(checks.values()),'checks':checks,'largest_conservative_function_stack_bytes':maximum,'fixed_frame_bytes':frames,'conservative_frame_bytes':usage,'compiler':{'path':str(compiler),'sha256':hashlib.sha256(compiler.read_bytes()).hexdigest(),'version':run(str(compiler),'-vV')},'flags':flags,'module_sha256':hashlib.sha256(module.read_bytes()).hexdigest(),'rust_object_sha256':hashlib.sha256(obj.read_bytes()).hexdigest(),'scope':'Guest-only image structure/codegen checks. Runtime success is recorded separately. Per-function bound is not a full call-chain proof.'}
 (R/'reports/vm-rust-object-validation.json').write_text(json.dumps(d,indent=2)+'\n');print('Guest Rust object validation:',checks,'maxframe=',maximum);assert d['passed']

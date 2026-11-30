@@ -461,8 +461,15 @@ impl UvmInterfaceRegistry {
             if slot.is_some_and(|s| s.handle == session) {
                 *slot = None;
                 for dev in &mut self.devices {
-                    if dev.is_some_and(|d| d.session_handle == session) {
-                        *dev = None;
+                    if let Some(d) = *dev {
+                        if d.session_handle == session {
+                            for bits in &mut self.access_bits_buffers {
+                                if bits.is_some_and(|b| b.device_handle == d.handle) {
+                                    *bits = None;
+                                }
+                            }
+                            *dev = None;
+                        }
                     }
                 }
                 return NvStatus::OK;
@@ -513,6 +520,11 @@ impl UvmInterfaceRegistry {
         for pch in self.paging_channels.iter_mut() {
             if pch.is_some_and(|c| c.device_handle == device) {
                 *pch = None;
+            }
+        }
+        for bits in self.access_bits_buffers.iter_mut() {
+            if bits.is_some_and(|b| b.device_handle == device) {
+                *bits = None;
             }
         }
         for idx in 0..MAX_UVM_ADDRESS_SPACES {
@@ -1317,28 +1329,20 @@ impl UvmInterfaceRegistry {
         NV_ERR_INVALID_OBJECT_HANDLE
     }
 
-    /// RM side of `nvUvmInterfaceAccessBitsDump` (620.73.04): copy the buffer's
-    /// current access bits back to UVM. The buffer starts empty and no capture
-    /// engine has run yet, so a fresh dump reports no dirty bits.
+    /// RM side of `nvUvmInterfaceAccessBitsDump` (620.73.04). This tree has no
+    /// VAB capture engine, so no current-bit snapshot exists; reporting zeros
+    /// would fabricate a clean result. Fail closed until capture is implemented
+    /// and REA-verified against stock 620.
     #[cfg(nv_rs_stock_abi_620)]
     pub fn access_bits_dump(
         &mut self,
         device: u64,
         handle: u32,
-        bits: &mut UvmGpuAccessBitsBufferAlloc,
+        _bits: &mut UvmGpuAccessBitsBufferAlloc,
     ) -> NvStatus {
         for slot in self.access_bits_buffers.iter() {
-            if let Some(b) = slot.filter(|b| b.device_handle == device && b.handle == handle) {
-                bits.granularity = b.granularity;
-                bits.b_dirty_bits = 0;
-                // The buffer starts empty and no capture engine has run, so a
-                // successful dump defines currentBits as zero. `black_box` stops
-                // LLVM from folding the loop into a memset call, which the
-                // kernel-module gate rejects as a GOT relocation.
-                for word in bits.current_bits.iter_mut() {
-                    *word = core::hint::black_box(0u64);
-                }
-                return NvStatus::OK;
+            if slot.is_some_and(|b| b.device_handle == device && b.handle == handle) {
+                return NV_ERR_NOT_SUPPORTED;
             }
         }
         NV_ERR_INVALID_OBJECT_HANDLE
@@ -2230,7 +2234,7 @@ mod tests {
 
     #[cfg(nv_rs_stock_abi_620)]
     #[test]
-    fn access_bits_dump_replaces_caller_bits_and_free_releases_slot() {
+    fn access_bits_dump_fails_closed_and_free_releases_slot() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let uuid = [0x62u8; 16];
         let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
@@ -2248,11 +2252,37 @@ mod tests {
             enabled_mask: [u64::MAX; UVM_ACCESS_BITS_MASK_WORDS],
             current_bits: [u64::MAX; UVM_ACCESS_BITS_MASK_WORDS],
         };
-        assert_eq!(reg.access_bits_dump(dev, handle, &mut bits), NvStatus::OK);
-        assert_eq!(bits.granularity, alloc.granularity);
-        assert_eq!(bits.b_dirty_bits, 0);
-        assert_eq!(bits.current_bits, [0; UVM_ACCESS_BITS_MASK_WORDS]);
+        assert_eq!(
+            reg.access_bits_dump(dev, handle, &mut bits),
+            NV_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(bits.granularity, 0xdead);
+        assert_eq!(bits.b_dirty_bits, 1);
+        assert_eq!(bits.current_bits, [u64::MAX; UVM_ACCESS_BITS_MASK_WORDS]);
         assert_eq!(reg.access_bits_free(dev, handle), NvStatus::OK);
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+    }
+
+    #[cfg(nv_rs_stock_abi_620)]
+    #[test]
+    fn destroy_releases_access_bits_buffers() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x63u8; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.family = ArchFamily::Ada;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        reg.access_bits_alloc(dev).unwrap();
+        assert_eq!(reg.access_bits_buffer_count(), 1);
+        reg.device_destroy(dev);
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        reg.access_bits_alloc(dev).unwrap();
+        assert_eq!(reg.access_bits_buffer_count(), 1);
+        assert_eq!(reg.session_destroy(sess), NvStatus::OK);
         assert_eq!(reg.access_bits_buffer_count(), 0);
     }
 

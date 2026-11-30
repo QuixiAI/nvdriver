@@ -10,6 +10,7 @@
 Module.symvers
 modules.order
 *.o_binary
+kernel-open/nvidia/.stock-abi*
 __pycache__/
 *.pyc
 /reports/build-*.log
