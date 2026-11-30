@@ -561,7 +561,7 @@ static const struct file_operations gpu_open_operations = {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
     .llseek = no_llseek,
 #else
-    .llseek = noop_llseek,
+    .llseek = NULL,
 #endif
 };
 
