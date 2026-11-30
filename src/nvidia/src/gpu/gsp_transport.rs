@@ -560,6 +560,7 @@ pub enum GspPayloadBuffer {
     Radix3,
     Signature,
     CrashReport,
+    Bootloader,
 }
 
 /// Destination for the boot payload writes, so a caller can stream them into DMA
@@ -590,6 +591,7 @@ pub fn write_boot_payloads(
     radix3_dma: u64,
     scratch: &mut [u8],
     sink: &mut impl GspPayloadSink,
+    bootloader: Option<crate::gpu::gsp_ucode::GspBootUcode>,
 ) -> Result<GspBootPayloadSizes, NvStatus> {
     if scratch.len() < 0x1000 {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -642,6 +644,10 @@ pub fn write_boot_payloads(
         0,
         &scratch[..GSP_CRASH_REPORT_BYTES as usize],
     )?;
+
+    if let Some(u) = bootloader {
+        sink.write(GspPayloadBuffer::Bootloader, 0, u.image)?;
+    }
 
     Ok(sizes)
 }
@@ -698,6 +704,7 @@ pub fn prepare_gsp_boot(
     if fw_family == GspFirmwareChipFamily::Null {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    let bootloader = crate::gpu::gsp_ucode::bootloader_for(fw_family);
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
     if !fw.validate_version(EXPECTED_FW_VERSION) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
@@ -723,9 +730,9 @@ pub fn prepare_gsp_boot(
                 size_of_radix3_elf: fwimage_bytes,
                 sysmem_addr_of_bootloader: cfg.bootloader_dma,
                 size_of_bootloader: cfg.bootloader_size,
-                bootloader_code_offset: 0,
-                bootloader_data_offset: 0,
-                bootloader_manifest_offset: 0,
+                bootloader_code_offset: bootloader.map_or(0, |u| u64::from(u.code_offset)),
+                bootloader_data_offset: bootloader.map_or(0, |u| u64::from(u.data_offset)),
+                bootloader_manifest_offset: bootloader.map_or(0, |u| u64::from(u.manifest_offset)),
                 sysmem_addr_of_signature: cfg.signature_dma,
                 size_of_signature: signature_bytes,
                 non_wpr_heap_size: 0x10_0000,
@@ -747,9 +754,9 @@ pub fn prepare_gsp_boot(
                 size_of_radix3_elf: fwimage_bytes,
                 sysmem_addr_of_bootloader: cfg.bootloader_dma,
                 size_of_bootloader: cfg.bootloader_size,
-                bootloader_code_offset: 0,
-                bootloader_data_offset: 0,
-                bootloader_manifest_offset: 0,
+                bootloader_code_offset: bootloader.map_or(0, |u| u64::from(u.code_offset)),
+                bootloader_data_offset: bootloader.map_or(0, |u| u64::from(u.data_offset)),
+                bootloader_manifest_offset: bootloader.map_or(0, |u| u64::from(u.manifest_offset)),
                 sysmem_addr_of_signature: cfg.signature_dma,
                 size_of_signature: signature_bytes,
                 non_wpr_heap_size: 0x10_0000,
@@ -808,14 +815,15 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     host.write32(NV_PGSP_MSGQ_TAIL_0, 0)?;
     let boot_class =
         GspBootstrapClass::from_fw_family(plan.fw_family).ok_or(NvStatus::NOT_SUPPORTED)?;
+    let bootloader = crate::gpu::gsp_ucode::bootloader_for(plan.fw_family);
     let boot_args = GspRiscvBootstrapArgs {
         class: boot_class,
         wpr_meta_dma: cfg.wpr_meta_dma,
         libos_args_dma: cfg.wpr_meta_dma,
         bootloader_dma: cfg.bootloader_dma,
-        bootloader_code_offset: 0,
-        bootloader_data_offset: 0,
-        bootloader_manifest_offset: 0,
+        bootloader_code_offset: bootloader.map_or(0, |u| u.code_offset),
+        bootloader_data_offset: bootloader.map_or(0, |u| u.data_offset),
+        bootloader_manifest_offset: bootloader.map_or(0, |u| u.manifest_offset),
         os_version: 0,
         cc_scratch_val: 0,
     };
@@ -1353,6 +1361,7 @@ mod tests {
         radix3: std::vec::Vec<u8>,
         signature: std::vec::Vec<u8>,
         crash: std::vec::Vec<u8>,
+        bootloader: std::vec::Vec<u8>,
     }
 
     impl GspPayloadSink for VecPayloadSink {
@@ -1366,6 +1375,7 @@ mod tests {
                 GspPayloadBuffer::Radix3 => &mut self.radix3,
                 GspPayloadBuffer::Signature => &mut self.signature,
                 GspPayloadBuffer::CrashReport => &mut self.crash,
+                GspPayloadBuffer::Bootloader => &mut self.bootloader,
             };
             let at = offset as usize;
             if target.len() < at + bytes.len() {
@@ -1390,8 +1400,9 @@ mod tests {
         let base = 0x0000_0002_0000_0000u64;
         let mut sink = VecPayloadSink::default();
         let mut scratch = vec![0xffu8; 0x1000];
-        let written = write_boot_payloads(&elf, boot_id, false, base, &mut scratch, &mut sink)
-            .expect("payloads");
+        let written =
+            write_boot_payloads(&elf, boot_id, false, base, &mut scratch, &mut sink, None)
+                .expect("payloads");
         assert_eq!(written, sizes);
 
         let entry = |buf: &[u8], index: usize| {
@@ -1417,6 +1428,29 @@ mod tests {
         assert_eq!(&sink.signature[..64], &[0xa5u8; 64]);
         assert!(sink.signature[64..].iter().all(|b| *b == 0));
         assert_eq!(sink.crash, vec![0u8; GSP_CRASH_REPORT_BYTES as usize]);
+    }
+
+    #[test]
+    fn boot_payloads_write_the_turing_bootloader_image() {
+        let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
+        let elf = build_sim_gsp_elf(b"580.178.04\0", ".fwsignature_tu10x", 0x2000);
+        let ucode =
+            crate::gpu::gsp_ucode::bootloader_for(GspFirmwareChipFamily::from_boot_id(&boot_id))
+                .expect("turing bootloader");
+        let mut sink = VecPayloadSink::default();
+        let mut scratch = vec![0u8; 0x1000];
+        write_boot_payloads(
+            &elf,
+            boot_id,
+            false,
+            0x2_0000_0000,
+            &mut scratch,
+            &mut sink,
+            Some(ucode),
+        )
+        .unwrap();
+        assert_eq!(sink.bootloader, ucode.image.to_vec());
+        assert_eq!(sink.bootloader.len(), 4096);
     }
 
     #[test]

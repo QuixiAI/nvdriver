@@ -208,6 +208,7 @@ pub(crate) struct GspWorkspace {
     radix3_dma: Option<DmaBuffer>,
     signature_dma: Option<DmaBuffer>,
     crash_report_dma: Option<DmaBuffer>,
+    bootloader_dma: Option<DmaBuffer>,
     tx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
     rx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
 }
@@ -290,6 +291,27 @@ fn prepare_boot_payload_dma(
         }
     };
 
+    // The bootloader is its own ucode image (`kgspPrepareBootBinaryImage`), never a
+    // section of the firmware container and never a queue alias.
+    let ucode = nv_rs_core::gpu::gsp_ucode::bootloader_for(
+        nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(&boot_id),
+    );
+    let bootloader = match ucode {
+        Some(u) => {
+            let bytes = (u.image.len() as u64 + 0xfff) & !0xfff;
+            match DmaBuffer::allocate(dma, bytes) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    crash_report.release(dma);
+                    signature.release(dma);
+                    radix3.release(dma);
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+
     let radix3_addr = radix3.mapping.address;
     let res = gsp_transport::write_boot_payloads(
         fw_bytes,
@@ -302,14 +324,24 @@ fn prepare_boot_payload_dma(
             radix3: &radix3,
             signature: &signature,
             crash_report: &crash_report,
+            bootloader: bootloader.as_ref(),
         },
+        ucode,
     )
     .map_err(status_errno)
     .and_then(|_| dma.flush_backing(&radix3.backing).map_err(|e| e.0))
     .and_then(|_| dma.flush_backing(&signature.backing).map_err(|e| e.0))
     .and_then(|_| dma.flush_backing(&crash_report.backing).map_err(|e| e.0));
 
+    let res = match (&bootloader, res) {
+        (Some(b), Ok(())) => dma.flush_backing(&b.backing).map_err(|e| e.0),
+        (_, other) => other,
+    };
+
     if let Err(e) = res {
+        if let Some(b) = bootloader {
+            b.release(dma);
+        }
         crash_report.release(dma);
         signature.release(dma);
         radix3.release(dma);
@@ -319,19 +351,31 @@ fn prepare_boot_payload_dma(
     ws.radix3_dma = Some(radix3);
     ws.signature_dma = Some(signature);
     ws.crash_report_dma = Some(crash_report);
+    ws.bootloader_dma = bootloader;
     Ok(())
 }
 
-/// Device addresses of the three boot payload buffers held by the workspace.
+/// Addresses of the three mandatory boot payload buffers, plus the optional bootloader
+/// image and its size. `None` means the family has no bundled image; a zero device
+/// address is a valid mapping and must not be used as the absence marker.
 #[inline(never)]
-fn payload_boot_dma(ws: &mut GspWorkspace) -> Result<(u64, u64, u64), i32> {
+fn payload_boot_dma(ws: &mut GspWorkspace) -> Result<(u64, u64, u64, Option<(u64, u64)>), i32> {
     match (
         ws.radix3_dma.as_ref(),
         ws.signature_dma.as_ref(),
         ws.crash_report_dma.as_ref(),
     ) {
         (Some(r), Some(s), Some(c)) => {
-            Ok((r.mapping.address, s.mapping.address, c.mapping.address))
+            let bootloader = ws
+                .bootloader_dma
+                .as_ref()
+                .map(|b| (b.mapping.address, b.backing.bytes));
+            Ok((
+                r.mapping.address,
+                s.mapping.address,
+                c.mapping.address,
+                bootloader,
+            ))
         }
         _ => Err(-12),
     }
@@ -358,6 +402,7 @@ struct KernelPayloadSink<'a> {
     radix3: &'a DmaBuffer,
     signature: &'a DmaBuffer,
     crash_report: &'a DmaBuffer,
+    bootloader: Option<&'a DmaBuffer>,
 }
 
 impl gsp_transport::GspPayloadSink for KernelPayloadSink<'_> {
@@ -371,6 +416,10 @@ impl gsp_transport::GspPayloadSink for KernelPayloadSink<'_> {
             gsp_transport::GspPayloadBuffer::Radix3 => self.radix3,
             gsp_transport::GspPayloadBuffer::Signature => self.signature,
             gsp_transport::GspPayloadBuffer::CrashReport => self.crash_report,
+            gsp_transport::GspPayloadBuffer::Bootloader => match self.bootloader {
+                Some(b) => b,
+                None => return Err(NvStatus::NOT_SUPPORTED),
+            },
         };
         unsafe {
             self.dma
@@ -967,6 +1016,7 @@ struct LiveGspSession {
     signature_dma: Option<DmaBuffer>,
     /// CrashCat sysmem queue handed to GSP-RM as `sysmemAddrOfCrashReportQueue`.
     crash_report_dma: Option<DmaBuffer>,
+    bootloader_dma: Option<DmaBuffer>,
 }
 
 impl LiveGspSession {
@@ -985,6 +1035,7 @@ impl LiveGspSession {
             radix3_dma: None,
             signature_dma: None,
             crash_report_dma: None,
+            bootloader_dma: None,
         }
     }
 
@@ -1042,6 +1093,9 @@ impl LiveGspSession {
         };
         if let Some(mut dma) = self.dma.take() {
             if engine_stopped {
+                if let Some(b) = self.bootloader_dma.take() {
+                    b.release(&mut dma);
+                }
                 if let Some(b) = self.crash_report_dma.take() {
                     b.release(&mut dma);
                 }
@@ -1145,6 +1199,9 @@ impl GspSessionPool {
             };
             if engine_stopped {
                 let state = workspace.as_mut();
+                if let Some(b) = state.bootloader_dma.take() {
+                    b.release(&mut dma);
+                }
                 if let Some(b) = state.crash_report_dma.take() {
                     b.release(&mut dma);
                 }
@@ -1171,6 +1228,7 @@ impl GspSessionPool {
             slot.radix3_dma = state.radix3_dma.take();
             slot.signature_dma = state.signature_dma.take();
             slot.crash_report_dma = state.crash_report_dma.take();
+            slot.bootloader_dma = state.bootloader_dma.take();
         }
         slot.workspace = workspace.into_raw();
         slot.dma = Some(dma);
@@ -1530,9 +1588,18 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             fb_size,
             wpr_meta_dma: wpr_dma.mapping.address,
             radix3_elf_dma: payload.0,
-            // Still the command queue until the separate bootloader ucode image lands (PR #23).
-            bootloader_dma: cmdq_dma.mapping.address,
-            bootloader_size: 0x1_0000,
+            // Families without a bundled bootloader ucode image still fall back to the
+            // command queue, which is what the previous split was doing for all of them.
+            // Selection follows the allocation, not the address: zero is a valid DMA
+            // address, so an address test could hand GSP the queue as ucode.
+            bootloader_dma: match payload.3 {
+                Some((address, _)) => address,
+                None => cmdq_dma.mapping.address,
+            },
+            bootloader_size: match payload.3 {
+                Some((_, size)) => size,
+                None => 0x1_0000,
+            },
             signature_dma: payload.1,
             crash_report_dma: payload.2,
             crash_report_size: gsp_transport::GSP_CRASH_REPORT_BYTES as u32,
@@ -1652,6 +1719,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             // can write into memory the kernel has already reused.
             if stop_gsp_engine(lease) {
                 let state = ws.as_mut();
+                if let Some(b) = state.bootloader_dma.take() {
+                    b.release(&mut dma);
+                }
                 if let Some(b) = state.crash_report_dma.take() {
                     b.release(&mut dma);
                 }
