@@ -4,6 +4,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
+#include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -349,7 +350,11 @@ static const struct file_operations nv_rs_uvm_fops = {
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_uvm_compat_ioctl,
 #endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
     .llseek = no_llseek,
+#else
+    .llseek = noop_llseek,
+#endif
 };
 
 static struct miscdevice nv_rs_uvm_device = {

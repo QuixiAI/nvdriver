@@ -14,6 +14,7 @@
 #include <linux/pci.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
+#include <linux/version.h>
 #include <linux/firmware.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
@@ -557,7 +558,11 @@ static int open_gpu(struct inode *inode, struct file *file)
 static const struct file_operations gpu_open_operations = {
     .owner = THIS_MODULE,
     .open = open_gpu,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
     .llseek = no_llseek,
+#else
+    .llseek = noop_llseek,
+#endif
 };
 
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)

@@ -2,6 +2,11 @@
 
 These rules apply to every agent and subagent working in this directory. Put them in every subagent brief that could touch hardware, the original driver, or driver logic.
 
+## Docs pointer map
+
+- `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
+- `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
+
 ---
 
 ## 1. Exact-logic parity with the original 580.178.04 driver (7-step REA-first loop)

@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
+#include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -1123,7 +1124,11 @@ static const struct file_operations nv_rs_rmapi_operations = {
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
     .llseek = no_llseek,
+#else
+    .llseek = noop_llseek,
+#endif
 };
 static const struct file_operations nv_rs_rmapi_gpu_operations = {
     .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file, .release = nv_rs_rmapi_release,
@@ -1132,7 +1137,11 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
     .llseek = no_llseek,
+#else
+    .llseek = noop_llseek,
+#endif
 };
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
