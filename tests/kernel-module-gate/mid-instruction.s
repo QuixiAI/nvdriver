@@ -1,4 +1,4 @@
-# Case for tools/test_kernel_module_gate.sh: a data relocation whose addend lands
+# Case for test_gate_cases.py in this directory: a data relocation whose addend lands
 # inside a multi-byte instruction. It is a code target, so the gate must resolve it
 # and refuse it; before the fix the checker dropped unresolvable targets and the
 # ENDBR rule passed vacuously.

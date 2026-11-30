@@ -1,4 +1,4 @@
-# Case for tools/test_kernel_module_gate.sh: two code sections whose names share their first
+# Case for test_gate_cases.py in this directory: two code sections whose names share their first
 # 256 characters. readelf prints both as the same string, so the truncated name is not a unique
 # identity: keeping whichever section was seen last would judge a relocation against the other
 # section's instruction. The relocation targets the endbr64 entry of the first section, which a

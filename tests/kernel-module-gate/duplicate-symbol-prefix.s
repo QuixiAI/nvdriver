@@ -1,4 +1,4 @@
-# Case for tools/test_kernel_module_gate.sh: two symbol names sharing their first 256
+# Case for test_gate_cases.py in this directory: two symbol names sharing their first 256
 # characters, so the symbol path has the same identity problem as the section path. readelf -r
 # truncates names to 256 characters (measured here: 'symAaaaaaaaaa_RINvXs9_[...]'), and readelf -rW,
 # which the checker uses, prints them in full - so the second name is unique and must resolve to

@@ -1,4 +1,4 @@
-# Case for tools/test_kernel_module_gate.sh: a code target whose name is longer than 256
+# Case for test_gate_cases.py in this directory: a code target whose name is longer than 256
 # characters. readelf -SW and -rW print such names truncated to 256 characters, objdump prints
 # the full name, so the checker must resolve the truncated name back to it; otherwise a valid
 # endbr64 entry is refused as unresolvable. This is the shape rustc produces for one-section-per-
