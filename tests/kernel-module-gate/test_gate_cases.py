@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Assemble each gate fixture and assert what the checker reports for that case alone."""
 import json
-import re
 import subprocess
 import sys
 import unittest
@@ -12,21 +11,30 @@ FIXTURES = ROOT / "tests/kernel-module-gate"
 OUT = ROOT / "target/kernel-module-gate"
 CHECKER = ROOT / "tools/check_kernel_module.py"
 
-# Cases whose result does not depend on how readelf prints a name.
+# Cases whose result does not depend on how a tool prints a name, because the checker takes the
+# target's identity from the ELF tables. Every case states the counts, so a fixture that produces no
+# relocation at all cannot pass vacuously.
 CASES = {
-    "entry": dict(resolves=True, unresolved=0, ambiguous=0, resolved_targets=1, endbr_rule=True),
-    "long-name": dict(resolves=True, unresolved=0, ambiguous=0, resolved_targets=1, endbr_rule=True),
-    "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, resolved_targets=0, endbr_rule=True),
+    "entry": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
+    "long-name": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
+    "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True),
+    # Two symbol names share their first 256 characters, one of them exactly 256 long. The relocation
+    # names the longer one, whose entry is the endbr64, so not_entry_pad 0 means it resolved to the
+    # entity the fixture names; the first symbol, a ret, is the wrong answer.
+    "duplicate-symbol-prefix": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
 }
-# Cases where two names share their first 256 characters. The branch depends on how the readelf in
-# use prints names (GNU 2.47 here truncates names taken from the section string table and prints
-# symbol names in full; llvm-readelf 23 and GNU readelf 2.41 print both in full), so the expectation
-# is taken from the branch actually observed. Both branches of the same rule: a printed form that
-# belongs to two names must be refused, a unique name must resolve to the entity the fixture names,
-# which is the endbr64 entry. Resolving to whichever entity was seen first fails either branch.
+# The section case is the one place a printed name still decides something: the target's identity is
+# known from the ELF section table, but objdump's disassembly has to be attributed to a section, and a
+# printed header that belongs to two sections cannot be attributed. The expectation is the rule, so it
+# allows either outcome - refused when objdump prints the shared form, otherwise recorded against the
+# entity the fixture names, whose entry is a ret - and records which printing it saw. Judging the
+# relocation against the other section would report its endbr64 entry instead, so not_entry_pad 0 fails
+# whichever branch applies.
 SHARED_PREFIX = {
-    "duplicate-prefix": {"full": dict(resolves=True, resolved_targets=1), "truncated": dict(resolves=False, resolved_targets=0)},
-    "duplicate-symbol-prefix": {"full": dict(resolves=True, resolved_targets=1), "truncated": dict(resolves=False, resolved_targets=0)},
+    "duplicate-prefix": {
+        "full": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=1, endbr_rule=False),
+        "shared": dict(resolves=False, unresolved=0, ambiguous=1, recorded=0, not_entry_pad=0, endbr_rule=True),
+    },
 }
 PRINTING = {}
 CASES_RUN = []
@@ -36,7 +44,8 @@ def rule(report):
     return dict(resolves=report["checks"]["data_relocation_targets_resolve_to_instructions"],
                 unresolved=report["unresolved_code_targets"],
                 ambiguous=report["ambiguous_truncated_names"],
-                resolved_targets=report["data_relocations_to_code"],
+                recorded=report["data_relocations_to_code"],
+                not_entry_pad=report["data_relocation_targets_without_endbr"],
                 endbr_rule=report["checks"]["endbr64_at_data_relocation_targets"])
 
 
@@ -55,27 +64,12 @@ def case_object(name):
     return object_path
 
 
-def fixture_identity(fixture):
-    names = [l.split('"')[1] if '"' in l else l.split()[1] for l in fixture.read_text().splitlines()
-            if l.startswith('.section "') or l.startswith('.globl ')]
-    targets = [l.split()[1] for l in fixture.read_text().splitlines() if l.startswith('.quad')]
-    return names, targets
-
-
-def observed_branch(fixture, object_path):
-    # nm does not list section symbols, so the section names come from the section table (objdump,
-    # which prints them in full) and the symbol identities from the fixture itself, in the order the
-    # relocation entries appear. Comparing each printed field with the name the fixture intended tells
-    # truncation from a complete name of exactly 256 characters, which no text-only comparison can.
-    names, targets = fixture_identity(fixture)
-    full = [l.split(" ", 3)[3] for l in subprocess.check_output(["objdump", "-dr", str(object_path)],
-              text=True).splitlines() if l.startswith("Disassembly of section ")]
-    fields = [l.split()[4] for l in subprocess.check_output(["readelf", "-rW", str(object_path)],
-              text=True).splitlines() if len(l.split()) > 6 and re.match(r"^[0-9a-f]{12,16}$", l.split()[0])]
-    identity = [t if t in names else t for t in targets]
-    seen = [f for f in fields]
-    truncated = any(f != t for f, t in zip(seen, identity)) or any(f not in full + names for f in seen)
-    return names, "truncated" if truncated else "full"
+def observed_printing(fixture, object_path):
+    names = [l.split('"')[1] for l in fixture.read_text().splitlines() if l.startswith('.section "')]
+    prefix = "Disassembly of section "
+    printed = [l[len(prefix):-1] for l in subprocess.check_output(["objdump", "-dr", str(object_path)],
+              text=True).splitlines() if l.startswith(prefix)]
+    return names, "shared" if any(p not in names for p in printed) else "full"
 
 
 class KernelModuleGate(unittest.TestCase):
@@ -85,22 +79,15 @@ class KernelModuleGate(unittest.TestCase):
                 self.assertEqual(rule(check(case_object(name))), want)
                 CASES_RUN.append(name)
 
-    def test_shared_prefix_cases_follow_the_branch_readelf_showed(self):
+    def test_shared_prefix_case_follows_the_printing_objdump_showed(self):
         for name, branches in SHARED_PREFIX.items():
             with self.subTest(case=name):
                 fixture = FIXTURES / f"{name}.s"
                 object_path = case_object(name)
-                names, branch = observed_branch(fixture, object_path)
+                names, branch = observed_printing(fixture, object_path)
                 self.assertEqual(len(names), 2, f"{name}: the case needs two names sharing a prefix")
                 self.assertEqual(names[0][:256], names[1][:256], f"{name}: the two names must share 256 characters")
-                got = rule(check(object_path))
-                want = branches[branch]
-                self.assertEqual(got["ambiguous"], 1, f"{name}: shared prefix must be recorded")
-                self.assertEqual(got["unresolved"], 0, f"{name}: nothing may be dropped")
-                self.assertEqual((got["resolves"], got["resolved_targets"]),
-                                 (want["resolves"], want["resolved_targets"]),
-                                 f"{name}: readelf printed {branch}")
-                self.assertTrue(got["endbr_rule"], f"{name}: a resolved target must be the entity the fixture names")
+                self.assertEqual(rule(check(object_path)), branches[branch], f"{name}: objdump printed {branch}")
                 PRINTING[name] = branch
                 CASES_RUN.append(name)
 
@@ -120,5 +107,5 @@ if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(
         unittest.TestLoader().loadTestsFromModule(sys.modules[__name__]))
     print(json.dumps({"kernel_module_gate_cases_passed": len(CASES_RUN), "cases": CASES_RUN,
-                      "readelf_name_printing": PRINTING, "hardware_exercised": False}))
+                      "objdump_name_printing": PRINTING, "hardware_exercised": False}))
     raise SystemExit(0 if result.wasSuccessful() else 1)
