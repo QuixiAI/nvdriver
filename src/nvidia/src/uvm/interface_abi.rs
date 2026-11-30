@@ -10,25 +10,67 @@ use core::mem::{align_of, offset_of, size_of};
 pub const UVM_GPU_NAME_LENGTH: usize = 0x40;
 pub const UVM_COPY_ENGINE_COUNT_MAX: usize = 64;
 
+/// `UvmGpuAccessBitsBufferAlloc` (620.73.04, `nv_uvm_types.h:1109-1116`).
+#[cfg(nv_rs_stock_abi_620)]
+pub const UVM_ACCESS_BITS_MASK_WORDS: usize = 64;
+
+/// Access-bit (VAB) buffer state exchanged with stock `nvidia-uvm.ko` (620.73.04).
+#[cfg(nv_rs_stock_abi_620)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvmGpuAccessBitsBufferAlloc {
+    pub access_bits_buffer_handle: u32,
+    pub b_dirty_bits: u8,
+    pub granularity: u32,
+    pub enabled_mask: [u64; UVM_ACCESS_BITS_MASK_WORDS],
+    pub current_bits: [u64; UVM_ACCESS_BITS_MASK_WORDS],
+}
+
+#[cfg(nv_rs_stock_abi_620)]
+impl Default for UvmGpuAccessBitsBufferAlloc {
+    fn default() -> Self {
+        Self {
+            access_bits_buffer_handle: 0,
+            b_dirty_bits: 0,
+            granularity: 0,
+            enabled_mask: [0; UVM_ACCESS_BITS_MASK_WORDS],
+            current_bits: [0; UVM_ACCESS_BITS_MASK_WORDS],
+        }
+    }
+}
+
 /// `UVM_LINK_TYPE` enum from `nv_uvm_types.h`.
+///
+/// 620.73.04 inserted `UVM_LINK_TYPE_PCIE_BAR1` after `PCIE` and appended
+/// `UVM_LINK_TYPE_NVLINK_6`, which renumbers every following value.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UvmLinkType {
-    None = 0,
-    Pcie = 1,
-    NvLink1 = 2,
-    NvLink2 = 3,
-    NvLink3 = 4,
-    NvLink4 = 5,
-    NvLink5 = 6,
-    C2c = 7,
+    None,
+    Pcie,
+    #[cfg(nv_rs_stock_abi_620)]
+    PcieBar1,
+    NvLink1,
+    NvLink2,
+    NvLink3,
+    NvLink4,
+    NvLink5,
+    #[cfg(nv_rs_stock_abi_620)]
+    NvLink6,
+    C2c,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmPlatformInfo {
     pub ats_supported: u8,
+    #[cfg(nv_rs_stock_abi_620)]
+    pub non_ats_device_present: u8,
     pub conf_computing_enabled: u8,
+    #[cfg(nv_rs_stock_abi_620)]
+    pub tdisp_enabled: u8,
+    #[cfg(nv_rs_stock_abi_620)]
+    pub cdmm_enabled: u8,
 }
 
 #[repr(C)]
@@ -43,6 +85,20 @@ pub struct UvmGpuClientInfo {
 pub struct UvmGpuConfComputeCaps {
     pub b_conf_computing_enabled: u8,
     pub b_key_rotation_enabled: u8,
+    #[cfg(nv_rs_stock_abi_620)]
+    pub bmsai_enabled: u8,
+}
+
+/// Nested `flaWindowForCpuMemNode` of `UvmGpuInfo` (620.73.04 only).
+#[cfg(nv_rs_stock_abi_620)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvmFlaWindowForCpuMemNode {
+    pub b_supported: u8,
+    pub fla_start: u64,
+    pub fla_size: u64,
+    pub dma_addr_base: u64,
+    pub b_identity_dma_map: u8,
 }
 
 #[repr(C)]
@@ -83,6 +139,10 @@ pub struct UvmGpuInfo {
     pub cdmm_enabled: u8,
     pub nvl_direct_connect: u8,
     pub nvl_direct_connect_memory_window_start: u64,
+    #[cfg(nv_rs_stock_abi_620)]
+    pub gpu_arch_is_zero_fb: u8,
+    #[cfg(nv_rs_stock_abi_620)]
+    pub fla_window_for_cpu_mem_node: UvmFlaWindowForCpuMemNode,
 }
 
 #[repr(C)]
@@ -185,6 +245,9 @@ pub mod ce_cap_bits {
     pub const NVLINK_P2P: u16 = 1 << 6;
     pub const P2P: u16 = 1 << 7;
     pub const SECURE: u16 = 1 << 8;
+    /// `NvBool scrub:1` (620.73.04 only; occupies the byte after `secure`).
+    #[cfg(nv_rs_stock_abi_620)]
+    pub const SCRUB: u16 = 1 << 9;
 }
 
 #[repr(C)]
@@ -243,9 +306,12 @@ pub struct UvmGpuP2PCapsParams {
     pub total_link_line_rate_mbps: u32,
     pub bar1_dma_address: [u64; 2],
     pub bar1_dma_size: [u64; 2],
+    #[cfg(nv_rs_stock_abi_620)]
+    pub bar1_pcie_atomics: [u8; 2],
 }
 
-// Compile-time C ABI verification against 580.178.04 `nv_uvm_types.h`.
+// Compile-time C ABI verification against the matching `nv_uvm_types.h`.
+#[cfg(not(nv_rs_stock_abi_620))]
 const _: () = {
     assert!(size_of::<UvmPlatformInfo>() == 2 && align_of::<UvmPlatformInfo>() == 1);
     assert!(size_of::<UvmGpuClientInfo>() == 8 && align_of::<UvmGpuClientInfo>() == 4);
@@ -311,6 +377,42 @@ const _: () = {
     assert!(offset_of!(UvmGpuAccessCntrInfo, buffer_address) == 56);
     assert!(offset_of!(UvmGpuAccessCntrInfo, buffer_size) == 64);
     assert!(offset_of!(UvmGpuAccessCntrInfo, access_cntr_buffer_handle) == 68);
+};
+
+// 620.73.04 offsets, taken from the C compiler's layout of
+// `common/inc/nv_uvm_types.h` at 620.73.04.
+#[cfg(nv_rs_stock_abi_620)]
+const _: () = {
+    assert!(size_of::<UvmPlatformInfo>() == 5 && align_of::<UvmPlatformInfo>() == 1);
+    assert!(offset_of!(UvmPlatformInfo, non_ats_device_present) == 1);
+    assert!(offset_of!(UvmPlatformInfo, conf_computing_enabled) == 2);
+    assert!(offset_of!(UvmPlatformInfo, tdisp_enabled) == 3);
+    assert!(offset_of!(UvmPlatformInfo, cdmm_enabled) == 4);
+
+    assert!(size_of::<UvmGpuClientInfo>() == 8 && align_of::<UvmGpuClientInfo>() == 4);
+    assert!(size_of::<UvmGpuConfComputeCaps>() == 3 && align_of::<UvmGpuConfComputeCaps>() == 1);
+    assert!(offset_of!(UvmGpuConfComputeCaps, bmsai_enabled) == 2);
+
+    assert!(size_of::<UvmGpuInfo>() == 288 && align_of::<UvmGpuInfo>() == 8);
+    assert!(offset_of!(UvmGpuInfo, uuid) == 0x40);
+    assert!(offset_of!(UvmGpuInfo, gpu_arch) == 0x50);
+    assert!(offset_of!(UvmGpuInfo, nvl_direct_connect_memory_window_start) == 0xe8);
+    assert!(offset_of!(UvmGpuInfo, gpu_arch_is_zero_fb) == 240);
+    assert!(offset_of!(UvmGpuInfo, fla_window_for_cpu_mem_node) == 248);
+    assert!(offset_of!(UvmFlaWindowForCpuMemNode, fla_start) == 8);
+    assert!(offset_of!(UvmFlaWindowForCpuMemNode, dma_addr_base) == 24);
+    assert!(size_of::<UvmFlaWindowForCpuMemNode>() == 40);
+
+    assert!(size_of::<UvmGpuP2PCapsParams>() == 72 && align_of::<UvmGpuP2PCapsParams>() == 8);
+    assert!(offset_of!(UvmGpuP2PCapsParams, bar1_dma_size) == 0x30);
+    assert!(offset_of!(UvmGpuP2PCapsParams, bar1_pcie_atomics) == 64);
+
+    assert!(size_of::<UvmGpuAccessBitsBufferAlloc>() == 1040);
+    assert!(align_of::<UvmGpuAccessBitsBufferAlloc>() == 8);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, b_dirty_bits) == 4);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, granularity) == 8);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, enabled_mask) == 16);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, current_bits) == 528);
 };
 
 /// Returns the `(host_class, ce_class, compute_class, access_cntr_buffers)` tuple

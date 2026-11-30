@@ -21,7 +21,12 @@
 #include "rom_fw_test.h"
 #include "fault_word_test.h"
 #include "uvm_node.h"
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+#include <linux/unaligned.h>
+#else
 #include <asm/unaligned.h>
+#endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);

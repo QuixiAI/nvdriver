@@ -9,15 +9,40 @@ use super::gsp_rpc::GspAbiVersion;
 
 /// Expected `.fwversion` string embedded in NVIDIA 580.178.04 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION: &str = "580.178.04";
-/// Expected `.fwversion` string embedded in NVIDIA 620.70.06 GSP-RM ELF containers.
-pub const EXPECTED_FW_VERSION_620: &str = "620.70.06";
+/// GSP-RM releases of the 620 ABI that ship a GSP ELF container, newest first.
+///
+/// Patch releases of a driver branch share the GSP wire protocol (that is what
+/// `GspAbiVersion` selects); only the container release string and its firmware
+/// directory change, so both are looked up by release.
+pub const FW_RELEASES_620: [&str; 2] = ["620.73.04", "620.70.06"];
+/// Expected `.fwversion` string embedded in NVIDIA 620 GSP-RM ELF containers.
+pub const EXPECTED_FW_VERSION_620: &str = FW_RELEASES_620[0];
 
-/// Returns the expected `.fwversion` string for `abi`.
+/// Returns the preferred `.fwversion` string for `abi`.
 pub const fn expected_fw_version(abi: GspAbiVersion) -> &'static str {
     match abi {
         GspAbiVersion::R580 => EXPECTED_FW_VERSION,
         GspAbiVersion::R620 => EXPECTED_FW_VERSION_620,
     }
+}
+
+/// Returns the GSP container releases accepted for `abi`, newest first.
+pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
+    match abi {
+        GspAbiVersion::R580 => &[EXPECTED_FW_VERSION],
+        GspAbiVersion::R620 => &FW_RELEASES_620,
+    }
+}
+
+/// Every GSP container release this driver can boot, across both supported ABIs.
+pub const SUPPORTED_FW_VERSIONS: [&str; 3] =
+    [EXPECTED_FW_VERSION, FW_RELEASES_620[0], FW_RELEASES_620[1]];
+
+/// Returns true when `version` is a `.fwversion` this `abi` accepts.
+pub fn fw_version_accepted(abi: GspAbiVersion, version: &str) -> bool {
+    accepted_fw_versions(abi)
+        .iter()
+        .any(|accepted| bytes_eq(accepted.as_bytes(), version.as_bytes()))
 }
 
 /// Returns the Linux `request_firmware` relative path for `(family, abi)`.
@@ -37,7 +62,7 @@ pub const fn firmware_filename_for_abi(
             | GspFirmwareChipFamily::Tu11x
             | GspFirmwareChipFamily::Ga100,
             GspAbiVersion::R620,
-        ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
+        ) => Some("nvidia/620.73.04/gsp_tu10x.bin"),
         (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
@@ -57,8 +82,108 @@ pub const fn firmware_filename_for_abi(
             | GspFirmwareChipFamily::Gb10y
             | GspFirmwareChipFamily::Gb20y,
             GspAbiVersion::R620,
-        ) => Some("nvidia/620.70.06/gsp_ga10x.bin"),
+        ) => Some("nvidia/620.73.04/gsp_ga10x.bin"),
         (GspFirmwareChipFamily::Null, _) => None,
+    }
+}
+
+/// Returns every candidate firmware path for `(family, abi)`, preferred first.
+///
+/// The 620 branch ships identical GSP wire protocol in each patch release, so a
+/// 620 build falls back to the other 620 release's container when the installed
+/// driver only provides one of them (e.g. 620.70.06 vs 620.73.04).
+pub const fn firmware_filenames_for_abi(
+    family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+) -> &'static [&'static str] {
+    match (family, abi) {
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R580,
+        ) => &["nvidia/580.178.04/gsp_tu10x.bin"],
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R620,
+        ) => &[
+            "nvidia/620.73.04/gsp_tu10x.bin",
+            "nvidia/620.70.06/gsp_tu10x.bin",
+        ],
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R580,
+        ) => &["nvidia/580.178.04/gsp_ga10x.bin"],
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R620,
+        ) => &[
+            "nvidia/620.73.04/gsp_ga10x.bin",
+            "nvidia/620.70.06/gsp_ga10x.bin",
+        ],
+        (GspFirmwareChipFamily::Null, _) => &[],
+    }
+}
+
+/// Returns every candidate NUL-terminated firmware path for `(family, abi)`.
+pub const fn firmware_filenames_cstr_for_abi(
+    family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+) -> &'static [&'static [u8]] {
+    match (family, abi) {
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R580,
+        ) => &[b"nvidia/580.178.04/gsp_tu10x.bin\0"],
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R620,
+        ) => &[
+            b"nvidia/620.73.04/gsp_tu10x.bin\0",
+            b"nvidia/620.70.06/gsp_tu10x.bin\0",
+        ],
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R580,
+        ) => &[b"nvidia/580.178.04/gsp_ga10x.bin\0"],
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R620,
+        ) => &[
+            b"nvidia/620.73.04/gsp_ga10x.bin\0",
+            b"nvidia/620.70.06/gsp_ga10x.bin\0",
+        ],
+        (GspFirmwareChipFamily::Null, _) => &[],
     }
 }
 
@@ -79,7 +204,7 @@ pub const fn firmware_filename_cstr_for_abi(
             | GspFirmwareChipFamily::Tu11x
             | GspFirmwareChipFamily::Ga100,
             GspAbiVersion::R620,
-        ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
+        ) => Some(b"nvidia/620.73.04/gsp_tu10x.bin\0"),
         (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
@@ -99,7 +224,7 @@ pub const fn firmware_filename_cstr_for_abi(
             | GspFirmwareChipFamily::Gb10y
             | GspFirmwareChipFamily::Gb20y,
             GspAbiVersion::R620,
-        ) => Some(b"nvidia/620.70.06/gsp_ga10x.bin\0"),
+        ) => Some(b"nvidia/620.73.04/gsp_ga10x.bin\0"),
         (GspFirmwareChipFamily::Null, _) => None,
     }
 }
@@ -293,38 +418,114 @@ impl<'a> GspFirmware<'a> {
         bytes_eq(&raw[..end], expected.as_bytes())
     }
 
-    /// Returns the per-chip signature section for `profile` (and optional Confidential Compute mode).
+    /// Validates that `.fwversion` matches any release in `accepted` (ignoring trailing NULs).
+    pub fn validate_any_version(&self, accepted: &[&str]) -> bool {
+        accepted.iter().any(|v| self.validate_version(v))
+    }
+
+    /// Returns the per-chip signature section for `profile` (and optional Confidential Compute
+    /// mode), using the first candidate section name present in this image.
     pub fn signature_for(
         &self,
         profile: &ChipProfile,
         confidential_compute: bool,
     ) -> Option<&'a [u8]> {
-        let name = signature_section_name(profile, confidential_compute)?;
-        self.section(name)
+        for name in signature_section_candidates(profile, confidential_compute) {
+            if let Some(section) = self.section(name) {
+                return Some(section);
+            }
+        }
+        None
     }
 }
 
-/// Exact `.fwsignature_*` section name in `gsp_tu10x.bin` / `gsp_ga10x.bin` (580.178.04).
+/// Exact `.fwsignature_*` section names in `gsp_tu10x.bin` / `gsp_ga10x.bin`, preferred first.
+///
+/// Section sets observed directly in the shipped containers:
+/// - `gsp_tu10x.bin`: `tu10x`, `tu11x`, `ga100`.
+/// - `gsp_ga10x.bin` (580.178.04 and 620.73.04): `ga10x`, `ad10x`, `gh100`,
+///   `gb10x`, `gb20x`, plus `.fwsignature_cc_{gh100,gb10x,gb20x}`. 620.73.04
+///   adds `gb10y`, `gb20y` and the Rubin `gr10x` / `cc_gr10x` sections.
+///
+/// The `*y` sections are new in 620, so a 580 container names the same chips
+/// `gb10x`/`gb20x`; both spellings are returned in preference order and the
+/// caller picks the one present in the image it loaded.
+/// Confidential Compute images exist only for Hopper, Blackwell `x` variants and
+/// Rubin; the other families have no CC container, so `true` has no section.
+pub const fn signature_section_candidates(
+    profile: &ChipProfile,
+    confidential_compute: bool,
+) -> &'static [&'static str] {
+    if !profile.gsp_supported {
+        return &[];
+    }
+    match (profile.family, profile.boot42_impl) {
+        (ArchFamily::Turing, _) | (ArchFamily::Ampere, _) | (ArchFamily::Ada, _)
+            if confidential_compute =>
+        {
+            &[]
+        }
+        (ArchFamily::Turing, 7 | 8) => &[".fwsignature_tu11x"],
+        (ArchFamily::Turing, _) => &[".fwsignature_tu10x"],
+        (ArchFamily::Ampere, 0) => &[".fwsignature_ga100"],
+        (ArchFamily::Ampere, _) => &[".fwsignature_ga10x"],
+        (ArchFamily::Ada, _) => &[".fwsignature_ad10x"],
+        (ArchFamily::Hopper, _) => {
+            if confidential_compute {
+                &[".fwsignature_cc_gh100"]
+            } else {
+                &[".fwsignature_gh100"]
+            }
+        }
+        (ArchFamily::Blackwell1, 0xb) => {
+            if confidential_compute {
+                &[]
+            } else {
+                &[".fwsignature_gb10y", ".fwsignature_gb10x"]
+            }
+        }
+        (ArchFamily::Blackwell1, _) => {
+            if confidential_compute {
+                &[".fwsignature_cc_gb10x"]
+            } else {
+                &[".fwsignature_gb10x"]
+            }
+        }
+        (ArchFamily::Blackwell2, 0xb) => {
+            if confidential_compute {
+                &[]
+            } else {
+                &[".fwsignature_gb20y", ".fwsignature_gb20x"]
+            }
+        }
+        (ArchFamily::Blackwell2, _) => {
+            if confidential_compute {
+                &[".fwsignature_cc_gb20x"]
+            } else {
+                &[".fwsignature_gb20x"]
+            }
+        }
+        (ArchFamily::Rubin, _) => {
+            if confidential_compute {
+                &[".fwsignature_cc_gr10x", ".fwsignature_cc_gb20x"]
+            } else {
+                &[".fwsignature_gr10x", ".fwsignature_gb20x"]
+            }
+        }
+        _ => &[],
+    }
+}
+
+/// Preferred `.fwsignature_*` section name for `profile`.
 pub const fn signature_section_name(
     profile: &ChipProfile,
     confidential_compute: bool,
 ) -> Option<&'static str> {
-    if !profile.gsp_supported {
-        return None;
-    }
-    match (profile.family, profile.boot42_impl, confidential_compute) {
-        (ArchFamily::Turing, 7 | 8, false) => Some(".fwsignature_tu11x"),
-        (ArchFamily::Turing, _, false) => Some(".fwsignature_tu10x"),
-        (ArchFamily::Ampere, 0, false) => Some(".fwsignature_ga100"),
-        (ArchFamily::Ampere, _, false) => Some(".fwsignature_ga10x"),
-        (ArchFamily::Ada, _, false) => Some(".fwsignature_ad10x"),
-        (ArchFamily::Hopper, _, false) => Some(".fwsignature_gh100"),
-        (ArchFamily::Hopper, _, true) => Some(".fwsignature_cc_gh100"),
-        (ArchFamily::Blackwell1, _, false) => Some(".fwsignature_gb10x"),
-        (ArchFamily::Blackwell1, _, true) => Some(".fwsignature_cc_gb10x"),
-        (ArchFamily::Blackwell2 | ArchFamily::Rubin, _, false) => Some(".fwsignature_gb20x"),
-        (ArchFamily::Blackwell2 | ArchFamily::Rubin, _, true) => Some(".fwsignature_cc_gb20x"),
-        _ => None,
+    let candidates = signature_section_candidates(profile, confidential_compute);
+    if candidates.is_empty() {
+        None
+    } else {
+        Some(candidates[0])
     }
 }
 
@@ -393,6 +594,107 @@ mod tests {
     }
 
     #[test]
+    fn fw_version_sets_cover_both_abis() {
+        assert_eq!(accepted_fw_versions(GspAbiVersion::R580), &["580.178.04"]);
+        assert!(accepted_fw_versions(GspAbiVersion::R620).contains(&EXPECTED_FW_VERSION_620));
+        assert!(fw_version_accepted(GspAbiVersion::R620, "620.73.04"));
+        assert!(fw_version_accepted(GspAbiVersion::R620, "620.70.06"));
+        assert!(!fw_version_accepted(GspAbiVersion::R620, "580.178.04"));
+        assert!(!fw_version_accepted(GspAbiVersion::R580, "620.73.04"));
+        for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+            assert!(accepted_fw_versions(abi).contains(&expected_fw_version(abi)));
+        }
+        assert_eq!(expected_fw_version(GspAbiVersion::R620), "620.73.04");
+        assert!(SUPPORTED_FW_VERSIONS.contains(&EXPECTED_FW_VERSION));
+        assert!(SUPPORTED_FW_VERSIONS.contains(&EXPECTED_FW_VERSION_620));
+    }
+
+    #[test]
+    fn firmware_path_candidates_prefer_newest_620_release() {
+        let ga10x = firmware_filenames_for_abi(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620);
+        assert_eq!(ga10x[0], "nvidia/620.73.04/gsp_ga10x.bin");
+        assert!(ga10x.contains(&"nvidia/620.70.06/gsp_ga10x.bin"));
+        let tu10x = firmware_filenames_for_abi(GspFirmwareChipFamily::Tu10x, GspAbiVersion::R620);
+        assert_eq!(tu10x[0], "nvidia/620.73.04/gsp_tu10x.bin");
+        // The primary single-path accessor must agree with the first candidate.
+        for family in [
+            GspFirmwareChipFamily::Tu10x,
+            GspFirmwareChipFamily::Ga100,
+            GspFirmwareChipFamily::Ga10x,
+            GspFirmwareChipFamily::Gb20x,
+        ] {
+            for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+                assert_eq!(
+                    firmware_filename_for_abi(family, abi),
+                    Some(firmware_filenames_for_abi(family, abi)[0])
+                );
+                let cstr = firmware_filename_cstr_for_abi(family, abi).unwrap();
+                assert_eq!(
+                    &cstr[..cstr.len() - 1],
+                    firmware_filenames_for_abi(family, abi)[0].as_bytes()
+                );
+                assert_eq!(cstr[cstr.len() - 1], 0);
+                assert_eq!(
+                    firmware_filenames_cstr_for_abi(family, abi).len(),
+                    firmware_filenames_for_abi(family, abi).len()
+                );
+            }
+        }
+        assert!(
+            firmware_filenames_for_abi(GspFirmwareChipFamily::Null, GspAbiVersion::R620).is_empty()
+        );
+        assert!(
+            firmware_filename_for_abi(GspFirmwareChipFamily::Null, GspAbiVersion::R620).is_none()
+        );
+    }
+
+    #[test]
+    fn signature_sections_exist_in_installed_620_container() {
+        // Live check against the installed 620.73.04 containers when present; the
+        // fixture-based tests above run everywhere.
+        for (path, must_have) in [
+            (
+                "/lib/firmware/nvidia/620.73.04/gsp_ga10x.bin",
+                &[
+                    ".fwimage",
+                    ".fwversion",
+                    ".fwsignature_ga10x",
+                    ".fwsignature_ad10x",
+                    ".fwsignature_gh100",
+                    ".fwsignature_cc_gh100",
+                    ".fwsignature_gb10x",
+                    ".fwsignature_cc_gb10x",
+                    ".fwsignature_gb10y",
+                    ".fwsignature_gb20x",
+                    ".fwsignature_cc_gb20x",
+                    ".fwsignature_gb20y",
+                    ".fwsignature_gr10x",
+                    ".fwsignature_cc_gr10x",
+                ][..],
+            ),
+            (
+                "/lib/firmware/nvidia/620.73.04/gsp_tu10x.bin",
+                &[
+                    ".fwimage",
+                    ".fwversion",
+                    ".fwsignature_tu10x",
+                    ".fwsignature_tu11x",
+                    ".fwsignature_ga100",
+                ][..],
+            ),
+        ] {
+            let Ok(raw) = std::fs::read(path) else {
+                continue;
+            };
+            let fw = GspFirmware::parse(&raw).unwrap();
+            assert!(fw.validate_any_version(&SUPPORTED_FW_VERSIONS), "{path}");
+            for section in must_have {
+                assert!(fw.section(section).is_some(), "{path}: {section}");
+            }
+        }
+    }
+
+    #[test]
     fn rejects_truncated_or_bad_magic_elf() {
         assert_eq!(GspFirmware::parse(&[0; 16]).unwrap_err(), Error::TooShort);
         assert_eq!(GspFirmware::parse(&[0; 64]).unwrap_err(), Error::BadMagic);
@@ -415,5 +717,25 @@ mod tests {
             signature_section_name(&gh100, true),
             Some(".fwsignature_cc_gh100")
         );
+    }
+
+    #[test]
+    fn confidential_compute_has_no_blackwell_y_signature() {
+        let gb20b = profile_for(0x1b, 0xb).unwrap();
+        assert_eq!(
+            signature_section_name(&gb20b, false),
+            Some(".fwsignature_gb20y")
+        );
+        assert!(signature_section_candidates(&gb20b, true).is_empty());
+        assert!(signature_section_name(&gb20b, true).is_none());
+
+        let mut gb10b = profile_for(0x1a, 0x0).unwrap();
+        gb10b.boot42_impl = 0xb;
+        assert_eq!(
+            signature_section_name(&gb10b, false),
+            Some(".fwsignature_gb10y")
+        );
+        assert!(signature_section_candidates(&gb10b, true).is_empty());
+        assert!(signature_section_name(&gb10b, true).is_none());
     }
 }

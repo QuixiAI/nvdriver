@@ -1,18 +1,22 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
+# Release of the installed stock NVIDIA modules the companion bridges must match.
+# The bridges are ABI-specific (genksyms CRCs cover struct layouts), so default to
+# whatever stock driver is installed and let the caller pin it if needed.
+STOCK_ABI ?= $(shell /sbin/modinfo -F version nvidia 2>/dev/null | cut -d. -f1)
 .PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "Only diagnostic nvidia_rs is implemented; NVIDIA GPU/UVM/DRM modules unsupported"; exit 2; }
-	$(MAKE) -C $(ROOT)/src/nvidia all
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open modules
+	$(MAKE) -C $(ROOT)/src/nvidia all STOCK_ABI=$(STOCK_ABI)
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open STOCK_ABI=$(STOCK_ABI) modules
 	cd $(ROOT) && python3 tools/check_kernel_module.py
 uvm-bridge: modules
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers STOCK_ABI=$(STOCK_ABI) modules
 	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py
 modeset-bridge: modules
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers STOCK_ABI=$(STOCK_ABI) modules
 	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules

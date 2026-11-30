@@ -315,7 +315,11 @@ int main(void)
     CHECK(make(fd, client, hdev, hbin, 0x2081, NULL) == 0x36);
     CHECK(make(fd, client, hsub, hbin, 0x2081, NULL) == 0);
     CHECK(make(fd, client, client, hcc, 0xcb33, NULL) == 0);
-    CHECK(make(fd, client, hsub, 0, 0x208f, NULL) == 0x56);
+    /* SubdeviceDiag (0x208f) is a BinaryApi child that the original constructs
+     * under a subdevice even when the node has no engine side. */
+    CHECK(make(fd, client, hsub, 0x5c000026, 0x208f, NULL) == 0);
+    f.root = client; f.parent = 0; f.object = 0x5c000026; f.status = 0xdddddddd;
+    CHECK(ioctl(fd, ESC(0x29, sizeof f), &f) == 0 && f.status == 0);
     CHECK(make(fd, client, hsub, 0x5c000027, 0x90e7, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000028, 0xc361, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000029, 0x90e6, NULL) == 0);

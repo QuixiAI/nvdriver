@@ -417,6 +417,8 @@ pub const NV_MAX_GPUS: usize = 32;
 
 /// Expected NVIDIA 580.178.04 driver version string checked by `nvidia_get_rm_ops()`.
 pub const NV_MODESET_VERSION_STRING: &str = "580.178.04";
+/// Every stock NVIDIA release whose `nvidia-modeset.ko` this bridge accepts.
+pub const NV_MODESET_VERSION_STRINGS: [&str; 2] = ["580.178.04", "620.73.04"];
 
 /// Nested `pci_info` field of `nv_gpu_info_t` (`common/inc/nv-gpu-info.h`).
 #[repr(C)]
@@ -428,13 +430,18 @@ pub struct NvGpuPciInfo {
     pub function: u8,
 }
 
-/// Exact 580.178.04 C-ABI layout of `nv_gpu_info_t` (`common/inc/nv-gpu-info.h`, 24 bytes).
+/// Exact C-ABI layout of `nv_gpu_info_t` (`common/inc/nv-gpu-info.h`, 24 bytes).
+///
+/// 620.73.04 inserted `NvBool is_soc_disp` after `needs_numa_setup`; it occupies
+/// what is padding in 580.178.04, so the 24-byte size and the `os_device_ptr`
+/// offset (16) are unchanged and one layout serves both stock releases.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NvGpuInfo {
     pub gpu_id: u32,
     pub pci_info: NvGpuPciInfo,
     pub needs_numa_setup: u8,
+    pub is_soc_disp: u8,
     pub os_device_ptr: usize,
 }
 
@@ -455,6 +462,7 @@ impl NvGpuInfo {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: 0,
         }
     }
@@ -617,7 +625,7 @@ impl ModesetRegistry {
     }
 
     pub fn validate_version(version: &str) -> bool {
-        version == NV_MODESET_VERSION_STRING
+        NV_MODESET_VERSION_STRINGS.contains(&version)
     }
 }
 
@@ -707,6 +715,7 @@ mod tests {
     #[test]
     fn modeset_registry_enumerates_opens_and_validates_version() {
         assert!(ModesetRegistry::validate_version("580.178.04"));
+        assert!(ModesetRegistry::validate_version("620.73.04"));
         assert!(!ModesetRegistry::validate_version("570.00.00"));
         let mut reg = ModesetRegistry::new();
         let gpu = NvGpuInfo {
@@ -719,6 +728,7 @@ mod tests {
             },
             needs_numa_setup: 0,
             os_device_ptr: 0x1000,
+            is_soc_disp: 0,
         };
         assert!(reg.register_gpu(gpu));
         let mut out = [NvGpuInfo::zeroed(); 4];

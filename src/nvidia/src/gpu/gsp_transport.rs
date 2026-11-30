@@ -11,7 +11,7 @@ use crate::gpu::gsp_boot::{
     init_wpr_meta_tu102, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily, GspFwWprMeta,
     GspRadix3Layout, GspRiscvBootstrapArgs, Tu102WprInputs,
 };
-use crate::gpu::gsp_image::{GspFirmware, EXPECTED_FW_VERSION};
+use crate::gpu::gsp_image::{GspFirmware, SUPPORTED_FW_VERSIONS};
 use crate::gpu::gsp_rpc::{
     cmdq_head_reg, event, func, msgq_head_reg, pack_message, pack_message_620, unpack_message,
     unpack_message_620, BootPhase, ContinuationAssembler, ContinuationSplitter, Error,
@@ -545,7 +545,7 @@ pub fn prepare_gsp_boot(
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
-    if !fw.validate_version(EXPECTED_FW_VERSION) {
+    if !fw.validate_any_version(&SUPPORTED_FW_VERSIONS) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
     let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;

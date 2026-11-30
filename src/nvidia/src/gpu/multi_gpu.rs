@@ -53,6 +53,8 @@ impl PeerLink {
             total_link_line_rate_mbps: self.total_line_rate_mbps,
             bar1_dma_address: self.bar1_dma_addr,
             bar1_dma_size: self.bar1_dma_size,
+            #[cfg(nv_rs_stock_abi_620)]
+            bar1_pcie_atomics: [0; 2],
         }
     }
 }

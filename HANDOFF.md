@@ -4,7 +4,18 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0. Latest status (2026-11-28 04:00 UTC)
+## 0. Latest status (2026-11-30, workstation port branch `port/linux-7.3-rtx5050-v620`)
+
+- **PORTED THE TREE TO LINUX 7.3.0-11 + STOCK NVIDIA 620.73.04 (RTX 5050 `0000:7a:00.0`, GB207 `0x2d83`), REBASED ON UPSTREAM `master` `4472b75` (after PR #10 merged): `29/30 tools/validate_all.sh` (only `live`, which `insmod`s `nvidia_rs.ko`, is not runnable here), `921` tests, `79/79` UVM CRCs, `1/1` modeset CRC, `10/10` kernel ABI (`largest_stack: 1000`), QEMU `guest` + `guest_iommu` and `result_gate` pass.**
+  - **Kernel 7.3 drift:** taken from merged PR #10 plus its follow-up: inline `no_llseek`/`noop_llseek`, `vm_flags_set/clear`, `NR_PAGE_ORDERS`, the 6.15/6.16 timer boundaries, `PCI_IRQ_INTX`, `MODULE_IMPORT_NS`, and auto-gated IBT flags (`-Z cf-protection=branch` + `-C jump-tables=no` only when the kernel enables `CONFIG_X86_KERNEL_IBT`; it is off here, so the stable `1.100.0` pin builds and the `endbr64` rule stays informational). This branch adds an `__has_include` guard for `linux/of_gpio.h` and `<linux/unaligned.h>` in the guest adapter test.
+  - **620 ABI selection:** `Makefile` derives `STOCK_ABI` from `/sbin/modinfo -F version nvidia`; `STOCK_ABI=620` sets `-DNV_RS_STOCK_ABI_620=1` for both bridges and `--cfg nv_rs_stock_abi_620` for Rust. UVM 620 deltas, the five access-bits/event symbols and the modeset 620 `is_soc_disp`/`reset_aware` ABI are in place, and `tools/check_uvm_symbol_conformance.py` is now symbol-count driven (76 for 580, 79 for 620).
+  - **CRC root cause:** on `CONFIG_GENDWARFKSYMS` kernels the CRC covers every type reachable from a prototype, so `nvUvmInterfaceRegisterGpu` needed a `sizeof()` "DWARF anchor" over the IRQ structs behind `struct pci_dev`, and `nvUvmInterfaceGetExternalAllocPhysAddrs` needed its stock 620 parameter name `gpuExternalPhysAddrInfo`. All 79 now match `modprobe --dump-modversions nvidia-uvm.ko` exactly.
+  - **GSP-RM:** loads `nvidia/620.73.04/gsp_{tu10x,ga10x}.bin` (verified against the paths inside stock 620.73.04 `nvidia.ko`), keeps `620.70.06` as a fallback container, accepts either `.fwversion`, and resolves the 620-only `gb10y`/`gb20y`/`gr10x` signature sections (580 spellings still found).
+  - **Portable validation:** `test_native_compute` vendors NVIDIA's `clc3c0qmd.h` (MIT, sha256 `761286640c93…82b`) instead of `/home/geodd/...`; `run_guest.py` no longer hardcodes `sudo -u geodd`; the initramfs now ships busybox's loader/libs (exec failed with ENOENT before); `verify_rust_guest.py` finds rustup from `PATH`. QEMU `guest` and `guest_iommu` both pass 2/2 (MSI + INTx).
+  - **`live` not run:** Secure Boot is enabled and `nvidia_rs.ko` is unsigned (`insmod: Key was rejected by service`), and the one GPU is in use by offload rendering, so no module load was attempted. Signing with the machine's enrolled MOK (`/var/lib/shim-signed/mok/`) or disabling Secure Boot is the user's call.
+  - See `docs/KERNEL_COMPAT.md` for the full guard/ABI table.
+
+### Previous milestone (2026-11-28 04:00 UTC)
 
 - **BUMPED `nvdriver`'S TURING–BLACKWELL–RUBIN GSP-RM PATH TO NVIDIA `620.70.06` (`nvidia_rs.ko` SHA-256 `eb330d03fd3e77f5d681986cde00c6c5520f50ab0e11d7381aabb7e43f708d6f`): `19/19` 620.70.06 C-HEADER PARITY ORACLE + `30/30 validate_all.sh` (`863` TESTS) + `119/119 mock_gv100_diff.py` (`0` DIFFS) + `76/76` UVM + `1/1` MODESET + `10/10` KERNEL ABI (`largest_stack: 1000`)!**
   - **620.70.06 MCTP + NVDM + GMCAPI GSP-RM Transport (`src/nvidia/src/gpu/gsp_rpc.rs`, `gsp_transport.rs`, `gsp_image.rs`, `gsp_boot.rs`, `kernel/gsp_bringup.rs`):**

@@ -15,7 +15,41 @@
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+
 #include "nv_uvm_abi.h"
+
+#if defined(NV_RS_STOCK_ABI_620)
+/*
+ * DWARF anchor for the 620 modversion CRCs.
+ *
+ * The kernel derives symbol CRCs from DWARF (CONFIG_GENDWARFKSYMS), so a CRC
+ * depends on the *complete* definition of every type reachable from a symbol's
+ * prototype. Our bridge TU only passes `struct pci_dev *` around, which leaves
+ * the IRQ types reachable through it as mere declarations; the stock
+ * nvidia.ko TU dereferences them, so it exports CRCs computed over the full
+ * definitions. Referencing sizeof() here forces GCC to emit the same complete
+ * definitions, which is what makes the exported CRC for
+ * nvUvmInterfaceRegisterGpu (which takes UvmGpuPlatformInfo, containing a
+ * `struct pci_dev *`) match the stock module. Verified against the stock
+ * 620.73.04 CRCs from `modprobe --dump-modversions nvidia-uvm.ko`.
+ */
+typedef char nv_rs_uvm_dwarf_anchor_620[
+    sizeof(struct irq_data) +
+    sizeof(struct irq_domain_chip_generic) +
+    sizeof(struct irq_affinity_notify) +
+    sizeof(struct irq_chip) +
+    sizeof(struct irq_chip_generic) +
+    sizeof(struct irq_chip_regs) +
+    sizeof(struct irq_chip_type) +
+    sizeof(struct irq_common_data) +
+    sizeof(struct irq_desc) +
+    sizeof(struct irq_redirect) +
+    sizeof(struct irqaction) +
+    sizeof(struct irqstat)
+];
+#endif /* NV_RS_STOCK_ABI_620 */
 
 /* Imported from nvidia_rs.ko (all 76 Rust UVM interface handlers). */
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
@@ -94,6 +128,14 @@ extern u32 nv_rs_uvm_iface_csl_encrypt(u64 csl_ctx, const u8 *input, u8 *output,
 extern u32 nv_rs_uvm_iface_csl_decrypt(u64 csl_ctx, const u8 *input, u8 *output, size_t len);
 extern u32 nv_rs_uvm_iface_get_p2p_caps(u64 dev_a, u64 dev_b, void *out_caps);
 extern u32 nv_rs_uvm_iface_csl_sign(u64 csl_ctx, const u8 *input, size_t len, u8 *auth_tag_out);
+#ifdef NV_RS_STOCK_ABI_620
+/* 620.73.04 access-bit buffer and UVM event registration handlers. */
+extern u32 nv_rs_uvm_iface_access_bits_alloc(u64 device, void *info);
+extern u32 nv_rs_uvm_iface_access_bits_free(u64 device, void *info);
+extern u32 nv_rs_uvm_iface_access_bits_dump(u64 device, void *info, u32 mode);
+extern u32 nv_rs_uvm_iface_register_uvm_events(size_t events_cookie);
+extern void nv_rs_uvm_iface_deregister_uvm_events(void);
+#endif
 
 static UvmPmaStatistics g_pma_stats;
 static bool debug_trace;
@@ -1225,6 +1267,16 @@ NV_STATUS nvUvmInterfaceGetExternalAllocPtes(uvmGpuAddressSpaceHandle vaSpace,
 }
 EXPORT_SYMBOL(nvUvmInterfaceGetExternalAllocPtes);
 
+/*
+ * The parameter name is part of the DWARF-derived symbol CRC
+ * (CONFIG_GENDWARFKSYMS), and the stock driver renamed this parameter in 620:
+ * 580.178.04 uses gpuExternalPhysAddrsInfo, 620.73.04 uses
+ * gpuExternalPhysAddrInfo. Keep each ABI's spelling so both CRCs match.
+ */
+#if defined(NV_RS_STOCK_ABI_620)
+#define gpuExternalPhysAddrsInfo gpuExternalPhysAddrInfo
+#endif
+
 NV_STATUS nvUvmInterfaceGetExternalAllocPhysAddrs(uvmGpuAddressSpaceHandle vaSpace,
 						  NvHandle hDupedMemory,
 						  NvU64 offset,
@@ -1247,6 +1299,10 @@ NV_STATUS nvUvmInterfaceGetExternalAllocPhysAddrs(uvmGpuAddressSpaceHandle vaSpa
 	}
 	return st;
 }
+
+#if defined(NV_RS_STOCK_ABI_620)
+#undef gpuExternalPhysAddrsInfo
+#endif
 EXPORT_SYMBOL(nvUvmInterfaceGetExternalAllocPhysAddrs);
 
 NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
@@ -1631,6 +1687,87 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 	mutex_unlock(&g_bridge_lock);
 }
 
+#ifdef NV_RS_STOCK_ABI_620
+/*
+ * 620.73.04 access-bit buffer entry points. UVM allocates one buffer per parent
+ * GPU at add_gpu() time on Ada/Hopper/Blackwell (uvm_blackwell.c:82) and dumps
+ * it through UVM_TEST_DUMP_ACCESS_BITS; the RM-side object lifetime and buffer
+ * contents are tracked by nvidia_rs.ko.
+ */
+NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
+					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+	NV_STATUS st;
+
+	if (!pAccessBitsInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	if (pAccessBitsInfo->accessBitsBufferHandle != 0)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_access_bits_alloc(h2u(device), pAccessBitsInfo);
+	UVM_TRACE("AccessBitsBufAlloc(dev=0x%llx) -> st=0x%x h=0x%x gran=%u",
+		  h2u(device), st, pAccessBitsInfo->accessBitsBufferHandle,
+		  pAccessBitsInfo->granularity);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
+
+NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
+					  UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+	NV_STATUS st;
+
+	if (!pAccessBitsInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_access_bits_free(h2u(device), pAccessBitsInfo);
+	UVM_TRACE("AccessBitsBufFree(dev=0x%llx, h=0x%x) -> st=0x%x",
+		  h2u(device), pAccessBitsInfo->accessBitsBufferHandle, st);
+	if (st == NV_OK)
+		pAccessBitsInfo->accessBitsBufferHandle = 0;
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
+
+NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
+				       UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo,
+				       UVM_ACCESS_BITS_DUMP_MODE mode)
+{
+	NV_STATUS st;
+
+	if (!pAccessBitsInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_access_bits_dump(h2u(device), pAccessBitsInfo, (u32)mode);
+	UVM_TRACE("AccessBitsDump(dev=0x%llx, h=0x%x, mode=%u) -> st=0x%x dirty=%u",
+		  h2u(device), pAccessBitsInfo->accessBitsBufferHandle,
+		  (unsigned)mode, st, (unsigned)pAccessBitsInfo->bDirtyBits);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsDump);
+
+/*
+ * nvUvmInterfaceRegisterUvmEvents (nv_uvm_interface.c:1103-1127): reject a NULL
+ * table, NV_ERR_IN_USE when a table is already registered, otherwise publish it.
+ * DeRegister clears the pointer before returning so no new callback can start.
+ */
+NV_STATUS nvUvmInterfaceRegisterUvmEvents(struct UvmEventsLinux *importedEvents)
+{
+	NV_STATUS st;
+
+	if (!importedEvents)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_register_uvm_events((size_t)(uintptr_t)importedEvents);
+	UVM_TRACE("RegisterUvmEvents(%px) -> st=0x%x", importedEvents, st);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmEvents);
+
+void nvUvmInterfaceDeRegisterUvmEvents(void)
+{
+	nv_rs_uvm_iface_deregister_uvm_events();
+	UVM_TRACE("DeRegisterUvmEvents");
+}
+EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
+#endif /* NV_RS_STOCK_ABI_620 */
+
 static int __init nv_rs_uvm_bridge_init(void)
 {
 	return 0;
@@ -1641,4 +1778,10 @@ module_exit(nv_rs_uvm_bridge_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("nvidia-driver-rs");
+#ifdef NV_RS_STOCK_ABI_620
+MODULE_VERSION("620.73.04");
+MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 620.73.04 symbol bridge for nvidia_rs.ko");
+#else
+MODULE_VERSION("580.178.04");
 MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");
+#endif

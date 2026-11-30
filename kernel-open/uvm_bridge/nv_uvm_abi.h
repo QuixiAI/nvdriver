@@ -1,8 +1,14 @@
 /* SPDX-License-Identifier: MIT */
-/* Self-contained 580.178.04 RM<->UVM C ABI declarations for nvidia_rs_uvm_bridge.ko.
+/* Self-contained RM<->UVM C ABI declarations for nvidia_rs_uvm_bridge.ko.
  * Type names, struct tags, field types, and function prototypes match the Linux
- * kernel ABI expected by stock nvidia-uvm.ko (580.178.04), enabling exact
- * CONFIG_MODVERSIONS genksyms CRC conformance without requiring external headers. */
+ * kernel ABI expected by stock nvidia-uvm.ko, enabling exact CONFIG_MODVERSIONS
+ * genksyms CRC conformance without requiring external headers.
+ *
+ * Two stock ABIs are supported, selected at build time:
+ *   580.178.04 (default)         -> no NV_RS_STOCK_ABI_620
+ *   620.73.04 (`STOCK_ABI=620`)  -> NV_RS_STOCK_ABI_620
+ * Field offsets for both are taken from the C compiler's layout of the matching
+ * `common/inc/nv_uvm_types.h` and asserted in src/nvidia/src/uvm/interface_abi.rs. */
 #ifndef _NV_RS_UVM_ABI_H_
 #define _NV_RS_UVM_ABI_H_
 
@@ -64,7 +70,15 @@
 #include <linux/mutex.h>
 #include <linux/reset.h>
 #include <linux/gpio.h>
+/* Linux 6.19 removed the legacy <linux/of_gpio.h>; the declarations the bridge's
+ * CRC surface needs are present in <linux/gpio/consumer.h>. */
+#if defined(__has_include)
+#if __has_include(<linux/of_gpio.h>)
 #include <linux/of_gpio.h>
+#endif
+#else
+#include <linux/of_gpio.h>
+#endif
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/interconnect.h>
@@ -157,6 +171,7 @@ typedef enum {
 	UvmGpuCompressionTypeCount = 2
 } UvmGpuCompressionType;
 
+#define UVM_PMA_MAX_LOCALIZED_REGION_COUNT 2
 typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2m;
 	volatile NvU64 numFreePages64k;
@@ -164,6 +179,11 @@ typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2mProtected;
 	volatile NvU64 numFreePages64kProtected;
 	volatile NvU64 numFreePages2mProtected;
+#ifdef NV_RS_STOCK_ABI_620
+	volatile NvU64 numPages2mLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+	volatile NvU64 numFreePages64kLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+	volatile NvU64 numFreePages2mLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+#endif
 } UvmPmaStatistics;
 
 typedef enum {
@@ -186,6 +206,9 @@ typedef struct UvmGpuMemoryInfo_tag {
 	NvU32 kind;
 	NvBool sysmem;
 	NvBool egm;
+#ifdef NV_RS_STOCK_ABI_620
+	NvBool fabricmem;
+#endif
 	NvBool deviceDescendant;
 	NvU64 pageSize;
 	NvBool contig;
@@ -211,7 +234,12 @@ typedef enum {
 	UVM_GPU_CHANNEL_ENGINE_TYPE_SEC2 = 3,
 } UVM_GPU_CHANNEL_ENGINE_TYPE;
 
+#ifdef NV_RS_STOCK_ABI_620
+/* 620.73.04 raised the per-channel resource table from 13 to 14 entries. */
+#define UVM_GPU_CHANNEL_MAX_RESOURCES 14
+#else
 #define UVM_GPU_CHANNEL_MAX_RESOURCES 13
+#endif
 typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU64 base;
 	NvBool sysmem;
@@ -227,7 +255,13 @@ typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU32 channelEngineType;
 	NvU32 clearFaultedToken;
 	volatile NvU32 *pChramChannelRegister;
+#ifdef NV_RS_STOCK_ABI_620
+	volatile NvU32 *workSubmissionOffset;
+	NvU32 workSubmissionToken;
+	volatile NvU32 *pWorkSubmissionToken;
+#else
 	volatile NvU32 *pRunlistPRIBaseRegister;
+#endif
 	NvU32 smcEngineId;
 	NvU32 smcEngineVeIdOffset;
 } UvmGpuChannelInstanceInfo;
@@ -289,6 +323,9 @@ typedef struct {
 	NvBool nvlinkP2p:1;
 	NvBool p2p:1;
 	NvBool secure:1;
+#ifdef NV_RS_STOCK_ABI_620
+	NvBool scrub:1;
+#endif
 	NvU32 cePceMask;
 } UvmGpuCopyEngineCaps;
 
@@ -299,11 +336,17 @@ typedef struct UvmGpuCopyEnginesCaps_tag {
 typedef enum {
 	UVM_LINK_TYPE_NONE,
 	UVM_LINK_TYPE_PCIE,
+#ifdef NV_RS_STOCK_ABI_620
+	UVM_LINK_TYPE_PCIE_BAR1,
+#endif
 	UVM_LINK_TYPE_NVLINK_1,
 	UVM_LINK_TYPE_NVLINK_2,
 	UVM_LINK_TYPE_NVLINK_3,
 	UVM_LINK_TYPE_NVLINK_4,
 	UVM_LINK_TYPE_NVLINK_5,
+#ifdef NV_RS_STOCK_ABI_620
+	UVM_LINK_TYPE_NVLINK_6,
+#endif
 	UVM_LINK_TYPE_C2C,
 } UVM_LINK_TYPE;
 
@@ -366,11 +409,21 @@ typedef struct UvmGpuP2PCapsParams_tag {
 	NvU32 totalLinkLineRateMBps;
 	NvU64 bar1DmaAddress[2];
 	NvU64 bar1DmaSize[2];
+#ifdef NV_RS_STOCK_ABI_620
+	NvBool bar1PcieAtomics[2];
+#endif
 } UvmGpuP2PCapsParams;
 
 typedef struct UvmPlatformInfo_tag {
 	NvBool atsSupported;
+#ifdef NV_RS_STOCK_ABI_620
+	NvBool nonAtsDevicePresent;
+#endif
 	NvBool confComputingEnabled;
+#ifdef NV_RS_STOCK_ABI_620
+	NvBool tdispEnabled;
+	NvBool cdmmEnabled;
+#endif
 } UvmPlatformInfo;
 
 typedef struct UvmGpuClientInfo_tag {
@@ -381,6 +434,9 @@ typedef struct UvmGpuClientInfo_tag {
 typedef struct UvmGpuConfComputeCaps_tag {
 	NvBool bConfComputingEnabled;
 	NvBool bKeyRotationEnabled;
+#ifdef NV_RS_STOCK_ABI_620
+	NvBool bmsaiEnabled;
+#endif
 } UvmGpuConfComputeCaps;
 
 #define UVM_GPU_NAME_LENGTH 0x40
@@ -420,6 +476,16 @@ typedef struct UvmGpuInfo_tag {
 	NvBool cdmmEnabled;
 	NvBool nvlDirectConnect;
 	NvU64 nvlDirectConnectMemoryWindowStart;
+#ifdef NV_RS_STOCK_ABI_620
+	NvBool gpuArchIsZeroFb;
+	struct {
+		NvBool bSupported;
+		NvU64  flaStart;
+		NvU64  flaSize;
+		NvU64  dmaAddrBase;
+		NvBool bIdentityDmaMap;
+	} flaWindowForCpuMemNode;
+#endif
 } UvmGpuInfo;
 
 typedef struct UvmGpuFbInfo_tag {
@@ -586,5 +652,41 @@ typedef NV_STATUS (*uvmPmaEvictRangeCallback)(void *callbackData,
 					      NvU64 physBegin,
 					      NvU64 physEnd,
 					      UVM_PMA_GPU_MEMORY_TYPE mem_type);
+
+#ifdef NV_RS_STOCK_ABI_620
+/* 620.73.04 additions (`common/inc/nv_uvm_types.h`), required by stock
+ * nvidia-uvm.ko's undefined-symbol set. */
+typedef enum {
+	UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE = 0,
+	UVM_ACCESS_BITS_DUMP_MODE_DIFF = 1,
+	UVM_ACCESS_BITS_DUMP_MODE_CURRENT = 2,
+} UVM_ACCESS_BITS_DUMP_MODE;
+
+typedef struct UvmGpuAccessBitsBufferAlloc_tag {
+	NvHandle accessBitsBufferHandle;
+	NvBool   bDirtyBits;
+	NvU32    granularity;
+	NvU64    enabledMask[64] __attribute__((aligned(8)));
+	NvU64    currentBits[64] __attribute__((aligned(8)));
+} UvmGpuAccessBitsBufferAlloc;
+
+struct UvmEventsLinux {
+	uvmEventIsrTopHalf_t isrTopHalf;
+	uvmEventSuspend_t    suspend;
+	uvmEventResume_t     resume;
+	uvmEventDrainP2P_t   drainP2P;
+	uvmEventResumeP2P_t  resumeP2P;
+};
+
+NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
+					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo);
+NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
+					  UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo);
+NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
+				       UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo,
+				       UVM_ACCESS_BITS_DUMP_MODE mode);
+NV_STATUS nvUvmInterfaceRegisterUvmEvents(struct UvmEventsLinux *importedEvents);
+void nvUvmInterfaceDeRegisterUvmEvents(void);
+#endif /* NV_RS_STOCK_ABI_620 */
 
 #endif /* _NV_RS_UVM_ABI_H_ */

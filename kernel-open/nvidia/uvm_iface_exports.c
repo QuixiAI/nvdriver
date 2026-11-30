@@ -85,6 +85,14 @@ extern u32 nv_rs_uvm_iface_csl_encrypt(u64 csl_ctx, const u8 *input, u8 *output,
 extern u32 nv_rs_uvm_iface_csl_decrypt(u64 csl_ctx, const u8 *input, u8 *output, size_t len);
 extern u32 nv_rs_uvm_iface_get_p2p_caps(u64 dev_a, u64 dev_b, void *out_caps);
 extern u32 nv_rs_uvm_iface_csl_sign(u64 csl_ctx, const u8 *input, size_t len, u8 *auth_tag_out);
+#ifdef NV_RS_STOCK_ABI_620
+/* 620.73.04 access-bit buffer and UVM event registration handlers. */
+extern u32 nv_rs_uvm_iface_access_bits_alloc(u64 device, void *info);
+extern u32 nv_rs_uvm_iface_access_bits_free(u64 device, void *info);
+extern u32 nv_rs_uvm_iface_access_bits_dump(u64 device, void *info, u32 mode);
+extern u32 nv_rs_uvm_iface_register_uvm_events(size_t events_cookie);
+extern void nv_rs_uvm_iface_deregister_uvm_events(void);
+#endif
 
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_callbacks);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_ops);
@@ -162,3 +170,10 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_csl_encrypt);
 EXPORT_SYMBOL(nv_rs_uvm_iface_csl_decrypt);
 EXPORT_SYMBOL(nv_rs_uvm_iface_get_p2p_caps);
 EXPORT_SYMBOL(nv_rs_uvm_iface_csl_sign);
+#ifdef NV_RS_STOCK_ABI_620
+EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_alloc);
+EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_free);
+EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_dump);
+EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
+EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);
+#endif

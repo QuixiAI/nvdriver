@@ -6,6 +6,8 @@
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::multi_gpu::PeerLink;
+#[cfg(nv_rs_stock_abi_620)]
+use crate::uvm::interface_abi::UvmFlaWindowForCpuMemNode;
 use crate::uvm::interface_abi::{
     arch_uvm_classes, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
     UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
@@ -14,6 +16,8 @@ use crate::uvm::interface_abi::{
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
     UVM_GPU_NAME_LENGTH,
 };
+#[cfg(nv_rs_stock_abi_620)]
+use crate::uvm::interface_abi::{UvmGpuAccessBitsBufferAlloc, UVM_ACCESS_BITS_MASK_WORDS};
 use core::ptr;
 use nv_rs_abi::NvStatus;
 
@@ -37,6 +41,7 @@ pub const MAX_UVM_DUPED_HANDLES: usize = 2048;
 pub const MAX_UVM_RETAINED_CHANNELS: usize = 512;
 pub const MAX_UVM_FAULT_INFOS: usize = 32;
 pub const MAX_UVM_CSL_CONTEXTS: usize = 32;
+pub const MAX_UVM_ACCESS_BITS_BUFFERS: usize = 16;
 
 /// Static hardware description of a GPU exposed to `nvidia-uvm.ko`.
 #[derive(Clone, Copy, Debug)]
@@ -233,6 +238,14 @@ struct AccessCntrSlot {
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
+struct AccessBitsSlot {
+    handle: u32,
+    device_handle: u64,
+    granularity: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
 struct DupedHandleSlot {
     handle: u32,
     device_handle: u64,
@@ -286,6 +299,7 @@ pub struct UvmInterfaceRegistry {
     retained_channels: [Option<RetainedChannelSlot>; MAX_UVM_RETAINED_CHANNELS],
     fault_infos: [Option<FaultInfoSlot>; MAX_UVM_FAULT_INFOS],
     csl_contexts: [Option<CslContextSlot>; MAX_UVM_CSL_CONTEXTS],
+    access_bits_buffers: [Option<AccessBitsSlot>; MAX_UVM_ACCESS_BITS_BUFFERS],
     uvm_events_cookie: usize,
     pma_eviction_cookie: usize,
     pma_next_phys: u64,
@@ -319,6 +333,7 @@ impl UvmInterfaceRegistry {
             retained_channels: [None; MAX_UVM_RETAINED_CHANNELS],
             fault_infos: [None; MAX_UVM_FAULT_INFOS],
             csl_contexts: [None; MAX_UVM_CSL_CONTEXTS],
+            access_bits_buffers: [None; MAX_UVM_ACCESS_BITS_BUFFERS],
             uvm_events_cookie: 0,
             pma_eviction_cookie: 0,
             pma_next_phys: 0x100_0000,
@@ -426,7 +441,13 @@ impl UvmInterfaceRegistry {
                     handle,
                     UvmPlatformInfo {
                         ats_supported: u8::from(self.ats_supported),
+                        #[cfg(nv_rs_stock_abi_620)]
+                        non_ats_device_present: 0,
                         conf_computing_enabled: u8::from(self.conf_computing_enabled),
+                        #[cfg(nv_rs_stock_abi_620)]
+                        tdisp_enabled: 0,
+                        #[cfg(nv_rs_stock_abi_620)]
+                        cdmm_enabled: 0,
                     },
                 ));
             }
@@ -551,6 +572,8 @@ impl UvmInterfaceRegistry {
             gpu_conf_compute_caps: UvmGpuConfComputeCaps {
                 b_conf_computing_enabled: u8::from(self.conf_computing_enabled),
                 b_key_rotation_enabled: 0,
+                #[cfg(nv_rs_stock_abi_620)]
+                bmsai_enabled: 0,
             },
             sysmem_link: UvmLinkType::Pcie as u32,
             sysmem_link_rate_mbps: 16_000,
@@ -567,6 +590,16 @@ impl UvmInterfaceRegistry {
             cdmm_enabled: 0,
             nvl_direct_connect: 0,
             nvl_direct_connect_memory_window_start: 0,
+            #[cfg(nv_rs_stock_abi_620)]
+            gpu_arch_is_zero_fb: 0,
+            #[cfg(nv_rs_stock_abi_620)]
+            fla_window_for_cpu_mem_node: UvmFlaWindowForCpuMemNode {
+                b_supported: 0,
+                fla_start: 0,
+                fla_size: 0,
+                dma_addr_base: 0,
+                b_identity_dma_map: 0,
+            },
         })
     }
 
@@ -1213,6 +1246,98 @@ impl UvmInterfaceRegistry {
         for slot in self.access_cntrs.iter_mut().flatten() {
             if slot.device_handle == device && slot.handle == handle {
                 slot.enabled = false;
+                return NvStatus::OK;
+            }
+        }
+        NV_ERR_INVALID_OBJECT_HANDLE
+    }
+
+    /// True when the GPU reports access-bit (VAB) support in `uvm_*.c` GPU init:
+    /// Ada/Hopper/Blackwell/Rubin set `access_bits_supported = true`, Turing and
+    /// Maxwell/Pascal/Volta leave it false, and a zero-FB Blackwell (iGPU) clears it.
+    #[cfg(nv_rs_stock_abi_620)]
+    const fn family_supports_access_bits(family: ArchFamily) -> bool {
+        matches!(
+            family,
+            ArchFamily::Ada
+                | ArchFamily::Hopper
+                | ArchFamily::Blackwell1
+                | ArchFamily::Blackwell2
+                | ArchFamily::Rubin
+        )
+    }
+
+    /// RM side of `nvUvmInterfaceAccessBitsBufAlloc` (620.73.04): allocate the
+    /// per-parent-GPU access-bit buffer object and report its handle, granularity
+    /// and enabled-mask snapshot.
+    #[cfg(nv_rs_stock_abi_620)]
+    pub fn access_bits_alloc(
+        &mut self,
+        device: u64,
+    ) -> Result<UvmGpuAccessBitsBufferAlloc, NvStatus> {
+        let g = *self.device_gpu(device)?;
+        if !Self::family_supports_access_bits(g.family) || g.fb_size_bytes == 0 {
+            return Err(NV_ERR_NOT_SUPPORTED);
+        }
+        let handle = self.alloc_handle() as u32;
+        for slot in self.access_bits_buffers.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(AccessBitsSlot {
+                    handle,
+                    device_handle: device,
+                    granularity: 0,
+                });
+                return Ok(UvmGpuAccessBitsBufferAlloc {
+                    access_bits_buffer_handle: handle,
+                    b_dirty_bits: 0,
+                    granularity: 0,
+                    enabled_mask: [0; UVM_ACCESS_BITS_MASK_WORDS],
+                    current_bits: [0; UVM_ACCESS_BITS_MASK_WORDS],
+                });
+            }
+        }
+        Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Number of live access-bit buffers. Zero on every ABI that has no access-bit
+    /// API (580) and on a 620 GPU that never allocated one.
+    pub fn access_bits_buffer_count(&self) -> usize {
+        self.access_bits_buffers.iter().flatten().count()
+    }
+
+    /// RM side of `nvUvmInterfaceAccessBitsBufFree` (620.73.04).
+    #[cfg(nv_rs_stock_abi_620)]
+    pub fn access_bits_free(&mut self, device: u64, handle: u32) -> NvStatus {
+        for slot in self.access_bits_buffers.iter_mut() {
+            if slot.is_some_and(|b| b.device_handle == device && b.handle == handle) {
+                *slot = None;
+                return NvStatus::OK;
+            }
+        }
+        NV_ERR_INVALID_OBJECT_HANDLE
+    }
+
+    /// RM side of `nvUvmInterfaceAccessBitsDump` (620.73.04): copy the buffer's
+    /// current access bits back to UVM. The buffer starts empty and no capture
+    /// engine has run yet, so a fresh dump reports no dirty bits.
+    #[cfg(nv_rs_stock_abi_620)]
+    pub fn access_bits_dump(
+        &mut self,
+        device: u64,
+        handle: u32,
+        bits: &mut UvmGpuAccessBitsBufferAlloc,
+    ) -> NvStatus {
+        for slot in self.access_bits_buffers.iter() {
+            if let Some(b) = slot.filter(|b| b.device_handle == device && b.handle == handle) {
+                bits.granularity = b.granularity;
+                bits.b_dirty_bits = 0;
+                // The buffer starts empty and no capture engine has run, so a
+                // successful dump defines currentBits as zero. `black_box` stops
+                // LLVM from folding the loop into a memset call, which the
+                // kernel-module gate rejects as a GOT relocation.
+                for word in bits.current_bits.iter_mut() {
+                    *word = core::hint::black_box(0u64);
+                }
                 return NvStatus::OK;
             }
         }
@@ -2096,6 +2221,40 @@ pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
 mod tests {
     use super::*;
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
+
+    #[test]
+    fn fresh_registry_has_no_access_bits_buffers() {
+        let reg = UvmInterfaceRegistry::new(false, false);
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+    }
+
+    #[cfg(nv_rs_stock_abi_620)]
+    #[test]
+    fn access_bits_dump_replaces_caller_bits_and_free_releases_slot() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x62u8; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.family = ArchFamily::Ada;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let alloc = reg.access_bits_alloc(dev).unwrap();
+        let handle = alloc.access_bits_buffer_handle;
+        assert_eq!(reg.access_bits_buffer_count(), 1);
+        let mut bits = UvmGpuAccessBitsBufferAlloc {
+            access_bits_buffer_handle: handle,
+            b_dirty_bits: 1,
+            granularity: 0xdead,
+            enabled_mask: [u64::MAX; UVM_ACCESS_BITS_MASK_WORDS],
+            current_bits: [u64::MAX; UVM_ACCESS_BITS_MASK_WORDS],
+        };
+        assert_eq!(reg.access_bits_dump(dev, handle, &mut bits), NvStatus::OK);
+        assert_eq!(bits.granularity, alloc.granularity);
+        assert_eq!(bits.b_dirty_bits, 0);
+        assert_eq!(bits.current_bits, [0; UVM_ACCESS_BITS_MASK_WORDS]);
+        assert_eq!(reg.access_bits_free(dev, handle), NvStatus::OK);
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+    }
 
     #[test]
     fn uvm_interface_lifecycle_and_gv100_queries() {

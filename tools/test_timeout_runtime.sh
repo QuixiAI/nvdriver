@@ -21,7 +21,7 @@ for negative in identity record; do
         echo "ERROR: escaping $negative borrow was accepted" >&2
         exit 1
     fi
-    rg -q 'error\[E0515\]' "$TASK_OUT/invalid-$negative.log"
-    rg -q "local variable .*${invalid_local}" "$TASK_OUT/invalid-$negative.log"
+    grep -qE 'error\[E0515\]' "$TASK_OUT/invalid-$negative.log"
+    grep -qE "local variable .*${invalid_local}" "$TASK_OUT/invalid-$negative.log"
     echo "Scoped $negative compile-fail check passed"
 done

@@ -1,6 +1,10 @@
 #ifndef DMA_MOCK_H
 #define DMA_MOCK_H
 #include "linux/types.h"
+/* glibc's <bits/sched.h> pulls in <linux/sched/types.h>, which spells its
+ * fields with the kernel uapi __u* types. Older glibc versions made those
+ * visible through <sched.h>; current ones do not, so provide them first. */
+#include <asm/types.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -16,7 +20,10 @@
 typedef struct { atomic_llong value; } atomic64_t;
 #define ATOMIC64_INIT(v) {ATOMIC_VAR_INIT(v)}
 static inline s64 atomic64_read(atomic64_t *a){return atomic_load(&a->value);}
-static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){atomic_compare_exchange_strong(&a->value,&old,new_value);return old;}
+/* atomic_llong is long long while s64 is int64_t (= long here); keep the
+ * cmpxchg argument exactly the atomic's own type so strict compilers do not
+ * reject the pointer conversion. */
+static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long long expected=old;atomic_compare_exchange_strong(&a->value,&expected,(long long)new_value);return expected;}
 #define DMA_BIT_MASK(n) ((n)==64?UINT64_MAX:((UINT64_C(1)<<(n))-1))
 #define max_t(t,a,b) ((t)(a)>(t)(b)?(t)(a):(t)(b))
 #define check_add_overflow(a,b,p) __builtin_add_overflow(a,b,p)

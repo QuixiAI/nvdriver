@@ -12,7 +12,7 @@ use nv_rs_core::gpu::display::display_channels::{
 };
 use nv_rs_core::gpu::display::{
     DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
-    NvModesetSystemInfo, NV_MAX_GPUS, NV_MODESET_VERSION_STRING,
+    NvModesetSystemInfo, NV_MAX_GPUS, NV_MODESET_VERSION_STRINGS,
 };
 
 extern "C" {
@@ -25,7 +25,7 @@ extern "C" {
 static mut MODESET_REG: ModesetRegistry = ModesetRegistry::new();
 static mut DISP_IRQS: DispIrqRegistry = DispIrqRegistry::new();
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
-static VERSION_CSTR: &[u8] = b"580.178.04\0";
+static VERSION_CSTRS: [&[u8]; NV_MODESET_VERSION_STRINGS.len()] = [b"580.178.04\0", b"620.73.04\0"];
 
 struct LockGuard;
 
@@ -76,6 +76,7 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
             function: 0,
         },
         needs_numa_setup: 0,
+        is_soc_disp: 0,
         os_device_ptr: 0,
     };
     let _ = reg_mut().register_gpu(info);
@@ -99,6 +100,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
             function,
         },
         needs_numa_setup: 0,
+        is_soc_disp: 0,
         os_device_ptr: os_device_ptr as usize,
     };
     let (ok, probe_fn) = {
@@ -372,7 +374,8 @@ pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbac
     reg_mut().set_callbacks(val)
 }
 
-/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string == "580.178.04"`.
+/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against every
+/// stock release this driver serves (`580.178.04`, `620.73.04`).
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -> u32 {
     if rm_ops.is_null() {
@@ -382,20 +385,27 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
     if ver_ptr.is_null() {
         return NvStatus(0x1f).0;
     }
-    let expected = NV_MODESET_VERSION_STRING.as_bytes();
-    let mut i = 0;
-    while i < expected.len() {
-        if *ver_ptr.add(i) != expected[i] {
-            (*rm_ops).version_string = VERSION_CSTR.as_ptr() as usize;
-            return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
+    let mut matched = 0usize;
+    let mut found = false;
+    let mut k = 0;
+    while k < NV_MODESET_VERSION_STRINGS.len() {
+        let expected = NV_MODESET_VERSION_STRINGS[k].as_bytes();
+        let mut i = 0;
+        while i < expected.len() && *ver_ptr.add(i) == expected[i] {
+            i += 1;
         }
-        i += 1;
+        if i == expected.len() && *ver_ptr.add(expected.len()) == 0 {
+            matched = k;
+            found = true;
+            break;
+        }
+        k += 1;
     }
-    if *ver_ptr.add(expected.len()) != 0 {
-        (*rm_ops).version_string = VERSION_CSTR.as_ptr() as usize;
-        return NvStatus(0xffff).0;
+    if !found {
+        (*rm_ops).version_string = VERSION_CSTRS[1].as_ptr() as usize;
+        return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
     }
-    (*rm_ops).version_string = VERSION_CSTR.as_ptr() as usize;
+    (*rm_ops).version_string = VERSION_CSTRS[matched].as_ptr() as usize;
     (*rm_ops).system_info = NvModesetSystemInfo {
         allow_write_combining: 1,
     };

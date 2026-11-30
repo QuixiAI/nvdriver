@@ -167,11 +167,26 @@ struct LoadedGspFirmware {
 
 impl LoadedGspFirmware {
     unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
-        let name = gsp_image::firmware_filename_cstr_for_abi(family, gsp_abi()).ok_or(-95)?;
+        // Each ABI can ship more than one container release (620.73.04 and
+        // 620.70.06 share the 620 GSP wire protocol), so load the preferred one
+        // and fall back to the next when the installed driver does not provide it.
+        let candidates = gsp_image::firmware_filenames_cstr_for_abi(family, gsp_abi());
+        if candidates.is_empty() {
+            return Err(-95);
+        }
         let mut data = ptr::null();
         let mut size = 0usize;
         let mut handle = ptr::null_mut();
-        let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+        let mut err = 0i32;
+        for name in candidates {
+            data = ptr::null();
+            size = 0;
+            handle = ptr::null_mut();
+            err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+            if err == 0 {
+                break;
+            }
+        }
         if err != 0 {
             return Err(err);
         }

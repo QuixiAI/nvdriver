@@ -5,6 +5,15 @@ OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 cp /usr/bin/busybox "$FS/bin/busybox"
+# Distro busybox is usually dynamically linked; without its interpreter the
+# kernel cannot exec `/init` (shebang) or busybox itself (execve -> ENOENT).
+if ldd /usr/bin/busybox 2>/dev/null | grep -q '=>'; then
+    ldd /usr/bin/busybox | awk '/=> \//{print $3} /^[[:space:]]*\//{print $1}' | while read -r lib; do
+        [ -n "$lib" ] || continue
+        mkdir -p "$FS$(dirname "$lib")"
+        cp -L "$lib" "$FS$lib"
+    done
+fi
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"

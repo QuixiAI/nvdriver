@@ -3,12 +3,13 @@
 
 Checks:
 1. Every undefined symbol in stock nvidia-uvm.ko that is provided by stock nvidia.ko
-   (all 76 nvUvmInterface* symbols) is exported by kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko.
+   (76 nvUvmInterface* symbols for the 580 ABI, 79 for the 620 ABI) is exported by
+   kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko.
 2. Every CONFIG_MODVERSIONS CRC in stock nvidia-uvm.ko matches nvidia_rs_uvm_bridge.ko's
-   Module.symvers 76/76 (so stock nvidia-uvm.ko loads cleanly without --force).
+   Module.symvers symbol-for-symbol (so stock nvidia-uvm.ko loads cleanly without --force).
 3. Every nv_rs_uvm_iface_* symbol imported by nvidia_rs_uvm_bridge.ko is defined in
    kernel-open/nvidia/nv-rust.o_binary and exported by kernel-open/nvidia_rs.ko with
-   matching CRC (76/76).
+   matching CRC.
 4. nvidia_rs.ko itself does NOT export nvUvmInterface* directly (preserving side-by-side
    Dual-GPU Parity compatibility with stock nvidia.ko on the host).
 """
@@ -18,6 +19,11 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+
+# Number of nvUvmInterface* symbols the stock nvidia-uvm.ko imports from nvidia.ko,
+# keyed by the stock driver's major version. 620.73.04 added three (the access-bits
+# alloc/free/dump entry points).
+EXPECTED_SYMBOL_COUNTS = {580: 76, 620: 79}
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
@@ -73,6 +79,8 @@ def main() -> int:
 
     stock_uvm_ko = Path(run("modinfo", "-n", "nvidia-uvm").strip())
     stock_nv_ko = Path(run("modinfo", "-n", "nvidia").strip())
+    stock_major = int(run("modinfo", "-F", "version", "nvidia").strip().split(".")[0])
+    expected_symbol_count = EXPECTED_SYMBOL_COUNTS.get(stock_major)
 
     _, stock_uvm_und = parse_elf_symbols(stock_uvm_ko)
     stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
@@ -105,12 +113,14 @@ def main() -> int:
     required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
 
     checks = {
-        "stock_uvm_required_symbol_count_76": len(required_uvm_iface_syms) == 76,
+        "stock_uvm_required_symbol_count_matches_known_abi": (
+            expected_symbol_count is not None
+            and len(required_uvm_syms) == expected_symbol_count
+        ),
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_uvm_modversions_crcs_match": len(crc_mismatches) == 0,
-        "all_76_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 76
-            and len(missing_rust_defs) == 0
+        "all_rust_ffi_handlers_linked_and_exported": (
+            len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
         "bridge_to_nvidia_rs_modversions_crcs_match": len(bridge_to_nv_rs_crc_mismatches) == 0,
@@ -122,7 +132,9 @@ def main() -> int:
         "passed": passed,
         "stock_uvm_ko": str(stock_uvm_ko),
         "stock_nvidia_ko": str(stock_nv_ko),
+        "stock_major_version": stock_major,
         "required_symbol_count": len(required_uvm_syms),
+        "expected_symbol_count": expected_symbol_count,
         "bridge_exported_count": len(required_uvm_syms) - len(missing_bridge_exports),
         "exact_crc_match_count": len(required_uvm_syms) - len(crc_mismatches),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),

@@ -19,6 +19,8 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo, UvmGpuP2PCapsParams,
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
+#[cfg(nv_rs_stock_abi_620)]
+use nv_rs_core::uvm::interface_abi::{UvmGpuAccessBitsBufferAlloc, UVM_ACCESS_BITS_MASK_WORDS};
 use nv_rs_core::uvm::interface_dispatch::{
     UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, NV_ERR_NOT_SUPPORTED,
 };
@@ -2603,4 +2605,92 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
     }
     let _ = CSL_NV_ERR_INVALID_DATA;
     CSL_NV_OK
+}
+
+// ---------------------------------------------------------------------------
+// 620.73.04 additions: access-bit (VAB) buffers and UVM event registration.
+//
+// Stock `nvidia-uvm.ko` 620.73.04 imports five symbols that 580.178.04 did not
+// have. `nvUvmInterfaceRegisterUvmEvents`/`DeRegisterUvmEvents` are the renamed
+// 580 `RegisterUvmCallbacks`/`DeRegisterUvmOps` pair and share its state.
+// ---------------------------------------------------------------------------
+
+#[cfg(nv_rs_stock_abi_620)]
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_alloc(
+    device: u64,
+    info: *mut UvmGpuAccessBitsBufferAlloc,
+) -> u32 {
+    if info.is_null() {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let _guard = LockGuard::acquire();
+    match iface_mut().access_bits_alloc(device) {
+        Ok(bits) => {
+            (*info).access_bits_buffer_handle = bits.access_bits_buffer_handle;
+            (*info).b_dirty_bits = bits.b_dirty_bits;
+            (*info).granularity = bits.granularity;
+            // Volatile stores keep LLVM from emitting a memset call/GOT entry for
+            // the 512-byte mask, which the kernel codegen audit forbids.
+            let mut i = 0usize;
+            while i < UVM_ACCESS_BITS_MASK_WORDS {
+                ptr::write_volatile(&mut (*info).enabled_mask[i], 0u64);
+                i += 1;
+            }
+            NvStatus::OK.0
+        }
+        Err(st) => st.0,
+    }
+}
+
+#[cfg(nv_rs_stock_abi_620)]
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_free(
+    device: u64,
+    info: *mut UvmGpuAccessBitsBufferAlloc,
+) -> u32 {
+    if info.is_null() {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let _guard = LockGuard::acquire();
+    let st = iface_mut().access_bits_free(device, (*info).access_bits_buffer_handle);
+    if st == NvStatus::OK {
+        (*info).access_bits_buffer_handle = 0;
+    }
+    st.0
+}
+
+#[cfg(nv_rs_stock_abi_620)]
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_dump(
+    device: u64,
+    info: *mut UvmGpuAccessBitsBufferAlloc,
+    _mode: u32,
+) -> u32 {
+    if info.is_null() {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let _guard = LockGuard::acquire();
+    iface_mut()
+        .access_bits_dump(device, (*info).access_bits_buffer_handle, &mut *info)
+        .0
+}
+
+#[cfg(nv_rs_stock_abi_620)]
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_register_uvm_events(events_cookie: usize) -> u32 {
+    let _guard = LockGuard::acquire();
+    iface_mut().register_uvm_callbacks(events_cookie).0
+}
+
+#[cfg(nv_rs_stock_abi_620)]
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
+    let _guard = LockGuard::acquire();
+    iface_mut().deregister_uvm_ops();
 }

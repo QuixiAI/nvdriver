@@ -5,7 +5,12 @@ cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/native-compute"
 mkdir -p "$TASK_OUT"
 RUSTC=${RUSTC:-$HOME/.cargo/bin/rustc}
-cc -std=c11 -Wall -Wextra -Werror -I/home/geodd/nvidia-driver/analysis-580.178.04/reference/open-gpu-doc/classes/compute -c tests/native-compute/oracle.c -o "$TASK_OUT/oracle.o"
+# `clc3c0qmd.h` is NVIDIA's published class header (MIT, NVIDIA/open-gpu-doc
+# `classes/compute/clc3c0qmd.h`, sha256 761286640c931b8cea41e414dc8be5170bc60c50294b2b7b46ec1ed6c3db482b),
+# vendored under tests/native-compute/reference so the oracle builds on any machine.
+# Set OPEN_GPU_DOC_COMPUTE to use a local open-gpu-doc checkout instead.
+COMPUTE_INC=${OPEN_GPU_DOC_COMPUTE:-$TASK_ROOT/tests/native-compute/reference}
+cc -std=c11 -Wall -Wextra -Werror -I"$COMPUTE_INC" -c tests/native-compute/oracle.c -o "$TASK_OUT/oracle.o"
 "$RUSTC" --edition=2021 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"
 "$RUSTC" --edition=2021 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"
 "$RUSTC" --edition=2021 --test tests/native-compute/fixture.rs --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/oracle.o" -o "$TASK_OUT/fixture"

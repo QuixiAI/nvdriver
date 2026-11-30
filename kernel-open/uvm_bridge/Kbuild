@@ -1,3 +1,9 @@
+# STOCK_ABI selects the stock NVIDIA release whose struct layout and genksyms
+# CRCs the bridge reproduces (580 = 580.178.04, 620 = 620.73.04).
+ifeq ($(STOCK_ABI),620)
+ccflags-y += -DNV_RS_STOCK_ABI_620=1
+endif
+
 # Standalone RM<->UVM symbol bridge module for stock nvidia-uvm.ko conformance.
 # Kept separate from nvidia_rs.ko so nvidia_rs.ko can load side-by-side with
 # stock nvidia.ko during Dual-GPU Parity runs without colliding on the global
