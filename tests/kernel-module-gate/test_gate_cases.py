@@ -18,6 +18,11 @@ CASES = {
     "entry": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
     "long-name": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True),
     "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True),
+    # objdump shows one symbol per address, so the alias name is not in its output. Resolved through
+    # the symbol table both targets are recorded: the alias at the entry is an entry pad, the alias
+    # inside the instruction is recorded as a target that is not one. Resolved by name both were
+    # dropped, so the ENDBR rule passed over an empty set.
+    "alias": dict(resolves=True, unresolved=0, ambiguous=0, recorded=2, not_entry_pad=1, endbr_rule=False),
     # Two symbol names share their first 256 characters, one of them exactly 256 long. The relocation
     # names the longer one, whose entry is the endbr64, so not_entry_pad 0 means it resolved to the
     # entity the fixture names; the first symbol, a ret, is the wrong answer.
