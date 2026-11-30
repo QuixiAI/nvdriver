@@ -43,7 +43,7 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
    - Keep evidence categories strictly separate in notes and reports (`[T]`/`[O]` observed original behavior, `[A]`/`[D]`/`[E]` static/emulated analysis, guest QEMU tests, replacement hardware execution).
 
 4. **Validation gate.**
-   - Always pass 31/31 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD, and `tests/kernel-module-gate/test_gate_cases.py`: every data relocation that resolves to code must resolve to an instruction boundary, and one whose `readelf` name is a 256-character prefix shared by two sections is refused as ambiguous) on a quiet tree before any hardware run.
+   - Always pass 31/31 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD, and `tests/kernel-module-gate/test_gate_cases.py`: while IBT is enforced, every data relocation that resolves to code must resolve to an instruction boundary and a `readelf` name whose 256-character prefix belongs to two entities is refused as ambiguous; a green check with IBT not enforced means the rule was skipped, not that the targets resolved) on a quiet tree before any hardware run.
 
 ---
 
