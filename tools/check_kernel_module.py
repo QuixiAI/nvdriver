@@ -13,11 +13,12 @@ EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF,SHN_LORESERVE,SHN_XINDEX,SHT_SYMTAB_SHNDX=4
 raw=obj.read_bytes();eh=struct.unpack('<16sHHIQQQIHHHHHH',raw[:64])
 def sh(i):return struct.unpack('<IIQQQQIIQQ',raw[eh[6]+i*64:eh[6]+i*64+64])
 def blob(i):s=sh(i);return raw[s[4]:s[4]+s[5]]
-def cstr(t,o):return t[o:].split(b'\0',1)[0].decode()
+def cstr(t,o):end=t.find(b'\0',o);return t[o:end if end!=-1 else len(t)].decode()
 h0=sh(0)
 shnum=eh[12] if eh[12] and eh[12]<SHN_LORESERVE else h0[5]
 shstrndx=eh[13] if eh[13]<SHN_LORESERVE else h0[6]
-shlist=[sh(i) for i in range(shnum)];sections=[(cstr(blob(shstrndx),s[0]),s[2],s[7]) for s in shlist]
+shnames=blob(shstrndx)
+shlist=[sh(i) for i in range(shnum)];sections=[(cstr(shnames,s[0]),s[2],s[7]) for s in shlist]
 elf_symbols={}
 for i,s in enumerate(shlist):
  if s[1]==SYMTAB:
