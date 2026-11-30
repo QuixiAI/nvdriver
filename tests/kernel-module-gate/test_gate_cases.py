@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Assemble each gate fixture and assert what the checker reports for that case alone."""
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -40,6 +41,9 @@ CASES = {
     # last index, so the endbr64 recorded under the empty section made the .quad to it pass. Duplicate
     # names are not a truncation, so they are counted separately from ambiguous printed names.
     "duplicate-section-name": dict(resolves=False, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=1),
+    # A code entry that is not an endbr64 pad, recorded and refused while IBT is in effect. Asserted from
+    # the enforced side; the disabled side is the test below.
+    "no-endbr-entry": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=1, endbr_rule=False, exports=False, duplicate=0),
 }
 # The section case is the one place a printed name still decides something: the target's identity is
 # known from the ELF section table, but objdump's disassembly has to be attributed to a section, and a
@@ -70,11 +74,14 @@ def rule(report):
 
 
 # The checker is not executable in the tree, so call it through the running interpreter. Object-only
-# mode keeps the committed report from being overwritten by fixture runs.
-def check(object_path, module_path=None):
+# mode keeps the committed report from being overwritten by fixture runs. IBT is set explicitly for every
+# case instead of being taken from the host's kernel config, so the expectations hold on a host without
+# CONFIG_X86_KERNEL_IBT=y; the disabled path is asserted separately below.
+def check(object_path, module_path=None, ibt="1"):
     args = [sys.executable, str(CHECKER), str(object_path)]
     args += [str(module_path)] if module_path else ["--object-only"]
-    return json.loads(subprocess.run(args, capture_output=True, text=True).stdout)
+    env = dict(os.environ, NV_RS_KERNEL_IBT=ibt)
+    return json.loads(subprocess.run(args, capture_output=True, text=True, env=env).stdout)
 
 
 def case_object(name):
@@ -117,6 +124,18 @@ class KernelModuleGate(unittest.TestCase):
                 PRINTING[name] = branch
                 CASES_RUN.append(name)
 
+    def test_green_without_ibt_enforcement_means_the_rule_was_skipped(self):
+        # Same fixture, IBT not in effect: the target is still recorded as not an entry pad, but the ENDBR
+        # rule reports green over it. That green is the skip, not a resolution, which is the distinction
+        # the gate law says a reader has to be able to make.
+        with self.subTest(case="no-endbr-entry-disabled"):
+            report = check(case_object("no-endbr-entry"), ibt="0")
+            self.assertFalse(report["ibt_gate_enforced"])
+            self.assertTrue(report["checks"]["endbr64_at_data_relocation_targets"])
+            self.assertEqual(report["data_relocation_targets_without_endbr"], 1)
+            self.assertTrue(report["checks"]["data_relocation_targets_resolve_to_instructions"])
+            CASES_RUN.append("no-endbr-entry-disabled")
+
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with
         # the GOT-relocation, runtime-symbol, module-name and PCI-alias checks skipped.
@@ -133,5 +152,6 @@ if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(
         unittest.TestLoader().loadTestsFromModule(sys.modules[__name__]))
     print(json.dumps({"kernel_module_gate_cases_passed": len(CASES_RUN), "cases": CASES_RUN,
-                      "objdump_name_printing": PRINTING, "hardware_exercised": False}))
+                      "objdump_name_printing": PRINTING, "ib": "NV_RS_KERNEL_IBT=1 set by the test, not read from the host kernel config",
+                      "hardware_exercised": False}))
     raise SystemExit(0 if result.wasSuccessful() else 1)
