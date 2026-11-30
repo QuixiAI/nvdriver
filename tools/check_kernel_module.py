@@ -26,10 +26,11 @@ for i,s in enumerate(shlist):
   shndx=next((blob(j) for j,t in enumerate(shlist) if t[1]==SHT_SYMTAB_SHNDX and t[6]==i),None)
   for k in range(s[5]//(s[9] or 1)):
    e=struct.unpack('<IBBHQQ',body[k*s[9]:k*s[9]+s[9]]);idx=e[3]
-   if idx==SHN_XINDEX:idx=struct.unpack('<I',shndx[k*4:k*4+4])[0] if shndx else None
-   elf_symbols[k]=(idx,e[4],cstr(names,e[0]))
+   raw_index=e[3]   # st_shndx as written, before SHN_XINDEX expansion
+   idx=struct.unpack('<I',shndx[k*4:k*4+4])[0] if raw_index==SHN_XINDEX and shndx else raw_index
+   elf_symbols[k]=(idx,e[4],cstr(names,e[0]),raw_index)
   break
-export_names={n for shndx,_,n in elf_symbols.values() if n and shndx!=SHN_UNDEF}
+export_names={n for _,_,n,raw_index in elf_symbols.values() if n and raw_index!=SHN_UNDEF}
 elf_relocs=[]
 for i,s in enumerate(shlist):
  if s[1] in (RELA,REL):
@@ -68,8 +69,9 @@ for sec,sym,off,addend in elf_relocs:
  if sym:
   e=elf_symbols.get(sym)
   if not e:continue
-  target,value,name=e
+  target,value,name,raw_index=e
   if target is None:unresolved.append((name,value+addend));continue
+  if SHN_LORESERVE<=raw_index<SHN_XINDEX:continue   # a reserved st_shndx is a special value, not a section reference
   if target>=shnum:continue
   name=name or sections[target][0]
  if not sections[target][1]&EXEC:continue

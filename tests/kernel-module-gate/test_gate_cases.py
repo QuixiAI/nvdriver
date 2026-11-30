@@ -13,6 +13,7 @@ FIXTURES = ROOT / "tests/kernel-module-gate"
 OUT = ROOT / "target/kernel-module-gate"
 CHECKER = ROOT / "tools/check_kernel_module.py"
 SHN_XINDEX = 0xffff
+SHN_ABS = 0xfff1
 SHT_SYMTAB_SHNDX = 18  # spec Table 3.2
 
 # Cases whose result does not depend on how a tool prints a name, because the checker takes the
@@ -138,6 +139,58 @@ def craft_extended_object(with_shndx_table=True):
     return object_path
 
 
+def craft_reserved_index_object():
+    # st_shndx values in the reserved range SHN_LORESERVE..0xfffe have special meaning (spec Table 3.4), so
+    # they name no section even when extended numbering makes the same number a real section index. The count
+    # is 0xfff3, so 65521 is both SHN_ABS's value and a real section: one symbol is absolute, one has
+    # st_shndx == SHN_XINDEX resolving to that section through the shndx table. The symbol over the code
+    # needs a size that spans the section, otherwise objdump prints the section as one undecodable blob
+    # instead of the endbr64 at its entry (measured with symbol size 1, 5 and 14).
+    OUT.mkdir(parents=True, exist_ok=True)
+    count = 0xfff3  # >= SHN_LORESERVE, so the real count is in sh_size of header 0
+    section_names = {1: ".rodata", 2: ".rela.rodata", 3: ".symtab", 4: ".strtab", 5: ".shstrtab",
+                     6: ".symtab_shndx", SHN_ABS: "code_at_65521"}
+    order = sorted(section_names)
+    blob = b"\0" + b"".join(section_names[i].encode() + b"\0" for i in order)
+    nameoff = {i: blob.find(section_names[i].encode()) for i in order}
+    exports = ["nv_rs_protocol_version", "nv_rs_gpu_capabilities", "nv_rs_event_selftest",
+               "nv_rs_gpu_prepare_owned", "nv_rs_gpu_set_probe_identity", "nv_rs_gpu_registry_publish",
+               "nv_rs_gpu_registry_retire", "nv_rs_sysmem_prepare", "nv_rs_sysmem_close"]
+    strtab = b"\0" + b"".join(n.encode() + b"\0" for n in exports) + b"symXindex\0"
+    symoff = {n: strtab.find(n.encode()) for n in exports + ["symXindex"]}
+    symbols = [(0, 0, 0, 0, 0, 0)]
+    for n in exports:
+        symbols.append((symoff[n], 17, 0, SHN_ABS, 0, 1))            # raw st_shndx 65521, a special value
+    symbols.append((symoff["symXindex"], 14, 0, SHN_XINDEX, 0, 1))  # the index exists only in the shndx table
+    contents = {1: b"\0" * 16,
+                2: struct.pack("<QQq", 0, (1 << 32) | 1, 0) + struct.pack("<QQq", 8, (10 << 32) | 1, 0),
+                3: b"".join(struct.pack("<IBBHQQ", *s) for s in symbols),
+                4: strtab, 5: blob,
+                6: b"".join(struct.pack("<I", SHN_ABS if s[3] == SHN_XINDEX else 0) for s in symbols),
+                SHN_ABS: b"\xf3\x0f\x1e\xfa\xc3" + b"\x90" * 9}
+    keys = sorted(contents)
+    base = 64
+    offsets, cursor = {}, base
+    for k in keys:
+        offsets[k] = cursor
+        cursor += len(contents[k])
+    types = {1: 1, 2: 4, 3: 2, 4: 3, 5: 3, 6: SHT_SYMTAB_SHNDX, SHN_ABS: 1}
+    flags, links, infos, entsizes = {1: 3, SHN_ABS: 6}, {2: 3, 3: 4, 6: 3}, {2: 1, 3: 3}, {2: 24, 3: 24, 6: 4}
+    table = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, count, 5, 0, 0, 0)]
+    for i in range(1, count):
+        if i in contents:
+            table.append(struct.pack("<IIQQQQIIQQ", nameoff[i], types[i], flags.get(i, 0), 0, offsets[i],
+                                     len(contents[i]), links.get(i, 0), infos.get(i, 0), 8, entsizes.get(i, 0)))
+        else:
+            table.append(struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    header = (b"\x7fELF\x02\x01\x01" + b"\0" * 9
+              + struct.pack("<HHIQQQ", 1, 62, 0, 0, 0, base + sum(len(contents[k]) for k in keys))
+              + struct.pack("<IHHHHHH", 0, 64, 0, 0, 64, 0, SHN_XINDEX))
+    object_path = OUT / "reserved-st_shndx.o"
+    object_path.write_bytes(header + b"".join(contents[k] for k in keys) + b"".join(table))
+    return object_path
+
+
 def observed_printing(fixture, object_path):
     names = [l.split('"')[1] for l in fixture.read_text().splitlines() if l.startswith('.section "')]
     prefix = "Disassembly of section "
@@ -211,6 +264,21 @@ class KernelModuleGate(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("nonexistent SHT_SYMTAB_SHNDX", result.stderr + result.stdout)
             CASES_RUN.append("extended-section-numbering-no-shndx-table")
+
+    def test_reserved_st_shndx_values_are_special_not_section_references(self):
+        # Before the fix the raw st_shndx was only stored after expansion, so a symbol whose raw value was
+        # SHN_ABS resolved through the section header table at index 65521 once extended numbering made that
+        # number a real section. Measured against the committed checker, this object reported green with 2
+        # recorded targets, one of them the absolute symbol misattributed to a section it does not name. Now
+        # the raw reserved value is skipped before the section-bounds check and only the SHN_XINDEX symbol,
+        # which resolves to the real index 65521, is recorded. The absolute symbol is not classified as
+        # unresolved or as SHN_UNDEF: the export set still counts it, which the nine absolute protocol names
+        # assert. duplicate 1 is the empty name shared by the headers that hold no content.
+        with self.subTest(case="reserved-st_shndx"):
+            report = check(craft_reserved_index_object())
+            self.assertEqual(rule(report), dict(resolves=True, unresolved=0, ambiguous=0, recorded=1,
+                                                not_entry_pad=0, endbr_rule=True, exports=True, duplicate=1))
+            CASES_RUN.append("reserved-st_shndx")
 
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with
