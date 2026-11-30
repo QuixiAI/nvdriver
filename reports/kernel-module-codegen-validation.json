@@ -1,8 +1,7 @@
 {
   "passed": true,
   "checks": {
-    "no_unresolved_private_or_Rust_runtime_symbols": true,
-    "no_unsupported_GOT_relocations": true,
+    "data_relocation_targets_resolve_to_instructions": true,
     "no_SIMD_x87_registers": true,
     "no_Rust_unwind_sections": true,
     "bounded_fixed_function_stack": true,
@@ -10,6 +9,8 @@
     "no_RSP_redzone_reference": true,
     "endbr64_at_data_relocation_targets": true,
     "protocol_exports_present": true,
+    "no_unresolved_private_or_Rust_runtime_symbols": true,
+    "no_unsupported_GOT_relocations": true,
     "distinct_diagnostic_module_name": true,
     "no_PCI_aliases": true
   },
