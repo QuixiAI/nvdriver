@@ -16,25 +16,30 @@ CHECKER = ROOT / "tools/check_kernel_module.py"
 # relocation at all cannot pass vacuously. Every case states the export set too, so a case that exports
 # nothing asserts that it exports nothing instead of passing on whatever the checker happened to see.
 CASES = {
-    "entry": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False),
-    "long-name": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False),
-    "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False),
+    "entry": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=0),
+    "long-name": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=0),
+    "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=0),
     # objdump shows one symbol per address, so the alias name is not in its output. Resolved through
     # the symbol table both targets are recorded: the alias at the entry is an entry pad, the alias
     # inside the instruction is recorded as a target that is not one. Resolved by name both were
     # dropped, so the ENDBR rule passed over an empty set.
-    "alias": dict(resolves=True, unresolved=0, ambiguous=0, recorded=2, not_entry_pad=1, endbr_rule=False, exports=False),
+    "alias": dict(resolves=True, unresolved=0, ambiguous=0, recorded=2, not_entry_pad=1, endbr_rule=False, exports=False, duplicate=0),
     # Two symbol names share their first 256 characters, one of them exactly 256 long. The relocation
     # names the longer one, whose entry is the endbr64, so not_entry_pad 0 means it resolved to the
     # entity the fixture names; the first symbol, a ret, is the wrong answer.
-    "duplicate-symbol-prefix": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False),
+    "duplicate-symbol-prefix": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=0),
     # The export set is built from the symbol table, so an entry for a name that is only referenced
     # (st_shndx == SHN_UNDEF) must not count as an export. This fixture references all nine protocol
     # names and defines none: before the fix the check passed on an object that exports nothing, which
     # is what the nm --defined-only check it replaced rejected. defined-exports.s is the control - the
     # same nine names, defined, still count.
-    "undefined-exports": dict(resolves=True, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False),
-    "defined-exports": dict(resolves=True, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=True),
+    "undefined-exports": dict(resolves=True, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=0),
+    "defined-exports": dict(resolves=True, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=True, duplicate=0),
+    # Two distinct sections share one name, which as cannot produce, hence the linker script beside the
+    # fixture. Before the fix the single disassembly header for the shared name was attributed to the
+    # last index, so the endbr64 recorded under the empty section made the .quad to it pass. Duplicate
+    # names are not a truncation, so they are counted separately from ambiguous printed names.
+    "duplicate-section-name": dict(resolves=False, unresolved=0, ambiguous=0, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=1),
 }
 # The section case is the one place a printed name still decides something: the target's identity is
 # known from the ELF section table, but objdump's disassembly has to be attributed to a section, and a
@@ -45,8 +50,8 @@ CASES = {
 # whichever branch applies.
 SHARED_PREFIX = {
     "duplicate-prefix": {
-        "full": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=1, endbr_rule=False, exports=False),
-        "shared": dict(resolves=False, unresolved=0, ambiguous=1, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False),
+        "full": dict(resolves=True, unresolved=0, ambiguous=0, recorded=1, not_entry_pad=1, endbr_rule=False, exports=False, duplicate=0),
+        "shared": dict(resolves=False, unresolved=0, ambiguous=1, recorded=0, not_entry_pad=0, endbr_rule=True, exports=False, duplicate=0),
     },
 }
 PRINTING = {}
@@ -60,7 +65,8 @@ def rule(report):
                 recorded=report["data_relocations_to_code"],
                 not_entry_pad=report["data_relocation_targets_without_endbr"],
                 endbr_rule=report["checks"]["endbr64_at_data_relocation_targets"],
-                exports=report["checks"]["protocol_exports_present"])
+                exports=report["checks"]["protocol_exports_present"],
+                duplicate=report["unattributable_duplicate_names"])
 
 
 # The checker is not executable in the tree, so call it through the running interpreter. Object-only
@@ -73,8 +79,14 @@ def check(object_path, module_path=None):
 
 def case_object(name):
     OUT.mkdir(parents=True, exist_ok=True)
+    assembled = OUT / f"{name}.input.o"
+    subprocess.check_call(["as", str(FIXTURES / f"{name}.s"), "-o", str(assembled)])
+    script = FIXTURES / f"{name}.ld"
+    if not script.exists():
+        return assembled
+    # as merges sections that share a name, so the duplicate-name case only exists after the linker.
     object_path = OUT / f"{name}.o"
-    subprocess.check_call(["as", str(FIXTURES / f"{name}.s"), "-o", str(object_path)])
+    subprocess.check_call(["ld", "-r", "-T", str(script), "-o", str(object_path), str(assembled)])
     return object_path
 
 
