@@ -49,7 +49,7 @@ for line in assembly.splitlines():
  if m:
   instr=line.split('\t')[-1].strip().split()[0]
   if cur is not None:instr_at[(cur,int(m[1],16))]=instr
-  if entry and cur is not None:first_instr[fn]=instr;entry=False
+  if entry:first_instr[fn]=instr;entry=False
  m=re.search(r'\bsub\s+\$0x([0-9a-f]+),%rsp',line)
  if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
  if re.search(r'\bpush\s',line):frames[fn]=frames.get(fn,0)+8

@@ -136,6 +136,18 @@ class KernelModuleGate(unittest.TestCase):
             self.assertTrue(report["checks"]["data_relocation_targets_resolve_to_instructions"])
             CASES_RUN.append("no-endbr-entry-disabled")
 
+    def test_entry_evidence_survives_failed_attribution(self):
+        # The entry pad is evidence by itself: objdump still shows the block entry, so a case whose
+        # disassembly cannot be attributed to a section must not lose it and fall back to the host config.
+        # With IBT not in effect and the only endbr64 entry inside a duplicate-name section, enforcement
+        # comes from the object and the target is still refused.
+        with self.subTest(case="duplicate-section-name-without-configuration"):
+            report = check(case_object("duplicate-section-name"), ibt="0")
+            self.assertTrue(report["ibt_gate_enforced"])
+            self.assertEqual(report["unattributable_duplicate_names"], 1)
+            self.assertFalse(report["checks"]["data_relocation_targets_resolve_to_instructions"])
+            CASES_RUN.append("duplicate-section-name-without-configuration")
+
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with
         # the GOT-relocation, runtime-symbol, module-name and PCI-alias checks skipped.
