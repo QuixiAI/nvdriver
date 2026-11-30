@@ -9,11 +9,11 @@ mkdir -p "$TASK_OUT"
 # JSON it prints and checks the IBT rule's own values, not the overall pass.
 # Passing an object path also keeps the checker from writing the committed report.
 passed=0
-assert () { # case, expected_resolve, expected_unresolved_targets
+assert () { # case, expected_resolve, expected_unresolved_targets, expected_ambiguous_names
   as "tests/kernel-module-gate/$1.s" -o "$TASK_OUT/$1.o"
   got=$(python3 tools/check_kernel_module.py "$TASK_OUT/$1.o" |
-    python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["checks"]["data_relocation_targets_resolve_to_instructions"],d["unresolved_code_targets"])')
-  want="$2 $3"
+    python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["checks"]["data_relocation_targets_resolve_to_instructions"],d["unresolved_code_targets"],d["ambiguous_truncated_names"])')
+  want="$2 $3 $4"
   if [ "$got" != "$want" ]; then
     echo "FAIL $1: got [$got] want [$want]"
     exit 1
@@ -21,7 +21,8 @@ assert () { # case, expected_resolve, expected_unresolved_targets
   echo "PASS $1"
   passed=$((passed + 1))
 }
-assert mid-instruction False 1   # addend lands inside a multi-byte instruction: must be refused
-assert entry True 0              # addend 0 on an endbr64 entry: resolves, accepted
-assert long-name True 0          # name over 256 chars: readelf truncates it, must still resolve
+assert mid-instruction False 1 0 # addend lands inside a multi-byte instruction: must be refused
+assert entry True 0 0            # addend 0 on an endbr64 entry: resolves, accepted
+assert long-name True 0 0        # name over 256 chars: readelf truncates it, must still resolve
+assert duplicate-prefix False 0 1 # two code sections share the first 256 chars: not a unique identity, must be refused
 echo "{\"kernel_module_gate_cases_passed\":$passed,\"hardware_exercised\":false}"
