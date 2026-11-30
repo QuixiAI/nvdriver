@@ -38,7 +38,7 @@ for line in run('readelf','-rW',str(obj)).splitlines():
  name=p[4].split('+')[0];off=int(p[4].split('+')[1],16) if '+' in p[4] else int(p[-1],16) if len(p)>6 else 0
  full=disasm.get(name) or symtrunc.get(name) or name
  key=(full,format(off,'x')) if name in code_sections else None
- if name in ambiguous and full!=name:ambiguous_targets.append((name,off))
+ if name in ambiguous:ambiguous_targets.append((name,off))
  elif key and key in instr_at:
   data_relocs.append((key,0 if key in fn_entries else 1,instr_at[key]))
  elif key:unresolved.append((full,off))

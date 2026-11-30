@@ -18,17 +18,15 @@ CASES = {
     "long-name": dict(resolves=True, unresolved=0, ambiguous=0, resolved_targets=1, endbr_rule=True),
     "mid-instruction": dict(resolves=False, unresolved=1, ambiguous=0, resolved_targets=0, endbr_rule=True),
 }
-# Cases where two names share their first 256 characters. A printed name is only an identity when it
-# cannot belong to more than one entity, so the expectation is taken from the printing readelf
-# actually showed instead of assumed: a truncated shared form must be refused, a name printed in full
-# is attributable and must resolve to the entity the relocation names. The tables below are that rule
-# applied to each fixture; the last-wins mapping fails whichever branch applies (it would resolve a
-# truncated form to whichever entity was disassembled last, here the ret entry).
+# Cases where two names share their first 256 characters. The branch depends on how the readelf in
+# use prints names (GNU 2.47 here truncates names taken from the section string table and prints
+# symbol names in full; llvm-readelf 23 and GNU readelf 2.41 print both in full), so the expectation
+# is taken from the branch actually observed. Both branches of the same rule: a printed form that
+# belongs to two names must be refused, a unique name must resolve to the entity the fixture names,
+# which is the endbr64 entry. Resolving to whichever entity was seen first fails either branch.
 SHARED_PREFIX = {
-    "duplicate-prefix": {"truncated": dict(resolves=False, unresolved=0, ambiguous=1, resolved_targets=0, endbr_rule=True),
-                         "full": dict(resolves=True, unresolved=0, ambiguous=1, resolved_targets=1, endbr_rule=True)},
-    "duplicate-symbol-prefix": {"truncated": dict(resolves=False, unresolved=0, ambiguous=1, resolved_targets=0, endbr_rule=True),
-                                "full": dict(resolves=True, unresolved=0, ambiguous=1, resolved_targets=2, endbr_rule=False)},
+    "duplicate-prefix": {"full": dict(resolves=True, resolved_targets=1), "truncated": dict(resolves=False, resolved_targets=0)},
+    "duplicate-symbol-prefix": {"full": dict(resolves=True, resolved_targets=1), "truncated": dict(resolves=False, resolved_targets=0)},
 }
 PRINTING = {}
 CASES_RUN = []
@@ -57,16 +55,27 @@ def case_object(name):
     return object_path
 
 
-def full_names(object_path):
-    return {l.split(" ", 2)[2] for l in subprocess.check_output(["nm", "--defined-only", str(object_path)],
-              text=True).splitlines() if len(l.split(" ", 2)) > 2}
+def fixture_identity(fixture):
+    names = [l.split('"')[1] if '"' in l else l.split()[1] for l in fixture.read_text().splitlines()
+            if l.startswith('.section "') or l.startswith('.globl ')]
+    targets = [l.split()[1] for l in fixture.read_text().splitlines() if l.startswith('.quad')]
+    return names, targets
 
 
-def observed_printing(object_path):
-    names = full_names(object_path)
-    fields = [l.split()[4] for l in subprocess.check_output(["readelf", "-rW", str(object_path)], text=True)
-              .splitlines() if len(l.split()) > 6 and re.match(r"^[0-9a-f]{12,16}$", l.split()[0])]
-    return "truncated" if any(f not in names for f in fields) else "full"
+def observed_branch(fixture, object_path):
+    # nm does not list section symbols, so the section names come from the section table (objdump,
+    # which prints them in full) and the symbol identities from the fixture itself, in the order the
+    # relocation entries appear. Comparing each printed field with the name the fixture intended tells
+    # truncation from a complete name of exactly 256 characters, which no text-only comparison can.
+    names, targets = fixture_identity(fixture)
+    full = [l.split(" ", 3)[3] for l in subprocess.check_output(["objdump", "-dr", str(object_path)],
+              text=True).splitlines() if l.startswith("Disassembly of section ")]
+    fields = [l.split()[4] for l in subprocess.check_output(["readelf", "-rW", str(object_path)],
+              text=True).splitlines() if len(l.split()) > 6 and re.match(r"^[0-9a-f]{12,16}$", l.split()[0])]
+    identity = [t if t in names else t for t in targets]
+    seen = [f for f in fields]
+    truncated = any(f != t for f, t in zip(seen, identity)) or any(f not in full + names for f in seen)
+    return names, "truncated" if truncated else "full"
 
 
 class KernelModuleGate(unittest.TestCase):
@@ -76,13 +85,23 @@ class KernelModuleGate(unittest.TestCase):
                 self.assertEqual(rule(check(case_object(name))), want)
                 CASES_RUN.append(name)
 
-    def test_shared_prefix_cases_follow_the_printing_readelf_showed(self):
-        for name, expected in SHARED_PREFIX.items():
+    def test_shared_prefix_cases_follow_the_branch_readelf_showed(self):
+        for name, branches in SHARED_PREFIX.items():
             with self.subTest(case=name):
+                fixture = FIXTURES / f"{name}.s"
                 object_path = case_object(name)
-                shown = observed_printing(object_path)
-                self.assertEqual(rule(check(object_path)), expected[shown], f"{name}: readelf printed {shown}")
-                PRINTING[name] = shown
+                names, branch = observed_branch(fixture, object_path)
+                self.assertEqual(len(names), 2, f"{name}: the case needs two names sharing a prefix")
+                self.assertEqual(names[0][:256], names[1][:256], f"{name}: the two names must share 256 characters")
+                got = rule(check(object_path))
+                want = branches[branch]
+                self.assertEqual(got["ambiguous"], 1, f"{name}: shared prefix must be recorded")
+                self.assertEqual(got["unresolved"], 0, f"{name}: nothing may be dropped")
+                self.assertEqual((got["resolves"], got["resolved_targets"]),
+                                 (want["resolves"], want["resolved_targets"]),
+                                 f"{name}: readelf printed {branch}")
+                self.assertTrue(got["endbr_rule"], f"{name}: a resolved target must be the entity the fixture names")
+                PRINTING[name] = branch
                 CASES_RUN.append(name)
 
     def test_default_validation_requires_the_module(self):
