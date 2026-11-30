@@ -27,6 +27,13 @@ else:
  rustup=shutil.which('rustup') or str(Path(os.environ.get('CARGO_HOME',str(Path.home()/'.cargo')))/'bin'/'rustup')
  if Path(rustup).exists():env_compiler=run(rustup,'which','rustc').strip()
  else:env_compiler=shutil.which('rustc') or 'rustc'
-compiler=Path(env_compiler);flags=next(l.split('=',1)[1].strip('"') for l in (R/'tools/vm/build_guest_test.sh').read_text().splitlines() if l.startswith('RUSTFLAGS='))
+compiler=Path(env_compiler)
+# A rustup proxy runs the toolchain's rustc; hash that binary, not the proxy.
+try:
+ sysroot=Path(run(str(compiler),'--print','sysroot').strip())
+ toolchain_compiler=sysroot/'bin'/'rustc'
+ if toolchain_compiler.exists():compiler=toolchain_compiler
+except subprocess.CalledProcessError:pass
+flags=next(l.split('=',1)[1].strip('"') for l in (R/'tools/vm/build_guest_test.sh').read_text().splitlines() if l.startswith('RUSTFLAGS='))
 d={'passed':all(checks.values()),'checks':checks,'largest_conservative_function_stack_bytes':maximum,'fixed_frame_bytes':frames,'conservative_frame_bytes':usage,'compiler':{'path':str(compiler),'sha256':hashlib.sha256(compiler.read_bytes()).hexdigest(),'version':run(str(compiler),'-vV')},'flags':flags,'module_sha256':hashlib.sha256(module.read_bytes()).hexdigest(),'rust_object_sha256':hashlib.sha256(obj.read_bytes()).hexdigest(),'scope':'Guest-only image structure/codegen checks. Runtime success is recorded separately. Per-function bound is not a full call-chain proof.'}
 (R/'reports/vm-rust-object-validation.json').write_text(json.dumps(d,indent=2)+'\n');print('Guest Rust object validation:',checks,'maxframe=',maximum);assert d['passed']
