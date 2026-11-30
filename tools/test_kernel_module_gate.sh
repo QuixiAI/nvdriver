@@ -30,6 +30,7 @@ assert entry True 0 0 1 True             # addend 0 on an endbr64 entry: one res
 assert long-name True 0 0 1 True         # name over 256 chars: readelf truncates it, must still resolve
 assert mid-instruction False 1 0 0 True  # addend inside a multi-byte instruction: refused, nothing resolved
 assert duplicate-prefix False 0 1 0 True # two code sections share the first 256 chars: ambiguous, refused
+assert duplicate-symbol-prefix False 0 1 1 True # two symbol names share the first 256 chars: the shared printed form is refused, the unique one resolves to its own instruction
 # Default validation requires the module: a missing .ko must fail, not report green with the
 # module checks quietly skipped. Explicit paths without --object-only is that default path.
 got=$(python3 tools/check_kernel_module.py "$TASK_OUT/entry.o" "$TASK_OUT/no-such-module.ko" |

@@ -1,0 +1,19 @@
+# Case for tools/test_kernel_module_gate.sh: two symbol names sharing their first 256
+# characters, so the symbol path has the same identity problem as the section path. readelf -r
+# truncates names to 256 characters (measured here: 'symAaaaaaaaaa_RINvXs9_[...]'), and readelf -rW,
+# which the checker uses, prints them in full - so the second name is unique and must resolve to
+# its own instruction, while a name of exactly 256 characters is a printed form that belongs to
+# both symbols and must be refused, not mapped to whichever symbol was disassembled first.
+# Without the guard the .quad to the 256-character name was resolved to the first symbol's ret,
+# which is the wrong instruction.
+.section .text,"ax"
+.globl symAaaaaaaaaa_RINvXs9_NtNtNtCshlK23TFNqsU_4core4iter8adapters4fuseINtB6_4FuseINtNtNtBc_5slice4iter4IterINtNtBc_6option6OptionNtNtNtCsgpg0phS4SCA_10nv_rs_core5rmapi3gpu12P2pLinkEntryEEEINtB6_8FuseImplBZ_E8try_folduNCINvNtNtNtBc_3ops12control_flow11ControlFl
+symAaaaaaaaaa_RINvXs9_NtNtNtCshlK23TFNqsU_4core4iter8adapters4fuseINtB6_4FuseINtNtNtBc_5slice4iter4IterINtNtBc_6option6OptionNtNtNtCsgpg0phS4SCA_10nv_rs_core5rmapi3gpu12P2pLinkEntryEEEINtB6_8FuseImplBZ_E8try_folduNCINvNtNtNtBc_3ops12control_flow11ControlFl:
+	ret
+.globl symAaaaaaaaaa_RINvXs9_NtNtNtCshlK23TFNqsU_4core4iter8adapters4fuseINtB6_4FuseINtNtNtBc_5slice4iter4IterINtNtBc_6option6OptionNtNtNtCsgpg0phS4SCA_10nv_rs_core5rmapi3gpu12P2pLinkEntryEEEINtB6_8FuseImplBZ_E8try_folduNCINvNtNtNtBc_3ops12control_flow11ControlFlBBBBBB
+symAaaaaaaaaa_RINvXs9_NtNtNtCshlK23TFNqsU_4core4iter8adapters4fuseINtB6_4FuseINtNtNtBc_5slice4iter4IterINtNtBc_6option6OptionNtNtNtCsgpg0phS4SCA_10nv_rs_core5rmapi3gpu12P2pLinkEntryEEEINtB6_8FuseImplBZ_E8try_folduNCINvNtNtNtBc_3ops12control_flow11ControlFlBBBBBB:
+	endbr64
+	ret
+.section .rodata,"a"
+.quad	symAaaaaaaaaa_RINvXs9_NtNtNtCshlK23TFNqsU_4core4iter8adapters4fuseINtB6_4FuseINtNtNtBc_5slice4iter4IterINtNtBc_6option6OptionNtNtNtCsgpg0phS4SCA_10nv_rs_core5rmapi3gpu12P2pLinkEntryEEEINtB6_8FuseImplBZ_E8try_folduNCINvNtNtNtBc_3ops12control_flow11ControlFl			# printed as the shared 256-character form: ambiguous, refused
+.quad	symAaaaaaaaaa_RINvXs9_NtNtNtCshlK23TFNqsU_4core4iter8adapters4fuseINtB6_4FuseINtNtNtBc_5slice4iter4IterINtNtBc_6option6OptionNtNtNtCsgpg0phS4SCA_10nv_rs_core5rmapi3gpu12P2pLinkEntryEEEINtB6_8FuseImplBZ_E8try_folduNCINvNtNtNtBc_3ops12control_flow11ControlFlBBBBBB			# printed in full under -W: unique, resolves to the endbr64 entry
