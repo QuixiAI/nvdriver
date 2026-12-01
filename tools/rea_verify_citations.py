@@ -14,6 +14,9 @@ Usage:
 (the bodies stay in the build tree, not in the source tree). A symbol the cached
 project does not contain, or a wrapper run that fails, is reported as a failure and
 makes the tool exit nonzero; an existing body is never replaced by an empty retry.
+Success and failure come from the decompiler's own marker lines, never from substrings
+in a body, so a function whose C contains "FAILED" or "not found" still counts as
+verified.
 """
 
 import argparse
@@ -24,6 +27,46 @@ import sys
 from pathlib import Path
 
 CITATION = re.compile(r"_nv\d{6}rm")
+
+# The only trustworthy signals are the lines DecompileByName.java prints on their own:
+# `==== <name> @ <entry>` for a decompiled function, `FAILED: <message>` inside that block
+# when the decompiler gave up, and `==== <name>: not found` when the project lacks it. A
+# decompiled body can legitimately contain the words FAILED or "not found" in a string
+# literal, so testing for those substrings anywhere in the output misreads good bodies.
+DECOMPILED = "==== {symbol} @ "
+NOT_FOUND = "==== {symbol}: not found"
+DECOMPILE_ERROR = "FAILED: "
+
+
+def classify(
+    symbol: str, project: str, returncode: int, output: str, stderr: str
+) -> tuple[bool, str]:
+    """Decide whether the wrapper really produced pseudocode for `symbol`.
+
+    Returns `(ok, reason)`. Success needs the decompiler's own header for the symbol and at
+    least one non-blank body line; a missing function, a decompiler error and an empty body
+    stay distinct so the caller can say which one happened.
+    """
+    if returncode != 0:
+        tail = (stderr.strip().splitlines() or ["wrapper produced no output"])[-1]
+        return False, f"wrapper exited {returncode}: {tail}"
+
+    lines = output.splitlines()
+    if NOT_FOUND.format(symbol=symbol) in lines:
+        return False, f"no function {symbol} in project {project}"
+
+    header = DECOMPILED.format(symbol=symbol)
+    headers = [i for i, line in enumerate(lines) if line.startswith(header)]
+    if not headers:
+        return False, "wrapper printed no decompilation header for this symbol"
+
+    body = lines[headers[0] + 1 :]
+    for line in body:
+        if line.startswith(DECOMPILE_ERROR):
+            return False, line[len(DECOMPILE_ERROR) :].strip() or "decompiler failed"
+    if not any(line.strip() for line in body):
+        return False, "decompiler returned an empty body"
+    return True, ""
 
 
 def citations(path: Path) -> dict[str, list[int]]:
@@ -81,24 +124,13 @@ def main() -> int:
             check=False,
             env=env,
         )
-        body = result.stdout
         out = out_dir / f"{symbol}.c"
-        ok = (
-            result.returncode == 0
-            and f"==== {symbol} @" in body
-            and "FAILED" not in body
-            and "not found" not in body
-        )
+        ok, reason = classify(symbol, args.project, result.returncode, result.stdout, result.stderr)
         if ok:
-            out.write_text(body)
+            out.write_text(result.stdout)
             print(f"ok {symbol} -> target/rea/{symbol}.c")
             continue
         failures.append(symbol)
-        reason = (
-            f"no function {symbol} in project {args.project}"
-            if "not found" in body
-            else (result.stderr.strip().splitlines() or ["wrapper produced no output"])[-1]
-        )
         kept = "existing body kept" if out.exists() else "not written"
         print(f"fail {symbol} ({reason}; {kept})", file=sys.stderr)
 

@@ -79,7 +79,7 @@ Consequences:
 Every distinct citation in those two files was decompiled from the cached 580 project and
 compared with the claim in the comment.
 
-Consistent (signature plus a distinguishing constant), 12 symbols:
+Consistent (signature plus a distinguishing constant), 11 symbols:
 
 | symbol | evidence |
 |---|---|
@@ -94,7 +94,7 @@ Consistent (signature plus a distinguishing constant), 12 symbols:
 | `_nv016049rm`, `_nv016050rm` | `<< 8 \| byte` big-endian accumulation |
 
 Inconclusive without analysis (decompiler warnings or no discriminating constants at symbol
-level), 10 symbols: `_nv041332rm`, `_nv041222rm`, `_nv041223rm`, `_nv041407rm`,
+level), 11 symbols: `_nv041332rm`, `_nv041222rm`, `_nv041223rm`, `_nv041407rm`,
 `_nv041396rm`, `_nv041397rm`, `_nv041253rm`, `_nv041420rm`, `_nv041260rm`, `_nv041429rm`,
 `_nv034199rm`.
 
