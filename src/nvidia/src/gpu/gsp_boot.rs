@@ -372,10 +372,13 @@ pub struct WprEndMarginInputs {
     pub radix3_elf_size: u64,
     pub fw_heap_size: u64,
     pub non_wpr_heap_size: u64,
-    /// `_nv042132rm(KernelPmu)` reserved bytes — the sixth term of the `0x68874a8`..`0x688752c` sum.
+    /// `kpmuReservedMemorySizeGet(GPU_GET_KERNEL_PMU(pGpu))` — `_nv042132rm` over
+    /// `*(gpu + 0x2128)`, returning a 32-bit byte count. The second of the seven summed terms.
     pub pmu_reserved_size: u64,
-    /// `*(*(gpu + 0x23b0) + 0x1a0)` — the KernelFsp object's reserved bytes, added only when that
-    /// object exists (`0` on a first boot). The seventh term of the same sum.
+    /// `kfspGetExtraReservedMemorySize_HAL(pGpu, pKernelFsp)` — an indirect call through the
+    /// KernelFsp HAL slot at `*(gpu + 0x23b0) + 0x1a0`, made only while `GPU_GET_KERNEL_FSP(pGpu)`
+    /// is non-NULL. It seeds the sum rather than adding to a nonzero base, so it is the first of
+    /// the seven terms; `0` on a first boot.
     pub fsp_reserved_size: u64,
 }
 
@@ -388,22 +391,30 @@ pub struct WprEndMargin {
     pub recovery_margin: bool,
 }
 
-/// Turing/Ampere/Ada WPR end margin, matching `kgspGetWprEndMargin_TU102`.
+/// Turing/Ampere/Ada WPR end margin, matching `_nv041361rm` (`kgspGetWprEndMargin`, at `0x717bf0`
+/// in the shipped 580.178.04 `kernel/nvidia/nv-kernel.o_binary`; `0x6887400` in the cached
+/// Ghidra project). The 580.178.04 reference source carries the same code as `kernel_gsp.c:5675`
+/// (`kgspGetWprEndMargin_IMPL`):
 ///
-/// Derived from the 580.178.04 decompilation of `_nv041361rm` and the 620.73.04 source
-/// (`kernel_gsp_tu102.c:1359`, identical logic):
-///
-/// - `bytes = (override_mb & 0x7fff_ffff) << 20` (`0x6887404` masks the APPLY bit off first).
-/// - With no override: reuse the previous layout when one exists
-///   (`prior_wpr_end > prior_non_wpr_heap_offset` → the difference), otherwise sum the seven
-///   terms 580 adds at `0x68874a8`..`0x688752c` — `frts + bootloader + radix3 elf + fw heap +
-///   PMU reserved + non-wpr heap + KernelFsp` — then multiply by `boot_attempts` when it is
-///   nonzero.
-/// - The margin is only reported when the override says APPLY or a previous boot attempt
-///   exists. 580.178.04 tests both before clearing `flags` bit 1 and returning 0: bit 31 with
-///   `TEST EDX, EDX; JS 0x6887477`, and `bootAttempts` at `[RSI+0x5d10c]`. That is exactly what
-///   `apply_override` and `boot_attempts` encode here, which is why a first boot places
-///   `gspFwWprEnd` at the VBIOS-reserved top with no margin at all.
+/// - `bytes = (override_mb & 0x7fff_ffff) << 20`. `_MB` is bits 30:0 and `_APPLY` bit 31 of the
+///   same registry dword (`nvrm_registry.h:2608-2609`), which the original materialises as the
+///   one mask `0x7fff_fff0_0000` (`+0x717bf4`) before testing the megabyte field (`+0x717c28`).
+/// - With no override: `NV_ASSERT(pWprMeta->sizeOfRadix3Elf > 0)` (`+0x717c2e`), then reuse the
+///   previous layout when `gspFwWprEnd > nonWprHeapOffset` (`[wprMeta+0xa8]` vs `[wprMeta+0x60]`),
+///   otherwise sum the seven terms the original accumulates at `+0x717c98`..`+0x717d1c`, in the
+///   source's order: KernelFsp reserved (`kfspGetExtraReservedMemorySize_HAL`, a HAL call through
+///   `[*(gpu + 0x23b0) + 0x1a0]` that seeds the sum), PMU reserved (`_nv042132rm`), FRTS
+///   (`[gsp+0x878]`, `kgspGetFrtsSize_HAL`), boot ucode (`[gsp+0xa90]`, `gspRmBootUcodeSize`) with
+///   the radix3 ELF (`[wprMeta+0x18]`, `sizeOfRadix3Elf`) as one addend, FW heap (`_nv041332rm`,
+///   `kgspGetFwHeapSize(pGpu, pKernelGsp, 0, 0)`), and non-WPR heap (`[gsp+0x818]`,
+///   `kgspGetNonWprHeapSize`). The `boot_attempts` multiply (`imul`, `+0x717c63`) sits inside the
+///   no-override arm only, so an explicit megabyte override is never scaled.
+/// - The margin is only reported when the override says APPLY or a previous boot attempt exists:
+///   580.178.04 tests APPLY with `test %edx,%edx; js` (`+0x717d40`) and reads
+///   `pKernelGsp->bootAttempts` from `0x5d10c(%rsi)` (`+0x717d48`). Otherwise `andb $0xfd,0xf1`
+///   clears `flags` bit 1 and the function returns 0 (`+0x717d56`); the reporting path sets it
+///   with `orb $0x2` (`+0x717c7b`). That is why a first boot places `gspFwWprEnd` at the
+///   VBIOS-reserved top with no margin at all.
 pub const fn wpr_end_margin_tu102(inp: &WprEndMarginInputs) -> WprEndMargin {
     let mut bytes = ((inp.override_mb & 0x7fff_ffff) as u64) << 20;
     if bytes == 0 {
