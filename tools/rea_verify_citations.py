@@ -11,10 +11,13 @@ Usage:
   python3 tools/rea_verify_citations.py --decompile src/nvidia/src/gpu/gsp_boot.rs
 
 --decompile writes the pseudocode of each cited symbol to target/rea/<symbol>.c
-(the bodies stay in the build tree, not in the source tree).
+(the bodies stay in the build tree, not in the source tree). A symbol the cached
+project does not contain, or a wrapper run that fails, is reported as a failure and
+makes the tool exit nonzero; an existing body is never replaced by an empty retry.
 """
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -67,18 +70,41 @@ def main() -> int:
 
     out_dir = repo / "target" / "rea"
     out_dir.mkdir(parents=True, exist_ok=True)
-    env = {"REA_PROJECT_NAME": args.project, "PATH": "/usr/bin:/bin"}
+    # Inherit the caller's environment (PATH, GHIDRA_*, heap limits) and only pin the project.
+    env = {**os.environ, "REA_PROJECT_NAME": args.project}
+    failures: list[str] = []
     for symbol in sorted(all_symbols):
         result = subprocess.run(
             [str(wrapper), symbol],
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
         body = result.stdout
-        (out_dir / f"{symbol}.c").write_text(body)
-        state = "ok" if "==== " in body and "FAILED" not in body else "fail"
-        print(f"{state} {symbol} -> target/rea/{symbol}.c")
+        out = out_dir / f"{symbol}.c"
+        ok = (
+            result.returncode == 0
+            and f"==== {symbol} @" in body
+            and "FAILED" not in body
+            and "not found" not in body
+        )
+        if ok:
+            out.write_text(body)
+            print(f"ok {symbol} -> target/rea/{symbol}.c")
+            continue
+        failures.append(symbol)
+        reason = (
+            f"no function {symbol} in project {args.project}"
+            if "not found" in body
+            else (result.stderr.strip().splitlines() or ["wrapper produced no output"])[-1]
+        )
+        kept = "existing body kept" if out.exists() else "not written"
+        print(f"fail {symbol} ({reason}; {kept})", file=sys.stderr)
+
+    if failures:
+        print(f"{len(failures)} of {len(all_symbols)} failed: {', '.join(failures)}", file=sys.stderr)
+        return 1
     return 0
 
 

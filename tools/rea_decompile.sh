@@ -44,7 +44,9 @@ if [ ! -d "$REA_PROJECT_DIR/$REA_PROJECT_NAME.rep" ]; then
 fi
 
 export GHIDRA_HEADLESS_MAXMEM=${GHIDRA_HEADLESS_MAXMEM:-6G}
-export GHIDRA_HEADLESS_JAVA_OPTIONS=${GHIDRA_HEADLESS_JAVA_OPTIONS:--XX:ActiveProcessorCount=4 -XX:-UsePerfData}
+# TMPDIR alone does not move Ghidra's scratch files: it prefers application.tempdir, then
+# java.io.tmpdir. Pass the latter explicitly so nothing lands in /tmp.
+export GHIDRA_HEADLESS_JAVA_OPTIONS=${GHIDRA_HEADLESS_JAVA_OPTIONS:--XX:ActiveProcessorCount=4 -XX:-UsePerfData -Djava.io.tmpdir=$REA_TMPDIR}
 export TMPDIR=$REA_TMPDIR
 mkdir -p "$TMPDIR"
 
