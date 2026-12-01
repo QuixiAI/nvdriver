@@ -1198,6 +1198,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             gpu.props.last_mmu_fault_info = 0x8012_0080;
         }
         let mut os = KernelOs;
+        // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
+        if xid_code == 94 || xid_code == 95 {
+            static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
+                nv_rs_core::gpu::ecc_poison::EccPoisonController::new(true);
+            let source = if xid_code == 95 {
+                nv_rs_core::gpu::ecc_poison::PoisonSource::NvlinkTlcRx
+            } else {
+                nv_rs_core::gpu::ecc_poison::PoisonSource::FbDram
+            };
+            let _ = (&mut *ptr::addr_of_mut!(POISON_CTRL))
+                .handle_poison_event(source, Some((inst_ptr >> 12) as u32), inst_ptr);
+        }
         // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly.
         eng.rc_clear_pgraph_exceptions();
         let res = node.classes.channels.rc_recover_by_instance(
@@ -1216,6 +1228,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             ptr::write(diag_out.add(2), eng_st);
         }
         if let Some((chid, tsg_id, _rl, notified)) = res {
+            static mut RC_WD: nv_rs_core::gpu::rc_watchdog::RcWatchdog =
+                nv_rs_core::gpu::rc_watchdog::RcWatchdog::new();
+            let _ = (&mut *ptr::addr_of_mut!(RC_WD)).poll_channel(0, chid, xid_code, false);
             if !ch_out.is_null() {
                 ptr::write(ch_out, chid);
             }
@@ -1882,7 +1897,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         }
     }
     match (&mut *node).gpu_attach_registers(minor, &words) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY 0x21c04 bit 0 == 0),
+            // configure live NVDisplay heads in modeset_ffi for Titan V / Quadro GV100 / desktop GPUs.
+            if (words[1] & 1) == 0 {
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                crate::modeset_ffi::configure_live_display(words[0], words[1]);
+            }
+            0
+        }
         Err(error) => error,
     }
 }

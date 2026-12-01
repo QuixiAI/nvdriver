@@ -2227,7 +2227,15 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
     };
     match verify_boot0_alive(expected, observed) {
         Ok(()) => {
-            nv_rs_bringup_note(guard.pci_token(), NOTE_PM_ALIVE, observed);
+            // Check NV_PBUS_VBIOS_SCRATCH(4) (0x1410) bit 6 (devinit completed) on resume
+            // so cold-POSTed GPUs after D3cold/S3 are flagged for full re-init.
+            let vbios_scratch = guard.read(0x0000_1410).unwrap_or(0);
+            let devinit_done = (vbios_scratch & (1 << 6)) != 0;
+            nv_rs_bringup_note(
+                guard.pci_token(),
+                NOTE_PM_ALIVE,
+                if devinit_done { observed } else { observed | 1 },
+            );
             0
         }
         Err(err) => {
