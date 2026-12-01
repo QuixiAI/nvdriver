@@ -14,7 +14,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_os_capable_admin() -> bool;
@@ -701,7 +701,17 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     let mut client = false;
     let r = match (main, patch, inst, userd, chid, st, mthd) {
         (Some(main), Some(patch), Some(inst), Some(userd), Some(chid), Ok(0), Some(mthd)) => {
-            golden_run(g, main, patch, inst, userd, chid as u32, mthd, size, &mut client)
+            golden_run(
+                g,
+                main,
+                patch,
+                inst,
+                userd,
+                chid as u32,
+                mthd,
+                size,
+                &mut client,
+            )
         }
         _ => {
             ga10x_gsp::error(
@@ -760,7 +770,11 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     {
         vas_release(g, i);
     }
-    for (pa, sz) in t.vid.into_iter().zip([CTX_SIZE[0], CTX_SIZE[2], 0x1000, 0x1000]) {
+    for (pa, sz) in t
+        .vid
+        .into_iter()
+        .zip([CTX_SIZE[0], CTX_SIZE[2], 0x1000, 0x1000])
+    {
         if pa != 0 {
             g.mem.free(pa, sz);
         }
@@ -1052,7 +1066,9 @@ pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Op
     g.objs
         .chan
         .iter()
-        .find(|c| c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory))
+        .find(|c| {
+            c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory)
+        })
         .map(|c| (c.handle, c.tsg))
 }
 

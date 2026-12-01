@@ -76,7 +76,7 @@ use nv_rs_core::{
     mmu::{bar2_setup, engine_discovery::EngineRecord, placement},
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -460,54 +460,62 @@ impl Persist {
     /// `place` points to storage for a `Persist` that nothing else refers to.
     #[inline(never)]
     unsafe fn initialise(place: *mut Self, subcontexts: u32) {
-        // The instance block takes the BAR2 page after the flush page, where
-        // the trace has it (level 4 left its test page mapped there; it is
-        // the same framebuffer page).
-        (&raw mut (*place).space).write(pmu_bar2::Space::new(PAGE as u32, subcontexts));
-        Self::initialise_transport(place);
-        Self::initialise_falcons(place);
-        (&raw mut (*place).sizes).write(fecs::State::new(fecs::GV100_BUFFERS));
-        for index in 0..LEVELS {
-            (&raw mut (*place).levels[index]).write(black_box(None));
+        unsafe {
+            // The instance block takes the BAR2 page after the flush page, where
+            // the trace has it (level 4 left its test page mapped there; it is
+            // the same framebuffer page).
+            (&raw mut (*place).space).write(pmu_bar2::Space::new(PAGE as u32, subcontexts));
+            Self::initialise_transport(place);
+            Self::initialise_falcons(place);
+            (&raw mut (*place).sizes).write(fecs::State::new(fecs::GV100_BUFFERS));
+            for index in 0..LEVELS {
+                (&raw mut (*place).levels[index]).write(black_box(None));
+            }
+            (&raw mut (*place).buffer).write(None);
+            (&raw mut (*place).second).write(None);
+            (&raw mut (*place).surface_va).write(None);
+            (&raw mut (*place).buffer_va).write(None);
+            (&raw mut (*place).second_va).write(None);
+            (&raw mut (*place).kernel_state).write(pmu_irq_service::STATE_NONE);
+            (&raw mut (*place).events).write(0);
+            (&raw mut (*place).service).write(0);
+            (&raw mut (*place).reset_pending).write(false);
+            (&raw mut (*place).deferred).write(0);
+            (&raw mut (*place).cleanup).write(0);
+            (&raw mut (*place).deadline_ns).write(0);
+            (&raw mut (*place).fecs_deadline_ns).write(0);
+            (&raw mut (*place).fecs_start).write(None);
+            (&raw mut (*place).gpccs_start).write(None);
+            (&raw mut (*place).budget).write(None);
+            Self::initialise_rpc_scratch(place);
         }
-        (&raw mut (*place).buffer).write(None);
-        (&raw mut (*place).second).write(None);
-        (&raw mut (*place).surface_va).write(None);
-        (&raw mut (*place).buffer_va).write(None);
-        (&raw mut (*place).second_va).write(None);
-        (&raw mut (*place).kernel_state).write(pmu_irq_service::STATE_NONE);
-        (&raw mut (*place).events).write(0);
-        (&raw mut (*place).service).write(0);
-        (&raw mut (*place).reset_pending).write(false);
-        (&raw mut (*place).deferred).write(0);
-        (&raw mut (*place).cleanup).write(0);
-        (&raw mut (*place).deadline_ns).write(0);
-        (&raw mut (*place).fecs_deadline_ns).write(0);
-        (&raw mut (*place).fecs_start).write(None);
-        (&raw mut (*place).gpccs_start).write(None);
-        (&raw mut (*place).budget).write(None);
-        Self::initialise_rpc_scratch(place);
     }
     #[inline(never)]
     unsafe fn initialise_rpc_scratch(place: *mut Self) {
-        let pmgr_ptr = (&raw mut (*place).pmgr_rpc_buf) as *mut u8;
-        for i in 0..pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS {
-            core::ptr::write_volatile(pmgr_ptr.add(i), 0);
-        }
-        let volt_ptr = (&raw mut (*place).volt_rpc_buf) as *mut u8;
-        for i in 0..pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE {
-            core::ptr::write_volatile(volt_ptr.add(i), 0);
+        unsafe {
+            let pmgr_ptr = (&raw mut (*place).pmgr_rpc_buf) as *mut u8;
+            for i in 0..pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS {
+                core::ptr::write_volatile(pmgr_ptr.add(i), 0);
+            }
+            let volt_ptr = (&raw mut (*place).volt_rpc_buf) as *mut u8;
+            for i in 0..pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE {
+                core::ptr::write_volatile(volt_ptr.add(i), 0);
+            }
         }
     }
     #[inline(never)]
     unsafe fn initialise_transport(place: *mut Self) {
-        (&raw mut (*place).transport).write(pmu_fbq::Transport::default());
+        unsafe {
+            (&raw mut (*place).transport).write(pmu_fbq::Transport::default());
+        }
     }
     #[inline(never)]
     unsafe fn initialise_falcons(place: *mut Self) {
-        (&raw mut (*place).sec2).write(ls::LsFalcon::gv100_sec2());
-        (&raw mut (*place).fecs).write(ls::LsFalcon::gv100_fecs());
-        (&raw mut (*place).gpccs).write(ls::LsFalcon::gv100_gpccs());
+        unsafe {
+            (&raw mut (*place).sec2).write(ls::LsFalcon::gv100_sec2());
+            (&raw mut (*place).fecs).write(ls::LsFalcon::gv100_fecs());
+            (&raw mut (*place).gpccs).write(ls::LsFalcon::gv100_gpccs());
+        }
     }
 }
 
@@ -2048,7 +2056,7 @@ fn pramin_copy_bytes(regs: &mut LockedGpuRegisters, vram_phys: u64, src: &[u8]) 
 fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     let notes = Notes(io.registers.pci_token());
     let base = flcn::NVDEC_BASE; // 0x84000
-    // Ensure NVDEC0 PMC enable bit (bit 15) is set and reset Falcon (slot_128) before LSFM.
+                                 // Ensure NVDEC0 PMC enable bit (bit 15) is set and reset Falcon (slot_128) before LSFM.
     if let Ok(pmc) = RegisterIo::read32(io.registers, 0x200) {
         if pmc & (1 << 15) == 0 {
             let _ = RegisterIo::write32(io.registers, 0x200, pmc | (1 << 15));
@@ -2144,11 +2152,7 @@ fn runtime_nvenc_boot_one(
         unsafe { nv_rs_os_busy_us(1) };
     }
     let _ = RegisterIo::write32(regs, base + 0x110, (ucode_vram >> 8) as u32);
-    let _ = RegisterIo::write32(
-        regs,
-        base + 0x128,
-        ((ucode_vram >> 40) & 0x1ff) as u32,
-    );
+    let _ = RegisterIo::write32(regs, base + 0x128, ((ucode_vram >> 40) & 0x1ff) as u32);
     // Transfer OS DMEM (256 bytes, ctx=6, DMEM -> 0x6600).
     let _ = RegisterIo::write32(regs, base + 0x114, 0);
     let _ = RegisterIo::write32(regs, base + 0x11c, os_data_off);
@@ -2221,8 +2225,9 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
     let Some(hdr_store) = Storage::zeroed(hdr_len.max(64)) else {
         return false;
     };
-    let hdr_buf =
-        unsafe { core::slice::from_raw_parts_mut(hdr_store.pointer.cast::<u8>().as_ptr(), hdr_len) };
+    let hdr_buf = unsafe {
+        core::slice::from_raw_parts_mut(hdr_store.pointer.cast::<u8>().as_ptr(), hdr_len)
+    };
     if firmware_unpack::unpack(
         hdr_rec.header,
         hdr_rec.stored,
@@ -2242,8 +2247,9 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
     let Some(img_store) = Storage::zeroed(img_len.max(4096)) else {
         return false;
     };
-    let img_buf =
-        unsafe { core::slice::from_raw_parts_mut(img_store.pointer.cast::<u8>().as_ptr(), img_len) };
+    let img_buf = unsafe {
+        core::slice::from_raw_parts_mut(img_store.pointer.cast::<u8>().as_ptr(), img_len)
+    };
     if firmware_unpack::unpack(
         img_rec.header,
         img_rec.stored,
@@ -2302,7 +2308,9 @@ fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack, 
     let Some(seg_store) = Storage::zeroed(seg_len.max(64)) else {
         return;
     };
-    let seg_buf = unsafe { core::slice::from_raw_parts_mut(seg_store.pointer.cast::<u8>().as_ptr(), seg_len) };
+    let seg_buf = unsafe {
+        core::slice::from_raw_parts_mut(seg_store.pointer.cast::<u8>().as_ptr(), seg_len)
+    };
     if firmware_unpack::unpack(
         seg_rec.header,
         seg_rec.stored,
@@ -2336,7 +2344,9 @@ fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack, 
     let Some(img_store) = Storage::zeroed(img_len.max(4096)) else {
         return;
     };
-    let img_buf = unsafe { core::slice::from_raw_parts_mut(img_store.pointer.cast::<u8>().as_ptr(), img_len) };
+    let img_buf = unsafe {
+        core::slice::from_raw_parts_mut(img_store.pointer.cast::<u8>().as_ptr(), img_len)
+    };
     if firmware_unpack::unpack(
         img_rec.header,
         img_rec.stored,
@@ -2359,8 +2369,14 @@ fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack, 
     drop(ws_store);
 
     for (idx, &base) in [0x1c_8000u32, 0x1c_c000, 0x1d_0000].iter().enumerate() {
-        let cpuctl =
-            runtime_nvenc_boot_one(regs, base, ucode_vram, os_code_off, os_code_size, os_data_off);
+        let cpuctl = runtime_nvenc_boot_one(
+            regs,
+            base,
+            ucode_vram,
+            os_code_off,
+            os_code_size,
+            os_data_off,
+        );
         notes.note(0x5649_0010 + idx as u32, cpuctl);
     }
 }
@@ -2596,8 +2612,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         &init_ecc,
                                     );
                                 }
-                                let init_power_mw = ina3221_loc
-                                    .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr));
+                                let init_power_mw = ina3221_loc.and_then(|(port, addr)| {
+                                    runtime_ina3221_poll(io.registers, port, addr)
+                                });
                                 unsafe {
                                     crate::rmapi_node::update_live_telemetry(
                                         io.registers.pci_token(),
@@ -2697,15 +2714,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         }
                                     }
                                     if let Some(ref mut st) = p0_restore {
-                                        let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
-                                            regs,
-                                            st,
-                                            |us| unsafe { nv_rs_os_busy_us(us) },
-                                        );
+                                        let _ =
+                                            nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
+                                                regs,
+                                                st,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            );
                                     }
                                     let hw_util = pmu_pmgr::sample_hw_idle_utilization(regs);
-                                    let hw_power_mw = ina3221_loc
-                                        .and_then(|(port, addr)| runtime_ina3221_poll(regs, port, addr));
+                                    let hw_power_mw = ina3221_loc.and_then(|(port, addr)| {
+                                        runtime_ina3221_poll(regs, port, addr)
+                                    });
                                     unsafe {
                                         crate::rmapi_node::update_live_telemetry(
                                             regs.pci_token(),
@@ -2743,7 +2762,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     let cur_ltcs = regs.read32(0x0010_0800).unwrap_or(0x10);
                                     let cur_ltcs2 = regs.read32(0x0010_0804).unwrap_or(0);
                                     let nvlink_peer_mask = (!c0 >> 16) & 0xff;
-                                    let new_ltcs = (cur_ltcs & 0xff00_ffff) | (nvlink_peer_mask << 16);
+                                    let new_ltcs =
+                                        (cur_ltcs & 0xff00_ffff) | (nvlink_peer_mask << 16);
 
                                     let mut tmp_io = PmuIo {
                                         registers: regs,
@@ -3315,9 +3335,11 @@ fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
     // Scan active pull-up PMGR I2C ports (0, 2) and standard TI INA3221 7-bit addresses.
     for port in [0u32, 2u32] {
         for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
-            if let Ok(r) = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
-                nv_rs_os_busy_us(us)
-            }) {
+            if let Ok(r) =
+                pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
+                    nv_rs_os_busy_us(us)
+                })
+            {
                 let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
                 let loc_word = (port << 8) | u32::from(addr);
                 unsafe {

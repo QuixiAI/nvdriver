@@ -15,7 +15,7 @@ use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_ga10x_note(
         pci: *mut core::ffi::c_void,
         what: *const u8,
@@ -52,8 +52,20 @@ fn is_gsp_channel_class(class: u32) -> bool {
 fn is_gsp_gr_class(class: u32) -> bool {
     matches!(
         class,
-        0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0 | 0xcbc0 | 0xcdc0 | 0xcec0
-            | 0xc597 | 0xc697 | 0xc797 | 0xc997 | 0xcb97 | 0xcd97 | 0xce97
+        0xc5c0
+            | 0xc6c0
+            | 0xc7c0
+            | 0xc9c0
+            | 0xcbc0
+            | 0xcdc0
+            | 0xcec0
+            | 0xc597
+            | 0xc697
+            | 0xc797
+            | 0xc997
+            | 0xcb97
+            | 0xcd97
+            | 0xce97
     )
 }
 
@@ -946,7 +958,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
 /// could not post because the node stayed busy is posted now.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
     crate::ga10x_events::retry(|gpu, mask| {
         unsafe { nv_rs_gpu_events(node, gpu, mask) };
@@ -958,38 +970,40 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
 /// posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it). Returns the number
 /// of non-stall events registered on the GPU for any slot. Runs under the RM API node's lock (rmapi_node.c
 /// `nv_rs_rmapi_engine_events`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events(
     node: *mut core::ffi::c_void,
     gpu: u32,
     mask: u32,
 ) -> u32 {
-    if node.is_null() {
-        return 0;
+    unsafe {
+        if node.is_null() {
+            return 0;
+        }
+        let node = &*(node as *mut Node);
+        let events = &node.classes.events;
+        let mut registered = 0u32;
+        for e in events.events.iter().flatten() {
+            if !e.nonstall {
+                continue;
+            }
+            let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
+                continue;
+            };
+            match node.classes.find(e.client, e.source) {
+                Some(entry) if entry.gpu_id == gpu => {}
+                _ => continue,
+            }
+            registered += 1;
+            if mask & (1 << slot) == 0 {
+                continue;
+            }
+            if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                nv_rs_rmapi_file_post(os.file);
+            }
+        }
+        registered
     }
-    let node = &*(node as *mut Node);
-    let events = &node.classes.events;
-    let mut registered = 0u32;
-    for e in events.events.iter().flatten() {
-        if !e.nonstall {
-            continue;
-        }
-        let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
-            continue;
-        };
-        match node.classes.find(e.client, e.source) {
-            Some(entry) if entry.gpu_id == gpu => {}
-            _ => continue,
-        }
-        registered += 1;
-        if mask & (1 << slot) == 0 {
-            continue;
-        }
-        if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-            nv_rs_rmapi_file_post(os.file);
-        }
-    }
-    registered
 }
 
 // ---- for nvdriver's UVM node (/dev/nvidia-rs-uvm) on a GA10x GPU ----
