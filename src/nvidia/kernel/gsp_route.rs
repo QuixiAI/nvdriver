@@ -26,7 +26,7 @@ extern "C" {
     );
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
 }
 
@@ -808,7 +808,7 @@ fn channel(
     let (mut err_pa, mut err_token) = (0u64, 0u64);
     if let Some(m) = node.classes.memory.find(client, rd(p, 0)) {
         if let nv_rs_core::rmapi::memory::Backing::System { pages, .. } = m.backing {
-            if unsafe { nv_rs_rmapi_os_page_phys(pages, 0, &mut err_pa) } == 0 {
+            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, 0, &mut err_pa) } == 0 {
                 err_token = pages;
             } else {
                 err_pa = 0;

@@ -5314,7 +5314,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         _ => {}
                     }
                 });
-            if !memory.duped {
+            if !self
+                .classes
+                .memory
+                .has_backing_ref(memory.gpu, memory.backing)
+            {
                 memory::release(&memory, self.os);
             }
         }
