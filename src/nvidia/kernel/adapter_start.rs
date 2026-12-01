@@ -1929,6 +1929,15 @@ fn boot_maxwell_pascal_pre_gsp(
         return Err(-95);
     }
 
+    let vram_bytes = if matches!(profile.id, ChipId::Gp100 | ChipId::Gp104) {
+        nv_rs_core::mmu::vram::pascal_framebuffer_bytes(profile.id, |reg| guard.read(reg).ok())
+            .ok_or(-5)?
+    } else {
+        use nv_rs_core::gpu::legacy_hal::mmu_v1;
+        let report = guard.read(mmu_v1::NV_PFB_CSTATUS_VRAM_MB).unwrap_or(0);
+        mmu_v1::vram_bytes_from_cstatus(report).unwrap_or(16 * 1024 * 1024 * 1024)
+    };
+
     // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
     //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query.
     match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
@@ -1991,7 +2000,7 @@ fn boot_maxwell_pascal_pre_gsp(
         // The parking helper releases and reacquires this same API lock.
         let _api = unsafe { ApiGuard::acquire() };
         unsafe {
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size);
+            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             nv_rs_runtime_park(pci);
             crate::rmapi_node::deactivate_runtime(pci);

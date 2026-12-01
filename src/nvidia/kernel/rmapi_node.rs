@@ -855,26 +855,13 @@ unsafe fn pascal_gpu_uuid(pci: *mut core::ffi::c_void) -> Option<[u8; 16]> {
     ))
 }
 
-/// Cross-checks the GP100 capacity report against the active HBM partitions.
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_vram_capacity(pci: *mut core::ffi::c_void) -> Option<u64> {
-    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-
-    extern "C" {
-        fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-    }
-    nv_rs_core::mmu::vram::pascal_framebuffer_bytes(ChipId::Gp100, |offset| {
-        let mut word = 0;
-        (nv_rs_pci_read32(pci, u64::from(offset), &mut word) == 0).then_some(word)
-    })
-}
-
-/// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine.
+/// Activates a pre-GSP engine using the capacity read before runtime activation.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
+    vram_bytes: u64,
 ) {
     extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -889,11 +876,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
     if gpu_id == u32::MAX {
         return;
     }
+    if vram_bytes < 256 * 1024 * 1024 {
+        return;
+    }
+    let total_vram = vram_bytes;
+    let reserved = (total_vram / 8).min(512 * 1024 * 1024);
+    let user_top = total_vram.saturating_sub(reserved);
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
         if facts.arch()[0] == 0x130 {
             facts.uuid = pascal_gpu_uuid(pci).unwrap_or([0; 16]);
             if facts.pci_device_id == 0x15f8_10de {
-                facts.gp100_vram_bytes = gp100_vram_capacity(pci);
+                facts.gp100_vram_bytes = Some(total_vram);
                 // KernelRc on GP100 reports watchdog support; requests track disable state.
                 facts.props.watchdog.flags |= 1;
                 let offsets = [0x22430, 0x22434, 0x21c1c, 0x21c38, 0x21c3c, 0x21c40, 0x21c44, 0x21c48, 0x21c4c];
@@ -910,10 +903,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
-            last: 0x3_dfff_ffff,
+            last: user_top.saturating_sub(1),
         });
     }
-    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(gpu_id, pci, profile, main_ctx_size);
+    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+        gpu_id,
+        pci,
+        profile,
+        main_ctx_size,
+        total_vram,
+    );
     crate::modeset_ffi::register_live_gpu(gpu_id);
 }
 
