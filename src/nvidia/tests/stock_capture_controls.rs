@@ -5,7 +5,7 @@
 //! export and the parameter size the stock userspace sent must equal our table size.
 //! Deviations are listed in captures/golden/known-gaps.tsv, so the test fails both on
 //! a new deviation and on a listed one that no longer exists (shrink the list).
-use nv_rs_core::rmapi::server::{control_info, control_size_matches};
+use nv_rs_core::rmapi::server::control_info;
 use std::collections::BTreeSet;
 use std::fs;
 
@@ -38,16 +38,13 @@ fn stock_controls_are_known_with_matching_sizes() {
             continue;
         }
         let (cmd, size): (u32, u32) = (hex(&r[0]), r[1].parse().unwrap());
-        let problem = if control_size_matches(cmd, size) {
-            None
-        } else {
-            match control_info(cmd) {
-                None => Some(format!("unknown control {cmd:#x}")),
-                Some(m) => Some(format!(
-                    "control {cmd:#x} stock size {size}, table size {}",
-                    m.param_size
-                )),
-            }
+        let problem = match control_info(cmd) {
+            None => Some(format!("unknown control {cmd:#x}")),
+            Some(m) if m.param_size != size => Some(format!(
+                "control {cmd:#x} stock size {size}, table size {}",
+                m.param_size
+            )),
+            Some(_) => None,
         };
         if let Some(problem) = problem {
             found.insert(format!("{cmd:#x}"));
