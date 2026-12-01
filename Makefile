@@ -30,7 +30,8 @@ help:
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
 
-CARGO ?= $(HOME)/.cargo/bin/cargo
+# Honor the active toolchain on PATH and retain the rustup fallback.
+CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 REA_PYTHON ?= $(HOME)/.local/opt/rea-python/bin/python
 # Captured ioctl payloads of the original driver for the RM API replay test.
 RMAPI_CAPTURE_DIR ?= $(HOME)/nvidia-driver/analysis-580.178.04/reports
