@@ -1334,6 +1334,79 @@ unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
     }
 }
 
+/// Resolves the target `gpu_id` for a `ForwardGsp` RM escape from `ControlNode` and
+/// active GSP-RM object tables, returning `Some(gpu_id)` only when that specific GPU
+/// has an active GSP-RM session (never wildcarding `0`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn resolve_gsp_target_gpu(node: &Node, escape: u32, top: &[u8], params: &[u8]) -> Option<u32> {
+    let rd = |buf: &[u8], off: usize| -> Option<u32> {
+        let s = buf.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let lookup = |client: u32, handle: u32| -> Option<u32> {
+        node.object_gpu_id(client, handle)
+            .or_else(|| crate::gsp_bringup::lookup_object_gpu(client, handle))
+    };
+    let gpu_id = match escape {
+        0x2b => {
+            let client = rd(top, 0)?;
+            let parent = rd(top, 4)?;
+            let class = rd(top, 12)?;
+            if class == 0x80 {
+                let dev_id = rd(params, 0)?;
+                node.gpus
+                    .gpu_id_of_instance(dev_id)
+                    .or_else(|| node.gpus.gpu_id_of_minor(dev_id))?
+            } else {
+                lookup(client, parent)?
+            }
+        }
+        0x2a => {
+            let client = rd(top, 0)?;
+            let object = rd(top, 4)?;
+            lookup(client, object)?
+        }
+        0x29 => {
+            let client = rd(top, 0)?;
+            let parent = rd(top, 4)?;
+            let object = rd(top, 8)?;
+            lookup(client, object).or_else(|| lookup(client, parent))?
+        }
+        0x34 => {
+            let src_client = rd(top, 12)?;
+            let src_obj = rd(top, 16)?;
+            lookup(src_client, src_obj)?
+        }
+        0x57 | 0x58 => {
+            // NVOS46/47_PARAMETERS (NV_ESC_RM_MAP_MEMORY_DMA / UNMAP_MEMORY_DMA): client@0, device@4.
+            let client = rd(top, 0)?;
+            let device = rd(top, 4)?;
+            lookup(client, device)?
+        }
+        _ => return None,
+    };
+    if gpu_id != 0 && crate::gsp_bringup::has_active_session(gpu_id) {
+        Some(gpu_id)
+    } else {
+        None
+    }
+}
+
+/// Validates whether a `ForwardGsp` escape in `nv_rs_rmapi_prepare` targets an active GSP
+/// session (or a `0x80` device allocation whose target GPU is resolved once `params` is copied).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gsp_prepare_applies(node: &Node, escape: u32, top: &[u8]) -> bool {
+    if escape == 0x2b
+        && top.len() >= 16
+        && u32::from_le_bytes([top[12], top[13], top[14], top[15]]) == 0x80
+    {
+        return crate::gsp_bringup::any_active_session();
+    }
+    resolve_gsp_target_gpu(node, escape, top, &[]).is_some()
+}
+
 /// Returns 1 when the request is complete (`*result` is the ioctl result, the escape block
 /// is to be copied back), 0 when `*length` bytes at user address `*address` are to be
 /// copied in before `nv_rs_rmapi_execute`, or a negative errno for invalid arguments.
@@ -1369,13 +1442,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
     if crate::gsp_bringup::any_active_session()
         && nv_rs_core::gpu::gsp_msgq::classify_gsp_escape(escape, top_slice)
             == nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::ForwardGsp
+        && gsp_prepare_applies(&*node, escape, top_slice)
     {
         let client = if top_slice.len() >= 4 {
             u32::from_le_bytes([top_slice[0], top_slice[1], top_slice[2], top_slice[3]])
         } else {
             0
         };
-        if !(&*node).client_owned_by(client, owner) {
+        let mut authorized = (&*node).client_owned_by(client, owner);
+        // For DUP_OBJECT (`0x34`), also enforce source-client ownership (`top[12..16]`)
+        // before forwarding so a caller cannot reference or register another owner's client.
+        if authorized && escape == 0x34 {
+            let src_client = if top_slice.len() >= 16 {
+                u32::from_le_bytes([top_slice[12], top_slice[13], top_slice[14], top_slice[15]])
+            } else {
+                0
+            };
+            authorized = (&*node).client_owned_by(src_client, owner)
+                || (admin && (&*node).client_exists(src_client));
+        }
+        if !authorized {
             if let Some(off) = nv_rs_core::rmapi::node::status_offset(escape, top_slice.len()) {
                 let st = nv_rs_core::rmapi::status::INVALID_CLIENT.0.to_le_bytes();
                 top_slice[off..off + 4].copy_from_slice(&st);
@@ -1607,40 +1693,56 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     #[cfg(not(nv_rs_edu_guest))]
     let mut gsp_mirror_free_status: Option<u32> = None;
     #[cfg(not(nv_rs_edu_guest))]
+    let mut gsp_mirrored_alloc: Option<(u32, u32, u32, u32)> = None;
+    #[cfg(not(nv_rs_edu_guest))]
     {
         let params_slice = block(params, params_length);
         let nested_slice = block(nested, nested_length);
         if crate::gsp_bringup::any_active_session() {
             match nv_rs_core::gpu::gsp_msgq::classify_gsp_escape(escape, top) {
                 nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::ForwardGsp => {
-                    if let Some(gsp_st) = crate::gsp_bringup::forward_escape(
-                        0,
-                        escape,
-                        admin,
-                        top,
-                        params_slice,
-                        nested_slice,
-                    ) {
-                        // Mirror core hierarchy and BAR0 window objects into ControlNode
-                        // so CPU-RM queries (0x0000_0d01, RM_MAP_MEMORY / mmap) see them.
-                        let mirror_alloc = escape == 0x2b
-                            && top.len() >= 0x20
-                            && gsp_st == nv_rs_abi::NvStatus::OK
-                            && matches!(
-                                u32::from_le_bytes([top[12], top[13], top[14], top[15]]),
-                                0x80 | 0x2080 | 0x90f1 | 0xc361 | 0xc461 | 0xc661 | 0x90e6
-                            );
-                        let mirror_free = escape == 0x29 && top.len() >= 0x10;
-                        if mirror_free {
-                            gsp_mirror_free_status = Some(gsp_st.0);
-                        } else if !mirror_alloc {
-                            return 0;
+                    if let Some(target_gpu_id) =
+                        resolve_gsp_target_gpu(&*node, escape, top, params_slice)
+                    {
+                        if let Some(gsp_st) = crate::gsp_bringup::forward_escape(
+                            target_gpu_id,
+                            escape,
+                            admin,
+                            top,
+                            params_slice,
+                            nested_slice,
+                        ) {
+                            // Mirror core hierarchy and BAR0 window objects into ControlNode
+                            // so CPU-RM queries (0x0000_0d01, RM_MAP_MEMORY / mmap) see them.
+                            let mirror_alloc = escape == 0x2b
+                                && top.len() >= 0x20
+                                && gsp_st == nv_rs_abi::NvStatus::OK
+                                && matches!(
+                                    u32::from_le_bytes([top[12], top[13], top[14], top[15]]),
+                                    0x80 | 0x2080 | 0x90f1 | 0xc361 | 0xc461 | 0xc561 | 0xc661 | 0x90e6
+                                );
+                            let mirror_free = escape == 0x29 && top.len() >= 0x10;
+                            if mirror_free {
+                                gsp_mirror_free_status = Some(gsp_st.0);
+                            } else if mirror_alloc {
+                                let client =
+                                    u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                                let parent =
+                                    u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                                let object =
+                                    u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                                gsp_mirrored_alloc = Some((target_gpu_id, client, parent, object));
+                            } else {
+                                return 0;
+                            }
                         }
                     }
                 }
                 nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::FreeRootBoth => {
                     let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                    crate::gsp_bringup::free_client_on_all_sessions(client);
+                    if (&*node).client_owned_by(client, owner) {
+                        crate::gsp_bringup::free_client_on_all_sessions(client);
+                    }
                 }
                 nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::LocalOnly => {}
             }
@@ -1684,6 +1786,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        if let Some((gpu_id, client, parent, object)) = gsp_mirrored_alloc {
+            let local_failed = v != 0
+                || nv_rs_core::rmapi::node::status_offset(escape, top.len()).is_some_and(|off| {
+                    u32::from_le_bytes([top[off], top[off + 1], top[off + 2], top[off + 3]]) != 0
+                });
+            if local_failed {
+                crate::gsp_bringup::free_object_on_session(gpu_id, client, parent, object);
+            }
+        }
         if let Some(gsp_st) = gsp_mirror_free_status {
             if top.len() >= 16 {
                 let b = gsp_st.to_le_bytes();
@@ -1795,8 +1906,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
     match (&mut *node).gpu_open(minor) {
         Ok(()) => {
             #[cfg(not(nv_rs_edu_guest))]
-            if let Some(uuid) = crate::gsp_bringup::static_info_uuid(0) {
-                (&mut *node).set_gpu_gsp_static_info(minor, uuid);
+            if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
+                if let Some(uuid) = crate::gsp_bringup::static_info_uuid(gpu_id) {
+                    (&mut *node).set_gpu_gsp_static_info(minor, uuid);
+                }
             }
             0
         }
@@ -1953,6 +2066,41 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     }
 }
 
+/// Frees mirrored GSP-RM device objects removed during last-file release so GSP-RM
+/// never retains stale handles after `detach_full` clears the local registry.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gsp_free_detached_devices(node: &mut Node, minor: u32) -> i32 {
+    let gpu_id = node.gpus.gpu_id_of_minor(minor);
+    let mut raw = core::mem::MaybeUninit::<[(u32, u32); 32]>::uninit();
+    let devs_ptr = raw.as_mut_ptr().cast::<(u32, u32)>();
+    let mut k = 0usize;
+    while k < 32 {
+        unsafe {
+            ptr::write_volatile(devs_ptr.add(k), (0, 0));
+        }
+        k += 1;
+    }
+    let devs = unsafe { raw.assume_init_mut() };
+    let dev_count = match gpu_id {
+        Some(gid) if crate::gsp_bringup::has_active_session(gid) => {
+            node.devices_on_gpu(gid, devs)
+        }
+        _ => 0,
+    };
+    let freed = node.gpu_release_with(&mut KernelOs, minor) as i32;
+    if freed > 0 {
+        if let Some(gid) = gpu_id {
+            for &(client, dev_handle) in &devs[..dev_count] {
+                if node.classes.find(client, dev_handle).is_none() {
+                    crate::gsp_bringup::free_object_on_session(gid, client, client, dev_handle);
+                }
+            }
+        }
+    }
+    freed
+}
+
 /// A file of the device node `minor` was released; with the last one the GPU is detached
 /// and the devices bound to it are freed. Returns the number of devices freed.
 ///
@@ -1963,7 +2111,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     if !valid(node) {
         return EINVAL;
     }
-    (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        gsp_free_detached_devices(&mut *node, minor)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32
+    }
 }
 
 /// The NV status of `NV_ESC_REGISTER_FD` for a calling file and the file its descriptor

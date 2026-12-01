@@ -439,6 +439,18 @@ impl SysmemGspQueue {
         mut sync_write: impl FnMut(),
     ) -> Result<(u32, u32), NvStatus> {
         let start_seq = self.tx_seq;
+        // Dry-run the splitter so a capacity failure never leaves a partial RPC queued.
+        let mut probe =
+            ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
+                .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let mut needed = 0u32;
+        while let Some((_, chunk)) = probe.next_chunk() {
+            let bytes = MSG_ELEM_HEADER_BYTES + crate::gpu::gsp_rpc::RPC_HEADER_BYTES + chunk.len();
+            needed = needed.saturating_add(bytes.div_ceil(MSG_PAGE_BYTES) as u32);
+        }
+        if needed == 0 || self.cmdq_free_slots(shared_mem) < needed {
+            return Err(NvStatus(0x1a));
+        }
         let mut splitter =
             ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
                 .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -1351,5 +1363,40 @@ mod tests {
             .unwrap();
         assert_eq!(seq_unload, 3);
         assert_eq!(io.doorbells, 2);
+    }
+
+    #[test]
+    fn send_fragmented_580_rejects_without_partial_publish_when_cmdq_full() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES];
+        let mut scratch = vec![0u8; 4 * MSG_PAGE_BYTES];
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq(&mut shared).unwrap();
+        // Pretend cmdq has only 2 free slots remaining (writePtr = 60, readPtr = 0 -> 2 free of 62).
+        q.tx_write_ptr = 60;
+        wr_u32_le(&mut shared, GSP_CMDQ_OFFSET + 0x10, 60);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + MSGQ_RX_HDR_OFF, 0);
+
+        let payload = vec![0xa5u8; 3 * MSG_PAGE_BYTES];
+        let mut doorbells = 0u32;
+        let err = q
+            .send_fragmented_580(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &payload,
+                0,
+                MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES,
+                || {
+                    doorbells += 1;
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(err, NvStatus(0x1a));
+        assert_eq!(doorbells, 0);
+        assert_eq!(q.tx_write_ptr, 60);
+        assert_eq!(q.tx_seq, 0);
+        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 0x10), 60);
     }
 }

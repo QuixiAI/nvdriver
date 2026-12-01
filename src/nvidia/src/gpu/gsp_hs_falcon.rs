@@ -174,10 +174,14 @@ fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
 pub struct GspBootPack<'a> {
     bytes: &'a [u8],
     pub chip_id: u32,
-    pub count: usize,
+    count: usize,
 }
 
 impl<'a> GspBootPack<'a> {
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
     pub fn parse(bytes: &'a [u8]) -> Result<Self, NvStatus> {
         if bytes.len() < BOOT_PACK_HEADER_BYTES {
             return Err(NvStatus(0x25));
@@ -422,16 +426,44 @@ pub struct HsFalconExecParams {
 
 impl HsFalconExecParams {
     /// Builds GA102 SEC2 HS execution parameters from a `BooterHeader` + `BooterPatchMeta` + `patch_loc`.
+    /// Validates both 256-byte-rounded IMEM/DMEM DMA windows against `image_len` and verifies that the
+    /// patched signature (`[patch_loc .. patch_loc + sig_len]`) lies completely within the loaded DMEM
+    /// range (`[hdr.os_data_offset .. hdr.os_data_offset + hdr.os_data_size]`).
     /// Matches `s_allocateUcodeFromBinArchive` (`0x21f509..0x21f5c0`) for RSA-3K (`type == 2`).
-    pub const fn from_booter(
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_booter(
         image_dma: u64,
+        image_len: usize,
         hdr: &BooterHeader,
         meta: &BooterPatchMeta,
         patch_loc: u32,
+        sig_len: u32,
         mailbox0_in: u32,
         mailbox1_in: u32,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, NvStatus> {
+        let img_len = image_len as u64;
+        let fits_rounded = |off: u32, size: u32| -> bool {
+            let rounded = (u64::from(size).saturating_add(0xff)) & !0xff;
+            u64::from(off)
+                .checked_add(rounded)
+                .is_some_and(|end| end <= img_len)
+        };
+        if !fits_rounded(hdr.app_code_offset, hdr.app_code_size)
+            || !fits_rounded(hdr.os_data_offset, hdr.os_data_size)
+        {
+            return Err(NvStatus(0x25));
+        }
+        let Some(pkc_data_offset) = patch_loc.checked_sub(hdr.os_data_offset) else {
+            return Err(NvStatus(0x25));
+        };
+        let Some(sig_end_in_dmem) = u64::from(pkc_data_offset).checked_add(u64::from(sig_len))
+        else {
+            return Err(NvStatus(0x25));
+        };
+        if sig_end_in_dmem > u64::from(hdr.os_data_size) {
+            return Err(NvStatus(0x25));
+        }
+        Ok(Self {
             image_dma,
             imem_off: hdr.app_code_offset,
             imem_size: hdr.app_code_size,
@@ -441,13 +473,13 @@ impl HsFalconExecParams {
             dmem_size: hdr.os_data_size,
             dmem_pa: 0,
             dmem_va: u32::MAX, // 0xffffffff -> DMATRFCMD = 0x600 (no SET_DMTAG)
-            pkc_data_offset: patch_loc.saturating_sub(hdr.os_data_offset),
+            pkc_data_offset,
             engine_id_mask: meta.engine_id,
             ucode_id: meta.ucode_id as u8,
             mailbox0_in,
             mailbox1_in,
             max_poll_iters: 200_000,
-        }
+        })
     }
 }
 
@@ -981,11 +1013,17 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
                                    // - ucode image starts immediately at `desc_off + desc_sz`
     let sigs_offset = desc_off + 44;
     let sigs_total = desc_sz - 44;
-    let image_offset = desc_off + desc_sz;
-    let aligned_size = (stored_size + 0xff) & !0xff;
+    let image_offset = desc_off.checked_add(desc_sz).ok_or(NvStatus(0x25))?;
+    let aligned_size = stored_size.checked_add(0xff).ok_or(NvStatus(0x25))? & !0xff;
+    let image_end = image_offset
+        .checked_add(aligned_size)
+        .ok_or(NvStatus(0x25))?;
+    let load_total = (imem_load_size as usize)
+        .checked_add(dmem_load_size as usize)
+        .ok_or(NvStatus(0x25))?;
     if sigs_total < usize::from(sig_count) * sig_entry_size
-        || image_offset + aligned_size > vbios.len()
-        || (imem_load_size as usize) + (dmem_load_size as usize) > aligned_size
+        || image_end > vbios.len()
+        || load_total > aligned_size
     {
         return Err(NvStatus(0x25));
     }
@@ -1281,12 +1319,15 @@ mod tests {
         };
         let params = HsFalconExecParams::from_booter(
             0x0000_0001_2000_0000,
+            0x8c00,
             &hdr,
             &meta,
             0x8a10,
+            384,
             0xdead_0000,
             0x0000_0001,
-        );
+        )
+        .unwrap();
         assert_eq!(params.pkc_data_offset, 0x10);
         let out =
             execute_hs_falcon_ga102(&mut io, FalconRegs::GA102_SEC2, &params, |_| {}).unwrap();
@@ -1410,5 +1451,44 @@ mod tests {
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x20), 0x002f_fe00);
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x24), 0x100);
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x28), 2);
+    }
+
+    #[test]
+    fn booter_exec_params_validate_rounded_dma_and_dmem_sig_bounds() {
+        let hdr = BooterHeader {
+            os_code_offset: 0,
+            os_code_size: 0x100,
+            os_data_offset: 0x8a00,
+            os_data_size: 0x200,
+            num_apps: 1,
+            app_code_offset: 0x100,
+            app_code_size: 0x101, // rounds up to 0x200 -> needs 0x300
+            app_data_offset: 0x100,
+            app_data_size: 0,
+        };
+        let meta = BooterPatchMeta {
+            fuse_ver: 1,
+            engine_id: 1,
+            ucode_id: 3,
+        };
+        // Exact match at os_data_offset with 384B sig inside 0x200 DMEM succeeds.
+        let ok = HsFalconExecParams::from_booter(0x1000, 0x8c00, &hdr, &meta, 0x8a00, 384, 0, 0)
+            .unwrap();
+        assert_eq!(ok.pkc_data_offset, 0);
+        // Image too short for 256B-rounded DMEM window fails.
+        assert!(
+            HsFalconExecParams::from_booter(0x1000, 0x8b80, &hdr, &meta, 0x8a00, 384, 0, 0)
+                .is_err()
+        );
+        // Patch before os_data_offset fails (never saturates to 0).
+        assert!(
+            HsFalconExecParams::from_booter(0x1000, 0x8c00, &hdr, &meta, 0x89f0, 384, 0, 0)
+                .is_err()
+        );
+        // Patch overflowing DMEM end fails.
+        assert!(
+            HsFalconExecParams::from_booter(0x1000, 0x8c00, &hdr, &meta, 0x8b00, 384, 0, 0)
+                .is_err()
+        );
     }
 }

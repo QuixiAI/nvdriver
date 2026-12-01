@@ -11,7 +11,7 @@ Only signed GPU ucode data payloads are copied; no x86_64 CPU code is extracted.
 Container layout (little endian, all section payloads 8-byte aligned):
   0x00  magic[8]      = b"NVRSGB01"
   0x08  version: u32  = 1
-  0x0c  chip_id: u32  = 1=TU102, 2=TU116, 3=GA100, 4=GA102, 5=AD102
+  0x0c  chip_id: u32  = 4=GA102, 5=AD102
   0x10  count: u32    = number of section entries
   0x14  flags: u32    = 0
   0x18  sha256[32]    = SHA-256 of source nv-kernel.o_binary
@@ -39,11 +39,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OBJECT = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 MAGIC = b"NVRSGB01"
+SHT_NOBITS = 8
 
+# Only chips with the full 24-section GA102/AD102 boot pack layout (84-byte RM_RISCV_UCODE_DESC
+# + PROD/DBG BooterLoad/BooterUnload RSA-3K archives) are supported here. Turing (76-byte
+# unsuffixed UCODE_DESC/UCODE_IMAGE) and GA100 (no FRTS) require their own paths.
 CHIPS = {
-    "tu102": (1, "TU102"),
-    "tu116": (2, "TU116"),
-    "ga100": (3, "GA100"),
     "ga102": (4, "GA102"),
     "ad102": (5, "AD102"),
 }
@@ -77,62 +78,178 @@ SECTION_SPECS = [
 ]
 
 
-def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
-    if blob[:4] != b"\x7fELF" or blob[4] != 2 or blob[5] != 1:
+def _parse_elf_bindata(
+    blob: bytes,
+) -> tuple[dict[str, tuple[int, int, bytes]], dict[tuple[int, int], tuple[int, int, bool]]]:
+    """Parse bindata data symbols and their `BINDATA_STORAGE_PVT` metadata from ELF64.
+
+    Returns:
+      - `syms`: symbol_name -> `(shndx, st_val, raw_bytes)` (validated file-backed ranges only)
+      - `storage_by_loc`: `(shndx, data_offset)` -> `(actual_size, compressed_size, is_compressed)`
+    """
+    if len(blob) < 64 or blob[:4] != b"\x7fELF" or blob[4] != 2 or blob[5] != 1:
         raise SystemExit("input is not a little-endian ELF64 object")
     (e_shoff,) = struct.unpack_from("<Q", blob, 40)
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", blob, 58)
+    if e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(blob) or e_shstrndx >= e_shnum:
+        raise SystemExit("corrupt ELF64 section header table")
 
     def sh(idx: int) -> tuple[int, ...]:
         return struct.unpack_from("<IIQQQQIIQQ", blob, e_shoff + idx * e_shentsize)
 
-    shstr_off = sh(e_shstrndx)[4]
-    secs: dict[int, tuple[str, int, int]] = {}
+    shstr = sh(e_shstrndx)
+    shstr_off, shstr_sz = shstr[4], shstr[5]
+    if shstr[1] == SHT_NOBITS or shstr_off + shstr_sz > len(blob):
+        raise SystemExit("corrupt ELF64 .shstrtab")
+
+    # idx -> (name, sh_type, sh_offset, sh_size, sh_info)
+    secs: dict[int, tuple[str, int, int, int, int]] = {}
     for idx in range(e_shnum):
         s = sh(idx)
-        end = blob.index(b"\0", shstr_off + s[0])
-        secs[idx] = (blob[shstr_off + s[0] : end].decode("ascii", "replace"), s[4], s[5])
+        name_off = shstr_off + s[0]
+        if name_off >= shstr_off + shstr_sz:
+            raise SystemExit("corrupt section name offset")
+        end = blob.index(b"\0", name_off, shstr_off + shstr_sz)
+        secs[idx] = (blob[name_off:end].decode("ascii", "replace"), s[1], s[4], s[5], s[7])
 
     sym_entry = next((v for v in secs.values() if v[0] == ".symtab"), None)
     str_entry = next((v for v in secs.values() if v[0] == ".strtab"), None)
     if sym_entry is None or str_entry is None:
-        raise SystemExit("input object lacks .symtab/.strtab (must be unstripped open nv-kernel.o_binary)")
+        raise SystemExit(
+            "input object lacks .symtab/.strtab (must be unstripped open nv-kernel.o_binary)"
+        )
 
-    _, sym_off, sym_sz = sym_entry
-    _, str_off, _ = str_entry
-    out: dict[str, bytes] = {}
+    _, sym_type, sym_off, sym_sz, _ = sym_entry
+    _, str_type, str_off, str_sz, _ = str_entry
+    if sym_type == SHT_NOBITS or str_type == SHT_NOBITS:
+        raise SystemExit("corrupt .symtab/.strtab section type")
+    if sym_off + sym_sz > len(blob) or str_off + str_sz > len(blob):
+        raise SystemExit("truncated .symtab/.strtab")
+
+    all_syms: list[tuple[str, int, int, int]] = []
+    out: dict[str, tuple[int, int, bytes]] = {}
+    archive_syms: dict[str, tuple[int, int, int]] = {}
     for off in range(sym_off, sym_off + sym_sz, 24):
         st_name, _info, _other, st_shndx, st_val, st_size = struct.unpack_from("<IBBHQQ", blob, off)
-        if st_name == 0 or st_shndx not in secs:
+        name = ""
+        if st_name != 0:
+            n_off = str_off + st_name
+            if n_off >= str_off + str_sz:
+                raise SystemExit("corrupt symbol string offset")
+            end = blob.index(b"\0", n_off, str_off + str_sz)
+            name = blob[n_off:end].decode("ascii", "replace")
+        all_syms.append((name, st_shndx, st_val, st_size))
+        if not name or st_shndx not in secs:
             continue
-        end = blob.index(b"\0", str_off + st_name)
-        name = blob[str_off + st_name : end].decode("ascii", "replace")
+        sec_name, sec_type, sec_off, sec_sz, _ = secs[st_shndx]
         if name.startswith("kgspBinArchive") and name.endswith("_data"):
-            _, sec_off, _ = secs[st_shndx]
-            out[name] = blob[sec_off + st_val : sec_off + st_val + st_size]
-    return out
+            if sec_type == SHT_NOBITS:
+                raise SystemExit(f"bindata symbol {name} lives in SHT_NOBITS section {sec_name}")
+            if st_val + st_size > sec_sz or sec_off + st_val + st_size > len(blob):
+                raise SystemExit(
+                    f"bindata symbol {name} exceeds file-backed section {sec_name} bounds"
+                )
+            raw = blob[sec_off + st_val : sec_off + st_val + st_size]
+            if len(raw) != st_size:
+                raise SystemExit(f"truncated read for bindata symbol {name}")
+            out[name] = (st_shndx, st_val, raw)
+        elif name.startswith("__kgspGetBinArchive"):
+            if sec_type != SHT_NOBITS and st_val + st_size <= sec_sz:
+                archive_syms[name] = (st_shndx, st_val, st_size)
+
+    # Parse .rela.* relocations targeting each section so we can resolve
+    # BINDATA_ARCHIVE -> BINDATA_STORAGE_PVT -> data symbol offset & exact compression metadata.
+    relocs_by_sec: dict[int, dict[int, tuple[int, int]]] = {}
+    for _idx, (_sname, stype, soff, ssz, sinfo) in secs.items():
+        if stype != 4:  # SHT_RELA
+            continue
+        if soff + ssz > len(blob):
+            continue
+        sec_relocs = relocs_by_sec.setdefault(sinfo, {})
+        for off in range(soff, soff + ssz, 24):
+            r_offset, r_info, r_addend = struct.unpack_from("<QQq", blob, off)
+            r_sym = r_info >> 32
+            if r_sym < len(all_syms):
+                _, target_shndx, target_val, _ = all_syms[r_sym]
+                sec_relocs[r_offset] = (target_shndx, target_val + r_addend)
+
+    storage_by_loc: dict[tuple[int, int], tuple[int, int, bool]] = {}
+    for _aname, (a_shndx, a_val, a_sz) in archive_syms.items():
+        if a_sz < 8 or a_shndx not in secs:
+            continue
+        _, _, a_sec_off, a_sec_sz, _ = secs[a_shndx]
+        if a_sec_off + a_val + a_sz > len(blob):
+            continue
+        (entry_count,) = struct.unpack_from("<Q", blob, a_sec_off + a_val)
+        a_relocs = relocs_by_sec.get(a_shndx, {})
+        for i in range(entry_count):
+            entry_val = a_val + 8 + i * 16
+            if entry_val + 16 > a_val + a_sz:
+                break
+            st_target = a_relocs.get(entry_val + 8)
+            if not st_target:
+                continue
+            st_shndx, st_off = st_target
+            if st_shndx not in secs:
+                continue
+            _, st_type, st_sec_off, st_sec_sz, _ = secs[st_shndx]
+            if st_type == SHT_NOBITS or st_off < 0 or st_off + 24 > st_sec_sz:
+                continue
+            actual_sz, comp_sz, _ptr, flags, _pad = struct.unpack_from(
+                "<IIQII", blob, st_sec_off + st_off
+            )
+            data_target = relocs_by_sec.get(st_shndx, {}).get(st_off + 8)
+            if not data_target:
+                continue
+            is_compressed = (flags & 1) != 0
+            storage_by_loc[data_target] = (actual_sz, comp_sz, is_compressed)
+
+    return out, storage_by_loc
 
 
-def _decompress_bindata(raw: bytes, label: str) -> bytes:
-    # Patch metadata scalars (4B/12B) are stored uncompressed; larger images/headers/sigs use raw deflate.
-    if label in ("PATCH_LOC", "PATCH_META", "PATCH_SIG", "NUM_SIGS"):
-        return raw
-    try:
-        return zlib.decompress(raw, -15)
-    except zlib.error:
-        return raw
+def _decode_bindata(
+    sym: str,
+    raw: bytes,
+    meta: tuple[int, int, bool] | None,
+) -> bytes:
+    if meta is None:
+        raise SystemExit(f"missing BINDATA_STORAGE metadata for {sym}")
+    actual_sz, comp_sz, is_compressed = meta
+    if len(raw) != comp_sz:
+        raise SystemExit(
+            f"bindata size mismatch for {sym}: symbol has {len(raw)} bytes, metadata expects {comp_sz}"
+        )
+    if is_compressed:
+        try:
+            decoded = zlib.decompress(raw, -15)
+        except zlib.error as exc:
+            raise SystemExit(f"failed to decompress compressed bindata {sym}: {exc}") from exc
+    else:
+        decoded = raw
+    if len(decoded) != actual_sz:
+        raise SystemExit(
+            f"decoded size mismatch for {sym}: got {len(decoded)} bytes, metadata expects {actual_sz}"
+        )
+    return decoded
 
 
-def build_pack(blob: bytes, syms: dict[str, bytes], chip_key: str) -> bytes:
+def build_pack(
+    blob: bytes,
+    syms: dict[str, tuple[int, int, bytes]],
+    storage_by_loc: dict[tuple[int, int], tuple[int, int, bool]],
+    chip_key: str,
+) -> bytes:
+    if chip_key not in CHIPS:
+        raise SystemExit(f"unsupported chip: {chip_key}")
     chip_id, chip_upper = CHIPS[chip_key]
-    boot_chip = "TU102" if chip_key == "tu116" else chip_upper
     sections: list[tuple[int, bytes]] = []
     for kind, archive, label in SECTION_SPECS:
-        target = boot_chip if archive == "GspRmBoot" else chip_upper
-        sym = f"kgspBinArchive{archive}_{target}_BINDATA_LABEL_{label}_data"
+        sym = f"kgspBinArchive{archive}_{chip_upper}_BINDATA_LABEL_{label}_data"
         if sym not in syms:
             raise SystemExit(f"missing expected bindata symbol: {sym}")
-        sections.append((kind, _decompress_bindata(syms[sym], label)))
+        shndx, st_val, raw = syms[sym]
+        decoded = _decode_bindata(sym, raw, storage_by_loc.get((shndx, st_val)))
+        sections.append((kind, decoded))
 
     header_size = 0x38 + len(sections) * 16
     offset = (header_size + 7) & ~7
@@ -161,8 +278,8 @@ def main() -> int:
 
     out_path = args.out or (ROOT / f"target/firmware/nvidia-rs/580.178.04/{args.chip}_boot.fw")
     blob = args.rm_object.read_bytes()
-    syms = _parse_elf_symbols(blob)
-    pack = build_pack(blob, syms, args.chip)
+    syms, storage_by_loc = _parse_elf_bindata(blob)
+    pack = build_pack(blob, syms, storage_by_loc, args.chip)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(pack)
     print(f"wrote {out_path} ({len(pack)} bytes, sha256={hashlib.sha256(pack).hexdigest()[:16]}...)")

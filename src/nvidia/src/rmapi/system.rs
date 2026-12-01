@@ -231,6 +231,14 @@ impl GpuTable {
             .and_then(|gpu| gpu.attached)
             .map(|attached| attached.gpu_instance)
     }
+    /// `gpu_id` of the attached GPU with `gpu_instance == instance`.
+    pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.attached.is_some_and(|a| a.gpu_instance == instance))
+            .map(|gpu| gpu.card.gpu_id)
+    }
     pub fn gpu_id_of_minor(&self, minor: u32) -> Option<u32> {
         self.gpus
             .iter()

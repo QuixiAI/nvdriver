@@ -1706,6 +1706,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.server.client_owner(client) == Some(owner)
     }
 
+    /// Returns `true` if `client` is a live client in the registry.
+    pub fn client_exists(&self, client: u32) -> bool {
+        self.server.client_owner(client).is_some()
+    }
+
+    /// Resolves the `gpu_id` associated with `(client, handle)` by checking the
+    /// object and walking its ancestor chain in the local registry.
+    pub fn object_gpu_id(&self, client: u32, handle: u32) -> Option<u32> {
+        let mut cur = handle;
+        for _ in 0..8 {
+            if cur == 0 || cur == client {
+                return None;
+            }
+            if let Some(entry) = self.classes.find(client, cur) {
+                if entry.gpu_id != 0 {
+                    return Some(entry.gpu_id);
+                }
+            }
+            let obj = self.server.object(client, cur)?;
+            if obj.parent == cur {
+                return None;
+            }
+            cur = obj.parent;
+        }
+        None
+    }
+
+    /// Collects `(client, handle)` pairs of all local devices bound to `gpu_id`.
+    pub fn devices_on_gpu(&self, gpu_id: u32, out: &mut [(u32, u32)]) -> usize {
+        self.classes.devices_on(gpu_id, out)
+    }
+
     /// Collects the handles of all live clients owned by `owner` into `out`.
     pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
         self.server.clients_of_owner(owner, out)

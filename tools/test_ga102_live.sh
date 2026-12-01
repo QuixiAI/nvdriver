@@ -34,6 +34,13 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# Reject an already-loaded nvidia_rs BEFORE any destructive action or trap setup
+# so a refused run never disrupts an existing driver session.
+if [ -d /sys/module/nvidia_rs ]; then
+    echo "ERROR: nvidia_rs is already loaded; refusing to disturb active session." >&2
+    exit 1
+fi
+
 KO="$REPO_ROOT/kernel-open/nvidia_rs.ko"
 GSP_FW="/lib/firmware/nvidia/580.178.04/gsp_ga10x.bin"
 BOOT_FW="/lib/firmware/nvidia-rs/580.178.04/ga102_boot.fw"
@@ -66,28 +73,48 @@ dump_dmesg() {
 }
 
 STALE_DEV_DIR="/run/nv-rs-stale-devs"
+ACQUIRED_MODULE=0
+ACQUIRED_BIND=0
+MOVED_STALE_DEVS=0
+STOPPED_DISPLAY=0
 
 cleanup() {
-    echo "=== Phase 4: Clean teardown & unload ===" | tee -a "$LOGDIR/run.log"
-    "$REPO_ROOT/tools/bind_dev_nodes.sh" --unbind >> "$LOGDIR/run.log" 2>&1 || true
-    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then
-        echo "$BDF" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>>"$LOGDIR/run.log" || true
-        sleep 1
+    if [ "$ACQUIRED_BIND" -eq 1 ] || [ "$ACQUIRED_MODULE" -eq 1 ] || [ "$MOVED_STALE_DEVS" -eq 1 ]; then
+        echo "=== Phase 4: Clean teardown & unload ===" | tee -a "$LOGDIR/run.log"
     fi
-    if [ -d /sys/module/nvidia_rs ]; then
-        rmmod nvidia_rs >> "$LOGDIR/run.log" 2>&1 || echo "WARN: rmmod nvidia_rs returned $?" | tee -a "$LOGDIR/run.log"
+    if [ "$ACQUIRED_BIND" -eq 1 ]; then
+        "$REPO_ROOT/tools/bind_dev_nodes.sh" --unbind >> "$LOGDIR/run.log" 2>&1 || true
     fi
-    for devname in nvidia-modeset nvidia-uvm-tools; do
-        if [ -e "$STALE_DEV_DIR/$devname" ] && [ ! -e "/dev/$devname" ]; then
-            mv "$STALE_DEV_DIR/$devname" "/dev/$devname" 2>/dev/null || true
+    if [ "$ACQUIRED_MODULE" -eq 1 ]; then
+        if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then
+            echo "$BDF" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>>"$LOGDIR/run.log" || true
+            sleep 1
         fi
-    done
-    rmdir "$STALE_DEV_DIR" 2>/dev/null || true
-    dump_dmesg "$LOGDIR/04_teardown_dmesg.log"
-    grep -E 'nvidia_rs|nv_rs|gsp' "$LOGDIR/04_teardown_dmesg.log" | tail -n 60 | tee -a "$LOGDIR/run.log" || true
-    if [ "$RESTORE" -eq 1 ]; then
+        if [ -d /sys/module/nvidia_rs ]; then
+            rmmod nvidia_rs >> "$LOGDIR/run.log" 2>&1 || echo "WARN: rmmod nvidia_rs returned $?" | tee -a "$LOGDIR/run.log"
+        fi
+    fi
+    if [ "$MOVED_STALE_DEVS" -eq 1 ]; then
+        for devname in nvidia-modeset nvidia-uvm-tools; do
+            if [ -e "$STALE_DEV_DIR/$devname" ] && [ ! -e "/dev/$devname" ]; then
+                mv "$STALE_DEV_DIR/$devname" "/dev/$devname" 2>/dev/null || true
+            fi
+        done
+        rmdir "$STALE_DEV_DIR" 2>/dev/null || true
+    fi
+    if [ "$ACQUIRED_MODULE" -eq 1 ]; then
+        dump_dmesg "$LOGDIR/04_teardown_dmesg.log"
+        grep -E 'nvidia_rs|nv_rs|gsp' "$LOGDIR/04_teardown_dmesg.log" | tail -n 60 | tee -a "$LOGDIR/run.log" || true
+    fi
+    if [ "$RESTORE" -eq 1 ] && [ "$STOPPED_DISPLAY" -eq 1 ]; then
         echo "=== Restoring stock nvidia + display manager ===" | tee -a "$LOGDIR/run.log"
-        modprobe nvidia nvidia_uvm nvidia_modeset nvidia_drm >> "$LOGDIR/run.log" 2>&1 || true
+        modprobe -a nvidia nvidia_uvm nvidia_modeset nvidia_drm >> "$LOGDIR/run.log" 2>&1 || true
+        for v in /sys/class/vtconsole/vtcon*; do
+            [ -f "$v/name" ] || continue
+            if grep -qi "frame buffer" "$v/name" 2>/dev/null; then
+                echo 1 > "$v/bind" 2>/dev/null || true
+            fi
+        done
         systemctl start gdm 2>/dev/null || systemctl start gdm3 2>/dev/null || true
     fi
     sync
@@ -105,6 +132,7 @@ sync
 
 if [ "$STOP_DISPLAY" -eq 1 ]; then
     echo "=== Stopping display manager & unloading stock nvidia ===" | tee -a "$LOGDIR/run.log"
+    STOPPED_DISPLAY=1
     systemctl stop gdm 2>/dev/null || systemctl stop gdm3 2>/dev/null || true
     systemctl stop nvidia-persistenced 2>/dev/null || true
     sleep 2
@@ -131,21 +159,25 @@ if [ -d /sys/module/nvidia ]; then
     echo "ERROR: stock nvidia.ko is still loaded! Stop your display manager first or pass --stop-display." | tee -a "$LOGDIR/run.log"
     exit 1
 fi
-if [ -d /sys/module/nvidia_rs ]; then
-    echo "ERROR: nvidia_rs is already loaded." | tee -a "$LOGDIR/run.log"
-    exit 1
-fi
 
 echo "=== Phase 1: Loading nvidia_rs.ko on $BDF (gsp_abi=580 runtime_engines=1) ===" | tee -a "$LOGDIR/run.log"
 mkdir -p "$STALE_DEV_DIR"
 for devname in nvidia-modeset nvidia-uvm-tools; do
     if [ -c "/dev/$devname" ] && ! mountpoint -q "/dev/$devname" 2>/dev/null; then
-        mv "/dev/$devname" "$STALE_DEV_DIR/$devname" 2>/dev/null || true
+        mv "/dev/$devname" "$STALE_DEV_DIR/$devname" 2>/dev/null && MOVED_STALE_DEVS=1 || true
     fi
 done
-insmod "$KO" "pci_target=$BDF" gsp_abi=580 runtime_engines=1 driver_version=580.178.04 2>&1 | tee -a "$LOGDIR/run.log"
+if ! insmod "$KO" "pci_target=$BDF" gsp_abi=580 runtime_engines=1 driver_version=580.178.04 2>&1 | tee -a "$LOGDIR/run.log"; then
+    echo "ERROR: insmod $KO failed." | tee -a "$LOGDIR/run.log"
+    exit 1
+fi
+ACQUIRED_MODULE=1
 ls -la /dev/nvidia-rs* 2>&1 | tee -a "$LOGDIR/run.log"
-"$REPO_ROOT/tools/bind_dev_nodes.sh" --bind 2>&1 | tee -a "$LOGDIR/run.log"
+if ! "$REPO_ROOT/tools/bind_dev_nodes.sh" --bind 2>&1 | tee -a "$LOGDIR/run.log"; then
+    echo "ERROR: bind_dev_nodes.sh --bind failed." | tee -a "$LOGDIR/run.log"
+    exit 1
+fi
+ACQUIRED_BIND=1
 ls -la /dev/nvidia* 2>&1 | tee -a "$LOGDIR/run.log"
 sync
 
@@ -169,13 +201,25 @@ if [ "$OPEN_RC" -ne 0 ]; then
     exit "$OPEN_RC"
 fi
 
+FAIL=0
+
 echo "=== Phase 2: Running nvidia-smi ===" | tee -a "$LOGDIR/run.log"
-timeout 30 nvidia-smi 2>&1 | tee "$LOGDIR/02_nvidia_smi.log" || true
-timeout 30 nvidia-smi -q 2>&1 > "$LOGDIR/02_nvidia_smi_q.log" || true
+timeout 30 nvidia-smi 2>&1 | tee "$LOGDIR/02_nvidia_smi.log"
+SMI_RC="${PIPESTATUS[0]}"
+if [ "$SMI_RC" -ne 0 ]; then
+    echo "FAIL: nvidia-smi exited with $SMI_RC" | tee -a "$LOGDIR/run.log"
+    FAIL=1
+fi
+timeout 30 nvidia-smi -q > "$LOGDIR/02_nvidia_smi_q.log" 2>&1
+SMI_Q_RC=$?
+if [ "$SMI_Q_RC" -ne 0 ]; then
+    echo "FAIL: nvidia-smi -q exited with $SMI_Q_RC" | tee -a "$LOGDIR/run.log"
+    FAIL=1
+fi
 dump_dmesg "$LOGDIR/02_dmesg.log"
 
-echo "=== Phase 3: Running CUDA Driver API probe (libcuda.so.1) ===" | tee -a "$LOGDIR/run.log"
-timeout 30 python3 - <<'PYEOF' 2>&1 | tee "$LOGDIR/03_cuda_probe.log" || true
+echo "=== Phase 3a: Running supported CUDA Driver API init/device probe ===" | tee -a "$LOGDIR/run.log"
+timeout 30 python3 - <<'PYEOF' 2>&1 | tee "$LOGDIR/03_cuda_probe.log"
 import ctypes
 lib = ctypes.CDLL("libcuda.so.1")
 def chk(name, rc):
@@ -195,6 +239,25 @@ print("device_name =", name.value.decode(errors="replace"))
 total = ctypes.c_size_t(0)
 chk("cuDeviceTotalMem_v2", lib.cuDeviceTotalMem_v2(ctypes.byref(total), dev))
 print("total_mem_mib =", total.value // (1024 * 1024))
+PYEOF
+CUDA_INIT_RC="${PIPESTATUS[0]}"
+if [ "$CUDA_INIT_RC" -ne 0 ]; then
+    echo "FAIL: CUDA init/device probe exited with $CUDA_INIT_RC" | tee -a "$LOGDIR/run.log"
+    FAIL=1
+fi
+
+echo "=== Phase 3b: Running CUDA context/memory probe (informational until compute wiring lands) ===" | tee -a "$LOGDIR/run.log"
+timeout 30 python3 - <<'PYEOF' 2>&1 | tee "$LOGDIR/03b_cuda_ctx_probe.log" || true
+import ctypes
+lib = ctypes.CDLL("libcuda.so.1")
+def chk(name, rc):
+    print(f"{name}: rc={rc}")
+    if rc != 0:
+        raise SystemExit(rc)
+
+chk("cuInit", lib.cuInit(0))
+dev = ctypes.c_int(0)
+chk("cuDeviceGet", lib.cuDeviceGet(ctypes.byref(dev), 0))
 ctx = ctypes.c_void_p()
 chk("cuCtxCreate_v2", lib.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev))
 dptr = ctypes.c_uint64(0)
@@ -209,3 +272,5 @@ chk("cuMemFree_v2", lib.cuMemFree_v2(dptr))
 chk("cuCtxDestroy_v2", lib.cuCtxDestroy_v2(ctx))
 PYEOF
 dump_dmesg "$LOGDIR/03_dmesg.log"
+
+exit "$FAIL"

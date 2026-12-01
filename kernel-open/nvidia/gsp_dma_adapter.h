@@ -41,5 +41,6 @@ int nv_rs_gsp_pci_info(struct nv_rs_pci *pci, struct nv_rs_gsp_pci_info *out);
 int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 			 size_t *out_bytes);
 void nv_rs_gsp_log(struct nv_rs_pci *pci, u32 stage, u32 a, u32 b);
+int nv_rs_gsp_sample_host_clock(u32 source, u64 *out_value);
 
 #endif

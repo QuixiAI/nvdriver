@@ -2,11 +2,17 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
+#ifdef CONFIG_X86
+#include <asm/msr.h>
+#endif
 #include "gsp_dma_adapter.h"
 #include "pci_adapter.h"
 
@@ -202,8 +208,15 @@ struct nv_rs_gsp_queue {
 	struct page **pages;
 	dma_addr_t *dmas;
 	size_t num_pages;
+	size_t cmdq_end_page;
 	u8 *vmap_ptr;
 };
+
+static enum dma_data_direction nv_rs_gsp_queue_page_dir(
+	const struct nv_rs_gsp_queue *q, size_t idx)
+{
+	return (idx < q->cmdq_end_page) ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
+}
 
 void nv_rs_gsp_queue_free(void *handle)
 {
@@ -218,7 +231,7 @@ void nv_rs_gsp_queue_free(void *handle)
 		for (i = 0; i < q->num_pages; ++i) {
 			if (q->dmas[i] != DMA_MAPPING_ERROR && q->pages[i])
 				dma_unmap_page(q->dev, q->dmas[i], PAGE_SIZE,
-					       DMA_BIDIRECTIONAL);
+					       nv_rs_gsp_queue_page_dir(q, i));
 			if (q->pages[i])
 				__free_page(q->pages[i]);
 		}
@@ -275,6 +288,7 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 	q->pci = pci;
 	q->dev = nv_rs_pci_device(pci);
 	q->num_pages = total_pages;
+	q->cmdq_end_page = pt_pages + ((size_t)cmdq_bytes >> PAGE_SHIFT);
 	q->pages = kvcalloc(total_pages, sizeof(*q->pages), GFP_KERNEL);
 	q->dmas = kvcalloc(total_pages, sizeof(*q->dmas), GFP_KERNEL);
 	if (!q->pages || !q->dmas) {
@@ -292,7 +306,8 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 			nv_rs_gsp_queue_free(q);
 			return -ENOMEM;
 		}
-		dma = dma_map_page(q->dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		dma = dma_map_page(q->dev, pg, 0, PAGE_SIZE,
+				   nv_rs_gsp_queue_page_dir(q, i));
 		if (dma_mapping_error(q->dev, dma)) {
 			__free_page(pg);
 			nv_rs_gsp_queue_free(q);
@@ -312,7 +327,7 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 		pt[i] = (u64)q->dmas[i];
 
 	dma_sync_single_for_device(q->dev, q->dmas[0], PAGE_SIZE,
-				   DMA_BIDIRECTIONAL);
+				   DMA_TO_DEVICE);
 	dma_wmb();
 
 	*out_pt_dma = (u64)q->dmas[0];
@@ -331,9 +346,12 @@ void nv_rs_gsp_queue_sync_write(void *handle)
 	if (!q)
 		return;
 	dma_wmb();
-	for (i = 0; i < q->num_pages; ++i)
+	/* Only sync PT + command queue pages (host -> GSP); status queue pages
+	 * are device-written (SWAP_RX = 1) and must never be bounced back to
+	 * device memory. */
+	for (i = 0; i < q->cmdq_end_page; ++i)
 		dma_sync_single_for_device(q->dev, q->dmas[i], PAGE_SIZE,
-					   DMA_BIDIRECTIONAL);
+					   DMA_TO_DEVICE);
 }
 
 void nv_rs_gsp_queue_sync_read(void *handle)
@@ -343,9 +361,9 @@ void nv_rs_gsp_queue_sync_read(void *handle)
 
 	if (!q)
 		return;
-	for (i = 0; i < q->num_pages; ++i)
+	for (i = q->cmdq_end_page; i < q->num_pages; ++i)
 		dma_sync_single_for_cpu(q->dev, q->dmas[i], PAGE_SIZE,
-					DMA_BIDIRECTIONAL);
+					DMA_FROM_DEVICE);
 	dma_rmb();
 }
 
@@ -550,8 +568,10 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 		}
 
 		img_bytes = (size_t)img_blocks << 9;
-		if (img_bytes == 0 || (off - bios_start) + img_bytes > max_bytes)
+		if (img_bytes == 0)
 			break;
+		if (img_bytes > max_bytes - (off - bios_start))
+			return -EFBIG;
 		off += img_bytes;
 		total = off - bios_start;
 		if (last_img)
@@ -570,6 +590,16 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 		dst[off + 2] = (u8)((val >> 16) & 0xff);
 		dst[off + 3] = (u8)((val >> 24) & 0xff);
 	}
+	if (off < total) {
+		u32 val = 0;
+		size_t rem = total - off;
+		size_t b;
+		err = nv_rs_pci_read32(pci, 0x300000ULL + bios_start + off, &val);
+		if (err)
+			return err;
+		for (b = 0; b < rem; ++b)
+			dst[off + b] = (u8)((val >> (b * 8U)) & 0xffU);
+	}
 	*out_bytes = total;
 	return 0;
 }
@@ -580,4 +610,27 @@ void nv_rs_gsp_log(struct nv_rs_pci *pci, u32 stage, u32 a, u32 b)
 		return;
 	dev_info(nv_rs_pci_device(pci),
 		 "nvidia_rs: gsp stage=%u a=0x%x b=0x%x\n", stage, a, b);
+}
+
+int nv_rs_gsp_sample_host_clock(u32 source, u64 *out_value)
+{
+	if (!out_value)
+		return -EINVAL;
+	switch (source) {
+	case 1: /* NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO_SOURCE_CPU_OSTIME (us) */
+		*out_value = div_u64(ktime_get_real_ns(), 1000U);
+		return 0;
+	case 2: /* SOURCE_CPU_TSC */
+#ifdef CONFIG_X86
+		*out_value = rdtsc();
+		return 0;
+#else
+		return -EOPNOTSUPP;
+#endif
+	case 3: /* SOURCE_CPU_OSPERFCOUNTER (ns) */
+		*out_value = ktime_get_raw_ns();
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
 }

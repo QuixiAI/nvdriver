@@ -3564,6 +3564,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .find(|entry| entry.kind == Kind::Device && entry.gpu_id == gpu_id)
             .copied()
     }
+    /// Collects `(client, handle)` pairs of all devices bound to `gpu_id` into `out`.
+    pub fn devices_on(&self, gpu_id: u32, out: &mut [(u32, u32)]) -> usize {
+        let mut count = 0usize;
+        for entry in self.entries.iter().flatten() {
+            if entry.kind == Kind::Device && entry.gpu_id == gpu_id && count < out.len() {
+                out[count] = (entry.client, entry.handle);
+                count += 1;
+            }
+        }
+        count
+    }
     pub fn len(&self) -> usize {
         self.entries.iter().flatten().count()
     }
@@ -4100,7 +4111,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(pages) => pages,
             Err(status) => return status,
         };
-        self.memory_entry(
+        let status = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
@@ -4117,7 +4128,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 p2p: 0,
                 duped: false,
             },
-        )
+        );
+        if status != status::OK {
+            self.os.free_pages(device.gpu_id, pages, 1, true, 0);
+        }
+        status
     }
 
     /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
