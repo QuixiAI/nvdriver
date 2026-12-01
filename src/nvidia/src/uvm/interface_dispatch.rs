@@ -527,7 +527,7 @@ impl UvmInterfaceRegistry {
             .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?
             .desc;
         let (host_class, ce_class, compute_class, access_cntr_buffer_count) =
-            arch_uvm_classes(g.family);
+            arch_uvm_classes(g.family, g.gpu_implementation);
         Ok(UvmGpuInfo {
             name: g.name,
             uuid: g.uuid,
@@ -1148,7 +1148,7 @@ impl UvmInterfaceRegistry {
     /// `nvUvmInterfaceInitAccessCntrInfo` (`nv_uvm_interface.c:912-932`).
     pub fn init_access_cntr_info(&mut self, device: u64) -> Result<UvmGpuAccessCntrInfo, NvStatus> {
         let g = *self.device_gpu(device)?;
-        let (_, _, _, count) = arch_uvm_classes(g.family);
+        let (_, _, _, count) = arch_uvm_classes(g.family, g.gpu_implementation);
         if count == 0 {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
@@ -2141,6 +2141,32 @@ pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
 mod tests {
     use super::*;
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
+
+    #[test]
+    fn pascal_gpu_info_reports_classes_for_the_registered_chip() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        for (implementation, copy, compute) in [(0, 0xc0b5, 0xc0c0), (4, 0xc1b5, 0xc1c0)] {
+            let uuid = [0x42 + implementation as u8; 16];
+            let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            desc.family = ArchFamily::Pascal;
+            desc.gpu_arch = 0x130;
+            desc.gpu_implementation = implementation;
+            reg.add_probed_gpu(desc).unwrap();
+            let info = reg
+                .get_gpu_info(
+                    &uuid,
+                    UvmGpuClientInfo {
+                        h_client: 0,
+                        h_smc_part_ref: 0,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                (info.host_class, info.ce_class, info.compute_class),
+                (0xc06f, copy, compute)
+            );
+        }
+    }
 
     #[test]
     fn uvm_interface_lifecycle_and_gv100_queries() {

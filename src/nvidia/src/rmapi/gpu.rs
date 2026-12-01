@@ -4130,10 +4130,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let Some(params) = params.get_mut(..memory::PARAMS) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let mut reply = [0u8; memory::PARAMS];
+        copy_block(&mut reply, params);
         let granted = match self
             .classes
             .memory
-            .video_alloc(device.gpu_id, params, &region)
+            .video_alloc(device.gpu_id, &mut reply, &region)
         {
             Ok(granted) => granted,
             Err(status) => return status,
@@ -4147,7 +4152,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if scrub_status != status::OK {
             return scrub_status;
         }
-        self.memory_entry(
+        let status = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
@@ -4163,7 +4168,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 p2p: 0,
                 duped: false,
             },
-        )
+        );
+        if status == status::OK {
+            copy_block(params, &reply);
+        }
+        status
     }
 
     /// 0x3e (`memory::system`): pages of the operating system.

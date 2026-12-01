@@ -86,6 +86,8 @@ pub struct GpuProperties {
     pub max_channel_va: u64,
     /// `parent->plc_supported`.
     pub plc_supported: bool,
+    /// Fault-capable Pascal using the legacy, non-scoped atomics policy.
+    pub legacy_system_atomics: bool,
     /// Page sizes of the MMU mode (`hal->page_sizes()`), as a mask.
     pub page_sizes: u64,
 }
@@ -102,6 +104,7 @@ impl GpuProperties {
             va_bits: 49,
             max_channel_va: 1 << 40,
             plc_supported: false,
+            legacy_system_atomics: false,
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
         }
     }
@@ -2573,11 +2576,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {
-                // uvm_policy.c:963: Volta+ sets scoped_atomics_supported = true -> NOT_SUPPORTED.
-                if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
-                    status::INVALID_DEVICE
-                } else {
-                    status::NOT_SUPPORTED
+                match self.gpu_by_uuid(&uuid(block, 0)) {
+                    None => status::INVALID_DEVICE,
+                    Some(gpu) if gpu.properties.legacy_system_atomics
+                        && command == ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS =>
+                    {
+                        // This backend never enables the legacy policy. Disabling it is
+                        // idempotent and needs no page-table changes (uvm_policy.c).
+                        status::OK
+                    }
+                    Some(_) => status::NOT_SUPPORTED,
                 }
             }
             ioctl::UVM_TOOLS_FLUSH_EVENTS

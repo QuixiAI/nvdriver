@@ -367,17 +367,18 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) {}
 
-/// Cross-node lookup of a GPU by its 16-byte UUID, returning `(minor, gpu_id)`.
+/// Finds the minor number and legacy UVM atomics property of the registered GPU.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
+pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, bool)> {
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
         return None;
     }
-    (&*ptr)
-        .gpus
-        .find_by_uuid(uuid)
-        .map(|(minor, gpu_id)| (minor as u8, gpu_id))
+    let gpus = &(&*ptr).gpus;
+    let (minor, gpu_id) = gpus.find_by_uuid(uuid)?;
+    let legacy_system_atomics = gpus.facts(gpu_id)
+        .is_some_and(|gpu| gpu.pci_device_id == 0x15f8_10de && gpu.arch() == [0x130, 0, 0xa1]);
+    Some((minor as u8, legacy_system_atomics))
 }
 
 /// Cross-node lookup of `gpu_id` by device-node `minor` number.
@@ -833,8 +834,28 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
-/// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
-/// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
+/// Reads the Pascal hardware identity while BAR0 is available.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn pascal_gpu_uuid(pci: *mut core::ffi::c_void) -> Option<[u8; 16]> {
+    extern "C" {
+        fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+    }
+    let offsets = [0x2_125c, 0x2_1260, 0x2_1264, 0x2_1268, 0x2_126c, 0x2_1270, 0x2_1274, 0x0, 0xa00];
+    let mut regs = [0u32; 9];
+    for (offset, reg) in offsets.into_iter().zip(regs.iter_mut()) {
+        if nv_rs_pci_read32(pci, offset, reg) != 0 || *reg == u32::MAX {
+            return None;
+        }
+    }
+    if regs[..7].iter().all(|&value| value == 0) {
+        return None;
+    }
+    Some(nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
+        regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8],
+    ))
+}
+
+/// Activates a pre-GSP engine using the capacity read before runtime activation.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
@@ -854,14 +875,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
     if gpu_id == u32::MAX {
         return;
     }
-    let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
-        vram_bytes
-    } else {
-        16 * 1024 * 1024 * 1024
-    };
+    if vram_bytes < 256 * 1024 * 1024 {
+        return;
+    }
+    let total_vram = vram_bytes;
     let reserved = (total_vram / 8).min(512 * 1024 * 1024);
     let user_top = total_vram.saturating_sub(reserved);
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+        if facts.arch()[0] == 0x130 {
+            if let Some(uuid) = pascal_gpu_uuid(pci) {
+                facts.uuid = uuid;
+            }
+        }
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
             last: user_top.saturating_sub(1),

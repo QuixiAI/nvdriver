@@ -39,6 +39,61 @@ pub fn usable_bytes(raw: u32) -> u64 {
         bytes
     }
 }
+/// Reads a Pascal framebuffer capacity in bytes. GP100 additionally checks
+/// enabled HBM partitions. GP104 uses the GP102 framebuffer capacity register
+/// path, which already reports addressable capacity, including the ECC limit.
+pub fn pascal_framebuffer_bytes(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    mut read: impl FnMut(u32) -> Option<u32>,
+) -> Option<u64> {
+    use crate::gpu::legacy_hal::chip::ChipId;
+
+    let mut read = |reg| read(reg).filter(|word| *word != u32::MAX && *word >> 20 != 0xbad);
+    let report = read(0x100ce0)?;
+    let capacity = usable_bytes(report);
+    if capacity == 0 {
+        return None;
+    }
+    match chip {
+        ChipId::Gp104 => Some(capacity),
+        ChipId::Gp100 => {
+            let count = read(0x22438)?;
+            let per_fbp = read(0x22458)?;
+            if !(1..=8).contains(&count) || per_fbp != 2 {
+                return None;
+            }
+            let disabled_fbp = read(0x21d38)?;
+            let disabled_fbpa = read(0x21c14)?;
+            let mut raw_mib = 0u64;
+            for fbp in 0..count {
+                if disabled_fbp & (1 << fbp) != 0 {
+                    continue;
+                }
+                for fbpa in fbp * per_fbp..(fbp + 1) * per_fbp {
+                    if disabled_fbpa & (1 << fbpa) != 0 {
+                        continue;
+                    }
+                    let mib = read(0x90020c + fbpa * 0x4000)?;
+                    if !(1..=0xffff).contains(&mib) {
+                        return None;
+                    }
+                    raw_mib += u64::from(mib);
+                }
+            }
+            // Partition registers report installed capacity. Compare against
+            // the effective report after applying its ECC reduction.
+            let expected = if report & (1 << 30) != 0 {
+                (raw_mib * 15) << 16
+            } else {
+                raw_mib << 20
+            };
+            (expected == capacity).then_some(capacity)
+        }
+        _ => None,
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Discovered {
     bytes: u64,
@@ -347,6 +402,36 @@ mod tests {
             scrub: false,
         }
     }
+    #[test]
+    fn pascal_framebuffer_reports_match_both_measured_cards() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+
+        let gp100 = |report, disabled_fbp, disabled_fbpa| {
+            pascal_framebuffer_bytes(ChipId::Gp100, |offset| match offset {
+                0x100ce0 => Some(report),
+                0x22438 => Some(8),
+                0x22458 => Some(2),
+                0x21d38 => Some(disabled_fbp),
+                0x21c14 => Some(disabled_fbpa),
+                offset if (0x90020c..=0x93c20c).contains(&offset) => Some(1024),
+                _ => None,
+            })
+        };
+        assert_eq!(gp100(0x209, 0, 0), Some(16 << 30));
+        assert_eq!(gp100(0x4000_0209, 0, 0), Some(15 << 30));
+        assert_eq!(gp100(0x209, 1, 0), None);
+        assert_eq!(gp100(0x209, 0, 1), None);
+        assert_eq!(
+            pascal_framebuffer_bytes(ChipId::Gp104, |offset| (offset == 0x100ce0)
+                .then_some(0x208)),
+            Some(8 << 30)
+        );
+        assert_eq!(
+            pascal_framebuffer_bytes(ChipId::Gp104, |_| Some(0xbad0_0208)),
+            None
+        );
+    }
+
     mod original {
         include!("vram_size_vectors.rs");
     }

@@ -315,10 +315,11 @@ const _: () = {
 
 /// Returns the `(host_class, ce_class, compute_class, access_cntr_buffers)` tuple
 /// reported by `nvUvmInterfaceGetGpuInfo` for each 580.178.04 architecture family.
-pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
+pub const fn arch_uvm_classes(family: ArchFamily, implementation: u32) -> (u32, u32, u32, u32) {
     match family {
         ArchFamily::Maxwell1 => (0xb06f, 0xb0b5, 0xb0c0, 0),
         ArchFamily::Maxwell2 => (0xb06f, 0xb0b5, 0xb1c0, 0),
+        ArchFamily::Pascal if implementation != 0 => (0xc06f, 0xc1b5, 0xc1c0, 0),
         ArchFamily::Pascal => (0xc06f, 0xc0b5, 0xc0c0, 0),
         ArchFamily::Volta => (0xc36f, 0xc3b5, 0xc3c0, 1),
         ArchFamily::Turing => (0xc46f, 0xc5b5, 0xc5c0, 1),
@@ -338,19 +339,19 @@ mod tests {
     #[test]
     fn gv100_and_hopper_blackwell_uvm_classes_match_580() {
         assert_eq!(
-            arch_uvm_classes(ArchFamily::Volta),
+            arch_uvm_classes(ArchFamily::Volta, 0),
             (0xc36f, 0xc3b5, 0xc3c0, 1)
         );
         assert_eq!(
-            arch_uvm_classes(ArchFamily::Hopper),
+            arch_uvm_classes(ArchFamily::Hopper, 0),
             (0xc86f, 0xc8b5, 0xcbc0, 1)
         );
         assert_eq!(
-            arch_uvm_classes(ArchFamily::Blackwell1),
+            arch_uvm_classes(ArchFamily::Blackwell1, 0),
             (0xc96f, 0xc9b5, 0xcdc0, 2)
         );
         assert_eq!(
-            arch_uvm_classes(ArchFamily::Maxwell1),
+            arch_uvm_classes(ArchFamily::Maxwell1, 0),
             (0xb06f, 0xb0b5, 0xb0c0, 0)
         );
     }

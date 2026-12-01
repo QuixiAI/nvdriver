@@ -1622,6 +1622,39 @@ fn exec_legacy_mmio_ops(
     Ok(last_read)
 }
 
+const NOTE_GP100_WPR_START: u32 = 0x4c47_0005;
+const NOTE_GP100_WPR_LIMIT: u32 = 0x4c47_0006;
+const NOTE_GP100_WPR_SELECTOR: u32 = 0x4c47_0007;
+
+fn gp100_wpr1(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, u32), i32> {
+    // GP100 uses the GM200 ACR block: the selector and result share this register.
+    const WPR_INFO: u32 = 0x100cd4;
+    let original = guard.read(WPR_INFO)?;
+    if original == u32::MAX || original >> 20 == 0xbad {
+        return Err(-5);
+    }
+    let selector = original & 0xf;
+    let observed = (|| {
+        guard.write(WPR_INFO, 2)?;
+        let start = guard.read(WPR_INFO)?;
+        guard.write(WPR_INFO, 3)?;
+        let limit = guard.read(WPR_INFO)?;
+        if [start, limit].iter().any(|&value| value == u32::MAX || value >> 20 == 0xbad)
+            || start & 0xf != 2 || limit & 0xf != 3
+        {
+            return Err(-5);
+        }
+        Ok((start & 0xffff_fff0, limit & 0xffff_fff0, selector))
+    })();
+    // Restore the selector even if one of the queries failed.
+    guard.write(WPR_INFO, selector)?;
+    let restored = guard.read(WPR_INFO)?;
+    if restored != original {
+        return Err(-5);
+    }
+    observed
+}
+
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
 /// wired directly to `nv_rs_core::gpu::legacy_hal::{chip, mmu_v1, mmu_v2_pascal, pre_gsp_boot, fifo}`.
 ///
@@ -1647,25 +1680,32 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. Real VRAM sizing (`_nv041678rm`: NV_PFB_CSTATUS 0x1183a4 << 20),
-    //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) probe.
-    let vram_cstatus = guard
-        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PFB_CSTATUS_VRAM_MB)
-        .unwrap_or(0);
-    let vram_bytes = nv_rs_core::gpu::legacy_hal::mmu_v1::vram_bytes_from_cstatus(vram_cstatus)
-        .unwrap_or(16 * 1024 * 1024 * 1024);
-    let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
-    let _ptop_info0 = guard
-        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE)
-        .unwrap_or(0);
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    let vram_bytes = if matches!(profile.id, ChipId::Gp100 | ChipId::Gp104) {
+        nv_rs_core::mmu::vram::pascal_framebuffer_bytes(profile.id, |reg| guard.read(reg).ok())
+            .ok_or(-5)?
+    } else {
+        use nv_rs_core::gpu::legacy_hal::mmu_v1;
+        let report = guard.read(mmu_v1::NV_PFB_CSTATUS_VRAM_MB).unwrap_or(0);
+        mmu_v1::vram_bytes_from_cstatus(report).unwrap_or(16 * 1024 * 1024 * 1024)
+    };
 
     // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
     //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query.
     match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
         Ok(plan) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
-            let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
-            let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+            if profile.id == ChipId::Gp100 {
+                let (start, limit, selector) = gp100_wpr1(&mut guard)?;
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_GP100_WPR_START, start);
+                    nv_rs_bringup_note(pci, NOTE_GP100_WPR_LIMIT, limit);
+                    nv_rs_bringup_note(pci, NOTE_GP100_WPR_SELECTOR, selector);
+                }
+            } else {
+                let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
+                let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+            }
         }
         Err(_) => {
             // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.

@@ -205,6 +205,13 @@ impl GpuTable {
                 gpu.card.minor_number < 32 && caller.gpu_access >> gpu.card.minor_number & 1 != 0
             })
     }
+    pub fn facts(&self, gpu_id: u32) -> Option<&GpuFacts> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref())
+    }
     pub fn facts_mut(&mut self, gpu_id: u32) -> Option<&mut GpuFacts> {
         self.gpus
             .iter_mut()
