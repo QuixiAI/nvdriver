@@ -349,6 +349,14 @@ pub fn init_wpr_meta_gb10b(inp: &Gh100WprInputs) -> GspFwWprMeta {
     m
 }
 
+/// `_nv042132rm(KernelPmu)` reserved bytes summed into the Turing/Ampere/Ada WPR end margin.
+///
+/// 4 MiB is the value the 580.178.04 oracle sums into `_nv041361rm` (`tools/mock_gv100_diff.py`,
+/// `comp_sum`). The PMU object (`gpu + 0x2128`, see `analysis/closed-driver-580/first-open-spine.md`)
+/// is not modelled in Rust yet, so this is a named default that a caller with a board-specific
+/// value overrides through [`WprEndMarginInputs::pmu_reserved_size`].
+pub const TU102_PMU_RESERVED_SIZE: u64 = 0x40_0000;
+
 /// Inputs for [`wpr_end_margin_tu102`].
 pub struct WprEndMarginInputs {
     /// `DRF_VAL(_REG, _RM_GSP_WPR_END_MARGIN, _MB, wprEndMarginOverride)`.
@@ -364,6 +372,11 @@ pub struct WprEndMarginInputs {
     pub radix3_elf_size: u64,
     pub fw_heap_size: u64,
     pub non_wpr_heap_size: u64,
+    /// `_nv042132rm(KernelPmu)` reserved bytes — the sixth term of the `0x68874a8`..`0x688752c` sum.
+    pub pmu_reserved_size: u64,
+    /// `*(*(gpu + 0x23b0) + 0x1a0)` — the KernelFsp object's reserved bytes, added only when that
+    /// object exists (`0` on a first boot). The seventh term of the same sum.
+    pub fsp_reserved_size: u64,
 }
 
 /// Result of [`wpr_end_margin_tu102`].
@@ -380,19 +393,19 @@ pub struct WprEndMargin {
 /// Derived from the 580.178.04 decompilation of `_nv041361rm` and the 620.73.04 source
 /// (`kernel_gsp_tu102.c:1359`, identical logic):
 ///
-/// - `bytes = override_mb << 20`.
+/// - `bytes = (override_mb & 0x7fff_ffff) << 20` (`0x6887404` masks the APPLY bit off first).
 /// - With no override: reuse the previous layout when one exists
-///   (`prior_wpr_end > prior_non_wpr_heap_offset` → the difference), otherwise sum
-///   `frts + bootloader + radix3 elf + fw heap + non-wpr heap`, then multiply by
-///   `boot_attempts` when it is nonzero.
+///   (`prior_wpr_end > prior_non_wpr_heap_offset` → the difference), otherwise sum the seven
+///   terms 580 adds at `0x68874a8`..`0x688752c` — `frts + bootloader + radix3 elf + fw heap +
+///   PMU reserved + non-wpr heap + KernelFsp` — then multiply by `boot_attempts` when it is
+///   nonzero.
 /// - The margin is only reported when the override says APPLY or a previous boot attempt
-///   exists. Otherwise `flags` bit 1 is cleared and the function returns 0, which is why a
-///   first boot places `gspFwWprEnd` at the VBIOS-reserved top with no margin at all.
-///
-/// The 580 assembly returns the computed margin whenever `override_mb != 0`, without testing
-/// the APPLY bit; that path is unreachable here because this driver never sets an override.
+///   exists. 580.178.04 tests both before clearing `flags` bit 1 and returning 0: bit 31 with
+///   `TEST EDX, EDX; JS 0x6887477`, and `bootAttempts` at `[RSI+0x5d10c]`. That is exactly what
+///   `apply_override` and `boot_attempts` encode here, which is why a first boot places
+///   `gspFwWprEnd` at the VBIOS-reserved top with no margin at all.
 pub const fn wpr_end_margin_tu102(inp: &WprEndMarginInputs) -> WprEndMargin {
-    let mut bytes = (inp.override_mb as u64) << 20;
+    let mut bytes = ((inp.override_mb & 0x7fff_ffff) as u64) << 20;
     if bytes == 0 {
         if inp.prior_wpr_end > inp.prior_non_wpr_heap_offset {
             bytes = inp.prior_wpr_end - inp.prior_non_wpr_heap_offset;
@@ -402,7 +415,9 @@ pub const fn wpr_end_margin_tu102(inp: &WprEndMarginInputs) -> WprEndMargin {
                 .wrapping_add(inp.bootloader_size)
                 .wrapping_add(inp.radix3_elf_size)
                 .wrapping_add(inp.fw_heap_size)
-                .wrapping_add(inp.non_wpr_heap_size);
+                .wrapping_add(inp.pmu_reserved_size)
+                .wrapping_add(inp.non_wpr_heap_size)
+                .wrapping_add(inp.fsp_reserved_size);
         }
         if inp.boot_attempts > 0 {
             bytes = bytes.wrapping_mul(inp.boot_attempts as u64);
@@ -464,38 +479,6 @@ pub const fn calculate_wpr_heap_size(
         size = cap_bytes;
     }
     size
-}
-
-/// Exact GSP-RM WPR2 carveout size calculation (`kgspGetCarveoutSize`).
-///
-/// The 580 symbol implementing it has not been identified yet. `_nv041361rm`, cited here
-/// before, decompiles to `kgspGetWprEndMargin` (MB override `& 0x7fff_ffff << 20`, then the
-/// `gspFwWprEnd - nonWprHeapOffset` fallback and the size sum), so it is not this function.
-///
-/// Returns `(carveout_bytes, carveout_flag_set)` where `carveout_flag_set` corresponds to bit 1
-/// (`0x02`) of `GspFwWprMeta.flags` (`+0xf1`).
-pub const fn calculate_wpr_carveout_size(
-    cfg_word: u32,
-    multiplier: u32,
-    wpr_component_sum: u64,
-) -> (u64, bool) {
-    let override_mb = (cfg_word & 0x7fff_ffff) as u64;
-    let forced = (cfg_word as i32) < 0;
-    if override_mb != 0 {
-        if !forced && multiplier == 0 {
-            return (0, false);
-        }
-        return (override_mb << 20, true);
-    }
-    if multiplier == 0 && !forced {
-        return (0, false);
-    }
-    let total = if multiplier != 0 {
-        wpr_component_sum.wrapping_mul(multiplier as u64)
-    } else {
-        wpr_component_sum
-    };
-    (total, true)
 }
 
 /// 3-level Radix3 page-table geometry matching `_nv041234rm` (`kgspCreateRadix3` `[A]`).
@@ -828,6 +811,8 @@ mod tests {
             radix3_elf_size: 0x11_63_000,
             fw_heap_size: 0x0600_0000,
             non_wpr_heap_size: 0x10_0000,
+            pmu_reserved_size: 0,
+            fsp_reserved_size: 0,
         };
         assert_eq!(
             wpr_end_margin_tu102(&inp),
@@ -851,6 +836,8 @@ mod tests {
             radix3_elf_size: 0x11_63_000,
             fw_heap_size: 0x0600_0000,
             non_wpr_heap_size: 0x10_0000,
+            pmu_reserved_size: 0,
+            fsp_reserved_size: 0,
         };
         let sum = 0x10_0000u64 + 0x1000 + 0x11_63_000 + 0x0600_0000 + 0x10_0000;
         assert_eq!(
@@ -875,6 +862,8 @@ mod tests {
             radix3_elf_size: 0x11_63_000,
             fw_heap_size: 0x0600_0000,
             non_wpr_heap_size: 0x10_0000,
+            pmu_reserved_size: 0,
+            fsp_reserved_size: 0,
         };
         assert_eq!(
             wpr_end_margin_tu102(&inp),
@@ -898,6 +887,8 @@ mod tests {
             radix3_elf_size: 0,
             fw_heap_size: 0,
             non_wpr_heap_size: 0,
+            pmu_reserved_size: 0,
+            fsp_reserved_size: 0,
         };
         assert_eq!(
             wpr_end_margin_tu102(&inp),
@@ -1136,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn gsp_wpr_heap_and_carveout_match_nv041332_and_nv041361() {
+    fn gsp_wpr_heap_matches_nv041332() {
         // 16 GiB FB -> 16 * 0x18000 = 0x180000 -> aligned 0x200000 + 0x6000000 = 0x6200000
         assert_eq!(
             calculate_wpr_heap_size(16 << 30, 0, 64, 512, u32::MAX, 0, 0),
@@ -1156,19 +1147,62 @@ mod tests {
             calculate_wpr_heap_size(80 << 30, 1024, 64, 512, u32::MAX, 0, 0),
             512 << 20
         );
-        // Carveout disabled vs forced vs explicit override
-        assert_eq!(calculate_wpr_carveout_size(0, 0, 0x0b00_0000), (0, false));
+    }
+
+    #[test]
+    fn wpr_end_margin_masks_the_override_megabyte_field() {
+        // `0x6887404` clears bit 31 (APPLY) before the `<< 20`, so a forced 64 MiB override is
+        // 0x0400_0000 rather than 0x8000_0040 << 20.
+        let inp = WprEndMarginInputs {
+            override_mb: 0x8000_0040,
+            apply_override: true,
+            boot_attempts: 0,
+            prior_wpr_end: 0,
+            prior_non_wpr_heap_offset: 0,
+            frts_size: 0,
+            bootloader_size: 0,
+            radix3_elf_size: 0,
+            fw_heap_size: 0,
+            non_wpr_heap_size: 0,
+            pmu_reserved_size: 0,
+            fsp_reserved_size: 0,
+        };
         assert_eq!(
-            calculate_wpr_carveout_size(0x8000_0000, 0, 0x0b00_0000),
-            (0x0b00_0000, true)
+            wpr_end_margin_tu102(&inp),
+            WprEndMargin {
+                bytes: 0x0400_0000,
+                recovery_margin: true
+            }
         );
+    }
+
+    #[test]
+    fn wpr_end_margin_sums_all_seven_terms() {
+        // The `0x68874a8`..`0x688752c` sum with no previous layout: boot(0x20000),
+        // elf(0x3000000), fw heap(0x6800000), pmu(0x400000), frts(0x100000), non-wpr(0x200000)
+        // and KernelFsp(0x3000). APPLY with no override reports the sum and sets flags bit 1.
+        let sum =
+            0x20000u64 + 0x30_0000 * 16 + 0x680_0000 + 0x40_0000 + 0x10_0000 + 0x20_0000 + 0x3000;
+        let inp = WprEndMarginInputs {
+            override_mb: 0,
+            apply_override: true,
+            boot_attempts: 0,
+            prior_wpr_end: 0,
+            prior_non_wpr_heap_offset: 0,
+            frts_size: 0x10_0000,
+            bootloader_size: 0x20000,
+            radix3_elf_size: 0x30_0000 * 16,
+            fw_heap_size: 0x680_0000,
+            non_wpr_heap_size: 0x20_0000,
+            pmu_reserved_size: 0x40_0000,
+            fsp_reserved_size: 0x3000,
+        };
         assert_eq!(
-            calculate_wpr_carveout_size(0, 2, 0x0b00_0000),
-            (0x1600_0000, true)
-        );
-        assert_eq!(
-            calculate_wpr_carveout_size(0x8000_0040, 0, 0),
-            (0x0400_0000, true)
+            wpr_end_margin_tu102(&inp),
+            WprEndMargin {
+                bytes: sum,
+                recovery_margin: true
+            }
         );
     }
 

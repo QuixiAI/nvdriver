@@ -11,6 +11,7 @@ use crate::gpu::gsp_boot::{
     init_wpr_meta_tu102, page_run_bytes, wpr_end_margin_tu102, Gh100WprInputs, GspBootstrapClass,
     GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, GspRiscvBootstrapArgs, PageRun,
     Tu102WprInputs, WprEndMarginInputs, GSP_FW_WPR_META_FLAG_RECOVERY_MARGIN_PRESENT,
+    TU102_PMU_RESERVED_SIZE,
 };
 use crate::gpu::gsp_image::{accepted_fw_versions, GspFirmware};
 use crate::gpu::gsp_rpc::{
@@ -790,6 +791,9 @@ pub fn prepare_gsp_boot(
                 radix3_elf_size: fwimage_bytes,
                 fw_heap_size: gsp_fw_heap_size,
                 non_wpr_heap_size,
+                pmu_reserved_size: TU102_PMU_RESERVED_SIZE,
+                // KernelFsp is absent on a first boot, so its `+0x1a0` term is 0 here.
+                fsp_reserved_size: 0,
             });
             let inp = Tu102WprInputs {
                 fb_size: cfg.fb_size,
