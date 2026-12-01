@@ -1180,6 +1180,85 @@ NV_STATUS nvUvmInterfaceDisableAccessCntr(uvmGpuDeviceHandle device,
 }
 EXPORT_SYMBOL(nvUvmInterfaceDisableAccessCntr);
 
+/*
+ * Access-bits buffer interface (new in 620.73.04). Stock forwards to
+ * rm_gpu_ops_access_bits_buffer_alloc/free/dump (seen: nv_uvm_interface.c).
+ * The RM-side implementation is not in this tree and the feature targets
+ * newer GPUs than GV100 (inferred), so report NV_ERR_NOT_SUPPORTED. Argument
+ * validation order of the closed rm_gpu_ops_* is unverified (inferred).
+ */
+NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
+					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+	if (!device || !pAccessBitsInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return NV_ERR_NOT_SUPPORTED;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
+
+NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
+					  UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+	if (!device || !pAccessBitsInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return NV_ERR_NOT_SUPPORTED;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
+
+NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
+				       UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo,
+				       UVM_ACCESS_BITS_DUMP_MODE mode)
+{
+	if (!device || !pAccessBitsInfo || (unsigned int)mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT)
+		return NV_ERR_INVALID_ARGUMENT;
+	return NV_ERR_NOT_SUPPORTED;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsDump);
+
+/*
+ * 620 event registration. Stock (seen): NULL -> NV_ERR_INVALID_ARGUMENT; a
+ * second registration -> NV_ERR_IN_USE; otherwise store the pointer. Here the
+ * events are mapped onto the existing 580-style callback path (startDevice and
+ * stopDevice are absent from UvmEventsLinux, left NULL; inferred equivalent).
+ */
+static DEFINE_MUTEX(g_uvm_events_lock);
+static bool g_uvm_events_registered;
+
+NV_STATUS nvUvmInterfaceRegisterUvmEvents(struct UvmEventsLinux *importedEvents)
+{
+	struct UvmOpsUvmEvents ops;
+	NV_STATUS st;
+
+	if (!importedEvents)
+		return NV_ERR_INVALID_ARGUMENT;
+	mutex_lock(&g_uvm_events_lock);
+	if (g_uvm_events_registered) {
+		mutex_unlock(&g_uvm_events_lock);
+		return NV_ERR_IN_USE;
+	}
+	memset(&ops, 0, sizeof(ops));
+	ops.isrTopHalf = importedEvents->isrTopHalf;
+	ops.suspend = importedEvents->suspend;
+	ops.resume = importedEvents->resume;
+	ops.drainP2P = importedEvents->drainP2P;
+	ops.resumeP2P = importedEvents->resumeP2P;
+	st = nvUvmInterfaceRegisterUvmCallbacks(&ops);
+	if (st == NV_OK)
+		g_uvm_events_registered = true;
+	mutex_unlock(&g_uvm_events_lock);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmEvents);
+
+void nvUvmInterfaceDeRegisterUvmEvents(void)
+{
+	mutex_lock(&g_uvm_events_lock);
+	nvUvmInterfaceDeRegisterUvmOps();
+	g_uvm_events_registered = false;
+	mutex_unlock(&g_uvm_events_lock);
+}
+EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
+
 NV_STATUS nvUvmInterfaceGetNvlinkInfo(uvmGpuDeviceHandle device, UvmGpuNvlinkInfo *nvlinkInfo)
 {
 	return nv_rs_uvm_iface_get_nvlink_info(h2u(device), nvlinkInfo);
@@ -1601,49 +1680,6 @@ void nv_vma_start_write(struct vm_area_struct *vma)
 }
 EXPORT_SYMBOL(nv_vma_start_write);
 #endif
-
-/* R620 nvUvmInterface* extensions (5 new symbols for R620 nvidia-uvm.ko). */
-NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device, void *buf_info)
-{
-	u64 handle = 0;
-	NV_STATUS st;
-
-	if (!buf_info)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_access_bits_buf_alloc(h2u(device), &handle);
-	if (st == NV_OK)
-		*(u64 *)buf_info = handle;
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
-
-NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device, void *buf_info)
-{
-	u64 handle = buf_info ? *(u64 *)buf_info : 0;
-
-	return nv_rs_uvm_iface_access_bits_buf_free(h2u(device), handle);
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
-
-NV_STATUS nvUvmInterfaceAccessBitsBufDump(uvmGpuDeviceHandle device, void *buf_info, u32 *count_out)
-{
-	u64 handle = buf_info ? *(u64 *)buf_info : 0;
-
-	return nv_rs_uvm_iface_access_bits_buf_dump(h2u(device), handle, count_out);
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufDump);
-
-NV_STATUS nvUvmInterfaceRegisterUvmEvents(void *events)
-{
-	return nv_rs_uvm_iface_register_uvm_events((size_t)(uintptr_t)events);
-}
-EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmEvents);
-
-void nvUvmInterfaceDeRegisterUvmEvents(void)
-{
-	nv_rs_uvm_iface_deregister_uvm_events();
-}
-EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
 
 static void __exit nv_rs_uvm_bridge_exit(void)
 {

@@ -2859,3 +2859,35 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
     assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
 }
+
+#[test]
+fn status_code_escape_tracks_adapter_state() {
+    // NV_ESC_STATUS_CODE against the stock recording
+    // (reports/vfio-guest-0000_29_00_0-stock.log): a PCI-address miss is rm_ioctl's
+    // EINVAL with the block untouched (the oracle's `nv_get_adapter_state` -> 0x1f); a
+    // hit reports NV_ERR_INVALID_STATE until the device node opens and NV_OK after it.
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+    let call = Call {
+        caller: caller(0, false, 0),
+        escape: escape::STATUS_CODE,
+        control_node: true,
+    };
+    let query = |node: &mut Node, domain: u32, bus: u8, slot: u8| -> (i32, u32) {
+        let mut request = [0u8; 12];
+        request[0..4].copy_from_slice(&domain.to_le_bytes());
+        request[4] = bus;
+        request[5] = slot;
+        request[8..12].copy_from_slice(&0xdddd_ddddu32.to_le_bytes());
+        let (result, top) = escape_call(node, &call, &request, &mut Vec::new());
+        (result, word(&top, 8))
+    };
+
+    // Device node never opened: NV_ERR_INVALID_STATE in the status field, ioctl OK.
+    assert_eq!(query(&mut node, 0, 0xb3, 0), (0, status::INVALID_STATE.0));
+    // No adapter at that address: rm_ioctl non-zero, status field untouched.
+    assert_eq!(query(&mut node, 0, 0xb3, 1), (-22, 0xdddd_dddd));
+    // Device node open: NV_OK.
+    node.gpus.open(0).unwrap();
+    assert_eq!(query(&mut node, 0, 0xb3, 0), (0, status::OK.0));
+}

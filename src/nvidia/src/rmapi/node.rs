@@ -246,6 +246,7 @@ pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
         (0x57, 0x40) => Some(0x38),
         (0x58, 0x30) => Some(0x28),
         (escape::RM_UPDATE_DEVICE_MAPPING_INFO, 0x28) => Some(32),
+        (escape::STATUS_CODE, 0xc) => Some(8),
         _ => None,
     }
 }
@@ -1218,6 +1219,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                 }
                 result
+            }
+            // NV_ESC_STATUS_CODE (0xd1): the 12-byte block is its own request and reply
+            // — domain/bus/slot at 0/4/5, the adapter state word at 8. The original
+            // answers a PCI-address miss at the rm_ioctl level (`nv_get_adapter_state`
+            // -> 0x1f, block untouched; oracle record), and the state word reads
+            // NV_ERR_INVALID_STATE until the device node opens and NV_OK after it
+            // (stock 580.159 recording: 0x40 before the open of /dev/nvidia0, 0x0
+            // after — reports/vfio-guest-0000_29_00_0-stock.log).
+            escape::STATUS_CODE => {
+                let domain = word(top, 0);
+                let Some(gpu) = self.gpus.find_by_pci(domain, top[4], top[5]) else {
+                    return EINVAL;
+                };
+                if gpu.attached.is_some() {
+                    status::OK
+                } else {
+                    status::INVALID_STATE
+                }
             }
             escape::RM_DUP_OBJECT => self.dup_object(caller, top),
             escape::RM_SHARE => self.share_object(caller, top),
