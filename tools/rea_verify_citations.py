@@ -37,6 +37,24 @@ DECOMPILED = "==== {symbol} @ "
 NOT_FOUND = "==== {symbol}: not found"
 DECOMPILE_ERROR = "FAILED: "
 
+# Ghidra's headless runner prints every script `println` through its logger: the first line of
+# each printed block arrives as `INFO  DecompileByName.java> <text> (GhidraScript)`, while the
+# remaining lines of a multi-line print (a decompiled body) arrive unadorned. Strip that
+# decoration before matching, or no marker ever matches.
+LOGGER_PREFIX = re.compile(r"^.*?DecompileByName\.java> ")
+LOGGER_SUFFIX = " (GhidraScript)"
+
+
+def normalise(line: str) -> str:
+    """Undo the headless runner's line decoration for one output line."""
+    line = line.rstrip()
+    match = LOGGER_PREFIX.match(line)
+    if match:
+        line = line[match.end() :]
+    if line.endswith(LOGGER_SUFFIX):
+        line = line[: -len(LOGGER_SUFFIX)]
+    return line
+
 
 def classify(
     symbol: str, project: str, returncode: int, output: str, stderr: str
@@ -51,7 +69,7 @@ def classify(
         tail = (stderr.strip().splitlines() or ["wrapper produced no output"])[-1]
         return False, f"wrapper exited {returncode}: {tail}"
 
-    lines = output.splitlines()
+    lines = [normalise(line) for line in output.splitlines()]
     if NOT_FOUND.format(symbol=symbol) in lines:
         return False, f"no function {symbol} in project {project}"
 

@@ -74,16 +74,27 @@ Consequences:
   struct offsets) or from the open-source 620 code, which is what
   the WPR2 comparison in issue #37 does.
 
-## Audit of `gsp_boot.rs` / `gsp_transport.rs` (2026-11-30)
+## Audit of `gsp_boot.rs` / `gsp_transport.rs` (2026-11-30, re-checked 2026-12-01)
 
 Every distinct citation in those two files was decompiled from the cached 580 project and
 compared with the claim in the comment.
 
-Consistent (signature plus a distinguishing constant), 11 symbols:
+Re-checked on 2026-12-01 with `tools/rea_verify_citations.py --decompile`: 23 distinct
+citations, 23 decompiled, exit 0. The first run failed 23 of 23 with `wrapper printed no
+decompilation header`, which is a bug in the tool, not in the project: Ghidra's headless runner
+puts every script `println` through its logger, so a marker arrives as
+`INFO  DecompileByName.java> ==== _nv041361rm @ 06887400 (GhidraScript)` and a bare
+`startswith("==== ")` never matches. `normalise()` now strips that decoration before
+`classify()` reads a line.
+
+The first pass also counted 22 symbols and missed `_nv013893rm`; it is listed below with the
+rest.
+
+Consistent (signature plus a distinguishing constant), 12 symbols:
 
 | symbol | evidence |
 |---|---|
-| `_nv041392rm` | 128K/64K/1M alignment masks on `puVar1[0x10..0x16]` — WPR2 top-down layout |
+| `_nv041392rm` | 128K/64K/1M alignment masks on `puVar1[0x10..0x15]`, folded into 64-bit constants (`& 0xfffffffffffe0000`, `& 0xffffffffffff0000`, `& 0xfffffffffff00000`) with `puVar1[0x15] = wprEnd - _nv041361rm(...)` — WPR2 top-down layout |
 | `_nv041391rm` | same prologue, GH100 `0x20000` VGA workspace |
 | `_nv041390rm` | zeroes `+0xc0` (`vga_workspace_size`) |
 | `_nv041361rm` | `wprEndMarginOverride & 0x7fff_ffff << 20`, prior-populate and size-sum paths |
@@ -92,11 +103,18 @@ Consistent (signature plus a distinguishing constant), 11 symbols:
 | `_nv041450rm` | `0x1001` comparison (GSP_INIT_DONE) |
 | `_nv042398rm`, `_nv042399rm` | `0x14` argument cap, ring get/put |
 | `_nv016049rm`, `_nv016050rm` | `<< 8 \| byte` big-endian accumulation |
+| `_nv013893rm` | chunk cap `[gsp+0x6c0] - 0x20`, `0x20` header, `+8 = len + 0x20`, `+0xc = 0x47` per packet — RPC continuation fragmentation |
 
 Inconclusive without analysis (decompiler warnings or no discriminating constants at symbol
 level), 11 symbols: `_nv041332rm`, `_nv041222rm`, `_nv041223rm`, `_nv041407rm`,
 `_nv041396rm`, `_nv041397rm`, `_nv041253rm`, `_nv041420rm`, `_nv041260rm`, `_nv041429rm`,
 `_nv034199rm`.
+
+The `send_rpc_fragmented` claim holds for `_nv013893rm`, but the same symbol is also cited on
+`recv_rpc_reassembled` (`gsp_transport.rs:402`). The send loop is unambiguous; the receive
+side is not visible in this body, which ends by reading `[gsp+0x6a8]+0x10` and returning a
+`0xffff` cap. Treat that second citation as unverified until the receive path is identified on
+its own.
 
 Wrong and corrected: `gsp_boot.rs` attributed `calculate_wpr_carveout_size` to
 `_nv041361rm` as `kgspGetCarveoutSize`. REA of 580.178.04 `_nv041361rm`
