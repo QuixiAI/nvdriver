@@ -8,8 +8,9 @@
 use crate::gpu::chip_arch::{ArchFamily, BootId, ChipProfile};
 use crate::gpu::gsp_boot::{
     bootstrap_riscv_os_early, calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-    init_wpr_meta_tu102, page_run_bytes, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily,
-    GspFwWprMeta, GspRadix3Layout, GspRiscvBootstrapArgs, PageRun, Tu102WprInputs,
+    init_wpr_meta_tu102, page_run_bytes, wpr_end_margin_tu102, Gh100WprInputs, GspBootstrapClass,
+    GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, GspRiscvBootstrapArgs, PageRun,
+    Tu102WprInputs, WprEndMarginInputs, GSP_FW_WPR_META_FLAG_RECOVERY_MARGIN_PRESENT,
 };
 use crate::gpu::gsp_image::{accepted_fw_versions, GspFirmware};
 use crate::gpu::gsp_rpc::{
@@ -774,11 +775,27 @@ pub fn prepare_gsp_boot(
 
     *wpr_meta_out = match profile.family {
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => {
+            // Stock first boot passes no override and has no previous attempt, so the
+            // end margin is 0 and the WPR end sits at the VBIOS-reserved top; see
+            // `wpr_end_margin_tu102` for the decompiled rule this encodes.
+            let non_wpr_heap_size = 0x10_0000;
+            let margin = wpr_end_margin_tu102(&WprEndMarginInputs {
+                override_mb: 0,
+                apply_override: false,
+                boot_attempts: 0,
+                prior_wpr_end: 0,
+                prior_non_wpr_heap_offset: 0,
+                frts_size: 0x10_0000,
+                bootloader_size: cfg.bootloader_size,
+                radix3_elf_size: fwimage_bytes,
+                fw_heap_size: gsp_fw_heap_size,
+                non_wpr_heap_size,
+            });
             let inp = Tu102WprInputs {
                 fb_size: cfg.fb_size,
                 vga_workspace_offset: None,
                 fb_cap_offset: None,
-                top_reserved_size: 0,
+                top_reserved_size: margin.bytes,
                 frts_size: 0x10_0000,
                 sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
                 size_of_radix3_elf: fwimage_bytes,
@@ -796,7 +813,13 @@ pub fn prepare_gsp_boot(
                 vgpu_host: false,
                 boost_clocks: false,
             };
-            init_wpr_meta_tu102(&inp).ok_or(NvStatus(0x25))?
+            let mut meta = init_wpr_meta_tu102(&inp).ok_or(NvStatus(0x25))?;
+            if margin.recovery_margin {
+                meta.flags |= GSP_FW_WPR_META_FLAG_RECOVERY_MARGIN_PRESENT;
+            } else {
+                meta.flags &= !GSP_FW_WPR_META_FLAG_RECOVERY_MARGIN_PRESENT;
+            }
+            meta
         }
         ArchFamily::Hopper
         | ArchFamily::Blackwell1

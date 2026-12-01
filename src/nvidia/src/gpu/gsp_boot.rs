@@ -12,6 +12,8 @@ pub const GSP_FW_WPR_META_REVISION: u64 = 1;
 pub const GSP_FW_WPR_META_VERIFIED: u64 = 0xa0a0_a0a0_a0a0_a0a0;
 
 pub const GSP_FW_WPR_META_FLAG_BOOST_CLOCKS: u8 = 1 << 0;
+/// `GSP_ARGUMENTS_FLAG_RECOVERY_MARGIN_PRESENT`: set when a recovery margin is applied.
+pub const GSP_FW_WPR_META_FLAG_RECOVERY_MARGIN_PRESENT: u8 = 1 << 1;
 pub const GSP_FW_WPR_META_FLAG_SRIOV_ENABLED: u8 = 1 << 2;
 /// 620.70.06 `GSP_FW_FLAGS_MULTI_GPU_NVLE_ENABLED` (`gsp_fw_wpr_meta.h:219`).
 pub const GSP_FW_WPR_META_FLAG_MULTI_GPU_NVLE: u8 = 1 << 3;
@@ -347,6 +349,78 @@ pub fn init_wpr_meta_gb10b(inp: &Gh100WprInputs) -> GspFwWprMeta {
     m
 }
 
+/// Inputs for [`wpr_end_margin_tu102`].
+pub struct WprEndMarginInputs {
+    /// `DRF_VAL(_REG, _RM_GSP_WPR_END_MARGIN, _MB, wprEndMarginOverride)`.
+    pub override_mb: u32,
+    /// `FLD_TEST_DRF(_REG, _RM_GSP_WPR_END_MARGIN, _APPLY, _ALWAYS, wprEndMarginOverride)`.
+    pub apply_override: bool,
+    pub boot_attempts: u32,
+    /// Layout left by a previous populate, or 0 on the first boot.
+    pub prior_wpr_end: u64,
+    pub prior_non_wpr_heap_offset: u64,
+    pub frts_size: u64,
+    pub bootloader_size: u64,
+    pub radix3_elf_size: u64,
+    pub fw_heap_size: u64,
+    pub non_wpr_heap_size: u64,
+}
+
+/// Result of [`wpr_end_margin_tu102`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WprEndMargin {
+    /// Bytes subtracted from the VBIOS-reserved top before the 128 KiB alignment.
+    pub bytes: u64,
+    /// Whether `GSP_ARGUMENTS_FLAG_RECOVERY_MARGIN_PRESENT` (bit 1 of `flags`, `+0xf1`) is set.
+    pub recovery_margin: bool,
+}
+
+/// Turing/Ampere/Ada WPR end margin, matching `kgspGetWprEndMargin_TU102`.
+///
+/// Derived from the 580.178.04 decompilation of `_nv041361rm` and the 620.73.04 source
+/// (`kernel_gsp_tu102.c:1359`, identical logic):
+///
+/// - `bytes = override_mb << 20`.
+/// - With no override: reuse the previous layout when one exists
+///   (`prior_wpr_end > prior_non_wpr_heap_offset` → the difference), otherwise sum
+///   `frts + bootloader + radix3 elf + fw heap + non-wpr heap`, then multiply by
+///   `boot_attempts` when it is nonzero.
+/// - The margin is only reported when the override says APPLY or a previous boot attempt
+///   exists. Otherwise `flags` bit 1 is cleared and the function returns 0, which is why a
+///   first boot places `gspFwWprEnd` at the VBIOS-reserved top with no margin at all.
+///
+/// The 580 assembly returns the computed margin whenever `override_mb != 0`, without testing
+/// the APPLY bit; that path is unreachable here because this driver never sets an override.
+pub const fn wpr_end_margin_tu102(inp: &WprEndMarginInputs) -> WprEndMargin {
+    let mut bytes = (inp.override_mb as u64) << 20;
+    if bytes == 0 {
+        if inp.prior_wpr_end > inp.prior_non_wpr_heap_offset {
+            bytes = inp.prior_wpr_end - inp.prior_non_wpr_heap_offset;
+        } else {
+            bytes = inp
+                .frts_size
+                .wrapping_add(inp.bootloader_size)
+                .wrapping_add(inp.radix3_elf_size)
+                .wrapping_add(inp.fw_heap_size)
+                .wrapping_add(inp.non_wpr_heap_size);
+        }
+        if inp.boot_attempts > 0 {
+            bytes = bytes.wrapping_mul(inp.boot_attempts as u64);
+        }
+    }
+    if inp.apply_override || inp.boot_attempts > 0 {
+        WprEndMargin {
+            bytes,
+            recovery_margin: true,
+        }
+    } else {
+        WprEndMargin {
+            bytes: 0,
+            recovery_margin: false,
+        }
+    }
+}
+
 /// Exact GSP-RM WPR heap size calculation matching `_nv041332rm` (`kgspCalculateWprHeapSize`).
 ///
 /// When `override_mb != 0`, clamps `override_mb` into `[min_mb, min(max_mb, cap_mb)]` and returns
@@ -392,7 +466,11 @@ pub const fn calculate_wpr_heap_size(
     size
 }
 
-/// Exact GSP-RM WPR2 carveout size calculation matching `_nv041361rm` (`kgspGetCarveoutSize`).
+/// Exact GSP-RM WPR2 carveout size calculation (`kgspGetCarveoutSize`).
+///
+/// The 580 symbol implementing it has not been identified yet. `_nv041361rm`, cited here
+/// before, decompiles to `kgspGetWprEndMargin` (MB override `& 0x7fff_ffff << 20`, then the
+/// `gspFwWprEnd - nonWprHeapOffset` fallback and the size sum), so it is not this function.
 ///
 /// Returns `(carveout_bytes, carveout_flag_set)` where `carveout_flag_set` corresponds to bit 1
 /// (`0x02`) of `GspFwWprMeta.flags` (`+0xf1`).
@@ -733,6 +811,102 @@ mod tests {
     use super::*;
     extern crate std;
     use std::vec;
+
+    #[test]
+    fn wpr_end_margin_is_zero_without_override_or_retry() {
+        // Stock's first boot: no override, no previous attempt. The size sum is computed and
+        // thrown away (`_nv041361rm` clears flags bit 1 and returns 0), so the margin is 0
+        // even with a 18 MB radix3 ELF and 1 MB heaps in play.
+        let inp = WprEndMarginInputs {
+            override_mb: 0,
+            apply_override: false,
+            boot_attempts: 0,
+            prior_wpr_end: 0,
+            prior_non_wpr_heap_offset: 0,
+            frts_size: 0x10_0000,
+            bootloader_size: 0x1000,
+            radix3_elf_size: 0x11_63_000,
+            fw_heap_size: 0x0600_0000,
+            non_wpr_heap_size: 0x10_0000,
+        };
+        assert_eq!(
+            wpr_end_margin_tu102(&inp),
+            WprEndMargin {
+                bytes: 0,
+                recovery_margin: false
+            }
+        );
+    }
+
+    #[test]
+    fn wpr_end_margin_sums_and_scales_after_a_failed_attempt() {
+        let inp = WprEndMarginInputs {
+            override_mb: 0,
+            apply_override: false,
+            boot_attempts: 2,
+            prior_wpr_end: 0,
+            prior_non_wpr_heap_offset: 0,
+            frts_size: 0x10_0000,
+            bootloader_size: 0x1000,
+            radix3_elf_size: 0x11_63_000,
+            fw_heap_size: 0x0600_0000,
+            non_wpr_heap_size: 0x10_0000,
+        };
+        let sum = 0x10_0000u64 + 0x1000 + 0x11_63_000 + 0x0600_0000 + 0x10_0000;
+        assert_eq!(
+            wpr_end_margin_tu102(&inp),
+            WprEndMargin {
+                bytes: sum * 2,
+                recovery_margin: true
+            }
+        );
+    }
+
+    #[test]
+    fn wpr_end_margin_prefers_the_previous_layout() {
+        let inp = WprEndMarginInputs {
+            override_mb: 0,
+            apply_override: false,
+            boot_attempts: 1,
+            prior_wpr_end: 0x1_0000_0000,
+            prior_non_wpr_heap_offset: 0x0f00_0000,
+            frts_size: 0x10_0000,
+            bootloader_size: 0x1000,
+            radix3_elf_size: 0x11_63_000,
+            fw_heap_size: 0x0600_0000,
+            non_wpr_heap_size: 0x10_0000,
+        };
+        assert_eq!(
+            wpr_end_margin_tu102(&inp),
+            WprEndMargin {
+                bytes: 0x1_0000_0000 - 0x0f00_0000,
+                recovery_margin: true
+            }
+        );
+    }
+
+    #[test]
+    fn wpr_end_margin_override_is_in_megabytes() {
+        let inp = WprEndMarginInputs {
+            override_mb: 32,
+            apply_override: true,
+            boot_attempts: 0,
+            prior_wpr_end: 0,
+            prior_non_wpr_heap_offset: 0,
+            frts_size: 0,
+            bootloader_size: 0,
+            radix3_elf_size: 0,
+            fw_heap_size: 0,
+            non_wpr_heap_size: 0,
+        };
+        assert_eq!(
+            wpr_end_margin_tu102(&inp),
+            WprEndMargin {
+                bytes: 32 << 20,
+                recovery_margin: true
+            }
+        );
+    }
 
     #[test]
     fn tu102_wpr_layout_matches_nv041392rm_alignments() {
