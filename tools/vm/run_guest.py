@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from pathlib import Path
-import subprocess,json,hashlib,re,argparse
+import subprocess,json,hashlib,re,argparse,os
 from guest_results import validate_guest_results
 parser=argparse.ArgumentParser();parser.add_argument("--iommu",action="store_true");options=parser.parse_args()
-R=Path(__file__).resolve().parents[2];O=R/'target/vm';args=['sudo','-n','-u','geodd','-g','kvm','qemu-system-x86_64','-machine','q35,accel=kvm','-cpu','host','-m','512','-smp','2','-nodefaults','-display','none','-serial','stdio','-monitor','none','-no-reboot','-nic','none','-device','edu,addr=01.0,dma_mask=4294967295','-kernel',str(O/'vmlinuz'),'-initrd',str(O/'initramfs.cpio.gz'),'-append','console=ttyS0 rdinit=/init panic=-1 nokaslr']
+R=Path(__file__).resolve().parents[2];O=R/'target/vm'
+prefix=[] if os.access('/dev/kvm',os.R_OK|os.W_OK) else ['sudo','-n','-g','kvm']
+args=prefix+['qemu-system-x86_64','-machine','q35,accel=kvm','-cpu','host','-m','512','-smp','2','-nodefaults','-display','none','-serial','stdio','-monitor','none','-no-reboot','-nic','none','-device','edu,addr=01.0,dma_mask=4294967295','-kernel',str(O/'vmlinuz'),'-initrd',str(O/'initramfs.cpio.gz'),'-append','console=ttyS0 rdinit=/init panic=-1 nokaslr']
 if options.iommu:
  args[args.index('-append')+1]+=' intel_iommu=on iommu.strict=1'
  args+=['-device','intel-iommu,intremap=off,caching-mode=on']
