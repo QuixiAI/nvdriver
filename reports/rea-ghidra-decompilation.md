@@ -26,8 +26,9 @@ lands in `/tmp`.
 
 ```sh
 export GHIDRA_HEADLESS_MAXMEM=6G
-export GHIDRA_HEADLESS_JAVA_OPTIONS="-XX:ActiveProcessorCount=4 -XX:-UsePerfData"
 export TMPDIR="$HOME/nvdriver-analysis/ghidra/tmp"
+mkdir -p "$TMPDIR"
+export GHIDRA_HEADLESS_JAVA_OPTIONS="-XX:ActiveProcessorCount=4 -XX:-UsePerfData -Djava.io.tmpdir=$TMPDIR"
 
 analyzeHeadless "$HOME/nvdriver-analysis/ghidra/projects" rm580 -import \
   ~/nvdriver-analysis/580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary -noanalysis
@@ -98,9 +99,11 @@ level), 10 symbols: `_nv041332rm`, `_nv041222rm`, `_nv041223rm`, `_nv041407rm`,
 `_nv034199rm`.
 
 Wrong and corrected: `gsp_boot.rs` attributed `calculate_wpr_carveout_size` to
-`_nv041361rm` (`kgspGetCarveoutSize`), but that symbol is `kgspGetWprEndMargin`. The comment
-now says the carveout symbol is unidentified instead of naming the wrong one. No behaviour
-change.
+`_nv041361rm` as `kgspGetCarveoutSize`. REA of 580.178.04 `_nv041361rm`
+(`0x6887550`-`0x688756e`) shows the symbol is `kgspGetWprEndMargin`, and
+`calculate_wpr_carveout_size` is an earlier implementation of that same function — the
+attribution held, the name did not. `gsp_boot.rs` is not part of this PR's diff; the naming
+fix belongs with #41, and nothing here changes behaviour.
 
 ## Caveats
 

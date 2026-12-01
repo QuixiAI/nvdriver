@@ -8,6 +8,9 @@
 #
 # One-time project setup (per release), outside /tmp:
 #   export GHIDRA_HEADLESS_MAXMEM=6G
+#   export TMPDIR="$HOME/nvdriver-analysis/ghidra/tmp"
+#   mkdir -p "$TMPDIR"
+#   export GHIDRA_HEADLESS_JAVA_OPTIONS="-Djava.io.tmpdir=$TMPDIR"
 #   analyzeHeadless "$REA_PROJECT_DIR" rm580 -import \
 #       ~/nvdriver-analysis/580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary -noanalysis
 #   analyzeHeadless "$REA_PROJECT_DIR" rm620 -import \
