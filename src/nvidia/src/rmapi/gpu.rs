@@ -3867,9 +3867,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
+            .is_some_and(|facts| facts.is_gv100() || facts.arch()[0] >= 0x160)
         {
-            // The format constants of `vaspace` are a GV100's (GA10x shares MMU v2).
+            // The format constants of `vaspace` are a GV100's (GA10x+ shares MMU v2/v3).
             return status::NOT_SUPPORTED;
         }
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
@@ -4063,7 +4063,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+            .is_some_and(|facts| facts.is_gv100() || facts.arch()[0] >= 0x160)
         {
             return status::NOT_SUPPORTED;
         }
@@ -4088,13 +4088,45 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         )
     }
 
+    /// 0xde (`RM_USER_SHARED_DATA`): 4 KiB sysmem page shared with userspace.
+    fn user_shared_data(&mut self, object: &ObjectRef) -> NvStatus {
+        let Some(device) = self.device_above(object) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if !self.classes.memory.has_room() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let pages = match self.os.alloc_pages(device.gpu_id, 1, 0x1000, true, 0, -1) {
+            Ok(pages) => pages,
+            Err(status) => return status,
+        };
+        self.memory_entry(
+            object,
+            memory::Object {
+                client: object.client,
+                handle: object.handle,
+                gpu: device.gpu_id,
+                size: 0x1000,
+                backing: Backing::System {
+                    pages,
+                    contiguous: true,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                },
+                p2p: 0,
+                duped: false,
+            },
+        )
+    }
+
     /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
     fn video_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
         let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.is_gv100() || facts.is_ga10x() => facts.video,
+            Some(facts) if facts.is_gv100() || facts.arch()[0] >= 0x160 => facts.video,
             _ => None,
         };
         let Some(region) = region else {
@@ -4431,7 +4463,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+            .is_some_and(|facts| facts.is_gv100() || facts.arch()[0] >= 0x160)
         {
             return Err(status::NOT_SUPPORTED);
         }
@@ -4852,17 +4884,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
-            // Turing / Ampere usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
-            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
-            // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
-            0xde => {
-                let mut synth = [0u8; memory::PARAMS];
-                put(&mut synth, 0, 0x4e56_5253);
-                put(&mut synth, 24, 0x2a00_0000);
-                put(&mut synth, 64, 0x4000);
-                self.system_memory(object, &mut synth)
+            // Turing / Ampere / Hopper usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
+            memory::CLASS_TURING_USERMODE
+            | memory::CLASS_AMPERE_USERMODE
+            | memory::CLASS_HOPPER_USERMODE => {
+                self.register_window(object, 0xbb_0000, 0x1_0000, true)
             }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
+            memory::CLASS_USER_SHARED_DATA => self.user_shared_data(object),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL => self.gpfifo_channel(object, params, scope),

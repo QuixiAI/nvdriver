@@ -1701,6 +1701,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.server.close_owner(owner, &mut bound)
     }
 
+    /// Returns `true` if `client` is a live client owned by `owner`.
+    pub fn client_owned_by(&self, client: u32, owner: u64) -> bool {
+        self.server.client_owner(client) == Some(owner)
+    }
+
+    /// Collects the handles of all live clients owned by `owner` into `out`.
+    pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
+        self.server.clients_of_owner(owner, out)
+    }
+
+    /// Updates a GPU's UUID and initialized state from live GSP-RM `GET_GSP_STATIC_INFO`.
+    pub fn set_gpu_gsp_static_info(&mut self, minor: u32, uuid: [u8; 16]) {
+        if let Some(facts) = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
+        {
+            if uuid != [0u8; 16] {
+                facts.uuid = uuid;
+            }
+            facts.gpu_initialized = true;
+        }
+    }
+
     /// A file of the device node with this minor number was opened. The first open
     /// attaches the GPU; in the original that open has run the PreInit pass before any
     /// client can see the GPU, so the class database is the swept one from then on.
