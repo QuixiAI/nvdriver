@@ -63,11 +63,12 @@ pub const SYS_FIFO_PAGE: u64 = 4096;
 pub const SYS_FIFO_VA: u64 = 0x20000;
 pub const SYS_FIFO_INSTANCE_OFFSET: u64 = SYS_FIFO_PAGE;
 pub const SYS_FIFO_ROOT_OFFSET: u64 = 2 * SYS_FIFO_PAGE;
-pub const SYS_FIFO_DMA_BYTES: u64 = 7 * SYS_FIFO_PAGE;
+pub const SYS_FIFO_BAR1_INSTANCE_OFFSET: u64 = 7 * SYS_FIFO_PAGE;
+pub const SYS_FIFO_DMA_BYTES: u64 = 8 * SYS_FIFO_PAGE;
 
 /// One isolated 4 KiB scratch mapping. All values use the bus address of
 /// the coherent DMA allocation. The image is unpublished and nonreplayable.
-pub fn pascal_sys_fifo_vm_image(dma: u64) -> Option<[(u64, u64); 7]> {
+pub fn pascal_sys_fifo_vm_image(dma: u64) -> Option<[(u64, u64); 9]> {
     use super::legacy_hal::mmu_v2_pascal::{self as mmu, Aperture};
     use crate::mmu::ramin;
 
@@ -131,6 +132,14 @@ pub fn pascal_sys_fifo_vm_image(dma: u64) -> Option<[(u64, u64); 7]> {
         ),
         (
             SYS_FIFO_INSTANCE_OFFSET + 0x208,
+            SYS_FIFO_VA + SYS_FIFO_PAGE - 1,
+        ),
+        (
+            SYS_FIFO_BAR1_INSTANCE_OFFSET + u64::from(root.low.offset),
+            u64::from(root.low.value) | (u64::from(root.high.value) << 32),
+        ),
+        (
+            SYS_FIFO_BAR1_INSTANCE_OFFSET + 0x208,
             SYS_FIFO_VA + SYS_FIFO_PAGE - 1,
         ),
     ])

@@ -34,6 +34,9 @@ extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pci_bar1_map(pci: *mut core::ffi::c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_unmap(pci: *mut core::ffi::c_void);
+    fn nv_rs_pci_bar1_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1610,8 +1613,29 @@ const NOTE_PASCAL_SYS_FIFO_PREPARED: u32 = 0x4c47_0050;
 const NOTE_PASCAL_SYS_FIFO_BOUND: u32 = 0x4c47_0051;
 const NOTE_PASCAL_SYS_FIFO_BIND_MISMATCH: u32 = 0x4c47_0052;
 
-// Stage the first Pascal semaphore submission on an actual Linux DMA page.
-// No CPU/DMA address is programmed into PFIFO during this preflight.
+const NOTE_PASCAL_BAR1_BIND: u32 = 0x4c47_0053;
+const NOTE_PASCAL_BAR1_READBACK: u32 = 0x4c47_0054;
+const NOTE_PASCAL_BAR1_ERROR: u32 = 0x4c47_0055;
+const NOTE_PASCAL_FIFO_BIND_ERROR: u32 = 0x4c47_0056;
+const PASCAL_BAR1_VIRTUAL: u32 = 1 << 31;
+const PASCAL_BAR1_SYS_COHERENT: u32 = 2 << 28;
+
+fn wait_pascal_bar1(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    for _ in 0..1000 {
+        let word = guard.read(nv_rs_core::mmu::bar1_setup::BIND_STATUS)?;
+        if word == u32::MAX || word >> 20 == 0xbad {
+            return Err(-5);
+        }
+        if word & 3 == 0 {
+            return Ok(());
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(-110)
+}
+
+// Prove one BAR1-to-DMA translation before publishing USERD or the channel.
+// The channel remains disabled throughout, and is detached before BAR1.
 fn prepare_pascal_sys_fifo(
     pci: *mut core::ffi::c_void,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
@@ -1624,14 +1648,19 @@ fn prepare_pascal_sys_fifo(
         dma::Backend, fifo,
         gpu::gp100_ce_scrub::{
             pascal_fence_submission, pascal_sys_fifo_translate, pascal_sys_fifo_vm_image,
-            pascal_sys_ramfc, SYS_FIFO_DMA_BYTES, SYS_FIFO_GPFIFO_OFFSET, SYS_FIFO_INSTANCE_OFFSET,
-            SYS_FIFO_PAGE, SYS_FIFO_VA,
+            pascal_sys_ramfc, SYS_FIFO_BAR1_INSTANCE_OFFSET, SYS_FIFO_DMA_BYTES,
+            SYS_FIFO_GPFIFO_OFFSET, SYS_FIFO_INSTANCE_OFFSET, SYS_FIFO_PAGE,
+            SYS_FIFO_USERD_OFFSET, SYS_FIFO_VA,
         },
         mmu::ramin::Aperture,
     };
 
     const PUSH_OFFSET: u64 = 0x200;
     const SEMAPHORE_OFFSET: u64 = 0x300;
+    const BAR1_PROOF_OFFSET: u64 = 0x400;
+    const BAR1_PROOF: u32 = 0x51de_100b;
+    const USERD_BYTES: u64 = 0x200;
+    const FIFO_BIND_ERROR: u32 = 0x252c;
 
     let (entry, push) = pascal_fence_submission(
         chip, SYS_FIFO_VA + PUSH_OFFSET, SYS_FIFO_VA + SEMAPHORE_OFFSET, 0x17,
@@ -1672,7 +1701,7 @@ fn prepare_pascal_sys_fifo(
                 .map_err(|e| e.0)?;
         }
         let mut bytes = [0u8; 32];
-        for (offset, words) in [(SYS_FIFO_GPFIFO_OFFSET, &entry[..]), (PUSH_OFFSET, &push[..]), (SEMAPHORE_OFFSET, &[0u32][..])] {
+        for (offset, words) in [(SYS_FIFO_GPFIFO_OFFSET, &entry[..]), (PUSH_OFFSET, &push[..]), (SEMAPHORE_OFFSET, &[0u32][..]), (BAR1_PROOF_OFFSET, &[BAR1_PROOF][..])] {
             let n = words.len() * 4;
             for (slot, word) in bytes[..n].chunks_exact_mut(4).zip(words) {
                 slot.copy_from_slice(&word.to_le_bytes());
@@ -1718,8 +1747,11 @@ fn prepare_pascal_sys_fifo(
     })();
 
     let result = if prepared.is_ok() {
-        let mut bound = None;
-        use nv_rs_core::gpu::legacy_hal::fifo as pfifo;
+        use nv_rs_core::{fifo::load::BAR1_USERD_BASE, gpu::legacy_hal::fifo as pfifo, mmu::bar1_setup::BAR1_BLOCK};
+        let mut bound = false;
+        let mut mapped = false;
+        let mut original_bar1 = None;
+        let mut userd_published = false;
         let instance_reg = pfifo::NV_PCCSR_CHANNEL_INST_BASE + channel * pfifo::NV_PCCSR_CHANNEL_STRIDE;
         let state_reg = pfifo::ccsr_status_reg(channel);
         let attempt = (|| {
@@ -1729,27 +1761,87 @@ fn prepare_pascal_sys_fifo(
             {
                 return Err(-16);
             }
+            let previous = guard.read(BAR1_BLOCK)?;
+            if previous == u32::MAX || previous >> 20 == 0xbad
+                || previous & PASCAL_BAR1_VIRTUAL != 0
+                || guard.read(BAR1_USERD_BASE)? != 0
+                || u64::from(channel) * USERD_BYTES != SYS_FIFO_USERD_OFFSET
+            {
+                return Err(-16);
+            }
+            wait_pascal_bar1(guard)?;
+            let rc = unsafe { nv_rs_pci_bar1_map(pci, SYS_FIFO_VA, SYS_FIFO_PAGE) };
+            if rc != 0 {
+                return Err(rc);
+            }
+            mapped = true;
+            original_bar1 = Some(previous);
+            let bar1_instance = mapping.address + SYS_FIFO_BAR1_INSTANCE_OFFSET;
+            let bar1 = PASCAL_BAR1_VIRTUAL | PASCAL_BAR1_SYS_COHERENT | (bar1_instance >> 12) as u32;
+            guard.write(BAR1_BLOCK, bar1)?;
+            wait_pascal_bar1(guard)?;
+            let observed = guard.read(BAR1_BLOCK)?;
+            unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_BAR1_BIND, observed) };
+            if observed != bar1 {
+                return Err(-5);
+            }
+            let mut proof = 0;
+            let rc = unsafe { nv_rs_pci_bar1_read32(pci, BAR1_PROOF_OFFSET, &mut proof) };
+            if rc != 0 {
+                return Err(rc);
+            }
+            unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_BAR1_READBACK, proof) };
+            if proof != BAR1_PROOF {
+                return Err(-5);
+            }
+            userd_published = true;
+            let userd = (1 << 28) | (SYS_FIFO_VA >> 12) as u32;
+            guard.write(BAR1_USERD_BASE, userd)?;
+            if guard.read(BAR1_USERD_BASE)? != userd {
+                return Err(-5);
+            }
             let word = fifo::ccsr_binding(mapping.address + SYS_FIFO_INSTANCE_OFFSET, Aperture::SystemCoherent)
                 .map_err(|_| -22)?;
             // Publish only the instance pointer. The channel stays disabled
             // and no runlist, GP_PUT, or doorbell is programmed.
-            bound = Some(instance_reg);
+            bound = true;
             guard.write(instance_reg, word)?;
             let observed = guard.read(instance_reg)?;
             if observed != word {
                 unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_SYS_FIFO_BIND_MISMATCH, observed) };
+                if let Ok(reason) = guard.read(FIFO_BIND_ERROR) {
+                    unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_FIFO_BIND_ERROR, reason) };
+                }
                 return Err(-5);
             }
             Ok(())
         })();
-        if let Some(reg) = bound {
-            // A failed MMIO write can have reached the device. Retain the DMA
-            // context if the instance pointer cannot be proven detached.
-            let clear = guard.write(reg, 0);
-            let restored = guard.read(reg);
-            if clear.is_err() || restored != Ok(0) {
+        if mapped {
+            unsafe { nv_rs_pci_bar1_unmap(pci) };
+        }
+        // A failed MMIO write can have reached the device. Any failure to
+        // detach the GPU-side references deliberately retains the DMA.
+        if bound {
+            guard.write(instance_reg, 0)?;
+            if guard.read(instance_reg)? != 0 {
                 return Err(-5);
             }
+        }
+        if userd_published {
+            guard.write(BAR1_USERD_BASE, 0)?;
+            if guard.read(BAR1_USERD_BASE)? != 0 {
+                return Err(-5);
+            }
+        }
+        if let Some(previous) = original_bar1 {
+            guard.write(BAR1_BLOCK, previous)?;
+            wait_pascal_bar1(guard)?;
+            if guard.read(BAR1_BLOCK)? != previous {
+                return Err(-5);
+            }
+        }
+        if let Err(error) = attempt {
+            unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_BAR1_ERROR, error as u32) };
         }
         if attempt.is_ok() {
             unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_SYS_FIFO_BOUND, channel) };
@@ -1923,8 +2015,8 @@ fn boot_maxwell_pascal_pre_gsp(
             nv_rs_bringup_note(pci, NOTE_PASCAL_PROTECTION_RESTORED, 1);
         };
         let runlist = runlists[0].ok_or(-95)?;
-        let channel = profile.max_channels.checked_sub(1).ok_or(-22)?;
-        prepare_pascal_sys_fifo(pci, profile.id, runlist, channel, &mut guard)?;
+        // USERD for channel 4 starts 0x800 bytes into its BAR1 page.
+        prepare_pascal_sys_fifo(pci, profile.id, runlist, 4, &mut guard)?;
         unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_SYS_FIFO_PREPARED, u32::from(runlist)) };
         return Err(-95);
     }

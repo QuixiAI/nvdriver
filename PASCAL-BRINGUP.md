@@ -26,3 +26,11 @@ channel. It attempts to program, verify, and clear the instance pointer without
 enabling the channel or scheduling a runlist. GPU execution and a CUDA
 context remain separate milestones. Hardware results above refer to earlier
 lab builds.
+
+### Experimental BAR1 translation branch
+
+This follow-up attempts a BAR1 readback from a known word in the coherent DMA
+buffer before publishing USERD or the disabled channel's instance pointer.
+It does not schedule a runlist or submit workload commands. Successful BAR1
+readback, context creation, and GPU execution have not been established on
+this branch. Use it only as a diagnostic branch on a test host.
