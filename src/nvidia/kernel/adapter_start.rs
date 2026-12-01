@@ -1755,6 +1755,8 @@ fn boot_maxwell_pascal_pre_gsp(
         extern "C" {
             fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
         }
+        // The parking helper releases this lock while idle and reacquires it before teardown.
+        let _api = unsafe { ApiGuard::acquire() };
         unsafe {
             crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
