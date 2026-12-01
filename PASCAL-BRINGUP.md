@@ -18,3 +18,11 @@ digits without separators. `NVDRIVER_P100_PDI_LOW` and
 `NVDRIVER_P100_PDI_HIGH` supply the matching GPU information words in hex
 without a prefix. Use values captured from the matching card only. Do not
 substitute invented values or a different GPU's capture.
+
+### System-memory FIFO diagnostic
+
+The follow-up builds and reads back a RAMFC image for a disabled Pascal
+channel. It attempts to program, verify, and clear the instance pointer without
+enabling the channel or scheduling a runlist. GPU execution and a CUDA
+context remain separate milestones. Hardware results above refer to earlier
+lab builds.

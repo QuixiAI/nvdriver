@@ -1607,6 +1607,8 @@ const NOTE_PASCAL_CAPACITY_MIB: u32 = 0x4c47_0031;
 const NOTE_PASCAL_WINDOW_CHECK: u32 = 0x4c47_0032;
 const NOTE_PASCAL_CE_RUNLIST: u32 = 0x4c47_0040;
 const NOTE_PASCAL_SYS_FIFO_PREPARED: u32 = 0x4c47_0050;
+const NOTE_PASCAL_SYS_FIFO_BOUND: u32 = 0x4c47_0051;
+const NOTE_PASCAL_SYS_FIFO_BIND_MISMATCH: u32 = 0x4c47_0052;
 
 // Stage the first Pascal semaphore submission on an actual Linux DMA page.
 // No CPU/DMA address is programmed into PFIFO during this preflight.
@@ -1614,18 +1616,20 @@ fn prepare_pascal_sys_fifo(
     pci: *mut core::ffi::c_void,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     runlist: u8,
+    channel: u32,
+    guard: &mut LockedGpuRegisters,
 ) -> Result<(), i32> {
     use crate::dma::LinuxDma;
     use nv_rs_core::{
         dma::Backend, fifo,
         gpu::gp100_ce_scrub::{
             pascal_fence_submission, pascal_sys_fifo_translate, pascal_sys_fifo_vm_image,
-            SYS_FIFO_DMA_BYTES, SYS_FIFO_PAGE, SYS_FIFO_VA,
+            pascal_sys_ramfc, SYS_FIFO_DMA_BYTES, SYS_FIFO_GPFIFO_OFFSET, SYS_FIFO_INSTANCE_OFFSET,
+            SYS_FIFO_PAGE, SYS_FIFO_VA,
         },
         mmu::ramin::Aperture,
     };
 
-    const GPFIFO_OFFSET: u64 = 0x100;
     const PUSH_OFFSET: u64 = 0x200;
     const SEMAPHORE_OFFSET: u64 = 0x300;
 
@@ -1656,14 +1660,19 @@ fn prepare_pascal_sys_fifo(
             .map_err(|_| -22)?;
         let vm = pascal_sys_fifo_vm_image(mapping.address).ok_or(-22)?;
         let zero = [0u8; 128];
-        for offset in (SYS_FIFO_PAGE..SYS_FIFO_DMA_BYTES).step_by(zero.len()) {
+        for offset in (0..SYS_FIFO_DMA_BYTES).step_by(zero.len()) {
             unsafe { dma.write_backing(&backing, offset, &zero) }.map_err(|e| e.0)?;
         }
         for (offset, word) in vm {
             unsafe { dma.write_backing(&backing, offset, &word.to_le_bytes()) }.map_err(|e| e.0)?;
         }
+        let ramfc = pascal_sys_ramfc(mapping.address, channel).ok_or(-22)?;
+        for (offset, word) in ramfc {
+            unsafe { dma.write_backing(&backing, SYS_FIFO_INSTANCE_OFFSET + u64::from(offset), &word.to_le_bytes()) }
+                .map_err(|e| e.0)?;
+        }
         let mut bytes = [0u8; 32];
-        for (offset, words) in [(GPFIFO_OFFSET, &entry[..]), (PUSH_OFFSET, &push[..]), (SEMAPHORE_OFFSET, &[0u32][..])] {
+        for (offset, words) in [(SYS_FIFO_GPFIFO_OFFSET, &entry[..]), (PUSH_OFFSET, &push[..]), (SEMAPHORE_OFFSET, &[0u32][..])] {
             let n = words.len() * 4;
             for (slot, word) in bytes[..n].chunks_exact_mut(4).zip(words) {
                 slot.copy_from_slice(&word.to_le_bytes());
@@ -1688,7 +1697,7 @@ fn prepare_pascal_sys_fifo(
             let hi = unsafe { dma.read_shared_word(&backing, &mapping, offset + 4) }.ok()?;
             Some(u64::from(lo) | (u64::from(hi) << 32))
         };
-        for offset in [GPFIFO_OFFSET, PUSH_OFFSET, SEMAPHORE_OFFSET] {
+        for offset in [SYS_FIFO_GPFIFO_OFFSET, PUSH_OFFSET, SEMAPHORE_OFFSET] {
             if pascal_sys_fifo_translate(mapping.address, SYS_FIFO_VA + offset, read64)
                 != Some(mapping.address + offset)
             {
@@ -1698,12 +1707,61 @@ fn prepare_pascal_sys_fifo(
         if pascal_sys_fifo_translate(mapping.address, SYS_FIFO_VA - 4, read64).is_some() {
             return Err(-5);
         }
+        for (offset, word) in ramfc {
+            let read = unsafe { dma.read_shared_word(&backing, &mapping, SYS_FIFO_INSTANCE_OFFSET + u64::from(offset)) }
+                .map_err(|e| e.0)?;
+            if read != word {
+                return Err(-5);
+            }
+        }
         Ok(())
     })();
+
+    let result = if prepared.is_ok() {
+        let mut bound = None;
+        use nv_rs_core::gpu::legacy_hal::fifo as pfifo;
+        let instance_reg = pfifo::NV_PCCSR_CHANNEL_INST_BASE + channel * pfifo::NV_PCCSR_CHANNEL_STRIDE;
+        let state_reg = pfifo::ccsr_status_reg(channel);
+        let attempt = (|| {
+            if guard.read(instance_reg)? != 0 || guard.read(state_reg)? != 0
+                || guard.read(pfifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + u32::from(runlist) * 8)?
+                    & pfifo::NV_PFIFO_ENG_RUNLIST_PENDING_BIT != 0
+            {
+                return Err(-16);
+            }
+            let word = fifo::ccsr_binding(mapping.address + SYS_FIFO_INSTANCE_OFFSET, Aperture::SystemCoherent)
+                .map_err(|_| -22)?;
+            // Publish only the instance pointer. The channel stays disabled
+            // and no runlist, GP_PUT, or doorbell is programmed.
+            bound = Some(instance_reg);
+            guard.write(instance_reg, word)?;
+            let observed = guard.read(instance_reg)?;
+            if observed != word {
+                unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_SYS_FIFO_BIND_MISMATCH, observed) };
+                return Err(-5);
+            }
+            Ok(())
+        })();
+        if let Some(reg) = bound {
+            // A failed MMIO write can have reached the device. Retain the DMA
+            // context if the instance pointer cannot be proven detached.
+            let clear = guard.write(reg, 0);
+            let restored = guard.read(reg);
+            if clear.is_err() || restored != Ok(0) {
+                return Err(-5);
+            }
+        }
+        if attempt.is_ok() {
+            unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_SYS_FIFO_BOUND, channel) };
+        }
+        attempt
+    } else {
+        prepared
+    };
     dma.unmap(&backing, &mapping).map_err(|e| e.0)?;
     dma.release(&backing).map_err(|e| e.0)?;
     dma.close_in_place().map_err(|e| e.0)?;
-    prepared
+    result
 }
 
 fn snapshot_pascal_selector<const N: usize>(
@@ -1865,8 +1923,8 @@ fn boot_maxwell_pascal_pre_gsp(
             nv_rs_bringup_note(pci, NOTE_PASCAL_PROTECTION_RESTORED, 1);
         };
         let runlist = runlists[0].ok_or(-95)?;
-        drop(guard);
-        prepare_pascal_sys_fifo(pci, profile.id, runlist)?;
+        let channel = profile.max_channels.checked_sub(1).ok_or(-22)?;
+        prepare_pascal_sys_fifo(pci, profile.id, runlist, channel, &mut guard)?;
         unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_SYS_FIFO_PREPARED, u32::from(runlist)) };
         return Err(-95);
     }

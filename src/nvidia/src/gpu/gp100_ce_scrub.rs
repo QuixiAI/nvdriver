@@ -184,6 +184,44 @@ pub fn pascal_sys_fifo_translate(
     page.phys_addr.checked_add(va & (SYS_FIFO_PAGE - 1))
 }
 
+pub const SYS_FIFO_GPFIFO_OFFSET: u64 = 0x100;
+pub const SYS_FIFO_USERD_OFFSET: u64 = 0x800;
+pub const SYS_FIFO_ENTRIES: u32 = 8;
+
+/// Build the legacy RAMFC fields for the unpublished system-memory channel.
+pub fn pascal_sys_ramfc(dma: u64, channel: u32) -> Option<[(u32, u32); 14]> {
+    use crate::{fifo, mmu::ramin::Aperture};
+
+    if dma == 0
+        || dma & (SYS_FIFO_PAGE - 1) != 0
+        || dma.checked_add(SYS_FIFO_DMA_BYTES)? > 1u64 << 32
+        || channel >= 4096
+    {
+        return None;
+    }
+    let userd = fifo::userd_words(dma + SYS_FIFO_USERD_OFFSET, Aperture::SystemCoherent).ok()?;
+    let gp_base = SYS_FIFO_VA + SYS_FIFO_GPFIFO_OFFSET;
+    Some([
+        (0x08, userd[0]),
+        (0x0c, userd[1]),
+        (0x10, 0xface),
+        (0x30, 0xffff_f902),
+        (0x48, gp_base as u32),
+        (
+            0x4c,
+            ((gp_base >> 32) as u32) | (SYS_FIFO_ENTRIES.trailing_zeros() << 16),
+        ),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0001),
+        (0x9c, 0x0000_0100),
+        (0xac, 0x0000_001f),
+        (0xe4, 0x20),
+        (0xe8, channel),
+        (0xf8, 0x1000_3080),
+        (0xfc, 0x1000_0010),
+    ])
+}
+
 pub struct ScrubRequest {
     pub destination: u64,
     pub bytes: u64,
@@ -323,6 +361,16 @@ mod tests {
         end: 0x4_1000_0000,
     };
     const SEM: u64 = 0x12_3456_7800;
+
+    #[test]
+    fn pascal_sys_ramfc_points_to_coherent_userd_and_gpfifo() {
+        let words = pascal_sys_ramfc(0x1234_0000, 4095).unwrap();
+        assert_eq!(words[0..2], [(8, 0x1234_0802), (12, 0)]);
+        assert_eq!(words[4..6], [(0x48, 0x20100), (0x4c, 0x30000)]);
+        assert_eq!(words[11], (0xe8, 4095));
+        assert!(pascal_sys_ramfc(0x1234_0001, 0).is_none());
+        assert!(pascal_sys_ramfc(0x1234_0000, 4096).is_none());
+    }
 
     #[test]
     fn pascal_sys_fifo_vm_maps_only_its_scratch_page() {
