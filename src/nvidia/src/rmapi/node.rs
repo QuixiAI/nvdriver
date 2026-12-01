@@ -1094,6 +1094,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             system::ESC_WAIT_OPEN_COMPLETE => {
                 return system::wait_open_complete(top);
             }
+            escape::STATUS_CODE => {
+                if !control_node {
+                    return EINVAL;
+                }
+                return inventory::adapter_status(top, &self.gpus);
+            }
             system::ESC_CARD_INFO
             | system::ESC_ATTACH_GPUS_TO_FD
             | system::ESC_SYS_PARAMS

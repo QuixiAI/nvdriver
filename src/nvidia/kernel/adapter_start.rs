@@ -25,6 +25,8 @@ use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
 extern "C" {
     fn nv_rs_rm_api_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
     fn nv_rs_bringup_level() -> u32;
@@ -1593,6 +1595,180 @@ const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
 const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
+const NOTE_GP100_WPR_START: u32 = 0x4c47_0005;
+const NOTE_GP100_WPR_LIMIT: u32 = 0x4c47_0006;
+const NOTE_GP100_WPR_SELECTOR: u32 = 0x4c47_0007;
+
+// Raw diagnostic snapshots, separate from the allocator's ownership checks.
+const NOTE_PASCAL_VPR_WORD: u32 = 0x4c47_0010;
+const NOTE_PASCAL_WPR_WORD: u32 = 0x4c47_0020;
+const NOTE_PASCAL_PROTECTION_RESTORED: u32 = 0x4c47_0030;
+const NOTE_PASCAL_CAPACITY_MIB: u32 = 0x4c47_0031;
+const NOTE_PASCAL_WINDOW_CHECK: u32 = 0x4c47_0032;
+const NOTE_PASCAL_CE_RUNLIST: u32 = 0x4c47_0040;
+const NOTE_PASCAL_SYS_FIFO_PREPARED: u32 = 0x4c47_0050;
+
+// Stage the first Pascal semaphore submission on an actual Linux DMA page.
+// No CPU/DMA address is programmed into PFIFO during this preflight.
+fn prepare_pascal_sys_fifo(
+    pci: *mut core::ffi::c_void,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    runlist: u8,
+) -> Result<(), i32> {
+    use crate::dma::LinuxDma;
+    use nv_rs_core::{
+        dma::Backend, fifo,
+        gpu::gp100_ce_scrub::{
+            pascal_fence_submission, pascal_sys_fifo_translate, pascal_sys_fifo_vm_image,
+            SYS_FIFO_DMA_BYTES, SYS_FIFO_PAGE, SYS_FIFO_VA,
+        },
+        mmu::ramin::Aperture,
+    };
+
+    const GPFIFO_OFFSET: u64 = 0x100;
+    const PUSH_OFFSET: u64 = 0x200;
+    const SEMAPHORE_OFFSET: u64 = 0x300;
+
+    let (entry, push) = pascal_fence_submission(
+        chip, SYS_FIFO_VA + PUSH_OFFSET, SYS_FIFO_VA + SEMAPHORE_OFFSET, 0x17,
+    ).ok_or(-22)?;
+    let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
+    let backing = match dma.allocate(SYS_FIFO_DMA_BYTES, SYS_FIFO_PAGE) {
+        Ok(backing) => backing,
+        Err(error) => {
+            dma.close_in_place().map_err(|err| err.0)?;
+            return Err(error.0);
+        }
+    };
+    let mapping = match dma.map(&backing) {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            dma.release(&backing).map_err(|err| err.0)?;
+            dma.close_in_place().map_err(|err| err.0)?;
+            return Err(error.0);
+        }
+    };
+    let prepared = (|| {
+        if !backing.coherent || mapping.bytes < SYS_FIFO_DMA_BYTES || mapping.address == 0 || mapping.address >= 1u64 << 32 {
+            return Err(-22);
+        }
+        let _command = fifo::runlist_command(mapping.address, Aperture::SystemCoherent, runlist, 1)
+            .map_err(|_| -22)?;
+        let vm = pascal_sys_fifo_vm_image(mapping.address).ok_or(-22)?;
+        let zero = [0u8; 128];
+        for offset in (SYS_FIFO_PAGE..SYS_FIFO_DMA_BYTES).step_by(zero.len()) {
+            unsafe { dma.write_backing(&backing, offset, &zero) }.map_err(|e| e.0)?;
+        }
+        for (offset, word) in vm {
+            unsafe { dma.write_backing(&backing, offset, &word.to_le_bytes()) }.map_err(|e| e.0)?;
+        }
+        let mut bytes = [0u8; 32];
+        for (offset, words) in [(GPFIFO_OFFSET, &entry[..]), (PUSH_OFFSET, &push[..]), (SEMAPHORE_OFFSET, &[0u32][..])] {
+            let n = words.len() * 4;
+            for (slot, word) in bytes[..n].chunks_exact_mut(4).zip(words) {
+                slot.copy_from_slice(&word.to_le_bytes());
+            }
+            unsafe { dma.write_backing(&backing, offset, &bytes[..n]) }.map_err(|e| e.0)?;
+            dma.sync_for_device(&backing, &mapping, offset, n as u64).map_err(|e| e.0)?;
+            dma.sync_for_cpu(&backing, &mapping, offset, n as u64).map_err(|e| e.0)?;
+            for (index, word) in words.iter().enumerate() {
+                let read = unsafe { dma.read_shared_word(&backing, &mapping, offset + index as u64 * 4) }
+                    .map_err(|e| e.0)?;
+                if read != *word {
+                    return Err(-5);
+                }
+            }
+        }
+        dma.sync_for_device(&backing, &mapping, SYS_FIFO_PAGE, SYS_FIFO_DMA_BYTES - SYS_FIFO_PAGE)
+            .map_err(|e| e.0)?;
+        dma.sync_for_cpu(&backing, &mapping, SYS_FIFO_PAGE, SYS_FIFO_DMA_BYTES - SYS_FIFO_PAGE)
+            .map_err(|e| e.0)?;
+        let read64 = |offset| {
+            let lo = unsafe { dma.read_shared_word(&backing, &mapping, offset) }.ok()?;
+            let hi = unsafe { dma.read_shared_word(&backing, &mapping, offset + 4) }.ok()?;
+            Some(u64::from(lo) | (u64::from(hi) << 32))
+        };
+        for offset in [GPFIFO_OFFSET, PUSH_OFFSET, SEMAPHORE_OFFSET] {
+            if pascal_sys_fifo_translate(mapping.address, SYS_FIFO_VA + offset, read64)
+                != Some(mapping.address + offset)
+            {
+                return Err(-5);
+            }
+        }
+        if pascal_sys_fifo_translate(mapping.address, SYS_FIFO_VA - 4, read64).is_some() {
+            return Err(-5);
+        }
+        Ok(())
+    })();
+    dma.unmap(&backing, &mapping).map_err(|e| e.0)?;
+    dma.release(&backing).map_err(|e| e.0)?;
+    dma.close_in_place().map_err(|e| e.0)?;
+    prepared
+}
+
+fn snapshot_pascal_selector<const N: usize>(
+    guard: &mut LockedGpuRegisters,
+    register: u32,
+    mask: u32,
+    first: u32,
+) -> Result<[u32; N], i32> {
+    let checked_read = |guard: &mut LockedGpuRegisters| {
+        let word = guard.read(register)?;
+        if word == u32::MAX || word >> 20 == 0xbad {
+            return Err(-5);
+        }
+        Ok(word)
+    };
+    let original = checked_read(guard)?;
+    let result = (|| {
+        let mut words = [0; N];
+        for (index, word) in words.iter_mut().enumerate() {
+            let selector = first + index as u32;
+            guard.write(register, selector)?;
+            *word = checked_read(guard)?;
+            if *word & mask != selector {
+                return Err(-5);
+            }
+        }
+        Ok(words)
+    })();
+
+    guard.write(register, original & mask)?;
+    if checked_read(guard)? != original {
+        return Err(-5);
+    }
+    result
+}
+
+fn gp100_wpr1(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, u32), i32> {
+    // GP100 uses the GM200 ACR block: the selector and result share this register.
+    const WPR_INFO: u32 = 0x100cd4;
+    let original = guard.read(WPR_INFO)?;
+    if original == u32::MAX || original >> 20 == 0xbad {
+        return Err(-5);
+    }
+    let selector = original & 0xf;
+    let observed = (|| {
+        guard.write(WPR_INFO, 2)?;
+        let start = guard.read(WPR_INFO)?;
+        guard.write(WPR_INFO, 3)?;
+        let limit = guard.read(WPR_INFO)?;
+        if [start, limit].iter().any(|&value| value == u32::MAX || value >> 20 == 0xbad)
+            || start & 0xf != 2 || limit & 0xf != 3
+        {
+            return Err(-5);
+        }
+        Ok((start & 0xffff_ff00, limit & 0xffff_ff00, selector))
+    })();
+    // Restore the selector even if one of the queries failed.
+    guard.write(WPR_INFO, selector)?;
+    let restored = guard.read(WPR_INFO)?;
+    if restored != original {
+        return Err(-5);
+    }
+    observed
+}
+
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
 /// returning the last read value (if any).
@@ -1647,13 +1823,70 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // Diagnostic-only first open. Query selector registers with the BAR0 lock
+    // held and exit before ACR, PMU, MMU or VRAM runtime programming.
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    if level == 1 && !runtime && matches!(profile.id, ChipId::Gp100 | ChipId::Gp104) {
+        let capacity = nv_rs_core::mmu::vram::pascal_framebuffer_bytes(profile.id, |reg| {
+            guard.read(reg).ok()
+        })
+        .ok_or(-5)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_CAPACITY_MIB, (capacity >> 20) as u32) };
+        use nv_rs_core::gpu::legacy_hal::fifo;
+        let words = (0..fifo::PTOP_DEVICE_INFO_WORDS)
+            .map(|index| guard.read(fifo::PTOP_DEVICE_INFO + index * 4).unwrap_or(u32::MAX));
+        let runlists = fifo::pascal_copy_runlists(words).ok_or(-5)?;
+        for (engine, runlist) in runlists.into_iter().enumerate() {
+            if let Some(runlist) = runlist {
+                unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_CE_RUNLIST + engine as u32, u32::from(runlist)) };
+            }
+        }
+        let vpr = snapshot_pascal_selector::<3>(&mut guard, 0x100cd0, 3, 0)?;
+        let wpr = snapshot_pascal_selector::<6>(&mut guard, 0x100cd4, 15, 0)?;
+        for (i, value) in vpr.into_iter().enumerate() {
+            unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_VPR_WORD + i as u32, value) };
+        }
+        for (i, value) in [wpr[2], wpr[3], wpr[4], wpr[5], wpr[0], wpr[1]].into_iter().enumerate() {
+            unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_WPR_WORD + i as u32, value) };
+        }
+        // A stock RM capture used 4..6 MiB for its first context allocation.
+        // This dry-run tests exclusions only and does not claim that range.
+        use nv_rs_core::mmu::vram::{check_pascal_vram_window, pascal_wpr1_reset_signature, Error, Range};
+        let candidate = Range { start: 0x400000, end: 0x600000 };
+        let code = match check_pascal_vram_window(capacity, vpr[2], [wpr[2], wpr[3]], candidate) {
+            Ok(()) => 0,
+            Err(Error::VprScrubRequired) => 1,
+            Err(Error::Geometry) if pascal_wpr1_reset_signature([wpr[0], wpr[1], wpr[2], wpr[3]]) => 4,
+            Err(Error::Geometry) => 2,
+            Err(_) => 3,
+        };
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_PASCAL_WINDOW_CHECK, code);
+            nv_rs_bringup_note(pci, NOTE_PASCAL_PROTECTION_RESTORED, 1);
+        };
+        let runlist = runlists[0].ok_or(-95)?;
+        drop(guard);
+        prepare_pascal_sys_fifo(pci, profile.id, runlist)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_PASCAL_SYS_FIFO_PREPARED, u32::from(runlist)) };
+        return Err(-95);
+    }
+
     // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
     //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query.
     match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
         Ok(plan) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
-            let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
-            let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                let (start, limit, selector) = gp100_wpr1(&mut guard)?;
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_GP100_WPR_START, start);
+                    nv_rs_bringup_note(pci, NOTE_GP100_WPR_LIMIT, limit);
+                    nv_rs_bringup_note(pci, NOTE_GP100_WPR_SELECTOR, selector);
+                }
+            } else {
+                let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
+                let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+            }
         }
         Err(_) => {
             // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
@@ -1697,10 +1930,14 @@ fn boot_maxwell_pascal_pre_gsp(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
+        // The parking helper releases and reacquires this same API lock.
+        let _api = unsafe { ApiGuard::acquire() };
         unsafe {
             crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            nv_rs_runtime_park(pci);
+            crate::rmapi_node::deactivate_runtime(pci);
         }
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3) };
         return Ok(());
     }
 

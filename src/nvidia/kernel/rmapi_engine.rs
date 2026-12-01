@@ -3108,6 +3108,11 @@ impl Engine for LiveEngine {
     }
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
+        if self.arch_mode.is_pascal() && (9..=17).contains(&engine) {
+            let words = (0..legacy_fifo::PTOP_DEVICE_INFO_WORDS)
+                .map(|index| self.rd32(u64::from(legacy_fifo::PTOP_DEVICE_INFO + index * 4)));
+            return legacy_fifo::pascal_copy_runlists(words)?[(engine - 9) as usize].map(u32::from);
+        }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
         // - Runlist 1: NVDEC0 (0x13)
@@ -3671,6 +3676,10 @@ impl Engine for LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        if matches!(self.arch_mode, EngineArchMode::Pascal(_)) {
+            // No Pascal scrub backend can prove completion yet.
+            return status::NOT_SUPPORTED;
+        }
         if !self.active || bytes == 0 || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             return status::OK;
         }
@@ -3866,8 +3875,8 @@ impl LiveEnginePool {
                 let dom = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
                 Some(eng.pmu_validate_clock_domain(dom))
             }
-            // NV2080_CTRL_CMD_GPU_GET_MIG_MODE / KMIGMGR active query (`_nv041838rm`)
-            0x2080_3801 if params.len() >= 4 => {
+            // The four-byte legacy mode query must not consume the 1928-byte GR FS request.
+            0x2080_3801 if params.len() == 4 => {
                 let flags = u32::from(eng.mig_mgr.is_mig_active())
                     | (u32::from(eng.mig_mgr.hw_supported) << 1);
                 let b = flags.to_le_bytes();

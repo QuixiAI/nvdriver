@@ -2479,6 +2479,9 @@ pub struct GpuFacts {
     pub gr_fs: Option<GrFloorsweeping>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
+    pub pascal_ecc_enabled: Option<bool>,
+    /// GP100 framebuffer capacity cross-checked against the active FBPAs.
+    pub gp100_vram_bytes: Option<u64>,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
     pub active_nvlink_mask: u32,
@@ -2657,6 +2660,8 @@ impl GpuFacts {
             bars: None,
             gr_fs: None,
             ecc_enabled: false,
+            pascal_ecc_enabled: None,
+            gp100_vram_bytes: None,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
                 active: false,
@@ -2864,6 +2869,7 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 0);
     let name: &[u8] = match gpu.pci_device_id >> 16 {
+        0x15f8 => b"Tesla P100-PCIE-16GB",
         0x1db5 => b"Tesla V100-SXM2-32GB",
         0x1db1 => b"Tesla V100-SXM2-16GB",
         0x1db4 => b"Tesla V100-PCIE-16GB",
@@ -2894,8 +2900,14 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 
 /// 0x20800111 `NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING` (`_nv057842rm` [A], 64 bytes).
 pub fn gpu_short_name_string(params: &mut [u8]) -> NvStatus {
+    write_gpu_short_name(b"GV100GL-A", params)
+}
+
+fn write_gpu_short_name(short: &[u8], params: &mut [u8]) -> NvStatus {
+    if params.len() != 64 || short.len() >= params.len() {
+        return status::INVALID_ARGUMENT;
+    }
     clear(params);
-    let short = b"GV100GL-A";
     for (index, &byte) in short.iter().enumerate() {
         params[index] = byte;
     }
@@ -2961,6 +2973,222 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+// Limit captured responses to an explicitly configured physical card.
+fn is_p100_probe_gpu(uuid: [u8; 16]) -> bool {
+    let Some(configured) = option_env!("NVDRIVER_P100_PROBE_UUID") else {
+        return false;
+    };
+    let configured = configured.as_bytes();
+    if configured.len() != 32 || uuid == [0; 16] {
+        return false;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    uuid.iter().zip(configured.chunks_exact(2)).all(|(&byte, pair)| {
+        HEX[(byte >> 4) as usize] == pair[0].to_ascii_lowercase()
+            && HEX[(byte & 0xf) as usize] == pair[1].to_ascii_lowercase()
+    })
+}
+
+fn p100_pcie_gpu_info(uuid: [u8; 16], params: &mut [u8]) -> NvStatus {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 70 || params.len() < 4 + 8 * count {
+        return status::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let offset = 4 + 8 * i;
+        let index = get(params, offset) & 0x7fff_ffff;
+        let value = match index {
+            0x00 | 0x03 | 0x04 | 0x07 | 0x08 | 0x0a | 0x12 | 0x13 | 0x1e | 0x20
+            | 0x22 | 0x25 | 0x27 | 0x28 | 0x29 | 0x2a | 0x2b | 0x2d | 0x2e | 0x2f
+            | 0x30 | 0x32 | 0x34 | 0x35 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c | 0x3d
+            | 0x3f | 0x40 | 0x41 | 0x42 | 0x44 | 0x45 => 0x0,
+            0x01 => 0x27c10191,
+            0x02 => 0x3c,
+            0x09 => 0x19,
+            0x0b => 0xf09f040,
+            0x0c => 0x12,
+            0x0d => 0x5,
+            0x0e => 0x4,
+            0x11 | 0x1a | 0x1f | 0x31 | 0x33 | 0x36 | 0x37 | 0x3e => 0x1,
+            0x1b => 0x805480,
+            0x23 | 0x24 if is_p100_probe_gpu(uuid) => {
+                let configured = if index == 0x23 {
+                    option_env!("NVDRIVER_P100_PDI_LOW")
+                } else {
+                    option_env!("NVDRIVER_P100_PDI_HIGH")
+                };
+                let Some(value) = configured.and_then(|word| u32::from_str_radix(word, 16).ok()) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                value
+            }
+            0x2c => 0x600,
+            _ => return status::INVALID_ARGUMENT,
+        };
+        put(params, offset + 4, value);
+    }
+    status::OK
+}
+
+// Diagnostic snapshot for the measured P100 with PCIe 3 x16.
+// Link fields describe that capture and are not live counters.
+const P100_PROBE_BUS_INFO: [u32; 52] = [
+    0x00000003, 0x00000031, 0x00000000, 0x00454103, 0x037a3903, 0x00454103,
+    0x037a3903, 0x11030140, 0x31030c40, 0x11030140, 0x31030c40, 0x00000005,
+    0x00000005, 0x20000000, 0x00000002, 0x00000002, 0x00000000, 0x00000000,
+    0x00000000, 0x00000003, 0x00222000, 0x00000000, 0x00454103, 0x11030140,
+    0x00000009, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00222000, 0x00000003, 0x00222000,
+    0x00222000, 0x00000001, 0x00000000, 0x00000000,
+];
+
+fn binary_api_empty_list(params: &mut [u8]) -> NvStatus {
+    if params.len() != 992 {
+        return status::INVALID_ARGUMENT;
+    }
+    params[0] = 0;
+    put(params, 0x84, 0);
+    params[0x3d8] = 0;
+    status::OK
+}
+
+// Enumeration observed for this P100; it does not assert workload support.
+const P100_PROBE_ENGINES: [u32; 10] = [1, 9, 10, 11, 19, 27, 28, 29, 34, 38];
+
+fn p100_probe_engines(params: &mut [u8]) -> NvStatus {
+    if params.len() != 340 {
+        return status::INVALID_ARGUMENT;
+    }
+    put(params, 0, P100_PROBE_ENGINES.len() as u32);
+    for (index, engine) in P100_PROBE_ENGINES.iter().enumerate() {
+        put(params, 4 * (index + 1), *engine);
+    }
+    status::OK
+}
+
+fn p100_probe_ecc_status(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() != 1464 {
+        return status::INVALID_ARGUMENT;
+    }
+    let Some(enabled) = gpu.pascal_ecc_enabled else {
+        return status::INVALID_STATE;
+    };
+    clear(params);
+    let status_word = if enabled { 0x0001_0101 } else { 0x0001_0000 };
+    for offset in [0x00, 0x28, 0x78, 0x118, 0x140] {
+        put(params, offset, status_word);
+    }
+    status::OK
+}
+
+// Observed values for the tested P100 and its fused graphics topology.
+const P100_PROBE_GR_INFO: [u32; 58] = [
+    0x1, 0x0, 0x0, 0x200, 0x0, 0x10, 0x0, 0x6, 0x1c, 0x1c,
+    0x0, 0x0, 0x600, 0x80, 0x20, 0xa0, 0xa0, 0x20, 0x20, 0x0,
+    0x6, 0x8, 0x4, 0x5, 0x1, 0x4, 0x1, 0x10, 0x2, 0xe00,
+    0x3, 0x8, 0x1, 0x0, 0x0, 0x0, 0x0, 0x10, 0x0, 0x0,
+    0x0, 0x0, 0x8, 0x0, 0x2, 0x2, 0x2, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0xf, 0x1, 0x0, 0x0, 0x0, 0x0,
+];
+
+// Capabilities and SM ordering captured on the measured P100.
+const P100_PROBE_GR_CAPS: &[(usize, u8)] = &[
+    (0x0, 0xb0), (0x1, 0x62), (0x7, 0x01), (0xb, 0x10), (0xc, 0x01),
+    (0xd, 0x08), (0xf, 0x10), (0x10, 0x10), (0x12, 0x80), (0x14, 0xe4),
+    (0x15, 0x80), (0x28, 0x01),
+];
+const P100_PROBE_CE_CAPS: &[(usize, u8)] = &[
+    (0x0, 0x64), (0x1, 0x03), (0x2, 0x68), (0x3, 0x03), (0x4, 0x61),
+    (0x5, 0x03), (0x80, 0x07),
+];
+const P100_PROBE_SM_ORDER: &[(usize, u8)] = &[
+    (0x0, 0x01), (0x12, 0x02), (0x18, 0x01), (0x24, 0x03), (0x2a, 0x02),
+    (0x36, 0x04), (0x3c, 0x03), (0x48, 0x05), (0x4e, 0x04), (0x60, 0x05),
+    (0x6c, 0x01), (0x6e, 0x03), (0x72, 0x06), (0x7c, 0x01), (0x7e, 0x02),
+    (0x80, 0x03), (0x84, 0x07), (0x8e, 0x01), (0x90, 0x03), (0x92, 0x03),
+    (0x96, 0x08), (0xa0, 0x01), (0xa2, 0x04), (0xa4, 0x03), (0xa8, 0x09),
+    (0xb2, 0x01), (0xb4, 0x05), (0xb6, 0x03), (0xba, 0x0a), (0xc4, 0x01),
+    (0xc6, 0x01), (0xc8, 0x01), (0xcc, 0x0b), (0xd6, 0x02), (0xd8, 0x02),
+    (0xda, 0x01), (0xde, 0x0c), (0xe8, 0x02), (0xea, 0x03), (0xec, 0x01),
+    (0xf0, 0x0d), (0xfa, 0x02), (0xfc, 0x04), (0xfe, 0x01), (0x102, 0x0e),
+    (0x10c, 0x02), (0x10e, 0x05), (0x110, 0x01), (0x114, 0x0f), (0x11e, 0x02),
+    (0x122, 0x02), (0x126, 0x10), (0x130, 0x01), (0x132, 0x01), (0x134, 0x04),
+    (0x138, 0x11), (0x142, 0x03), (0x144, 0x02), (0x146, 0x04), (0x14a, 0x12),
+    (0x154, 0x03), (0x156, 0x03), (0x158, 0x04), (0x15c, 0x13), (0x166, 0x03),
+    (0x168, 0x04), (0x16a, 0x04), (0x16e, 0x14), (0x178, 0x03), (0x17a, 0x05),
+    (0x17c, 0x04), (0x180, 0x15), (0x18a, 0x03), (0x18e, 0x01), (0x192, 0x16),
+    (0x19c, 0x02), (0x19e, 0x01), (0x1a0, 0x02), (0x1a4, 0x17), (0x1ae, 0x04),
+    (0x1b0, 0x02), (0x1b2, 0x02), (0x1b6, 0x18), (0x1c0, 0x04), (0x1c2, 0x03),
+    (0x1c4, 0x02), (0x1c8, 0x19), (0x1d2, 0x04), (0x1d4, 0x04), (0x1d6, 0x02),
+    (0x1da, 0x1a), (0x1e4, 0x04), (0x1e6, 0x05), (0x1e8, 0x02), (0x1ec, 0x1b),
+    (0x1f6, 0x04), (0x2400, 0x1c), (0x2402, 0x1c),
+];
+
+fn p100_probe_gr_caps(command: u32, params: &mut [u8]) -> NvStatus {
+    let (size, fields) = match command {
+        CMD_GR_CAPS_V2 => (48, P100_PROBE_GR_CAPS),
+        CMD_CE_ALL_CAPS => (136, P100_PROBE_CE_CAPS),
+        CMD_GR_GLOBAL_SM_ORDER => (9240, P100_PROBE_SM_ORDER),
+        _ => return status::NOT_SUPPORTED,
+    };
+    if params.len() != size {
+        return status::INVALID_ARGUMENT;
+    }
+    clear(params);
+    for &(offset, value) in fields {
+        params[offset] = value;
+    }
+    status::OK
+}
+
+fn master_error_intr(params: &mut [u8]) -> NvStatus {
+    if params.len() != 16 {
+        return status::INVALID_ARGUMENT;
+    }
+    const ECC_MASK: u32 = 0x0200_3000;
+    const NVLINK_MASK: u32 = 0x0040_0000;
+    put(params, 0, 0x100);
+    put(params, 4, ECC_MASK);
+    put(params, 8, ECC_MASK);
+    put(params, 12, NVLINK_MASK);
+    status::OK
+}
+
+fn p100_probe_gr_info(params: &[u8], nested: &mut [u8]) -> NvStatus {
+    let count = get(params, 0) as usize;
+    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+    if list_ptr == 0 || count == 0 || count > P100_PROBE_GR_INFO.len() || nested.len() < 8 * count {
+        return status::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let offset = 8 * i;
+        let index = get(nested, offset) as usize;
+        let Some(&value) = P100_PROBE_GR_INFO.get(index) else {
+            return status::INVALID_ARGUMENT;
+        };
+        put(nested, offset + 4, value);
+    }
+    status::OK
+}
+
+fn p100_probe_bus_info(params: &mut [u8]) -> NvStatus {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 52 || params.len() < 4 + 8 * count {
+        return status::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let offset = 4 + 8 * i;
+        let index = get(params, offset) as usize;
+        let Some(&value) = P100_PROBE_BUS_INFO.get(index) else {
+            return status::INVALID_ARGUMENT;
+        };
+        put(params, offset + 4, value);
+    }
+    status::OK
+}
+
 fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
     let domain = gpu_id >> 16;
     let bus = (gpu_id >> 8) & 0xff;
@@ -3014,6 +3242,55 @@ pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
             return status::NOT_SUPPORTED;
         };
         put(nested, 8 * i + 4, val);
+    }
+    status::OK
+}
+
+// Observed on Tesla P100 PCIe 16GB (10de:15f8), NVIDIA 580.178.04.
+// Replace the idle heap sizes and the BAR1 size with the active driver's values.
+const P100_PCIE_FB_INFO: [u32; 60] = [
+    0x00000000, 0xffff0000, 0x00010000, 0x00000000, 0x00000010, 0x01000000,
+    0x00010000, 0x01000000, 0x01000000, 0x00fe3500, 0x00fe3500, 0x00001000,
+    0x00000002, 0x0000000f, 0x00000001, 0x00000000, 0x00000000, 0x00000000,
+    0x00fe3500, 0x00000000, 0x0000ffff, 0x00000400, 0x00fe3500, 0x00000000,
+    0x00000000, 0x00000008, 0x000000ff, 0x00400000, 0x00000001, 0x00fff600,
+    0x00000000, 0x00fff5c0, 0x00ffff80, 0x00000000, 0x00000010, 0x00000020,
+    0x00000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x10000000,
+    0x00000001, 0x0000ffff, 0x00000000, 0x00000001, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000002,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xffffffff,
+];
+
+fn p100_pcie_fb_info(gpu: &GpuFacts, allocated_vram_bytes: u64, params: &mut [u8]) -> NvStatus {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 128 || params.len() < 4 + 8 * count {
+        return status::INVALID_ARGUMENT;
+    }
+    let (Some(bars), Some(video)) = (&gpu.bars, gpu.video) else {
+        return status::NOT_SUPPORTED;
+    };
+    let Some(capacity) = gpu.gp100_vram_bytes else {
+        return status::NOT_SUPPORTED;
+    };
+    let bar1_kib = (bars.bar1_size >> 10) as u32;
+    let heap_kib = (video.last.saturating_sub(video.base).saturating_add(1) >> 10) as u32;
+    let free_kib = heap_kib.saturating_sub((allocated_vram_bytes >> 10) as u32);
+    for i in 0..count {
+        let offset = 4 + 8 * i;
+        let index = get(params, offset) as usize;
+        let Some(&measured) = P100_PCIE_FB_INFO.get(index) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let value = match index {
+            0x05 => bar1_kib,
+            0x08 => (capacity >> 10) as u32,
+            0x09 => heap_kib,
+            0x0a | 0x12 | 0x16 => free_kib,
+            // The measured BAR1 limits include reservations below the aperture size.
+            0x1d | 0x1f | 0x20 => bar1_kib.saturating_sub(P100_PCIE_FB_INFO[0x05] - measured),
+            _ => measured,
+        };
+        put(params, offset + 4, value);
     }
     status::OK
 }
@@ -3421,6 +3698,23 @@ pub fn class_list(stage: Stage, params: &mut [u8]) -> NvStatus {
         Err(status) => status,
     }
 }
+
+// Observed on Tesla P100 PCIe 16GB (10de:15f8), NVIDIA 580.178.04.
+// This diagnostic list reproduces enumeration only. Individual allocation and
+// control handlers still validate whether the requested class is implemented.
+const P100_PCIE_CLASS_LIST: [u32; 97] = [
+    0x000f, 0x906f, 0x90cc, 0x0093, 0x83de, 0x0090, 0x0100, 0x0101, 0xb1cc,
+    0xb2cc, 0x900e, 0x0020, 0x0092, 0x0002, 0x0080, 0x0005, 0x0078, 0x007e,
+    0x0079, 0x90ce, 0x0076, 0x00b1, 0x0082, 0x0083, 0x0081, 0x00c2, 0x003f,
+    0x003e, 0x0071, 0x0000, 0x0041, 0x0001, 0x0004, 0x2081, 0x2082, 0x2080,
+    0x208f, 0x30f1, 0x00db, 0x402c, 0x9010, 0xa0bc, 0xa0bd, 0x0050, 0x90cd,
+    0x00c1, 0x00e0, 0x00fe, 0x90e8, 0x00da, 0xb297, 0x0091, 0x83df, 0xc574,
+    0x90e0, 0x9067, 0x902d, 0x90f1, 0x844c, 0x9072, 0x90ec, 0x907f, 0x90e1,
+    0x90e7, 0x90e6, 0x9074, 0x9096, 0xa0e1, 0xa0e0, 0xc0e1, 0xc0e0, 0xc076,
+    0x85b6, 0xa06c, 0xa080, 0xa140, 0xb069, 0x0060, 0x0040, 0x0070, 0x007d,
+    0x5080, 0x50a0, 0x503b, 0x503c, 0x95a1, 0xa081, 0xa082, 0xa084, 0xc1b0,
+    0xc1b7, 0xc097, 0xc06f, 0xc0c0, 0xc0b5, 0xc572, 0x00de,
+];
 
 /// 0x801402 `NV0080_CTRL_CMD_HOST_GET_CAPS_V2` (3 bytes) of a one-GPU device.
 pub fn host_caps(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
@@ -3875,9 +4169,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
+            .is_some_and(|facts| {
+                facts.is_gv100()
+                    || facts.is_ga10x()
+                    || (facts.pci_device_id == 0x15f8_10de
+                        && is_p100_probe_gpu(facts.uuid)
+                        && facts.video.is_some())
+            })
         {
-            // The format constants of `vaspace` are a GV100's (GA10x shares MMU v2).
+            // The measured GP100 and the existing Volta/Ampere paths use MMU v2 here.
             return status::NOT_SUPPORTED;
         }
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
@@ -4068,10 +4368,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        // GA10x: only the Turing / Ampere usermode (doorbell) windows `0xc461` / `0xc561` (all libcuda allocates
-        // there); 0xc361's 0x81_0000 is not the usermode window on GA10x, and no GA10x path needs 0x90e6
+        // GA10x exposes only the Turing/Ampere usermode windows here.
         if !self.gpus.facts_mut(device.gpu_id).is_some_and(|facts| {
-            facts.is_gv100() || (facts.is_ga10x() && matches!(object.class, 0xc461 | 0xc561))
+            facts.is_gv100()
+                || (facts.is_ga10x() && matches!(object.class, 0xc461 | 0xc561))
+                || (object.class == memory::CLASS_SUBDEVICE_MASTER
+                    && is_p100_probe_gpu(facts.uuid)
+                    && facts.pci_device_id == 0x15f8_10de)
         }) {
             return status::NOT_SUPPORTED;
         }
@@ -4112,10 +4415,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let mut reply = [0u8; memory::PARAMS];
+        copy_block(&mut reply, &params[..memory::PARAMS]);
         let granted = match self
             .classes
             .memory
-            .video_alloc(device.gpu_id, params, &region)
+            .video_alloc(device.gpu_id, &mut reply, &region)
         {
             Ok(granted) => granted,
             Err(status) => return status,
@@ -4129,7 +4434,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if scrub_status != status::OK {
             return scrub_status;
         }
-        self.memory_entry(
+        let status = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
@@ -4145,7 +4450,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 p2p: 0,
                 duped: false,
             },
-        )
+        );
+        if status == status::OK {
+            copy_block(&mut params[..memory::PARAMS], &reply);
+        }
+        status
     }
 
     /// 0x3e (`memory::system`): pages of the operating system.
@@ -5239,20 +5548,263 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
         }
+        // This only updates the client's registration table; it does not map peer memory.
+        if entry.kind == Kind::ThirdPartyP2p
+            && matches!(method.id, vaspace::CMD_P2P_REGISTER_VA_SPACE | vaspace::CMD_P2P_UNREGISTER_VA_SPACE)
+        {
+            let exists = self.classes.find(object.client, get(params, 0)).is_some();
+            let Some(p2p) = self.classes.p2p_mut(object.client, object.handle) else {
+                return status::INVALID_STATE;
+            };
+            return if method.id == vaspace::CMD_P2P_REGISTER_VA_SPACE {
+                p2p.register(params, exists)
+            } else {
+                p2p.unregister(params)
+            };
+        }
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
             // The GPU left the driver while the object was alive.
             return status::INVALID_STATE;
         };
-        if !gpu.is_gv100() {
-            // The bodies below were established for a GV100 only.
+        if method.id == CMD_BINARY_API_108
+            && entry.kind == Kind::BinaryApi
+            && is_p100_probe_gpu(gpu.uuid)
+            && !system.grid_supported
+            && !gpu.props.is_virtual
+            && !gpu.props.passthru
+        {
+            // The stock driver reports an empty list on this bare-metal configuration.
+            return binary_api_empty_list(params);
+        }
+        if method.id == memory::CMD_MASTER_ERROR_INTR
+            && object.class == memory::CLASS_SUBDEVICE_MASTER
+            && is_p100_probe_gpu(gpu.uuid)
+            && gpu.pci_device_id == 0x15f8_10de
+        {
+            return master_error_intr(params);
+        }
+        if entry.kind == Kind::Subdevice && gpu.pci_device_id == 0x15f8_10de {
+            match method.id {
+                CMD_GPU_INFO_V2 => return p100_pcie_gpu_info(gpu.uuid, params),
+                CMD_GPU_SHORT_NAME_STRING if gpu.arch() == [0x130, 0, 0xa1] => {
+                    return write_gpu_short_name(b"GP100GL-A", params);
+                }
+                CMD_GPU_NAME_STRING => return gpu_name_string(gpu, params),
+                CMD_PERF_GET_CAPS if is_p100_probe_gpu(gpu.uuid) => {
+                    put(params, 0, 0x0100_0001);
+                    return status::OK;
+                }
+                CMD_PERF_GET_VIRTUAL_PSTATE_INFO if is_p100_probe_gpu(gpu.uuid) => {
+                    let count = get(params, 16) as usize;
+                    if count > 32 || params.len() < 20 + count * 16 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    if get(params, 0) != 0x400
+                        || (0..count).any(|i| !matches!(get(params, 20 + i * 16), 0x1000 | 0x10))
+                    {
+                        return status::NOT_SUPPORTED;
+                    }
+                    params[4] = 2;
+                    put(params, 8, 4);
+                    put(params, 12, 1);
+                    for i in 0..count {
+                        let base = 20 + i * 16;
+                        let khz = if get(params, base) == 0x1000 { 2_657_000 } else { 715_000 };
+                        put(params, base + 8, khz);
+                    }
+                    return status::OK;
+                }
+                CMD_CLK_GET_PUBLIC_DOMAINS if is_p100_probe_gpu(gpu.uuid) => {
+                    put(params, 0, 0);
+                    put(params, 4, 0xd);
+                    return status::OK;
+                }
+                CMD_CLK_GET_DOMAINS if is_p100_probe_gpu(gpu.uuid) && get(params, 4) == 0 => {
+                    put(params, 0, 0x002df030);
+                    return status::OK;
+                }
+                CMD_CLK_GET_PUBLIC_DOMAIN_INFO if is_p100_probe_gpu(gpu.uuid) => {
+                    let count = get(params, 4) as usize;
+                    if count == 0 || count > 32 || params.len() < 8 + count * 16 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    if (0..count).any(|i| !matches!(get(params, 8 + i * 16), 1 | 4)) {
+                        return status::NOT_SUPPORTED;
+                    }
+                    put(params, 0, 0);
+                    for i in 0..count {
+                        let base = 8 + i * 16;
+                        let graphics = get(params, base) == 1;
+                        put(params, base + 4, if graphics { 0x1000 } else { 0x10 });
+                        put(params, base + 8, 1);
+                        put(params, base + 12, if graphics { 50 } else { 100 });
+                    }
+                    return status::OK;
+                }
+                CMD_QUERY_COMPUTE_MODE_RULES => {
+                    put(params, 0, gpu.props.compute_mode_rules);
+                    return status::OK;
+                }
+                CMD_ACQUIRE_COMPUTE_MODE_RESERVATION if is_p100_probe_gpu(gpu.uuid) => {
+                    return acquire_reservation(&mut gpu.props, object.client);
+                }
+                CMD_RELEASE_COMPUTE_MODE_RESERVATION if is_p100_probe_gpu(gpu.uuid) => {
+                    return release_reservation(&mut gpu.props, object.client);
+                }
+                CMD_BYTE_TABLE if is_p100_probe_gpu(gpu.uuid) => {
+                    // Only the two stock values observed for this card are known.
+                    let count = get(params, 0) as usize;
+                    if count == 0 || count > BYTE_TABLE_ENTRIES
+                        || (0..count).any(|i| !matches!(get(params, 4 + 8 * i), 12 | 37))
+                    {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    for i in 0..count {
+                        let offset = 4 + 8 * i;
+                        let value = u32::from(get(params, offset) == 12);
+                        put(params, offset + 4, value);
+                    }
+                    return status::OK;
+                }
+                CMD_PREDICATE if is_p100_probe_gpu(gpu.uuid) => {
+                    params[0] = gpu.props.byte_541f;
+                    return status::OK;
+                }
+                CMD_C2C_INFO if is_p100_probe_gpu(gpu.uuid) => {
+                    clear(params);
+                    return status::OK;
+                }
+                CMD_NVLINK_STATUS if is_p100_probe_gpu(gpu.uuid) && gpu.active_nvlink_mask == 0 => {
+                    // The single PCIe card reports no active links.
+                    clear(params);
+                    put(params, 8, 1);
+                    return status::OK;
+                }
+                CMD_GSP_FEATURES if is_p100_probe_gpu(gpu.uuid) => {
+                    // This GP100 uses the pre-GSP path.
+                    clear(params);
+                    return status::OK;
+                }
+                CMD_GR_GPC_MASK | CMD_GR_TPC_MASK | CMD_GRMGR_FS_INFO
+                    if is_p100_probe_gpu(gpu.uuid) =>
+                {
+                    let Some(fs) = &gpu.gr_fs else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    if method.id == CMD_GRMGR_FS_INFO {
+                        return grmgr_fs_info(fs, params);
+                    }
+                    if method.id == CMD_GR_GPC_MASK {
+                        put(params, 0x10, fs.gpc_mask);
+                        return status::OK;
+                    }
+                    let gpc = get(params, 0x10) as usize;
+                    if gpc >= fs.gpc_mask.count_ones() as usize || gpc >= fs.tpc_masks.len() {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    put(params, 0x14, fs.tpc_masks[gpc]);
+                    return status::OK;
+                }
+                CMD_GR_CAPS_V2 | CMD_CE_ALL_CAPS | CMD_GR_GLOBAL_SM_ORDER
+                    if is_p100_probe_gpu(gpu.uuid) =>
+                {
+                    return p100_probe_gr_caps(method.id, params);
+                }
+                CMD_GR_INFO if is_p100_probe_gpu(gpu.uuid) => {
+                    return p100_probe_gr_info(params, self.nested);
+                }
+                CMD_SIMULATION_INFO if is_p100_probe_gpu(gpu.uuid) => {
+                    return simulation_info(&gpu.props, params);
+                }
+                CMD_GPU_ECC_STATUS if is_p100_probe_gpu(gpu.uuid) => {
+                    return p100_probe_ecc_status(gpu, params);
+                }
+                CMD_ENGINES if is_p100_probe_gpu(gpu.uuid) => return p100_probe_engines(params),
+                CMD_BUS_INFO_V2 if is_p100_probe_gpu(gpu.uuid) && entry.gpu_id == 0x200 => {
+                    return p100_probe_bus_info(params);
+                }
+
+                CMD_ARCH_INFO if gpu.arch() == [0x130, 0, 0xa1] => {
+                    let result = arch_info(gpu, params);
+                    // GP100 A1 subrevision measured on the stock driver.
+                    params[12] = 2;
+                    return result;
+                }
+                CMD_PCIE_GPU_ATOMICS if is_p100_probe_gpu(gpu.uuid) => {
+                    return bif::supported_gpu_atomics(&gpu.props.atomics, params);
+                }
+                CMD_PCI_INFO => return pci_info(gpu, params),
+                CMD_PCI_BAR_INFO => {
+                    return match &gpu.bars {
+                        Some(bars) => pci_bar_info(bars, params),
+                        None => status::NOT_SUPPORTED,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if method.id == CMD_GPU_GID_INFO
+            && entry.kind == Kind::Subdevice
+            && gpu.arch()[0] == 0x130
+        {
+            if gpu.uuid == [0; 16] {
+                return status::NOT_SUPPORTED;
+            }
+            return gpu_gid_info(entry.gpu_id, gpu, params);
+        }
+        if method.id == CMD_FB_INFO_V2
+            && entry.kind == Kind::Subdevice
+            && gpu.pci_device_id == 0x15f8_10de
+        {
+            return p100_pcie_fb_info(
+                gpu,
+                self.classes.memory.video_allocated_bytes(entry.gpu_id),
+                params,
+            );
+        }
+        let pascal_device = gpu.arch()[0] == 0x130 && entry.kind == Kind::Device;
+        if method.id == CMD_NUM_SUBDEVICES && (pascal_device || gpu.is_gv100()) {
+            // Each device in this driver owns a single GPU.
+            put(params, 0, 1);
+            return status::OK;
+        }
+        if pascal_device {
+            match method.id {
+                CMD_FB_CAPS_V2 if is_p100_probe_gpu(gpu.uuid) && !gpu.props.is_virtual => {
+                    params.copy_from_slice(&[0x0b, 0x01, 0x12]);
+                    return status::OK;
+                }
+                CMD_CLASS_LIST if gpu.pci_device_id == 0x15f8_10de => {
+                    let result_bytes = 4 * (1 + P100_PCIE_CLASS_LIST.len());
+                    if params.len() < result_bytes {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    put(params, 0, P100_PCIE_CLASS_LIST.len() as u32);
+                    for (index, class) in P100_PCIE_CLASS_LIST.iter().enumerate() {
+                        put(params, 4 * (index + 1), *class);
+                    }
+                    return status::OK;
+                }
+                CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
+                CMD_VIRTUALIZATION_MODE => {
+                    return virtualization_mode(&system, &gpu.props, params);
+                }
+                _ => {}
+            }
+        }
+        let p100_watchdog = entry.kind == Kind::Subdevice
+            && is_p100_probe_gpu(gpu.uuid)
+            && matches!(
+                method.id,
+                CMD_RC_GET_WATCHDOG_INFO
+                    | CMD_RC_RELEASE_WATCHDOG_REQUESTS
+                    | CMD_RC_SOFT_DISABLE_WATCHDOG
+            );
+        if !gpu.is_gv100() && !p100_watchdog {
+            // The other bodies below were established for a GV100 only.
             return status::NOT_SUPPORTED;
         }
         match method.id {
-            // One GPU per device: this driver builds no multi-GPU devices.
-            CMD_NUM_SUBDEVICES => {
-                put(params, 0, 1);
-                status::OK
-            }
             // 0x800281 `_nv022212rm` [A]: single-GPU subdevice mask (1) and per-index bit (1, 0..).
             CMD_GPU_GET_SUBDEVICE_MASKS => {
                 clear(params);
@@ -5281,13 +5833,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if object.class != memory::CLASS_SUBDEVICE_MASTER {
                     return status::INVALID_OBJECT;
                 }
-                const ECC_MASK: u32 = 0x0200_3000;
-                const NVLINK_MASK: u32 = 0x0040_0000;
-                put(params, 0, 0x100);
-                put(params, 4, ECC_MASK);
-                put(params, 8, ECC_MASK);
-                put(params, 12, NVLINK_MASK);
-                status::OK
+                master_error_intr(params)
             }
             CMD_VIRTUALIZATION_MODE => virtualization_mode(&system, &gpu.props, params),
             CMD_SIMULATION_INFO => simulation_info(&gpu.props, params),
@@ -6004,13 +6550,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params[0] = gpu.props.byte_541f;
                 status::OK
             }
-            // No entries: the flag byte, the entry count and the trailing byte are cleared.
-            CMD_BINARY_API_108 => {
-                params[0] = 0;
-                put(params, 0x84, 0);
-                params[0x3d8] = 0;
-                status::OK
-            }
+            CMD_BINARY_API_108 => binary_api_empty_list(params),
             CMD_CLASS_LIST => match gpu.class_stage() {
                 Some(stage) => class_list(stage, params),
                 // The sweep ran but the display fuse was never read from the GPU.
@@ -6104,17 +6644,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             vaspace::CMD_VA_CAPS => self.va_caps(&entry, params),
-            vaspace::CMD_P2P_REGISTER_VA_SPACE | vaspace::CMD_P2P_UNREGISTER_VA_SPACE => {
-                let exists = self.classes.find(object.client, get(params, 0)).is_some();
-                let Some(p2p) = self.classes.p2p_mut(object.client, object.handle) else {
-                    return status::INVALID_STATE;
-                };
-                if method.id == vaspace::CMD_P2P_REGISTER_VA_SPACE {
-                    p2p.register(params, exists)
-                } else {
-                    p2p.unregister(params)
-                }
-            }
             CMD_PCIE_GPU_ATOMICS => bif::supported_gpu_atomics(&gpu.props.atomics, params),
             // `_nv058615rm` (`NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO`, 4 bytes):
             // KernelRc +0x148 bit 0 -> out bit 2 (ENABLED), bit 1 -> out bit 0 (DISABLED).

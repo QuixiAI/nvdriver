@@ -367,17 +367,18 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) {}
 
-/// Cross-node lookup of a GPU by its 16-byte UUID, returning `(minor, gpu_id)`.
+/// Finds the minor number and legacy UVM atomics property of the registered GPU.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
+pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, bool)> {
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
         return None;
     }
-    (&*ptr)
-        .gpus
-        .find_by_uuid(uuid)
-        .map(|(minor, gpu_id)| (minor as u8, gpu_id))
+    let gpus = &(&*ptr).gpus;
+    let (minor, gpu_id) = gpus.find_by_uuid(uuid)?;
+    let legacy_system_atomics = gpus.facts(gpu_id)
+        .is_some_and(|gpu| gpu.pci_device_id == 0x15f8_10de && gpu.arch() == [0x130, 0, 0xa1]);
+    Some((minor as u8, legacy_system_atomics))
 }
 
 /// Cross-node lookup of `gpu_id` by device-node `minor` number.
@@ -833,6 +834,41 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
+/// Reads the Pascal hardware identity while BAR0 is available.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn pascal_gpu_uuid(pci: *mut core::ffi::c_void) -> Option<[u8; 16]> {
+    extern "C" {
+        fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+    }
+    let offsets = [0x2_125c, 0x2_1260, 0x2_1264, 0x2_1268, 0x2_126c, 0x2_1270, 0x2_1274, 0x0, 0xa00];
+    let mut regs = [0u32; 9];
+    for (offset, reg) in offsets.into_iter().zip(regs.iter_mut()) {
+        if nv_rs_pci_read32(pci, offset, reg) != 0 || *reg == u32::MAX {
+            return None;
+        }
+    }
+    if regs[..7].iter().all(|&value| value == 0) {
+        return None;
+    }
+    Some(nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
+        regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8],
+    ))
+}
+
+/// Cross-checks the GP100 capacity report against the active HBM partitions.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_vram_capacity(pci: *mut core::ffi::c_void) -> Option<u64> {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+    extern "C" {
+        fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+    }
+    nv_rs_core::mmu::vram::pascal_framebuffer_bytes(ChipId::Gp100, |offset| {
+        let mut word = 0;
+        (nv_rs_pci_read32(pci, u64::from(offset), &mut word) == 0).then_some(word)
+    })
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
@@ -842,6 +878,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
 ) {
     extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     }
     let node_ptr = RMAPI_NODE_PTR;
     if node_ptr.is_null() {
@@ -853,6 +890,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
         return;
     }
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+        if facts.arch()[0] == 0x130 {
+            facts.uuid = pascal_gpu_uuid(pci).unwrap_or([0; 16]);
+            if facts.pci_device_id == 0x15f8_10de {
+                facts.gp100_vram_bytes = gp100_vram_capacity(pci);
+                // KernelRc on GP100 reports watchdog support; requests track disable state.
+                facts.props.watchdog.flags |= 1;
+                let offsets = [0x22430, 0x22434, 0x21c1c, 0x21c38, 0x21c3c, 0x21c40, 0x21c44, 0x21c48, 0x21c4c];
+                let mut words = [0u32; 9];
+                facts.gr_fs = offsets.into_iter().zip(words.iter_mut())
+                    .all(|(offset, word)| nv_rs_pci_read32(pci, offset, word) == 0 && *word != u32::MAX)
+                    .then(|| nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers(&words));
+                let mut ecc_control = 0;
+                facts.pascal_ecc_enabled =
+                    (nv_rs_pci_read32(pci, 0x9a_050c, &mut ecc_control) == 0
+                        && ecc_control != u32::MAX)
+                        .then_some(ecc_control & 1 != 0);
+            }
+        }
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
             last: 0x3_dfff_ffff,

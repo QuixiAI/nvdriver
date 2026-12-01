@@ -39,6 +39,109 @@ pub fn usable_bytes(raw: u32) -> u64 {
         bytes
     }
 }
+/// Reads a Pascal framebuffer capacity in bytes. GP100 additionally checks
+/// enabled HBM partitions. GP104 uses the GP102 framebuffer capacity register
+/// path, which already reports addressable capacity, including the ECC limit.
+pub fn pascal_framebuffer_bytes(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    mut read: impl FnMut(u32) -> Option<u32>,
+) -> Option<u64> {
+    use crate::gpu::legacy_hal::chip::ChipId;
+
+    let mut read = |reg| read(reg).filter(|word| *word != u32::MAX && *word >> 20 != 0xbad);
+    let report = read(0x100ce0)?;
+    let capacity = usable_bytes(report);
+    if capacity == 0 {
+        return None;
+    }
+    match chip {
+        ChipId::Gp104 => Some(capacity),
+        ChipId::Gp100 => {
+            let count = read(0x22438)?;
+            let per_fbp = read(0x22458)?;
+            if !(1..=8).contains(&count) || per_fbp != 2 {
+                return None;
+            }
+            let disabled_fbp = read(0x21d38)?;
+            let disabled_fbpa = read(0x21c14)?;
+            let mut raw_mib = 0u64;
+            for fbp in 0..count {
+                if disabled_fbp & (1 << fbp) != 0 {
+                    continue;
+                }
+                for fbpa in fbp * per_fbp..(fbp + 1) * per_fbp {
+                    if disabled_fbpa & (1 << fbpa) != 0 {
+                        continue;
+                    }
+                    let mib = read(0x90020c + fbpa * 0x4000)?;
+                    if !(1..=0xffff).contains(&mib) {
+                        return None;
+                    }
+                    raw_mib += u64::from(mib);
+                }
+            }
+            // Partition registers report installed capacity. Compare against
+            // the effective report after applying its ECC reduction.
+            let expected = if report & (1 << 30) != 0 {
+                (raw_mib * 15) << 16
+            } else {
+                raw_mib << 20
+            };
+            (expected == capacity).then_some(capacity)
+        }
+        _ => None,
+    }
+}
+
+/// Decode the GP100/GP104 WPR1 bounds reported by the GM200 ACR block.
+pub fn pascal_wpr1_range(capacity: u64, words: [u32; 2]) -> Result<Range, Error> {
+    let [first, last] = words;
+    if [first, last]
+        .into_iter()
+        .any(|word| word == u32::MAX || word >> 20 == 0xbad)
+        || first & 15 != 2
+        || last & 15 != 3
+    {
+        return Err(Error::Invalid);
+    }
+    let start = u64::from(first & 0xffff_ff00) << 8;
+    let last = u64::from(last & 0xffff_ff00) << 8;
+    let end = last + 0x20000;
+    if start > last || end > capacity {
+        return Err(Error::Geometry);
+    }
+    Ok(Range { start, end })
+}
+
+/// Canonical snapshot seen on GP100/GP104 and in the original GV100
+/// first-open trace. This distinguishes an unconfigured signature from other
+/// reversed bounds without authorizing allocations.
+pub fn pascal_wpr1_reset_signature(words: [u32; 4]) -> bool {
+    words == [0x0800_0000, 0x0800_0001, 0x00ff_fe02, 0x0000_0003]
+}
+
+/// Reject a proposed window when a known WPR1 range intersects it or when
+/// the hardware observations are inconclusive. The caller still needs
+/// exclusive ownership and evidence for the other reservations.
+pub fn check_pascal_vram_window(
+    capacity: u64,
+    vpr_status: u32,
+    wpr1: [u32; 2],
+    window: Range,
+) -> Result<(), Error> {
+    if vpr_status == u32::MAX || vpr_status >> 20 == 0xbad || vpr_status & 3 != 2 {
+        return Err(Error::Invalid);
+    }
+    if vpr_status & 16 != 0 {
+        return Err(Error::VprScrubRequired);
+    }
+    let protected = pascal_wpr1_range(capacity, wpr1)?;
+    if window.start >= window.end || window.end > capacity || window.overlap(protected) {
+        return Err(Error::Geometry);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Discovered {
     bytes: u64,
@@ -155,6 +258,7 @@ impl Slot {
 }
 pub struct Heap<'a, const N: usize> {
     owner: NonZeroU64,
+    window: Range,
     facts: Discovered,
     records: &'a mut [Slot; N],
 }
@@ -162,6 +266,23 @@ impl<'a, const N: usize> Heap<'a, N> {
     /// Borrow exclusive initialized slot storage for the complete heap lifetime.
     /// Active records cannot be replaced, moved, or aliased by another heap.
     pub fn new(facts: Discovered, records: &'a mut [Slot; N]) -> Result<Self, Error> {
+        let window = Range {
+            start: 0x40000,
+            end: facts.bytes.checked_sub(0x100000).ok_or(Error::Geometry)?,
+        };
+        Self::new_in_owned_window(facts, window, records)
+    }
+
+    /// The caller must independently own the supplied physical VRAM window.
+    /// Memory discovery identifies bounds and exclusions, not ownership.
+    pub fn new_in_owned_window(
+        facts: Discovered,
+        window: Range,
+        records: &'a mut [Slot; N],
+    ) -> Result<Self, Error> {
+        if window.start >= window.end || window.end > facts.bytes {
+            return Err(Error::Geometry);
+        }
         if records.iter().any(|slot| slot.record.is_some()) {
             return Err(Error::Busy);
         }
@@ -172,6 +293,7 @@ impl<'a, const N: usize> Heap<'a, N> {
         .ok_or(Error::Capacity)?;
         Ok(Self {
             owner,
+            window,
             facts,
             records,
         })
@@ -210,14 +332,14 @@ impl<'a, const N: usize> Heap<'a, N> {
             .iter()
             .position(|slot| slot.record.is_none())
             .ok_or(Error::Capacity)?;
-        let mut at = 0x40000u64;
+        let mut at = self.window.start;
         loop {
             at = at
                 .checked_add(alignment - 1)
                 .map(|v| v & !(alignment - 1))
                 .ok_or(Error::Capacity)?;
             let end = at.checked_add(bytes).ok_or(Error::Capacity)?;
-            if end > self.facts.bytes - 0x100000 {
+            if end > self.window.end {
                 return Err(Error::Capacity);
             }
             let candidate = Range { start: at, end };
@@ -259,6 +381,22 @@ impl<'a, const N: usize> Heap<'a, N> {
             slot: a.slot,
             generation: a.generation,
         })
+    }
+    /// Returns the range held by a live pin issued by this heap.
+    pub fn pinned_range(&self, pin: &Pin) -> Result<Range, Error> {
+        let identity = Allocation {
+            owner: pin.owner,
+            slot: pin.slot,
+            generation: pin.generation,
+        };
+        let record = self.records[self.index(&identity)?]
+            .record
+            .as_ref()
+            .ok_or(Error::Foreign)?;
+        if record.pins == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(record.range)
     }
     pub fn unpin(&mut self, p: Pin) -> Result<(), (Error, Pin)> {
         let a = Allocation {
@@ -347,6 +485,200 @@ mod tests {
             scrub: false,
         }
     }
+    #[test]
+    fn gp100_scrub_accepts_only_the_pinned_range_in_the_owning_heap() {
+        use crate::gpu::gp100_ce_scrub::encode_pinned_zero_chunk;
+
+        let facts = Probe::new().discover(&mut io()).unwrap();
+        let mut storage = [Slot::empty()];
+        let mut other_storage = [Slot::empty()];
+        let mut heap = Heap::new(facts, &mut storage).unwrap();
+        let other_heap = Heap::new(facts, &mut other_storage).unwrap();
+        let allocation = heap.allocate(0x1000, 0x1000).unwrap();
+        let range = heap.range(&allocation).unwrap();
+        let pin = heap.pin(&allocation).unwrap();
+
+        assert!(encode_pinned_zero_chunk(&heap, &pin, range.start, 0x1000, 0x4000, 1).is_some());
+        assert!(encode_pinned_zero_chunk(&heap, &pin, range.end, 8, 0x4000, 1).is_none());
+        assert!(encode_pinned_zero_chunk(&other_heap, &pin, range.start, 8, 0x4000, 1).is_none());
+        assert_eq!(heap.free(&allocation), Err(Error::Busy));
+        assert!(heap.unpin(pin).is_ok());
+        assert_eq!(heap.free(&allocation), Ok(()));
+    }
+
+    #[test]
+    fn owned_window_bounds_a_pinned_gp100_scrub() {
+        use crate::gpu::{
+            gp100_ce_scrub::{encode_pascal_submission, encode_pinned_zero_chunk, ScrubRequest},
+            legacy_hal::chip::ChipId,
+        };
+
+        let mut facts = Probe::new().discover(&mut io()).unwrap();
+        facts.bytes = 16 << 30;
+        let window = Range {
+            start: 0x100000,
+            end: 0x600000,
+        };
+        let mut slots = [const { Slot::empty() }; 2];
+        assert!(matches!(
+            Heap::new_in_owned_window(
+                facts,
+                Range {
+                    start: window.end,
+                    end: window.start
+                },
+                &mut slots
+            ),
+            Err(Error::Geometry)
+        ));
+        assert!(matches!(
+            Heap::new_in_owned_window(
+                facts,
+                Range {
+                    start: facts.bytes - 8,
+                    end: facts.bytes + 8
+                },
+                &mut slots
+            ),
+            Err(Error::Geometry)
+        ));
+        let mut heap = Heap::new_in_owned_window(facts, window, &mut slots).unwrap();
+        // The window includes a modeled WPR interval below the first 2 MiB boundary.
+        let first = heap.allocate(0x200000, 0x200000).unwrap();
+        let second = heap.allocate(0x200000, 0x200000).unwrap();
+        assert_eq!(
+            heap.range(&first),
+            Ok(Range {
+                start: 0x200000,
+                end: 0x400000
+            })
+        );
+        assert_eq!(
+            heap.range(&second),
+            Ok(Range {
+                start: 0x400000,
+                end: 0x600000
+            })
+        );
+        let pin = heap.pin(&second).unwrap();
+        assert!(encode_pinned_zero_chunk(&heap, &pin, 0x400000, 0x200000, 0x4000, 1).is_some());
+        assert!(encode_pinned_zero_chunk(&heap, &pin, 0x400000, 0x200008, 0x4000, 1).is_none());
+        let request = |push_va| ScrubRequest {
+            destination: 0x400000,
+            bytes: 0x200000,
+            push_va,
+            semaphore_va: 0x4000,
+            sequence: 1,
+        };
+        let gp100 =
+            encode_pascal_submission(ChipId::Gp100, &heap, &pin, request(0x12_0000_1000)).unwrap();
+        let gp104 =
+            encode_pascal_submission(ChipId::Gp104, &heap, &pin, request(0x12_0000_1000)).unwrap();
+        assert_eq!((gp100.push[1], gp104.push[1]), (0xc0b5, 0xc1b5));
+        assert_eq!(&gp100.push[2..], &gp104.push[2..]);
+        assert_eq!(gp100.gpfifo, [0x1000, 0x7112]);
+        assert_eq!(gp104.gpfifo, gp100.gpfifo);
+        assert!(
+            encode_pascal_submission(ChipId::Gp104, &heap, &pin, request((1 << 40) - 4)).is_none()
+        );
+        assert!(encode_pascal_submission(ChipId::Gp104, &heap, &pin, request(0x1001)).is_none());
+        assert_eq!(heap.free(&second), Err(Error::Busy));
+        heap.free(&first).unwrap();
+        assert!(matches!(
+            heap.allocate(0x200008, 0x200000),
+            Err(Error::Capacity)
+        ));
+        assert!(heap.unpin(pin).is_ok());
+    }
+
+    #[test]
+    fn pascal_framebuffer_reports_match_both_measured_cards() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+
+        let gp100 = |report, disabled_fbp, disabled_fbpa| {
+            pascal_framebuffer_bytes(ChipId::Gp100, |offset| match offset {
+                0x100ce0 => Some(report),
+                0x22438 => Some(8),
+                0x22458 => Some(2),
+                0x21d38 => Some(disabled_fbp),
+                0x21c14 => Some(disabled_fbpa),
+                offset if (0x90020c..=0x93c20c).contains(&offset) => Some(1024),
+                _ => None,
+            })
+        };
+        assert_eq!(gp100(0x209, 0, 0), Some(16 << 30));
+        assert_eq!(gp100(0x4000_0209, 0, 0), Some(15 << 30));
+        assert_eq!(gp100(0x209, 1, 0), None);
+        assert_eq!(gp100(0x209, 0, 1), None);
+        assert_eq!(
+            pascal_framebuffer_bytes(ChipId::Gp104, |offset| (offset == 0x100ce0)
+                .then_some(0x208)),
+            Some(8 << 30)
+        );
+        assert_eq!(
+            pascal_framebuffer_bytes(ChipId::Gp104, |_| Some(0xbad0_0208)),
+            None
+        );
+    }
+
+    #[test]
+    fn pascal_window_requires_interpretable_and_disjoint_protection() {
+        let capacity = 16 << 30;
+        let window = Range {
+            start: 0x400000,
+            end: 0x600000,
+        };
+        let disjoint = [0x0000_2002, 0x0000_2203];
+        let overlapping = [0x0000_4002, 0x0000_4203];
+        let measured = [0x00ff_fe02, 0x0000_0003];
+        assert!(pascal_wpr1_reset_signature([
+            0x0800_0000,
+            0x0800_0001,
+            measured[0],
+            measured[1]
+        ]));
+        assert!(!pascal_wpr1_reset_signature([
+            0x0800_0010,
+            0x0800_0001,
+            measured[0],
+            measured[1]
+        ]));
+
+        assert_eq!(
+            pascal_wpr1_range(capacity, overlapping),
+            Ok(Range {
+                start: 0x400000,
+                end: 0x440000
+            })
+        );
+        assert_eq!(
+            check_pascal_vram_window(capacity, 0x2a, disjoint, window),
+            Ok(())
+        );
+        assert_eq!(
+            check_pascal_vram_window(capacity, 0x2a, overlapping, window),
+            Err(Error::Geometry)
+        );
+        for capacity in [8 << 30, 16 << 30] {
+            assert_eq!(
+                check_pascal_vram_window(capacity, 0x22, measured, window),
+                Err(Error::Geometry)
+            );
+        }
+        assert_eq!(
+            check_pascal_vram_window(capacity, 0x12, disjoint, window),
+            Err(Error::VprScrubRequired)
+        );
+        assert_eq!(
+            pascal_wpr1_range(capacity, [0xffff_ffff, 3]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            pascal_wpr1_range(0x430000, overlapping),
+            Err(Error::Geometry)
+        );
+    }
+
     mod original {
         include!("vram_size_vectors.rs");
     }

@@ -3568,12 +3568,9 @@ fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
     let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
     put(&mut video, 0, client);
     let scrub_handle = 0x5555_0040;
-    assert_eq!(
-        world
-            .alloc_in(client, DEVICE, scrub_handle, memory::CLASS_VIDEO, &video)
-            .0,
-        0x65
-    );
+    let (status, reply) = world.alloc_in(client, DEVICE, scrub_handle, memory::CLASS_VIDEO, &video);
+    assert_eq!(status, 0x65);
+    assert_eq!(reply, video);
     // The failed allocation must not have registered a memory object.
     assert!(world
         .node
@@ -3601,6 +3598,17 @@ fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
             .unwrap()
             .in_use
     );
+
+    world.engine.fail = None;
+    let (status, reply) = world.alloc_in(client, DEVICE, scrub_handle, memory::CLASS_VIDEO, &video);
+    assert_eq!(status, 0);
+    let params = memory::Params::read(&reply);
+    let object = world.node.classes.memory.find(client, scrub_handle).unwrap();
+    assert!(matches!(
+        object.backing,
+        memory::Backing::Video { offset, bytes, .. }
+            if offset == params.offset && bytes == params.size
+    ));
 }
 
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
