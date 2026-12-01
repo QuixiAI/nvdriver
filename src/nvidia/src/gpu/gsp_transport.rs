@@ -234,6 +234,62 @@ pub fn recv_rpc(
     Ok(Some((seq, rpc, payload_len)))
 }
 
+/// Byte offset of an inbound RPC's payload inside a received message element for `abi`.
+pub const fn payload_start(abi: GspAbiVersion) -> usize {
+    match abi {
+        // `GSP_MSG_QUEUE_ELEMENT` (0x30) header, then `rpc_header`.
+        GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
+        // MCTP + NVDM (unencrypted) element header, then `rpc_header`.
+        GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
+    }
+}
+
+/// Sends `(function, payload)` in the wire framing of `abi`.
+///
+/// R580 uses the `0x30`-byte `GSP_MSG_QUEUE_ELEMENT` header with an XOR checksum; R620 wraps the
+/// same `RpcHeader` in MCTP + NVDM with `NVDM_TYPE_RM_RPC`. The boot handshake used to call
+/// `send_rpc` directly, so a `gsp_abi=620` session still spoke R580 until every boot RPC was
+/// routed through here (issue #47).
+#[allow(clippy::too_many_arguments)]
+fn send_rpc_abi(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    cmdq_ring: &mut [u8],
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    gfid: u32,
+    abi: GspAbiVersion,
+) -> Result<u32, NvStatus> {
+    match abi {
+        GspAbiVersion::R580 => send_rpc(
+            io, indices, queue_id, cmdq_ring, scratch, function, payload, gfid,
+        ),
+        GspAbiVersion::R620 => send_rpc_620(
+            io, indices, queue_id, cmdq_ring, scratch, function, payload, gfid,
+        ),
+    }
+}
+
+/// Receives the next inbound message in the framing of `abi` as `(rpc_header, payload_len)`.
+#[allow(clippy::too_many_arguments)]
+fn recv_rpc_abi(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    abi: GspAbiVersion,
+) -> Result<Option<(RpcHeader, usize)>, NvStatus> {
+    match abi {
+        GspAbiVersion::R580 => recv_rpc(io, indices, queue_id, msgq_ring, scratch)
+            .map(|msg| msg.map(|(_, rpc, plen)| (rpc, plen))),
+        GspAbiVersion::R620 => recv_rpc_620(io, indices, queue_id, msgq_ring, scratch)
+            .map(|msg| msg.map(|(_, rpc, plen)| (rpc, plen))),
+    }
+}
+
 /// 620.70.06 MCTP+NVDM outbound RPC send (`GspMsgQueueSendCommand` with `NVDM_TYPE_RM_RPC = 0x25`).
 #[allow(clippy::too_many_arguments)]
 pub fn send_rpc_620(
@@ -442,15 +498,16 @@ pub fn wait_for_rm_init_done<H: SequencerHost>(
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
     max_polls: u32,
+    abi: GspAbiVersion,
 ) -> Result<InitDoneSummary, NvStatus> {
     let mut sequencer_cmds_executed = 0u32;
     let mut nocat_records_seen = 0u32;
     let mut last_nocat = None;
     let polls = max_polls.max(1);
+    let pstart = payload_start(abi);
     for _ in 0..polls {
-        match recv_rpc(host, indices, queue_id, msgq_ring, scratch)? {
-            Some((_, rpc, plen)) => {
-                let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
+        match recv_rpc_abi(host, indices, queue_id, msgq_ring, scratch, abi)? {
+            Some((rpc, plen)) => {
                 if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
                     let ran =
                         dispatch_sequencer_event(host, &rpc, &scratch[pstart..pstart + plen])?;
@@ -825,6 +882,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     cmdq_ring: &mut [u8],
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
+    abi: GspAbiVersion,
 ) -> Result<GspBootOutcome, NvStatus> {
     if cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -853,7 +911,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
 
     // 2. Enqueue initial boot RPCs before GSP-RM completes early init.
     let sys_info = [0u8; 16];
-    send_rpc(
+    send_rpc_abi(
         host,
         &mut indices,
         PRIMARY_QUEUE_ID,
@@ -862,9 +920,10 @@ pub fn execute_gsp_boot<H: SequencerHost>(
         func::GSP_SET_SYSTEM_INFO,
         &sys_info,
         0,
+        abi,
     )?;
     let reg_payload = [0u8; 8];
-    send_rpc(
+    send_rpc_abi(
         host,
         &mut indices,
         PRIMARY_QUEUE_ID,
@@ -873,6 +932,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
         func::SET_REGISTRY,
         &reg_payload,
         0,
+        abi,
     )?;
 
     // 3. Poll status queue via `wait_for_rm_init_done` (`_nv041450rm`) for
@@ -884,6 +944,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
         msgq_ring,
         scratch,
         cfg.max_poll_iters,
+        abi,
     )?;
     let sequencer_cmds_executed = summary.sequencer_cmds_executed;
     let init_done_received = true;
@@ -892,7 +953,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     }
 
     // 4. Complete post-init RPC handshake to reach BootPhase::Ready.
-    send_rpc(
+    send_rpc_abi(
         host,
         &mut indices,
         PRIMARY_QUEUE_ID,
@@ -901,8 +962,9 @@ pub fn execute_gsp_boot<H: SequencerHost>(
         func::GET_GSP_STATIC_INFO,
         &[],
         0,
+        abi,
     )?;
-    send_rpc(
+    send_rpc_abi(
         host,
         &mut indices,
         PRIMARY_QUEUE_ID,
@@ -911,6 +973,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
         func::GSP_INIT_POST_OBJGPU,
         &[],
         0,
+        abi,
     )?;
     if indices.phase != BootPhase::Ready {
         return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
@@ -940,7 +1003,7 @@ pub fn boot_gsp_rm<H: SequencerHost>(
     abi: GspAbiVersion,
 ) -> Result<GspBootOutcome, NvStatus> {
     let plan = prepare_gsp_boot(fw_bytes, cfg, wpr_meta_out, abi)?;
-    execute_gsp_boot(host, plan, cfg, cmdq_ring, msgq_ring, scratch)
+    execute_gsp_boot(host, plan, cfg, cmdq_ring, msgq_ring, scratch, abi)
 }
 
 #[cfg(test)]
@@ -1107,6 +1170,90 @@ mod tests {
     }
 
     #[test]
+    fn boot_handshake_framing_follows_the_session_abi() {
+        const RING_PAGES: u32 = 4;
+        let payload = [0u8; 16];
+
+        for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+            let mut host = SplitQueueHost::new(RING_PAGES);
+            let mut indices = RingIndices::new(RING_PAGES);
+            let mut cmdq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
+            let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+
+            send_rpc_abi(
+                &mut host,
+                &mut indices,
+                PRIMARY_QUEUE_ID,
+                &mut cmdq,
+                &mut scratch,
+                func::GSP_SET_SYSTEM_INFO,
+                &payload,
+                0,
+                abi,
+            )
+            .unwrap();
+
+            let frame = &host.cmdq_dma[..MSG_PAGE_BYTES];
+            match abi {
+                GspAbiVersion::R580 => {
+                    let (_, rpc, body) = unpack_message(frame).unwrap();
+                    assert_eq!(rpc.function, func::GSP_SET_SYSTEM_INFO);
+                    assert_eq!(body, payload);
+                    assert_eq!(
+                        unpack_message_620(frame, false),
+                        Err(Error::BadSignature),
+                        "580 handshake must not carry MCTP/NVDM framing"
+                    );
+                }
+                GspAbiVersion::R620 => {
+                    let (nvdm_type, rpc, body) = unpack_message_620(frame, false).unwrap();
+                    assert_eq!(nvdm_type, NVDM_TYPE_RM_RPC);
+                    assert_eq!(rpc.function, func::GSP_SET_SYSTEM_INFO);
+                    assert_eq!(body, payload);
+                    assert!(
+                        unpack_message(frame).is_err(),
+                        "620 handshake must not carry 580 XOR-checked framing"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wait_for_rm_init_done_decodes_620_elements() {
+        const RING_PAGES: u32 = 4;
+        let mut host = SplitQueueHost::new(RING_PAGES);
+        let mut indices = RingIndices::new(RING_PAGES);
+        let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let mut msgq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
+
+        let mut frame = vec![0u8; MSG_PAGE_BYTES];
+        let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 3, 0);
+        rpc.rpc_result = 0;
+        rpc.rpc_result_private = 0;
+        let (len, _) =
+            pack_message_620(&mut frame, NVDM_TYPE_RM_RPC, &rpc, &[], false, None).unwrap();
+        let head = write_ring_pages(&mut host.msgq_dma, RING_PAGES, 0, &frame[..len]).unwrap();
+        host.regs.insert(msgq_head_reg(0).unwrap(), head);
+
+        let summary = wait_for_rm_init_done(
+            &mut host,
+            &mut indices,
+            0,
+            &mut msgq,
+            &mut scratch,
+            4,
+            GspAbiVersion::R620,
+        )
+        .unwrap();
+
+        // The INIT_DONE element decoded and its page was consumed: a 580-only receiver would
+        // have rejected the MCTP/NVDM header instead of advancing the tail.
+        assert_eq!(summary.sequencer_cmds_executed, 0);
+        assert_eq!(indices.rx_tail, 1);
+    }
+
+    #[test]
     fn recv_refreshes_msgq_from_dma_before_decode() {
         const RING_PAGES: u32 = 4;
         let mut host = SplitQueueHost::new(RING_PAGES);
@@ -1187,6 +1334,7 @@ mod tests {
             &mut cmdq,
             &mut msgq,
             &mut scratch,
+            GspAbiVersion::R580,
         ) {
             Ok(outcome) => outcome,
             Err(status) => panic!(
@@ -1959,8 +2107,16 @@ mod tests {
             0,
             &[],
         );
-        let summary =
-            wait_for_rm_init_done(&mut io, &mut idx, 0, &mut msgq, &mut scratch, 8).unwrap();
+        let summary = wait_for_rm_init_done(
+            &mut io,
+            &mut idx,
+            0,
+            &mut msgq,
+            &mut scratch,
+            8,
+            GspAbiVersion::R580,
+        )
+        .unwrap();
         assert_eq!(summary.nocat_records_seen, 1);
         assert_eq!(summary.last_nocat.unwrap().timestamp, 0x1234_5678);
         assert_eq!(summary.last_nocat.unwrap().error_code, 0x55);

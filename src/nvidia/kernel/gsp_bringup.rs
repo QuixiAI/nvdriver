@@ -738,10 +738,10 @@ impl GspRpcEngine {
         }
     }
 
-    /// Sends `(function, tx_payload)` with automatic `CONTINUATION_RECORD` (`0x47`)
-    /// fragmentation and waits for the matching response (reassembling any response
-    /// `CONTINUATION_RECORD`s into `rx_out`), while servicing intervening async events
-    /// (`GSP_RUN_CPU_SEQUENCER`, `GSP_POST_NOCAT_RECORD`).
+    /// Sends `(function, tx_payload)` in the active session's wire ABI ([`gsp_abi`]) with
+    /// automatic `CONTINUATION_RECORD` (`0x47`) fragmentation and waits for the matching response
+    /// (reassembling any response `CONTINUATION_RECORD`s into `rx_out`), while servicing
+    /// intervening async events (`GSP_RUN_CPU_SEQUENCER`, `GSP_POST_NOCAT_RECORD`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn rpc_call<H: SequencerHost>(
@@ -764,7 +764,7 @@ impl GspRpcEngine {
             tx_payload,
             rx_out,
             expected_rx_len,
-            GspAbiVersion::R580,
+            gsp_abi(),
         )
     }
 
@@ -1798,6 +1798,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             &mut state.cmdq,
             &mut state.msgq,
             &mut state.scratch,
+            gsp_abi(),
         )
         .map_err(status_errno)?;
         drop(host);
