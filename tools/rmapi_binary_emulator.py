@@ -7,6 +7,7 @@ raises. No hardware and no kernel are involved.
 """
 import bisect
 import hashlib
+import os
 from pathlib import Path
 import struct
 import warnings
@@ -21,8 +22,16 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10,  # 
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/"
-                "nv-kernel.o_binary")
+_CANDIDATE_ORIGINALS = [
+    Path(p) for p in [
+        os.environ.get("NV_KERNEL_O_BINARY"),
+        "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary",
+        "/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary",
+        "/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary",
+    ]
+    if p
+]
+ORIGINAL = next((p for p in _CANDIDATE_ORIGINALS if p.is_file()), _CANDIDATE_ORIGINALS[0])
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000
