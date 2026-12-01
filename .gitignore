@@ -34,3 +34,7 @@ __pycache__/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
+
+# nix build output links
+/result
+/result-*

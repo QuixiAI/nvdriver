@@ -92,6 +92,8 @@ Use `./install.sh` (zero-friction defaults: `runtime_engines=1`, `pci_target=*`,
 options nvidia_rs pci_target=* runtime_engines=1
 ```
 
+On NixOS, the flake swaps nvdriver's kernel modules in under the stock `hardware.nvidia` module and loads `nvidia_rs`, as `install.sh` does. Import `inputs.nvdriver.nixosModules.default` and set `hardware.nvidia.package = inputs.nvdriver.lib.nvidiaPackage config.boot.kernelPackages { };`. See [docs/NIX.md](docs/NIX.md).
+
 Key tunable parameters:
 - `v100_hbm_ndiv=82` *(default, runtime-writable `0644`)* — GV100 / CMP 100-210 HBM2 clock divider (`82` = `1107 MHz` V100S spec / +26.2%, `80` = `1080 MHz` / +23%, `78` = `1053 MHz` / +20%, `0` = stock `877.5 MHz`). One V100-PCIe-32GB field report observed inference hangs or NaN results at 1107 and 1053 MHz, including when the divider was set at module load. The same system ran the reported workload at stock clocks. Results vary by card. [Issue #76](https://github.com/QuixiAI/nvdriver/issues/76)
 - `v100_hbm_ndiv_map=""` *(optional, runtime-writable `0644`)* — Per-PCI-BDF GV100 HBM2 NDIV overrides (e.g. `v100_hbm_ndiv_map="0000:81:00.0=67,82:00.0=82"`), falling back to `v100_hbm_ndiv` for unlisted GPUs.
@@ -188,6 +190,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 ├── docs/                     # Parity/unlock tables & technical write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
 ├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
+├── flake.nix, nix/           # Nix flake: modules for any NixOS kernel + hardware.nvidia integration (docs/NIX.md)
 └── install.sh                # Installer with Secure Boot MOK signing support
 ```
 
