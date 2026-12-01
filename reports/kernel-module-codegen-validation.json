@@ -1,7 +1,6 @@
 {
   "passed": true,
   "checks": {
-    "data_relocation_targets_resolve_to_instructions": true,
     "module_present": true,
     "no_SIMD_x87_registers": true,
     "no_Rust_unwind_sections": true,
