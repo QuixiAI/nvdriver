@@ -1,10 +1,20 @@
 #!/bin/bash
-# The handoff's full validation list. Prints one PASS/FAIL line per step; logs go
+# The handoff's full validation list. Prints one PASS/FAIL/SKIP line per step; logs go
 # to target/validate-logs/. Exit status is nonzero if any step failed.
 cd "$(dirname "$0")/.." || exit 2
 export PATH=$HOME/.cargo/bin:$HOME/.codex/packages/standalone/releases/0.169.0-x86_64-unknown-linux-musl/codex-path:$PATH
 LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
-step() { n=$1; shift; if "$@" >"$LOGS/$n.log" 2>&1; then echo "PASS $n"; else echo "FAIL $n (see $LOGS/$n.log)"; rc=1; fi; }
+step() {
+    local name=$1
+    shift
+    if "$@" >"$LOGS/$name.log" 2>&1; then
+        echo "PASS $name"
+    else
+        echo "FAIL $name (see $LOGS/$name.log)"
+        rc=1
+        return 1
+    fi
+}
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
@@ -13,10 +23,22 @@ for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
-step guest_build sh tools/vm/build_guest_test.sh
-step initramfs sh tools/vm/build_initramfs.sh
-step guest python3 tools/vm/run_guest.py
-step guest_iommu python3 tools/vm/run_guest.py --iommu
+guest_skip() {
+    local name=$1 reason=$2
+    echo "$reason" >"$LOGS/$name.log"
+    echo "SKIP $name ($reason)"
+}
+if ! step guest_build sh tools/vm/build_guest_test.sh; then
+    guest_skip initramfs "guest build failed"
+    guest_skip guest "guest build failed"
+    guest_skip guest_iommu "guest build failed"
+elif ! step initramfs sh tools/vm/build_initramfs.sh; then
+    guest_skip guest "initramfs build failed"
+    guest_skip guest_iommu "initramfs build failed"
+else
+    step guest python3 tools/vm/run_guest.py
+    step guest_iommu python3 tools/vm/run_guest.py --iommu
+fi
 step result_gate python3 tests/vm/test_result_gate.py
 # The live step runs target/compat32-rust-driver; build it on a fresh tree (a failure shows up as FAIL live).
 [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
