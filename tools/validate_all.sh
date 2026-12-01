@@ -5,6 +5,18 @@ cd "$(dirname "$0")/.." || exit 2
 export PATH=$HOME/.cargo/bin:$HOME/.codex/packages/standalone/releases/0.169.0-x86_64-unknown-linux-musl/codex-path:$PATH
 LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 step() { n=$1; shift; if "$@" >"$LOGS/$n.log" 2>&1; then echo "PASS $n"; else echo "FAIL $n (see $LOGS/$n.log)"; rc=1; fi; }
+optional_step() {
+    local n=$1
+    shift
+    if "$@" >"$LOGS/$n.log" 2>&1; then
+        echo "PASS $n"
+    elif [ "$?" -eq 2 ]; then
+        echo "SKIP $n (see $LOGS/$n.log)"
+    else
+        echo "FAIL $n (see $LOGS/$n.log)"
+        rc=1
+    fi
+}
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
@@ -13,6 +25,7 @@ for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
+optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
 step guest_build sh tools/vm/build_guest_test.sh
 step initramfs sh tools/vm/build_initramfs.sh
 step guest python3 tools/vm/run_guest.py
