@@ -59,6 +59,32 @@ const GA10X: GspBootUcode = GspBootUcode {
 pub const BOOTER_LOAD_GA102: &[u8] = include_bytes!("ucode/booter_load_ga102.bin");
 pub const BOOTER_UNLOAD_GA102: &[u8] = include_bytes!("ucode/booter_unload_ga102.bin");
 
+/// Turing Booter Load / Unload in the same layout, rebuilt by `tools/extract_gsp_bindata.py` from
+/// `g_bindata_kgspGetBinArchiveBooter{Load,Unload}Ucode_{TU102,TU116}.c` at tag 580.178.04 (MIT, the notice in
+/// `licenses/gsp-booter-tu10x-mit.txt`). `kgspGetBinArchiveBooterLoadUcode_HAL` picks TU102 for TU102/TU104/TU106 and
+/// TU116 for TU116/TU117 (`g_kernel_gsp_nvoc.c`).
+pub const BOOTER_LOAD_TU102: &[u8] = include_bytes!("ucode/booter_load_tu102.bin");
+pub const BOOTER_UNLOAD_TU102: &[u8] = include_bytes!("ucode/booter_unload_tu102.bin");
+pub const BOOTER_LOAD_TU116: &[u8] = include_bytes!("ucode/booter_load_tu116.bin");
+pub const BOOTER_UNLOAD_TU116: &[u8] = include_bytes!("ucode/booter_unload_tu116.bin");
+
+/// The generic falcon bootloader (`ksec2GetBinArchiveBlUcode_TU102`, `g_sec2_bl_gp10x.h`) that loads a FWSEC with a
+/// `FALCON_UCODE_DESC_V2` on the GSP falcon (`s_prepareHsFalconWithLoader`, `kernel_gsp_falcon_tu102.c`). Its
+/// `RM_FLCN_BL_DESC`: `blStartTag` 0xfd, `blDmemDescLoadOff` 0, code at 0 of size 0x200.
+pub const FALCON_BL_TU102: &[u8] = include_bytes!("ucode/falcon_bl_tu102.bin");
+pub const FALCON_BL_START_TAG: u32 = 0xfd;
+pub const FALCON_BL_CODE_SIZE: u32 = 0x200;
+
+/// Booter Load and Unload for a firmware family, or `None` when none is bundled.
+pub const fn booters_for(family: GspFirmwareChipFamily) -> Option<(&'static [u8], &'static [u8])> {
+    match family {
+        GspFirmwareChipFamily::Tu10x => Some((BOOTER_LOAD_TU102, BOOTER_UNLOAD_TU102)),
+        GspFirmwareChipFamily::Tu11x => Some((BOOTER_LOAD_TU116, BOOTER_UNLOAD_TU116)),
+        GspFirmwareChipFamily::Ga10x => Some((BOOTER_LOAD_GA102, BOOTER_UNLOAD_GA102)),
+        _ => None,
+    }
+}
+
 /// Returns the bootloader ucode for a firmware family, or `None` when this tree does
 /// not carry an embedded image for that family (use [`bootloader_firmware_name`] to load
 /// via `request_firmware` from `/lib/firmware/nvidia/`).
@@ -162,6 +188,16 @@ mod tests {
             (u.version, u.code_offset, u.data_offset, u.manifest_offset),
             (5, 0x1800, 0x800, 0)
         );
+    }
+
+    #[test]
+    fn turing_booters_follow_the_chip_hal() {
+        let (l, u) = booters_for(GspFirmwareChipFamily::Tu10x).unwrap();
+        assert_eq!((l.len(), u.len()), (59272, 39304));
+        let (l, u) = booters_for(GspFirmwareChipFamily::Tu11x).unwrap();
+        assert_eq!((l.len(), u.len()), (59016, 39048));
+        assert_eq!(FALCON_BL_TU102.len(), 768);
+        assert!(booters_for(GspFirmwareChipFamily::Ga100).is_none());
     }
 
     #[test]
