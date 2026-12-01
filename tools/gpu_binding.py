@@ -6,7 +6,7 @@
   restore <bdf>          unload nvidia_rs if present, rebind to `nvidia`, verify
   cycle <bdf>            release then restore, as a recovery rehearsal
 
-`release` refuses a GPU that has compute processes or allocated memory, and
+`release` refuses a GPU that has compute processes or an open device node, and
 refuses when nvidia_rs is already loaded. `restore` is the recovery route: it
 is safe to run at any time and verifies the result through nvidia-smi. Nothing
 here loads the replacement driver. Run with sudo.
@@ -64,6 +64,31 @@ def compute_processes(bdf):
     return [line for line in out.splitlines() if line.split(",")[0].strip().lower().endswith(bdf)]
 
 
+def device_holders():
+    """Processes holding any /dev/nvidia* node.
+
+    The original driver keeps its own reservation, so memory.used is above zero
+    on a fully idle card (2 MiB used of 384 MiB reserved on the RTX 5050) and
+    cannot be the liveness signal. An open node or a compute process can.
+    """
+    holders = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fds = list((entry / "fd").iterdir())
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("/dev/nvidia"):
+                holders.append({"pid": int(entry.name), "node": target})
+    return holders
+
+
 def write(path, text):
     with open(path, "w") as handle:
         handle.write(text)
@@ -79,8 +104,9 @@ def release(bdf, report):
     if row is None:
         raise SystemExit(f"nvidia-smi does not list {bdf}")
     busy = compute_processes(bdf)
-    if busy or row["memory_used_mib"] != 0:
-        raise SystemExit(f"{bdf} is in use: {busy or row}")
+    holders = device_holders()
+    if busy or holders:
+        raise SystemExit(f"{bdf} is in use: {busy or holders}")
     report["released"] = {"device": row, "bindings_before": before}
     write(ORIGINAL / "unbind", bdf)
     after = functions()

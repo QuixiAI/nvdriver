@@ -12,6 +12,9 @@ cc -std=c11 -pthread -Wall -Wextra -Werror -c tests/thread-state/ffi.c -o "$TASK
 "$RUSTC" --edition=2021 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"
 "$RUSTC" --edition=2021 --test --crate-name nv_timeout_runtime tests/timeout-runtime/fixture.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/cpu.o" -C link-arg="$TASK_OUT/registry.o" -C link-arg="$TASK_OUT/thread.o" -C link-arg=-pthread -o "$TASK_OUT/fixture"
 "$TASK_OUT/fixture"
+has() {
+    if command -v rg >/dev/null 2>&1; then rg -q "$1" "$2"; else grep -Eq "$1" "$2"; fi
+}
 for negative in identity record; do
     case "$negative" in
         identity) invalid_cfg=nv_rs_timeout_bad_lifetime; invalid_local=binding ;;
@@ -21,7 +24,7 @@ for negative in identity record; do
         echo "ERROR: escaping $negative borrow was accepted" >&2
         exit 1
     fi
-    rg -q 'error\[E0515\]' "$TASK_OUT/invalid-$negative.log"
-    rg -q "local variable .*${invalid_local}" "$TASK_OUT/invalid-$negative.log"
+    has 'error\[E0515\]' "$TASK_OUT/invalid-$negative.log"
+    has "local variable .*${invalid_local}" "$TASK_OUT/invalid-$negative.log"
     echo "Scoped $negative compile-fail check passed"
 done
