@@ -46,6 +46,17 @@ pub mod pack_kind {
     pub const UNLOAD_PATCH_META: u32 = 27;
     pub const UNLOAD_PATCH_SIG: u32 = 28;
     pub const UNLOAD_NUM_SIGS: u32 = 29;
+
+    pub const SCRUBBER_HDR_PROD: u32 = 30;
+    pub const SCRUBBER_IMG_PROD: u32 = 31;
+    pub const SCRUBBER_SIG_PROD: u32 = 32;
+    pub const SCRUBBER_HDR_DBG: u32 = 33;
+    pub const SCRUBBER_IMG_DBG: u32 = 34;
+    pub const SCRUBBER_SIG_DBG: u32 = 35;
+    pub const SCRUBBER_PATCH_LOC: u32 = 36;
+    pub const SCRUBBER_PATCH_META: u32 = 37;
+    pub const SCRUBBER_PATCH_SIG: u32 = 38;
+    pub const SCRUBBER_NUM_SIGS: u32 = 39;
 }
 
 /// Chip IDs encoded in `NVRSGB01` header `+0x0c`.
@@ -65,6 +76,10 @@ pub const NV_FUSE_OPT_FPF_SEC2_UCODE_BASE: u32 = 0x0082_413c;
 /// `NV_PGC6_BSI_SECURE_SCRATCH_14` bit 26 (`_kgspIsReloadCompleted` `0x20f240`).
 pub const NV_PGC6_BSI_SECURE_SCRATCH_14: u32 = 0x0011_80f8;
 pub const NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE: u32 = 1 << 26;
+/// `NV_PGC6_BSI_VPR_SECURE_SCRATCH_15` (`kgspExecuteScrubberIfNeeded_AD102` `0x20e8aa`:
+/// `val > 0x5fff_ffff` indicates the AD10x SEC2 scrubber has already completed).
+pub const NV_PGC6_BSI_SECURE_SCRATCH_15: u32 = 0x0011_80fc;
+pub const NV_PGC6_BSI_SECURE_SCRATCH_15_SCRUBBER_DONE_MIN: u32 = 0x5fff_ffff;
 
 /// Falcon engine register window configuration (`ksec2ConfigureFalcon_GA102` / `kgspConfigureFalcon_GA102`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

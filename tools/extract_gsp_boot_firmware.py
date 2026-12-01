@@ -77,6 +77,21 @@ SECTION_SPECS = [
     (29, "BooterUnloadUcode", "NUM_SIGS"),
 ]
 
+# AD10x additionally requires SEC2 SecurescrubUcode (`kgspExecuteScrubberIfNeeded_AD102`,
+# `ksec2GetBinArchiveSecurescrubUcode_AD10X`) before FWSEC-FRTS.
+AD10X_SCRUBBER_SPECS = [
+    (30, "SecurescrubUcode", "HEADER_PROD"),
+    (31, "SecurescrubUcode", "IMAGE_PROD"),
+    (32, "SecurescrubUcode", "SIG_PROD"),
+    (33, "SecurescrubUcode", "HEADER_DBG"),
+    (34, "SecurescrubUcode", "IMAGE_DBG"),
+    (35, "SecurescrubUcode", "SIG_DBG"),
+    (36, "SecurescrubUcode", "PATCH_LOC"),
+    (37, "SecurescrubUcode", "PATCH_META"),
+    (38, "SecurescrubUcode", "PATCH_SIG"),
+    (39, "SecurescrubUcode", "NUM_SIGS"),
+]
+
 
 def _parse_elf_bindata(
     blob: bytes,
@@ -142,7 +157,9 @@ def _parse_elf_bindata(
         if not name or st_shndx not in secs:
             continue
         sec_name, sec_type, sec_off, sec_sz, _ = secs[st_shndx]
-        if name.startswith("kgspBinArchive") and name.endswith("_data"):
+        if (
+            name.startswith("kgspBinArchive") or name.startswith("ksec2BinArchive")
+        ) and name.endswith("_data"):
             if sec_type == SHT_NOBITS:
                 raise SystemExit(f"bindata symbol {name} lives in SHT_NOBITS section {sec_name}")
             if st_val + st_size > sec_sz or sec_off + st_val + st_size > len(blob):
@@ -153,7 +170,7 @@ def _parse_elf_bindata(
             if len(raw) != st_size:
                 raise SystemExit(f"truncated read for bindata symbol {name}")
             out[name] = (st_shndx, st_val, raw)
-        elif name.startswith("__kgspGetBinArchive"):
+        elif name.startswith("__kgspGetBinArchive") or name.startswith("__ksec2GetBinArchive"):
             if sec_type != SHT_NOBITS and st_val + st_size <= sec_sz:
                 archive_syms[name] = (st_shndx, st_val, st_size)
 
@@ -250,6 +267,14 @@ def build_pack(
         shndx, st_val, raw = syms[sym]
         decoded = _decode_bindata(sym, raw, storage_by_loc.get((shndx, st_val)))
         sections.append((kind, decoded))
+    if chip_key == "ad102":
+        for kind, archive, label in AD10X_SCRUBBER_SPECS:
+            sym = f"ksec2BinArchive{archive}_AD10X_BINDATA_LABEL_{label}_data"
+            if sym not in syms:
+                raise SystemExit(f"missing expected bindata symbol: {sym}")
+            shndx, st_val, raw = syms[sym]
+            decoded = _decode_bindata(sym, raw, storage_by_loc.get((shndx, st_val)))
+            sections.append((kind, decoded))
 
     header_size = 0x38 + len(sections) * 16
     offset = (header_size + 7) & ~7

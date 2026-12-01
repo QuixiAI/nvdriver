@@ -37,8 +37,9 @@ use nv_rs_core::{
             is_riscv_active_ga102, pack_kind, parse_fwsec_from_vbios, patch_booter_signature,
             patch_fwsec_frts_image, patch_fwsec_sb_image, read_gsp_ucode_fuse_version_ga100,
             read_sec2_ucode_fuse_version_ga100, reset_falcon_ga102, reset_into_riscv_ga102,
-            BooterHeader,
-            BooterPatchMeta, FalconRegs, GspBootPack, HsFalconExecParams, RiscvBootDesc,
+            BooterHeader, BooterPatchMeta, FalconRegs, GspBootPack, HsFalconExecParams,
+            RiscvBootDesc, NV_PGC6_BSI_SECURE_SCRATCH_15,
+            NV_PGC6_BSI_SECURE_SCRATCH_15_SCRUBBER_DONE_MIN,
         },
         gsp_image::{self, GspFirmware},
         gsp_msgq::{
@@ -1129,6 +1130,7 @@ struct LiveGspSession {
     logroot_dma: Option<DmaBuffer>,
     logkrnl_dma: Option<DmaBuffer>,
     notify_op_dma: Option<DmaBuffer>,
+    sysmem_flush_dma: Option<DmaBuffer>,
     booter_unload_dma: Option<DmaBuffer>,
     booter_unload_params: Option<HsFalconExecParams>,
     hw_launched: bool,
@@ -1163,6 +1165,7 @@ impl LiveGspSession {
             logroot_dma: None,
             logkrnl_dma: None,
             notify_op_dma: None,
+            sysmem_flush_dma: None,
             booter_unload_dma: None,
             booter_unload_params: None,
             hw_launched: false,
@@ -1418,13 +1421,30 @@ impl LiveGspSession {
         if (self.hw_launched || self.active) && !self.pci.is_null() {
             let mut host = self.make_host();
             let mut gsp_halted = false;
-            if self.gsp_ready && !self.workspace.is_null() {
+            if (self.gsp_ready || self.queue.statq_linked) && !self.workspace.is_null() {
                 let ws = unsafe { &mut *self.workspace };
+                // Drain any pending async events or stale late replies before sending
+                // `UNLOADING_GUEST_DRIVER` so `statq` stays synchronized.
+                let q_handle = self.shared.handle;
+                for _ in 0..64u32 {
+                    let popped = self.queue.recv_one_580(
+                        self.shared.as_mut_slice(),
+                        &mut ws.scratch,
+                        || unsafe { nv_rs_gsp_queue_sync_read(q_handle) },
+                        || unsafe { nv_rs_gsp_queue_sync_write(q_handle) },
+                    );
+                    if !matches!(popped, Ok(Some(_))) {
+                        break;
+                    }
+                }
                 let unload = UnloadingGuestDriverPayload {
                     in_pm_transition: false,
                     gc6_entering: false,
                     new_level: 0,
                 };
+                // Exact 580.178.04 `rpcUnloadingGuestDriver_v1F_07` (`0x35afd0`) +
+                // `_kgspRpcDrainEvents` (`0x21c2c5`): `UNLOADING_GUEST_DRIVER` (`0x2f`) carries an
+                // 8-byte request payload and completes on the primary reply header (`expected_rx_len = 0`).
                 let note_val = if let Ok(n) = unload.encode_v1(&mut ws.tx_payload) {
                     match sysmem_rpc_call(
                         &mut self.queue,
@@ -1434,7 +1454,7 @@ impl LiveGspSession {
                         func::UNLOADING_GUEST_DRIVER,
                         &ws.tx_payload[..n],
                         &mut ws.rx_payload,
-                        UNLOADING_GUEST_DRIVER_V1_BYTES,
+                        0,
                         GSP_RPC_POLL_ITERS,
                     ) {
                         Ok((st, _)) => st.0,
@@ -1443,9 +1463,12 @@ impl LiveGspSession {
                 } else {
                     0x8000_001f
                 };
+                let post_unload_mb0 = host
+                    .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)
+                    .unwrap_or(0);
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, note_val);
-                    nv_rs_gsp_log(self.pci, 90, note_val, 0);
+                    nv_rs_gsp_log(self.pci, 90, note_val, post_unload_mb0);
                 }
                 // Wait for GSP processor suspend (`_kgspIsProcessorSuspended` `0x213780`:
                 // `NV_PGSP_FALCON_MAILBOX0 == 0x8000_0000`) or RISC-V halt.
@@ -1519,7 +1542,16 @@ impl LiveGspSession {
                         (0x8000_0000 | e.0, 0)
                     }
                 };
-                unsafe { nv_rs_gsp_log(self.pci, 91, mb0, mb1) };
+                let post_cpuctl = host
+                    .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL)
+                    .unwrap_or(0);
+                let post_wpr2_hi = host
+                    .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
+                    .unwrap_or(0);
+                unsafe {
+                    nv_rs_gsp_log(self.pci, 91, mb0, mb1);
+                    nv_rs_gsp_log(self.pci, 92, post_cpuctl, post_wpr2_hi);
+                }
             } else {
                 let reset_ok = reset_falcon_ga102(
                     &mut host,
@@ -1553,6 +1585,9 @@ impl LiveGspSession {
                     b.release(&mut dma);
                 }
                 if let Some(b) = self.notify_op_dma.take() {
+                    b.release(&mut dma);
+                }
+                if let Some(b) = self.sysmem_flush_dma.take() {
                     b.release(&mut dma);
                 }
                 if let Some(b) = self.logkrnl_dma.take() {
@@ -1596,6 +1631,7 @@ impl LiveGspSession {
             let _ = self.dma.take();
             let _ = self.booter_unload_dma.take();
             let _ = self.notify_op_dma.take();
+            let _ = self.sysmem_flush_dma.take();
             let _ = self.logkrnl_dma.take();
             let _ = self.logroot_dma.take();
             let _ = self.logdbg_dma.take();
@@ -2491,7 +2527,15 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
     }
 }
 
-/// Prepares a signature-patched SEC2 HS booter image (load or unload) in DMA memory,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BooterPackRole {
+    Load,
+    Unload,
+    Scrubber,
+}
+
+/// Prepares a SEC2 HS Falcon ucode (`BooterLoad`, `BooterUnload`, or AD10x `SecurescrubUcode`)
+/// from an `NVRSGB01` boot pack, patching the fuse-selected RSA-3K signature and copying to DMA,
 /// writing outputs in-place to avoid large stack return moves (`memcpy`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -2500,13 +2544,13 @@ fn prepare_booter_dma_into(
     pack: &GspBootPack<'_>,
     debug_mode: bool,
     fuse_ver: u32,
-    is_load: bool,
+    role: BooterPackRole,
     wpr_meta_dma: u64,
     out_buf: &mut Option<DmaBuffer>,
     out_params: &mut Option<HsFalconExecParams>,
 ) -> Result<(), i32> {
-    let (k_hdr, k_img, k_sig, k_loc, k_meta, k_num) = match (is_load, debug_mode) {
-        (true, false) => (
+    let (k_hdr, k_img, k_sig, k_loc, k_meta, k_num) = match (role, debug_mode) {
+        (BooterPackRole::Load, false) => (
             pack_kind::LOAD_HDR_PROD,
             pack_kind::LOAD_IMG_PROD,
             pack_kind::LOAD_SIG_PROD,
@@ -2514,7 +2558,7 @@ fn prepare_booter_dma_into(
             pack_kind::LOAD_PATCH_META,
             pack_kind::LOAD_NUM_SIGS,
         ),
-        (true, true) => (
+        (BooterPackRole::Load, true) => (
             pack_kind::LOAD_HDR_DBG,
             pack_kind::LOAD_IMG_DBG,
             pack_kind::LOAD_SIG_DBG,
@@ -2522,7 +2566,7 @@ fn prepare_booter_dma_into(
             pack_kind::LOAD_PATCH_META,
             pack_kind::LOAD_NUM_SIGS,
         ),
-        (false, false) => (
+        (BooterPackRole::Unload, false) => (
             pack_kind::UNLOAD_HDR_PROD,
             pack_kind::UNLOAD_IMG_PROD,
             pack_kind::UNLOAD_SIG_PROD,
@@ -2530,13 +2574,29 @@ fn prepare_booter_dma_into(
             pack_kind::UNLOAD_PATCH_META,
             pack_kind::UNLOAD_NUM_SIGS,
         ),
-        (false, true) => (
+        (BooterPackRole::Unload, true) => (
             pack_kind::UNLOAD_HDR_DBG,
             pack_kind::UNLOAD_IMG_DBG,
             pack_kind::UNLOAD_SIG_DBG,
             pack_kind::UNLOAD_PATCH_LOC,
             pack_kind::UNLOAD_PATCH_META,
             pack_kind::UNLOAD_NUM_SIGS,
+        ),
+        (BooterPackRole::Scrubber, false) => (
+            pack_kind::SCRUBBER_HDR_PROD,
+            pack_kind::SCRUBBER_IMG_PROD,
+            pack_kind::SCRUBBER_SIG_PROD,
+            pack_kind::SCRUBBER_PATCH_LOC,
+            pack_kind::SCRUBBER_PATCH_META,
+            pack_kind::SCRUBBER_NUM_SIGS,
+        ),
+        (BooterPackRole::Scrubber, true) => (
+            pack_kind::SCRUBBER_HDR_DBG,
+            pack_kind::SCRUBBER_IMG_DBG,
+            pack_kind::SCRUBBER_SIG_DBG,
+            pack_kind::SCRUBBER_PATCH_LOC,
+            pack_kind::SCRUBBER_PATCH_META,
+            pack_kind::SCRUBBER_NUM_SIGS,
         ),
     };
     let hdr_b = pack.section(k_hdr).ok_or(-22)?;
@@ -2556,12 +2616,13 @@ fn prepare_booter_dma_into(
         return Err(-22);
     }
     let sig_len = (sig_b.len() / (num_sigs as usize)) as u32;
-    let (mb0_in, mb1_in) = if is_load {
-        (wpr_meta_dma as u32, (wpr_meta_dma >> 32) as u32)
-    } else {
+    let (mb0_in, mb1_in) = match role {
+        BooterPackRole::Load => (wpr_meta_dma as u32, (wpr_meta_dma >> 32) as u32),
         // Exact `kgspExecuteBooterUnloadIfNeeded_TU102` (`212075..212157`):
         // normal unload passes `mailbox0 = 0xff, mailbox1 = 0xff`.
-        (0xff, 0xff)
+        BooterPackRole::Unload => (0xff, 0xff),
+        // Exact `kgspExecuteScrubberIfNeeded_AD102` (`20e94d..20e967`): `mailbox0 = 0, mailbox1 = 0`.
+        BooterPackRole::Scrubber => (0, 0),
     };
     // Validate 256-byte-rounded IMEM/DMEM DMA windows and signature DMEM bounds BEFORE allocating DMA.
     let mut exec_params = HsFalconExecParams::from_booter(
@@ -2590,6 +2651,82 @@ fn prepare_booter_dma_into(
     *out_buf = Some(buf);
     *out_params = Some(exec_params);
     Ok(())
+}
+
+/// Runs AD10x SEC2 `SecurescrubUcode` when `NV_PGC6_BSI_SECURE_SCRATCH_15` (`0x1180fc`)
+/// is `<= 0x5fff_ffff`, matching 580.178.04 `kgspExecuteScrubberIfNeeded_AD102` (`0x20e8a0`).
+#[inline(never)]
+fn execute_scrubber_if_needed_ad102(
+    pci: *mut c_void,
+    dma: &mut LinuxDma,
+    regs: &mut LockedGpuRegisters,
+    pack: &GspBootPack<'_>,
+    debug_mode: bool,
+) -> Result<(), i32> {
+    let Some(meta_b) = pack.section(pack_kind::SCRUBBER_PATCH_META) else {
+        return Ok(());
+    };
+    let pre_s15 = regs
+        .read32(NV_PGC6_BSI_SECURE_SCRATCH_15)
+        .map_err(status_errno)?;
+    if pre_s15 > NV_PGC6_BSI_SECURE_SCRATCH_15_SCRUBBER_DONE_MIN {
+        unsafe { nv_rs_gsp_log(pci, 48, pre_s15, 0) };
+        return Ok(());
+    }
+    let meta = BooterPatchMeta::parse(meta_b).map_err(status_errno)?;
+    let fuse_ver =
+        read_sec2_ucode_fuse_version_ga100(regs, meta.ucode_id).map_err(status_errno)?;
+    unsafe { nv_rs_gsp_log(pci, 48, pre_s15, fuse_ver) };
+
+    let mut scrub_buf: Option<DmaBuffer> = None;
+    let mut scrub_params: Option<HsFalconExecParams> = None;
+    prepare_booter_dma_into(
+        dma,
+        pack,
+        debug_mode,
+        fuse_ver,
+        BooterPackRole::Scrubber,
+        0,
+        &mut scrub_buf,
+        &mut scrub_params,
+    )?;
+    let Some(params) = scrub_params else {
+        if let Some(b) = scrub_buf.take() {
+            b.release(dma);
+        }
+        return Err(-22);
+    };
+    let exec_res = execute_hs_falcon_ga102(regs, FalconRegs::GA102_SEC2, &params, |us| unsafe {
+        nv_rs_os_busy_us(us);
+    });
+    match exec_res {
+        Ok(out) => {
+            if let Some(b) = scrub_buf.take() {
+                b.release(dma);
+            }
+            let post_s15 = regs
+                .read32(NV_PGC6_BSI_SECURE_SCRATCH_15)
+                .map_err(status_errno)?;
+            unsafe { nv_rs_gsp_log(pci, 49, post_s15, out.mailbox0) };
+            if post_s15 <= NV_PGC6_BSI_SECURE_SCRATCH_15_SCRUBBER_DONE_MIN {
+                return Err(-5);
+            }
+            Ok(())
+        }
+        Err(st) => {
+            unsafe { nv_rs_gsp_log(pci, 49, 0x8000_0000 | st.0, 0) };
+            if reset_falcon_ga102(regs, FalconRegs::GA102_SEC2, 200_000, |us| unsafe {
+                nv_rs_os_busy_us(us);
+            })
+            .is_ok()
+            {
+                if let Some(b) = scrub_buf.take() {
+                    b.release(dma);
+                }
+            }
+            Err(status_errno(st))
+        }
+    }
 }
 
 /// Runs VBIOS FWSEC-FRTS on GA102 GSP Falcon when WPR2 is not yet active (`0x1fa828 >> 4 == 0`).
@@ -2931,6 +3068,7 @@ fn allocate_session_dma_buffers(
     session.logroot_dma = Some(DmaBuffer::allocate(dma, LIBOS_LOG_BUFFER_BYTES as u64)?);
     session.logkrnl_dma = Some(DmaBuffer::allocate(dma, LIBOS_LOG_BUFFER_BYTES as u64)?);
     session.notify_op_dma = Some(DmaBuffer::allocate(dma, MSG_PAGE_BYTES as u64)?);
+    session.sysmem_flush_dma = Some(DmaBuffer::allocate(dma, MSG_PAGE_BYTES as u64)?);
     Ok(())
 }
 
@@ -2982,10 +3120,32 @@ fn stage_wpr_and_init_rpcs(
     sig_dma_addr: u64,
     sig_len: u64,
 ) -> Result<(), i32> {
-    // Exact 580.178.04 `kmemsysReadUsableFbSize_GP102` (`NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` `0x100ce0`):
-    // Propagate BAR0 read failures and reject invalid/sub-64 MiB sizes instead of inventing a fallback.
-    let local_mem_range = guard.read(REG_PFB_CSTATUS)?;
-    let fb_size = decode_usable_fb_size_gp102(local_mem_range);
+    // Exact 580.178.04 `kmemsysProgramSysmemFlushBuffer_GA100` (`0x26ea30`):
+    // program a live 4 KiB DMA-mapped sysmem flush page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR`
+    // (`0x100c40` high bits `[6:0]`, `0x100c10` low bits `[31:0]`, shifted right by 8) BEFORE
+    // launching GSP so `SYS_MEMBAR` / `NV_UFLUSH_FB_FLUSH` never faults on a stale IOVA under
+    // strict AMD-Vi / Intel VT-d IOMMU.
+    if let Some(flush_dma) = session.sysmem_flush_dma.as_ref() {
+        let shifted = flush_dma.mapping.address >> 8;
+        let hi = ((shifted >> 32) & 0x7f) as u32;
+        let lo = shifted as u32;
+        if let Ok(cur_hi) = guard.read(0x0010_0c40) {
+            let _ = guard.write(0x0010_0c40, (cur_hi & 0xff00_0000) | hi);
+        }
+        let _ = guard.read(0x0010_0c10);
+        let _ = guard.write(0x0010_0c10, lo);
+    }
+
+    // Exact 580.178.04 `kmemsysReadUsableFbSize_GA102` (`NV_USABLE_FB_SIZE_IN_MB` `0x1183a4`
+    // for GA10x/AD10x/GH100/GB10x/GB20x, `val << 20`), falling back to `kmemsysReadUsableFbSize_GP102`
+    // (`NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` `0x100ce0`) on Turing/GA100 or when `0x1183a4 == 0`.
+    let usable_mb_reg = guard.read(0x0011_83a4).unwrap_or(0);
+    let fb_size = if usable_mb_reg >= 64 && usable_mb_reg != 0xffff_ffff {
+        u64::from(usable_mb_reg) << 20
+    } else {
+        let local_mem_range = guard.read(REG_PFB_CSTATUS)?;
+        decode_usable_fb_size_gp102(local_mem_range)
+    };
     if fb_size < (64u64 << 20) {
         return Err(-5);
     }
@@ -3489,7 +3649,7 @@ fn run_ga102_boot_sequence(
             pack,
             debug_mode,
             sec2_fuse_load,
-            true,
+            BooterPackRole::Load,
             wpr_meta_addr,
             &mut booter_load_dma,
             &mut state.booter_load_params,
@@ -3499,11 +3659,13 @@ fn run_ga102_boot_sequence(
             pack,
             debug_mode,
             sec2_fuse_unload,
-            false,
+            BooterPackRole::Unload,
             wpr_meta_addr,
             &mut session.booter_unload_dma,
             &mut session.booter_unload_params,
         )?;
+
+        execute_scrubber_if_needed_ad102(pci, dma, &mut guard, pack, debug_mode)?;
 
         stage_wpr_and_init_rpcs(
             pci,
@@ -3714,6 +3876,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             let session = &mut pool.sessions[slot_idx];
             session.active = false;
+            session.workspace = ws.into_raw();
             session.teardown();
             Err(e)
         }
