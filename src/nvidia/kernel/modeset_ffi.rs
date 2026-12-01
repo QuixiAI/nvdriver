@@ -402,7 +402,12 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         k += 1;
     }
     if !found {
-        (*rm_ops).version_string = VERSION_CSTRS[1].as_ptr() as usize;
+        // Report the version this build targets, as the stock module does.
+        (*rm_ops).version_string = if cfg!(nv_rs_stock_abi_620) {
+            VERSION_CSTRS[1].as_ptr() as usize
+        } else {
+            VERSION_CSTRS[0].as_ptr() as usize
+        };
         return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
     }
     (*rm_ops).version_string = VERSION_CSTRS[matched].as_ptr() as usize;
