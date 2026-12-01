@@ -8,7 +8,8 @@ Checks:
    Module.symvers 76/76 (so stock nvidia-uvm.ko loads cleanly without --force).
 3. Every nv_rs_uvm_iface_* symbol imported by nvidia_rs_uvm_bridge.ko is defined in
    kernel-open/nvidia/nv-rust.o_binary and exported by kernel-open/nvidia_rs.ko with
-   matching CRC (76/76).
+   matching CRC. Check the 76 baseline imports and the five named R620 imports,
+   including their bridge exports.
 4. nvidia_rs.ko itself does NOT export nvUvmInterface* directly (preserving side-by-side
    Dual-GPU Parity compatibility with stock nvidia.ko on the host).
 """
@@ -26,6 +27,21 @@ NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
 BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
+
+R620_BRIDGE_EXPORTS = {
+    "nvUvmInterfaceAccessBitsBufAlloc",
+    "nvUvmInterfaceAccessBitsBufFree",
+    "nvUvmInterfaceAccessBitsBufDump",
+    "nvUvmInterfaceRegisterUvmEvents",
+    "nvUvmInterfaceDeRegisterUvmEvents",
+}
+R620_RUST_IMPORTS = {
+    "nv_rs_uvm_iface_access_bits_buf_alloc",
+    "nv_rs_uvm_iface_access_bits_buf_free",
+    "nv_rs_uvm_iface_access_bits_buf_dump",
+    "nv_rs_uvm_iface_register_uvm_events",
+    "nv_rs_uvm_iface_deregister_uvm_events",
+}
 
 
 def run(*args: str) -> str:
@@ -90,16 +106,19 @@ def main() -> int:
     crc_mismatches = [
         {"symbol": s, "stock_crc": stock_uvm_crcs.get(s), "bridge_crc": bridge_symvers.get(s)}
         for s in required_uvm_syms
-        if stock_uvm_crcs.get(s) != bridge_symvers.get(s)
+        if s not in stock_uvm_crcs or stock_uvm_crcs.get(s) != bridge_symvers.get(s)
     ]
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_uvm_iface_"))
+    missing_r620_rust_imports = sorted(R620_RUST_IMPORTS.difference(bridge_nv_rs_imports))
+    baseline_rust_import_count = len(set(bridge_nv_rs_imports) - R620_RUST_IMPORTS)
+    missing_r620_bridge_exports = sorted(R620_BRIDGE_EXPORTS - (bridge_def & bridge_symvers.keys()))
     missing_rust_defs = [s for s in bridge_nv_rs_imports if s not in rust_def]
     missing_nv_rs_exports = [s for s in bridge_nv_rs_imports if s not in nv_rs_symvers]
     bridge_to_nv_rs_crc_mismatches = [
         {"symbol": s, "bridge_crc": bridge_modvers.get(s), "nv_rs_crc": nv_rs_symvers.get(s)}
         for s in bridge_nv_rs_imports
-        if bridge_modvers.get(s) != nv_rs_symvers.get(s)
+        if s not in bridge_modvers or bridge_modvers.get(s) != nv_rs_symvers.get(s)
     ]
     nv_rs_direct_uvm_collisions = sorted(s for s in nv_rs_symvers if s.startswith("nvUvmInterface"))
     required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
@@ -108,11 +127,10 @@ def main() -> int:
         "stock_uvm_required_symbol_count_76": len(required_uvm_iface_syms) == 76,
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_uvm_modversions_crcs_match": len(crc_mismatches) == 0,
-        "all_76_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 76
-            and len(missing_rust_defs) == 0
-            and len(missing_nv_rs_exports) == 0
-        ),
+        "baseline_rust_ffi_import_count_76": baseline_rust_import_count == 76,
+        "r620_rust_ffi_imports_present": not missing_r620_rust_imports,
+        "r620_bridge_exports_present": not missing_r620_bridge_exports,
+        "all_rust_ffi_handlers_linked_and_exported": not (missing_rust_defs or missing_nv_rs_exports),
         "bridge_to_nvidia_rs_modversions_crcs_match": len(bridge_to_nv_rs_crc_mismatches) == 0,
         "no_direct_nvUvmInterface_collision_in_nvidia_rs": len(nv_rs_direct_uvm_collisions) == 0,
     }
@@ -129,6 +147,8 @@ def main() -> int:
         "checks": checks,
         "missing_bridge_exports": missing_bridge_exports,
         "crc_mismatches": crc_mismatches,
+        "missing_r620_rust_imports": missing_r620_rust_imports,
+        "missing_r620_bridge_exports": missing_r620_bridge_exports,
         "missing_rust_defs": missing_rust_defs,
         "missing_nv_rs_exports": missing_nv_rs_exports,
         "bridge_to_nv_rs_crc_mismatches": bridge_to_nv_rs_crc_mismatches,
