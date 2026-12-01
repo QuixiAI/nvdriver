@@ -157,10 +157,11 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ```text
 .
-├── src/nvidia/
-│   ├── abi/                  # Stable C/Rust ABI definitions (nv_rs_abi)
-│   ├── src/                  # Core #![no_std] Rust driver (nv_rs_core): gpu, mmu, fifo, rmapi, uvm
-│   └── kernel/               # Linux kernel FFI & live GV100/GSP bring-up (nv_rs_kernel)
+├── src/
+│   ├── common/abi/           # Stable C/Rust ABI definitions (nv_rs_abi)
+│   └── nvidia/
+│       ├── src/              # Core #![no_std] Rust driver (nv_rs_core): gpu, mmu, fifo, rmapi, uvm
+│       └── kernel/           # Linux kernel FFI & live GV100/GSP bring-up (nv_rs_kernel)
 ├── kernel-open/
 │   ├── nvidia/               # Minimal Linux PCI/chardev/DMA/hwmon/dmabuf C shim -> nvidia_rs.ko
 │   ├── nvidia-modeset/       # Standalone /dev/nvidia-rs-modeset module -> nvidia_rs_modeset.ko
