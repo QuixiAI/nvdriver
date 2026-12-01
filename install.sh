@@ -8,7 +8,12 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
-KREL=${KREL:-$(uname -r)}
+RUNNING_KREL=$(uname -r)
+KREL=${KREL:-$RUNNING_KREL}
+if [[ "$KREL" != "$RUNNING_KREL" ]]; then
+  printf 'KREL=%s does not match running kernel %s. Use make modules_install with KERNEL_UNAME and INSTALL_MOD_PATH to stage for another kernel.\n' "$KREL" "$RUNNING_KREL" >&2
+  exit 2
+fi
 SIGN_FILE=/lib/modules/$KREL/build/scripts/sign-file
 MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
 MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
