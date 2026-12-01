@@ -103,6 +103,11 @@ impl HbmCoeff {
         Self((self.0 & !0xff00) | ((ndiv as u32) << 8))
     }
 
+    pub fn is_supported(self) -> bool {
+        self.mdiv() == STOCK_MDIV && self.pldiv() == STOCK_PLDIV
+            && (MIN_STOCK_NDIV..=MAX_SAFE_NDIV).contains(&self.ndiv())
+    }
+
     /// Frequency in kHz (`27_000 * NDIV / (MDIV * PLDIV)`).
     #[inline]
     pub const fn khz(self) -> u32 {
@@ -132,8 +137,14 @@ pub enum HbmUnlockStatus {
         to: HbmCoeff,
         lock_us: u32,
     },
-    /// Survey/lock/readback failed; card was left untouched or rolled back to `from`.
-    FailedRolledBack,
+    /// A zero request restored the attachment's verified original clock.
+    Restored { original: HbmCoeff },
+    /// No write was issued because the baseline could not be verified.
+    SurveyFailed,
+    /// The requested change failed and the previous clock was verified.
+    RolledBack { previous: HbmCoeff },
+    /// A write may have occurred and the rollback could not be verified.
+    ClockUnknown,
 }
 
 fn safe_read(io: &mut impl RegisterIo, off: u32) -> Option<u32> {
@@ -230,13 +241,9 @@ pub fn unlock_gv100_hbm(
     }
     let target = target_ndiv.min(MAX_SAFE_NDIV);
     let Some(from) = survey_gv100_hbm(io) else {
-        return HbmUnlockStatus::FailedRolledBack;
+        return HbmUnlockStatus::SurveyFailed;
     };
-    if from.mdiv() != STOCK_MDIV
-        || from.pldiv() != STOCK_PLDIV
-        || from.ndiv() < MIN_STOCK_NDIV
-        || from.ndiv() > MAX_SAFE_NDIV
-    {
+    if !from.is_supported() {
         return HbmUnlockStatus::Skipped;
     }
     if from.ndiv() >= target {
@@ -245,10 +252,67 @@ pub fn unlock_gv100_hbm(
     let to = from.with_ndiv(target);
     match program_coeff(io, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
-        None => {
-            let _ = program_coeff(io, from, &mut delay_us);
-            HbmUnlockStatus::FailedRolledBack
+        None if program_coeff(io, from, &mut delay_us).is_some() => {
+            HbmUnlockStatus::RolledBack { previous: from }
         }
+        None => HbmUnlockStatus::ClockUnknown,
+    }
+}
+
+/// Per-card ownership of HBM writes for one driver attachment.
+#[derive(Default)]
+pub struct HbmSession {
+    original: Option<HbmCoeff>,
+    unknown: bool,
+}
+
+impl HbmSession {
+    pub fn request(
+        &mut self,
+        io: &mut impl RegisterIo,
+        target: u8,
+        delay: impl FnMut(u32),
+    ) -> HbmUnlockStatus {
+        if self.unknown {
+            return HbmUnlockStatus::ClockUnknown;
+        }
+        if target == 0 {
+            if let Some(original) = self.original {
+                return if self.restore(io, delay) {
+                    HbmUnlockStatus::Restored { original }
+                } else {
+                    HbmUnlockStatus::ClockUnknown
+                };
+            }
+            return HbmUnlockStatus::Skipped;
+        }
+        let outcome = unlock_gv100_hbm(io, target, delay);
+        match outcome {
+            HbmUnlockStatus::Unlocked { from, .. } => {
+                self.original.get_or_insert(from);
+            }
+            HbmUnlockStatus::ClockUnknown => self.unknown = true,
+            _ => {}
+        }
+        outcome
+    }
+
+    pub fn restore(
+        &mut self,
+        io: &mut impl RegisterIo,
+        delay: impl FnMut(u32),
+    ) -> bool {
+        if self.unknown {
+            return false;
+        }
+        if let Some(original) = self.original {
+            if !restore_gv100_hbm(io, original, delay) {
+                self.unknown = true;
+                return false;
+            }
+            self.original = None;
+        }
+        true
     }
 }
 
@@ -272,6 +336,7 @@ mod tests {
         cfg: [u32; FBPA_COUNT],
         writes: usize,
         read_forbidden: bool,
+        dropped_writes: usize,
     }
 
     impl MockGv100 {
@@ -283,6 +348,7 @@ mod tests {
                 cfg: [CFG_PLL_LOCK; FBPA_COUNT],
                 writes: 0,
                 read_forbidden: false,
+                dropped_writes: 0,
             }
         }
     }
@@ -310,7 +376,12 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes += 1;
             if offset == HBMPLL_COEFF_MC {
-                self.coeff = [value; FBPA_COUNT];
+                if self.dropped_writes > 0 {
+                    self.dropped_writes -= 1;
+                    self.coeff[0] = value ^ 0x100;
+                } else {
+                    self.coeff = [value; FBPA_COUNT];
+                }
             }
             Ok(())
         }
@@ -333,6 +404,53 @@ mod tests {
         assert_eq!(HbmCoeff(gpu.coeff[0]).khz(), 1_053_000);
         assert!(restore_gv100_hbm(&mut gpu, HbmCoeff(0x0001_4102), |_| {}));
         assert_eq!(HbmCoeff(gpu.coeff[0]).khz(), 877_500);
+    }
+
+    #[test]
+    fn late_raise_and_second_raise_restore_the_first_baseline() {
+        let mut gpu = MockGv100::new(65);
+        let mut session = HbmSession::default();
+        assert_eq!(session.request(&mut gpu, 0, |_| {}), HbmUnlockStatus::Skipped);
+        assert_eq!(gpu.writes, 0);
+        session.request(&mut gpu, 68, |_| {});
+        session.request(&mut gpu, 74, |_| {});
+        assert_eq!(HbmCoeff(gpu.coeff[0]).khz(), 999_000);
+        session.request(&mut gpu, 82, |_| {});
+        assert_eq!(HbmCoeff(gpu.coeff[0]).khz(), 1_107_000);
+        let original = HbmCoeff(0x0001_4102);
+        assert_eq!(session.request(&mut gpu, 0, |_| {}), HbmUnlockStatus::Restored { original });
+        assert_eq!(gpu.coeff, [original.0; FBPA_COUNT]);
+        session.request(&mut gpu, 74, |_| {});
+        assert!(session.restore(&mut gpu, |_| {}));
+        assert_eq!(gpu.coeff, [original.0; FBPA_COUNT]);
+    }
+
+    #[test]
+    fn failed_verification_distinguishes_confirmed_rollback_from_unknown() {
+        let mut gpu = MockGv100::new(65);
+        let mut session = HbmSession::default();
+        gpu.dropped_writes = 1;
+        let previous = HbmCoeff(gpu.coeff[0]);
+        assert_eq!(session.request(&mut gpu, 74, |_| {}), HbmUnlockStatus::RolledBack { previous });
+        assert_eq!(gpu.coeff, [previous.0; FBPA_COUNT]);
+        gpu.dropped_writes = 2;
+        assert_eq!(session.request(&mut gpu, 74, |_| {}), HbmUnlockStatus::ClockUnknown);
+        let writes = gpu.writes;
+        assert_eq!(session.request(&mut gpu, 68, |_| {}), HbmUnlockStatus::ClockUnknown);
+        assert!(!session.restore(&mut gpu, |_| {}));
+        assert_eq!(gpu.writes, writes);
+    }
+
+    #[test]
+    fn failed_explicit_restore_inhibits_later_writes() {
+        let mut gpu = MockGv100::new(65);
+        let mut session = HbmSession::default();
+        session.request(&mut gpu, 74, |_| {});
+        gpu.dropped_writes = 1;
+        assert_eq!(session.request(&mut gpu, 0, |_| {}), HbmUnlockStatus::ClockUnknown);
+        let writes = gpu.writes;
+        assert!(!session.restore(&mut gpu, |_| {}));
+        assert_eq!(gpu.writes, writes);
     }
 
     #[test]

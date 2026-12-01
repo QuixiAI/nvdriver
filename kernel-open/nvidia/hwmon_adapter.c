@@ -97,7 +97,7 @@ static int nv_rs_hwmon_read(struct device *dev,
     case hwmon_power:
         if (attr == hwmon_power_average) {
             *val = (long)atomic_read(&slot->power_uw);
-            return 0;
+            return *val ? 0 : -ENODATA;
         }
         if (attr == hwmon_power_cap) {
             *val = 300000000L;
@@ -147,8 +147,9 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
                                   char *buf)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    int mhz = atomic_read(&slot->mem_mhz);
     (void)attr;
-    return sysfs_emit(buf, "%d\n", atomic_read(&slot->mem_mhz));
+    return mhz ? sysfs_emit(buf, "%d\n", mhz) : -ENODATA;
 }
 static DEVICE_ATTR_RO(mem_clock_mhz);
 
@@ -207,10 +208,10 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     slot->gpu_id = gpu_id;
     slot->pdev = pdev;
     atomic_set(&slot->temp_mc, 35000);
-    atomic_set(&slot->power_uw, 39500000);
+    atomic_set(&slot->power_uw, 0);
     atomic_set(&slot->volt_mv, 800);
     atomic_set(&slot->gpc_mhz, 555);
-    atomic_set(&slot->mem_mhz, 877);
+    atomic_set(&slot->mem_mhz, 0);
     atomic_set(&slot->gpu_util_pct, 0);
     atomic_set(&slot->mem_util_pct, 0);
 

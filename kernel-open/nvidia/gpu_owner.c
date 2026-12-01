@@ -70,8 +70,13 @@ MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (defa
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static unsigned int v100_hbm_ndiv = 82;
 module_param(v100_hbm_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 0=stock 877.5MHz)");
+MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 82=1107MHz, 74=999MHz, 0=preserve/restore original HBM)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+void nv_rs_hbm_clock_failure(struct nv_rs_pci *pci, const char *reason)
+{
+    pr_err("nvidia_rs: GPU %08x HBM clock change: %s\n",
+           nv_rs_pci_gpu_id(pci), reason);
+}
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
     pr_info("nvidia_rs: GV100 HBM2 clock unlocked: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",

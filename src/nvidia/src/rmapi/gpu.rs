@@ -2672,8 +2672,8 @@ impl GpuFacts {
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
-            live_mclk_khz: 0x000d_63bc, // 877.5 MHz
-            live_power_mw: 39_500,      // 39.50 W idle baseline
+            live_mclk_khz: 0,           // unavailable until verified on this card
+            live_power_mw: 0,           // unavailable until the first hardware reading
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -5414,16 +5414,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
             }
-            CMD_FB_GET_OFFLINED_PAGES | CMD_NVLINK_GET_PLATFORM_INFO => {
+            CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
             }
-            CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts(gpu.ecc_enabled, params)
-            }
-            CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_detailed_error_counts(gpu.ecc_enabled, params)
-            }
+            // None of these fallback controls has a hardware counter or page ledger.
+            CMD_ECC_GET_AGGREGATE_ERROR_COUNTS
+            | CMD_ECC_GET_DETAILED_ERROR_COUNTS
+            | CMD_GR_ECC_GET_ERRORS
+            | CMD_FB_ECC_GET_ERRORS
+            | CMD_FB_GET_OFFLINED_PAGES => status::NOT_SUPPORTED,
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control(params)
@@ -5462,7 +5462,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get(params)
             }
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
-            CMD_GR_ECC_GET_ERRORS | CMD_FB_ECC_GET_ERRORS => status::OK,
             CMD_FB_INFO_V2 => match &gpu.bars {
                 Some(bars) => {
                     let usable_vram = gpu
@@ -5604,6 +5603,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00, 0x0000_0000), // GPCCLK
                         0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00, 0x0000_0000), // XBARCLK
                         0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00, 0x0000_0000), // SYSCLK
+                        0x0000_0010 if gpu.live_mclk_khz == 0 && count == 1 => {
+                            return status::NOT_SUPPORTED;
+                        }
+                        0x0000_0010 if gpu.live_mclk_khz == 0 => (0, 0, 0, 0),
                         0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b, gpu.live_mclk_khz), // MCLK
                         0x0000_0020 => (0x0, 0x0008_b678, 0x15, 0x0000_0000), // HOSTCLK 571 MHz
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11, 0x0001_a5e0), // UTILSCLK 108 MHz

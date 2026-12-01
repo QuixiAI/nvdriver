@@ -758,7 +758,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_ECC34_3405 => ecc_3405_ms(params),
         CMD_PERF_A042 => perf_a042(params),
         CMD_VGPU_400D => zero_and_return(params, 1, status::OK),
-        CMD_ECC_B4_B406 => zero_and_return(params, 1544, status::OK),
+        CMD_ECC_B4_B406 => status::NOT_SUPPORTED,
         CMD_FIFO_111B => status::INVALID_ARGUMENT,
         CMD_GR_120F | CMD_GR_1232 | CMD_GR_1233 | CMD_FB_1338 | CMD_BUS_1831 | CMD_BUS_1832
         | CMD_NVD_2409 | CMD_HSHUB82_8203 | CMD_PMGR_A622 | CMD_PMGR_E6_E623 | CMD_PMGR_E6_E633 => {

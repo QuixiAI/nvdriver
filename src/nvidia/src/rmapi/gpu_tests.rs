@@ -626,6 +626,43 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
         word(&top, 28)
     };
 
+    // Without a hardware telemetry source an empty ECC or retirement report
+    // would incorrectly certify the GPU as healthy.
+    for (cmd, size) in [
+        (CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, 1440),
+        (CMD_ECC_GET_DETAILED_ERROR_COUNTS, 56),
+        (super::ctrl_ext6::CMD_ECC_B4_B406, 1544),
+        (CMD_FB_GET_OFFLINED_PAGES, 2056),
+        (CMD_GR_ECC_GET_ERRORS, 4720),
+        (CMD_FB_ECC_GET_ERRORS, 1552),
+    ] {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(ctrl(&mut node, cmd, &mut params), status::NOT_SUPPORTED.0, "{cmd:#x}");
+    }
+
+    // The live HBM path uses zero internally when readback is unavailable.
+    // Single-domain MCLK returns NOT_SUPPORTED; multi-domain queries preserve other domains.
+    let saved_mclk = node.gpus.facts_mut(0xb300).unwrap().live_mclk_khz;
+    node.gpus.facts_mut(0xb300).unwrap().live_mclk_khz = 0;
+    let mut clocks = std::vec![0u8; 1544];
+    clocks[4..8].copy_from_slice(&1u32.to_le_bytes());
+    clocks[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    assert_eq!(ctrl(&mut node, CMD_CLK_GET_INFO_V2, &mut clocks), status::NOT_SUPPORTED.0);
+    let mut multi = std::vec![0u8; 1544];
+    multi[4..8].copy_from_slice(&2u32.to_le_bytes());
+    multi[12..16].copy_from_slice(&0x01u32.to_le_bytes()); // GPCCLK
+    multi[60..64].copy_from_slice(&0x10u32.to_le_bytes()); // MCLK
+    assert_eq!(ctrl(&mut node, CMD_CLK_GET_INFO_V2, &mut multi), status::OK.0);
+    assert!(word(&multi, 16) > 0);
+    assert_eq!(word(&multi, 64), 0);
+    node.gpus.facts_mut(0xb300).unwrap().live_mclk_khz = saved_mclk;
+
+    let mut power = std::vec![0u8; 16916];
+    assert_eq!(ctrl(&mut node, CMD_PMGR_PWR_MONITOR_GET_STATUS, &mut power), status::NOT_SUPPORTED.0);
+    node.gpus.facts_mut(0xb300).unwrap().live_power_mw = 320_000;
+    assert_eq!(ctrl(&mut node, CMD_PMGR_PWR_MONITOR_GET_STATUS, &mut power), status::OK.0);
+    assert_eq!(word(&power, 8), 320_000);
+
     // 1. CMD_RC_GET_WATCHDOG_INFO (0x20802209): default flags=0 -> out=0.
     let mut wd = std::vec![0xffu8; 4];
     assert_eq!(ctrl(&mut node, CMD_RC_GET_WATCHDOG_INFO, &mut wd), 0);

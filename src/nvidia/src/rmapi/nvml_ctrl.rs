@@ -296,46 +296,6 @@ pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvSt
     status::OK
 }
 
-/// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes).
-#[inline(never)]
-pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
-    if params.len() < 1440 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(params);
-    if ecc_enabled {
-        const WORDS: [(usize, u32); 6] = [
-            (0x000, 0x3), // DRAM: SBE+DBE valid
-            (0x028, 0x3), // L2: SBE+DBE valid
-            (0x078, 0x3), // L1: SBE+DBE valid
-            (0x0a0, 0x3), // RF: SBE+DBE valid
-            (0x140, 0x1), // CBU: DBE valid
-            (0x168, 0x1),
-        ];
-        apply_words(params, &WORDS);
-    }
-    status::OK
-}
-
-/// 0x2080b402 (`NV2080_CTRL_CMD_ECC_GET_DETAILED_ERROR_COUNTS`, 56 bytes).
-#[inline(never)]
-pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
-    if params.len() < 56 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let unit = get(params, 0);
-    let loc = get(params, 4);
-    let subloc = get(params, 8);
-    zero_slice(params);
-    put(params, 0, unit);
-    put(params, 4, loc);
-    put(params, 8, subloc);
-    if ecc_enabled {
-        put(params, 0x10, 0x3);
-    }
-    status::OK
-}
-
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
@@ -785,6 +745,9 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
     if params.len() < 16916 {
         return status::INVALID_PARAM_STRUCT;
     }
+    if power_mw == 0 {
+        return status::NOT_SUPPORTED;
+    }
     zero_slice(params);
     const WORDS: [(usize, u32); 26] = [
         (0x000, 0xff),
@@ -815,10 +778,9 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         (0xe38, 0x455),
     ];
     apply_words(params, &WORDS);
-    let mw = power_mw.clamp(25_000, 300_000);
-    put(params, 0x008, mw);
-    put(params, 0x010, mw);
-    put(params, 0x024, mw);
+    put(params, 0x008, power_mw);
+    put(params, 0x010, power_mw);
+    put(params, 0x024, power_mw);
     status::OK
 }
 

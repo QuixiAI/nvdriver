@@ -83,6 +83,7 @@ extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_v100_hbm_ndiv() -> u32;
+    fn nv_rs_hbm_clock_failure(pci: *mut c_void, reason: *const core::ffi::c_char);
     fn nv_rs_hbm_clock_log(from_khz: u32, to_khz: u32, from_ndiv: u32, to_ndiv: u32, lock_us: u32);
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_volt_uv() -> u32;
@@ -2559,36 +2560,46 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                 };
                                 let mut applied_gpc_ndiv = target_gpc;
-                                let mut applied_hbm_ndiv =
-                                    unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
-                                let mut live_mclk_khz = 877_500u32;
-                                let hbm_restore = {
-                                    let target_ndiv = applied_hbm_ndiv;
-                                    match nv_rs_core::gpu::hbm_clock::unlock_gv100_hbm(
-                                        io.registers,
-                                        target_ndiv,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    ) {
-                                        nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
-                                            from,
-                                            to,
-                                            lock_us,
-                                        } => {
-                                            live_mclk_khz = to.khz();
+                                use nv_rs_core::gpu::hbm_clock::{HbmSession, HbmUnlockStatus};
+                                let mut hbm = HbmSession::default();
+                                let mut last_hbm_request = unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
+                                let mut live_mclk_khz = 0u32;
+                                let mut request_hbm = |regs: &mut LockedGpuRegisters, target: u8, mclk: &mut u32| {
+                                    match hbm.request(regs, target, |us| unsafe { nv_rs_os_busy_us(us) }) {
+                                        HbmUnlockStatus::Unlocked { from, to, lock_us } => {
+                                            *mclk = to.khz();
                                             unsafe {
                                                 nv_rs_hbm_clock_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
+                                                    from.khz(), to.khz(), u32::from(from.ndiv()),
+                                                    u32::from(to.ndiv()), lock_us,
                                                 );
                                             }
-                                            Some(from)
                                         }
-                                        _ => None,
+                                        HbmUnlockStatus::AlreadyAtOrAbove { current } => {
+                                            *mclk = current.khz();
+                                        }
+                                        HbmUnlockStatus::Restored { original } => *mclk = original.khz(),
+                                        HbmUnlockStatus::RolledBack { previous } => {
+                                            *mclk = previous.khz();
+                                            unsafe { nv_rs_hbm_clock_failure(regs.pci_token(), c"failed, previous setting verified".as_ptr()) };
+                                        }
+                                        HbmUnlockStatus::ClockUnknown => {
+                                            *mclk = 0;
+                                            unsafe { nv_rs_hbm_clock_failure(regs.pci_token(), c"unknown, further HBM writes inhibited".as_ptr()) };
+                                        }
+                                        HbmUnlockStatus::SurveyFailed => {
+                                            *mclk = 0;
+                                            unsafe { nv_rs_hbm_clock_failure(regs.pci_token(), c"baseline unreadable, no write attempted".as_ptr()) };
+                                        }
+                                        HbmUnlockStatus::Skipped if target == 0 => {
+                                            *mclk = nv_rs_core::gpu::hbm_clock::survey_gv100_hbm(regs)
+                                                .filter(|coeff| coeff.is_supported())
+                                                .map_or(0, |coeff| coeff.khz());
+                                        }
+                                        HbmUnlockStatus::Skipped => *mclk = 0,
                                     }
                                 };
+                                request_hbm(io.registers, last_hbm_request, &mut live_mclk_khz);
                                 let init_power_mw = ina3221_loc
                                     .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr));
                                 unsafe {
@@ -2636,28 +2647,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                     let new_hbm =
                                         unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
-                                    if new_hbm != applied_hbm_ndiv && new_hbm > 0 {
-                                        if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
-                                            from,
-                                            to,
-                                            lock_us,
-                                        } = nv_rs_core::gpu::hbm_clock::unlock_gv100_hbm(
-                                            regs,
-                                            new_hbm,
-                                            |us| unsafe { nv_rs_os_busy_us(us) },
-                                        ) {
-                                            applied_hbm_ndiv = new_hbm;
-                                            live_mclk_khz = to.khz();
-                                            unsafe {
-                                                nv_rs_hbm_clock_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
-                                                );
-                                            }
-                                        }
+                                    if new_hbm != last_hbm_request {
+                                        last_hbm_request = new_hbm;
+                                        request_hbm(regs, new_hbm, &mut live_mclk_khz);
                                     }
                                     if let Some(ref mut st) = p0_restore {
                                         let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
@@ -2845,12 +2837,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         c6,
                                     );
                                 }
-                                if let Some(orig_coeff) = hbm_restore {
-                                    let _ = nv_rs_core::gpu::hbm_clock::restore_gv100_hbm(
-                                        io.registers,
-                                        orig_coeff,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    );
+                                if !hbm.restore(io.registers, |us| unsafe { nv_rs_os_busy_us(us) }) {
+                                    unsafe { nv_rs_hbm_clock_failure(io.registers.pci_token(), c"unknown, further HBM writes inhibited".as_ptr()) };
                                 }
                                 if let Some(saved_p0) = p0_restore {
                                     nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(

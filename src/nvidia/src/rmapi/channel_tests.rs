@@ -3603,6 +3603,71 @@ fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
     );
 }
 
+/// Releasing the last `/dev/nvidiaN` file descriptor via `gpu_release_full` must disable,
+/// preempt, remove from the hardware runlist, and unbind scheduled channels owned by still-open
+/// control file descriptors before freeing their backing memory.
+#[test]
+fn gpu_release_full_stops_and_unbinds_scheduled_channel() {
+    let mut world = World::new();
+    let client = world.client;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 12)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world.channel(TSG, CH0, &ChannelParams::workload(0, 0, 0)).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(1, 0xc))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let _ = world.engine.take();
+
+    assert_eq!(
+        world
+            .node
+            .gpu_release_full(&mut world.os, &mut world.engine, 0),
+        1
+    );
+    let log = world.engine.take();
+    assert!(
+        log.iter().any(|line| line.starts_with("disable ")),
+        "expected channel disable on gpu_release_full: {log:?}"
+    );
+    assert!(
+        log.iter().any(|line| line.starts_with("preempt group=")),
+        "expected group preempt on gpu_release_full: {log:?}"
+    );
+    let unbind_pos = log
+        .iter()
+        .position(|line| line.starts_with("unbind "))
+        .expect("expected CCSR unbind on gpu_release_full");
+    let free_pos = log
+        .iter()
+        .position(|line| line.starts_with("instance-free "))
+        .expect("expected instance-free on gpu_release_full");
+    assert!(
+        unbind_pos < free_pos,
+        "expected CCSR unbind before instance-free: {log:?}"
+    );
+    assert!(
+        log.iter().any(|line| line.starts_with("runlist-submit ")),
+        "expected empty runlist submit on gpu_release_full: {log:?}"
+    );
+    assert!(world.node.classes.channels.group(client, TSG).is_none());
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

@@ -775,18 +775,16 @@ pub(crate) unsafe fn update_live_telemetry(
     if let Some(khz) = read_nafll_khz(0x13_6658) {
         f.live_nvd_khz = khz;
     }
-    if mclk_khz >= 400_000 {
-        f.live_mclk_khz = mclk_khz;
-    }
+    // Zero invalidates a prior reading after an unverified HBM transition.
+    f.live_mclk_khz = mclk_khz;
     if let Some(uv) = hw_volt_uv {
         if (500_000..=1_200_000).contains(&uv) {
             f.live_volt_uv = uv;
         }
     }
-    let util = if let Some((gpu_pct, mem_pct)) = hw_util {
+    if let Some((gpu_pct, mem_pct)) = hw_util {
         f.live_gpu_util_pct = gpu_pct.min(100);
         f.live_mem_util_pct = mem_pct.min(100);
-        f.live_gpu_util_pct
     } else {
         let gr_st = rd(0x40_0700);
         let eng_st = rd(0x00_2640);
@@ -795,17 +793,9 @@ pub(crate) unsafe fn update_live_telemetry(
         let sample = if busy { 100u32 } else { 0u32 };
         let u = (f.live_gpu_util_pct + sample) / 2;
         f.live_gpu_util_pct = u;
-        u
-    };
-    if let Some(mw) = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)) {
-        f.live_power_mw = mw;
-    } else {
-        let temp_delta = (f.temp_celsius.max(30) - 30) as u32;
-        f.live_power_mw = (39_500u32)
-            .saturating_add(util.saturating_mul(1_800))
-            .saturating_add(temp_delta.saturating_mul(600))
-            .min(300_000);
     }
+    // A utilization-derived estimate cannot certify board power during an overclock.
+    f.live_power_mw = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)).unwrap_or(0);
     #[cfg(not(test))]
     {
         extern "C" {
@@ -1359,6 +1349,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         crate::gsp_route::forget_gpu(gpu_id);
     }
     // Devices bound to the GPU go first, whoever owns them.
+    #[cfg(not(nv_rs_edu_guest))]
+    (&mut *node).detach_full(
+        &mut KernelOs,
+        &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+        gpu_id,
+    );
+    #[cfg(nv_rs_edu_guest)]
     (&mut *node).detach_with(&mut KernelOs, gpu_id);
     match (&mut *node).gpus.remove(gpu_id) {
         Ok(()) => 0,
@@ -1967,6 +1964,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     if !valid(node) {
         return EINVAL;
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    let freed = (&mut *node).gpu_release_full(
+        &mut KernelOs,
+        &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+        minor,
+    ) as i32;
+    #[cfg(nv_rs_edu_guest)]
     let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
     #[cfg(not(nv_rs_edu_guest))]
     if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
