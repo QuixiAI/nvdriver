@@ -20,28 +20,6 @@ impl CardInventory for EmptyInventory {
         None
     }
 }
-
-/// NV_ESC_STATUS_CODE wire layout: domain, bus, slot, padding, status.
-/// The current inventory represents present adapters; it has no stored fault status.
-pub fn adapter_status<I: CardInventory>(bytes: &mut [u8], inventory: &I) -> i32 {
-    if bytes.len() != 12 {
-        return EINVAL;
-    }
-    let domain = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let (bus, slot) = (bytes[4], bytes[5]);
-    let present = (0..inventory.registered_count()).any(|index| {
-        inventory.card(index).is_some_and(|card| {
-            let pci = card.info.pci_info;
-            !card.excluded && (pci.domain, pci.bus, pci.slot) == (domain, bus, slot)
-        })
-    });
-    if !present {
-        return EINVAL;
-    }
-    bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
-    0
-}
-
 /// Exact nv.c nvidia_read_card_info behavior: zero whole entries before the
 /// capacity check, preserve any trailing incomplete entry, count excluded GPUs
 /// for required capacity but omit them from returned valid entries.
