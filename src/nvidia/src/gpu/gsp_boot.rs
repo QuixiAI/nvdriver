@@ -1249,6 +1249,11 @@ pub fn reset_gsp_falcon(
 
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
         let dmactl = io.read32(riscv_reg::NV_PGSP_FALCON_DMACTL)?;
+        // A card that has fallen off the bus reads all ones; stop instead of spinning the
+        // full poll budget on a register that cannot change.
+        if dmactl == u32::MAX {
+            break;
+        }
         let scrubbing =
             riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
         if dmactl & scrubbing == 0 {
