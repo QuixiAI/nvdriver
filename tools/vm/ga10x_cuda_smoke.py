@@ -71,10 +71,31 @@ def ck(name, rc):
         raise RuntimeError(f"{name} failed with CUresult={rc}")
 
 
+def ptx_header_for_sm(sm_major, sm_minor):
+    """Return a compatible (ptx_version, target) pair for the device SM."""
+    sm = (sm_major, sm_minor)
+    if sm <= (7, 5):
+        return ("6.5", f"sm_{sm_major}{sm_minor}")
+    if sm == (8, 0):
+        return ("7.0", "sm_80")
+    if sm <= (8, 6):
+        return ("7.5", f"sm_{sm_major}{sm_minor}")
+    if sm == (8, 7):
+        return ("7.6", "sm_87")
+    if sm <= (9, 0):
+        return ("7.8", f"sm_{sm_major}{sm_minor}")
+    if sm == (10, 0):
+        return ("8.6", "sm_100")
+    if sm == (12, 0):
+        return ("8.7", "sm_120")
+    # PTX JIT forward-compiles baseline sm_90 onto newer architectures.
+    return ("7.8", "sm_90")
+
+
 def ptx_source(sm_major, sm_minor):
-    target = f"sm_{sm_major}{sm_minor}"
+    version, target = ptx_header_for_sm(sm_major, sm_minor)
     return f"""
-.version 7.5
+.version {version}
 .target {target}
 .address_size 64
 
