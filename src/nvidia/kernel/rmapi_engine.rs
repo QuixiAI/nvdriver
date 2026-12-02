@@ -1149,12 +1149,25 @@ impl LiveEngine {
         val
     }
 
-    /// GP100 takeover: adopted (stock-built) channels declare the GR engine in
-    /// their instance block, so every dispatch asks PFIFO for a FECS context
-    /// switch — and FECS is not running under this driver. Zero the GR engine
-    /// context pointer pair before submitting; CUDA compute work then needs no
-    /// engine switch at all. Dumps the pre-strip words as bring-up notes
-    /// (code 0x524c, value = chid<<24 | field<<16 | lo16(value? no: value)).
+    /// Strip the GR engine declaration from one instance block: dump the
+    /// pre-strip words as bring-up notes (0x524c/0x524d), then zero the GR
+    /// engine context pointer pair. A channel without a GR context needs no
+    /// FECS context switch to dispatch its compute work.
+    fn strip_inst_gr(&self, inst: u64, ch: u32) {
+        if inst == 0 || inst == 0xffff_f000 {
+            return;
+        }
+        for off in [0xf8u64, 0xfc, 0x210, 0x214] {
+            let v = self.pramin_read32(inst + off);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c, (ch << 24) | ((off as u32) << 12) | (v >> 16));
+                nv_rs_bringup_note(self.pci, 0x524d, v & 0xffff);
+            }
+        }
+        self.pramin_write32(inst + 0x210, 0);
+        self.pramin_write32(inst + 0x214, 0);
+    }
+
     fn strip_gr_engine_bits(&self) {
         for ch in 0..16u32 {
             let bind = self.rd32(0x3000 + u64::from(ch) * 8);
@@ -1162,20 +1175,22 @@ impl LiveEngine {
                 continue;
             }
             let inst = u64::from(bind & 0x000f_ffff) << 12;
-            let fields: [(u32, &str); 4] = [(0xf8, "f8"), (0xfc, "fc"), (0x210, "210"), (0x214, "214")];
-            for (off, _n) in fields {
-                let v = self.pramin_read32(inst + u64::from(off));
-                unsafe {
-                    nv_rs_bringup_note(self.pci, 0x524c, (ch << 24) | (off << 12) | (v >> 16));
-                    nv_rs_bringup_note(self.pci, 0x524d, v & 0xffff);
+            self.strip_inst_gr(inst, ch);
+            // Force PFIFO to re-fetch the stripped instance block at its next
+            // dispatch: cycle the CCSR slot (legal while no context switch is
+            // pending — bit 31 of NV_PFIFO_ENGINE_STATUS).
+            if self.rd32(0x2640) & 0x8000_0000 == 0 {
+                let ccsr = 0x8000_0000u64 + u64::from(ch) * 8;
+                let word = self.rd32(ccsr);
+                if word != 0 {
+                    self.wr32(ccsr, 0);
+                    self.wr32(ccsr + 4, self.rd32(ccsr + 4) | 0x800);
+                    self.wr32(ccsr, word);
+                    self.wr32(ccsr + 4, self.rd32(ccsr + 4) | 0x400);
                 }
             }
-            self.pramin_write32(inst + 0x210, 0);
-            self.pramin_write32(inst + 0x214, 0);
         }
     }
-
-
     fn pramin_zero(&self, phys: u64, bytes: u64) {
         let saved = self.rd32(PRAMIN_WIN_REG);
         let saved_hi = self.rd32(PRAMIN_WIN_REG + 4);
@@ -3951,6 +3966,10 @@ impl Engine for LiveEngine {
 
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
         self.record_channel(channel);
+        if self.arch_mode.is_pascal() {
+            self.strip_gr_engine_bits();
+        }
+        self.strip_inst_gr(u64::from(word & 0xffff_f000), channel);
         let pre = self.rd32(CCSR_BASE + 8 * u64::from(channel));
         if channel == 0 {
             self.dbg_note(1, pre);

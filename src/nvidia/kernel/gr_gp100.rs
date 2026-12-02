@@ -533,6 +533,32 @@ pub fn boot(io: &mut impl Io, mut stage: impl FnMut(u32)) -> Result<Sizes, i32> 
     io.wr(0x200, pmc | (1 << 12));
     stage(0x61);
     fecs_reset(io);
+    // `gm200_flcn_reset_wait_mem_scrubbing`: releasing the falcon reset
+    // clears IMEM/DMEM and starts a hardware scrub; code pushed while the
+    // scrubber is active (status bits [2:1] of the falcon 0x10c) gets
+    // destroyed - which is exactly the silent-falcon symptom seen here.
+    // Local falcon reset first (`nvkm_falcon_reset` = disable+enable): clean
+    // state for both RAMs before the load, GPCCS included (0x409614 only
+    // covers FECS).
+    io.wr(GPCCS + 0x004, 1);
+    io.wr(FECS + 0x004, 1);
+    for _ in 0..20_000 {
+        core::hint::spin_loop();
+    }
+    io.wr(GPCCS + 0x004, 0);
+    io.wr(FECS + 0x004, 0);
+    for base in [GPCCS, FECS] {
+        for _ in 0..40_000 {
+            if io.rd(base + 0x10c) & 6 == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        // `gm200_flcn_enable`: hand the chip id to the falcon (fuc code
+        // switches on it during its own bring-up).
+        let boot0 = io.rd(0);
+        io.wr(base + 0x084, boot0);
+    }
     stage(0x65);
     // `gf100_gr_init_ctxctl_ext`: mc_unk260(0), load both falcons, mc_unk260(1).
     io.wr(0x260, 0);
