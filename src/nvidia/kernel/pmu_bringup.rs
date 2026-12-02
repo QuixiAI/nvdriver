@@ -3775,10 +3775,11 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     let mut dev_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_DEVICE);
     let dev_st = match {
         let transport = field!(io, transport);
-        transport.execute_with_scratch(
+        transport.execute_with_scratch_data(
             io,
             pmu_fbq::Queue::Low,
             &mut dev_rpc,
+            Some(&dev_ent),
             pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
         )
     } {
@@ -3802,10 +3803,11 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     let mut rail_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_RAIL);
     let rail_st = match {
         let transport = field!(io, transport);
-        transport.execute_with_scratch(
+        transport.execute_with_scratch_data(
             io,
             pmu_fbq::Queue::Low,
             &mut rail_rpc,
+            Some(&rail_ent),
             pmu_volt::VOLT_RAIL_ENTRY_BYTES,
         )
     } {
@@ -3829,10 +3831,11 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     let mut pol_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_POLICY);
     let pol_st = match {
         let transport = field!(io, transport);
-        transport.execute_with_scratch(
+        transport.execute_with_scratch_data(
             io,
             pmu_fbq::Queue::Low,
             &mut pol_rpc,
+            Some(&pol_ent),
             pmu_volt::VOLT_POLICY_ENTRY_BYTES,
         )
     } {

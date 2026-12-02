@@ -674,6 +674,21 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_data(io, queue, request, None, scratch_bytes)
+    }
+
+    /// `_nv052461rm` with explicit scratch bytes and the data the PMU reads
+    /// from them. The original copies the request and the scratch into the
+    /// command memory and the 0x800-byte command element; the VOLT groups
+    /// are the first callers that need the data, not zeros.
+    pub fn execute_with_scratch_data<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch: Option<&[u8]>,
+        scratch_bytes: usize,
+    ) -> Result<NvStatus, NvStatus> {
         if self.failed {
             return Err(INVALID_STATE);
         }
@@ -771,6 +786,32 @@ impl Transport {
         {
             io.command_step(unit, function, 12, status);
             return Err(status);
+        }
+        if scratch.is_some_and(|data| data.len() != scratch_bytes) {
+            io.command_step(unit, function, 18, NvStatus::INVALID_ARGUMENT);
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        // The command header's +0x10 points at the request inside the
+        // firmware-provided command memory. The original copies the request
+        // there as well as into the element; a scratch caller's data follows
+        // it. Writing only the element left the PMU reading zeros.
+        let heap_at = u32::from(heap_offset) + REQUEST_OFFSET;
+        if let Err(status) = io.surface_write(heap_at, request) {
+            io.command_step(unit, function, 18, status);
+            return Err(status);
+        }
+        if let Some(data) = scratch {
+            let heap_scratch = heap_at + request.len() as u32;
+            if let Err(status) = io.surface_write(heap_scratch, data) {
+                io.command_step(unit, function, 19, status);
+                return Err(status);
+            }
+            let element_scratch =
+                queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET + request.len() as u32;
+            if let Err(status) = io.surface_write(element_scratch, data) {
+                io.command_step(unit, function, 20, status);
+                return Err(status);
+            }
         }
         if let Err(status) = io.bus_flush() {
             io.command_step(unit, function, 13, status);

@@ -809,3 +809,59 @@ fn receive_refusals_name_the_reason() {
     );
     assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 5, 7));
 }
+
+#[test]
+fn scratch_data_is_copied_to_command_memory_and_element() {
+    // Disjoint command memory (0x4000) and LPQ (0x200), as on the board;
+    // the default fixture overlaps them.
+    let mut model = Model::new(0);
+    let fields = BTreeMap::from([
+        ("offset".to_string(), 0x4000u32),
+        ("size".to_string(), 0x200u32),
+    ]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    let mut transport = Transport::default();
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    model.trace.clear();
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = [0u8; 0x14];
+    request[1] = 0x0e;
+    request[2] = 0x00;
+    request[4] = STATUS_PRESET;
+    let request_before = request;
+    let scratch: [u8; 0x40] = core::array::from_fn(|i| (0x80 + i) as u8);
+    assert_eq!(
+        transport.execute_with_scratch_data(
+            &mut model,
+            Queue::Low,
+            &mut request,
+            Some(&scratch),
+            scratch.len(),
+        ),
+        Ok(NvStatus::OK)
+    );
+
+    // CommandMemory::new(0x4000, 0x200) -> base 0x4000, first allocation 0x4000.
+    let heap_request = 0x4000 + REQUEST_OFFSET as usize;
+    assert_eq!(
+        &model.surface[heap_request..heap_request + request_before.len()],
+        &request_before
+    );
+    let heap_scratch = heap_request + request_before.len();
+    assert_eq!(
+        &model.surface[heap_scratch..heap_scratch + scratch.len()],
+        &scratch
+    );
+
+    // The same scratch bytes follow the request in the 0x800-byte command
+    // element. The element's request is intentionally rewritten by the reply
+    // (status/flags), so only the scratch tail is checked here.
+    let element_request = LPQ_OFFSET as usize + REQUEST_OFFSET as usize;
+    let element_scratch = element_request + request_before.len();
+    assert_eq!(
+        &model.surface[element_scratch..element_scratch + scratch.len()],
+        &scratch
+    );
+}
