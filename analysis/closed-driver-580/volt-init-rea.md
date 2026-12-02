@@ -252,7 +252,7 @@ namespace launcher, and collect the step log before any stock rebind.
 - The VOLT upload moved from immediately after `wait_init` to after
   `fecs_discover`, before the NVDEC/NVENC boots. The pre-SEC2 placement is the
   candidate for `414300ff dead0007`.
-- Module `29bb7a818b32b03e32d69a6373f2405224bca53811987ce6e54f6efb4fb90619`;
+- Module `7cb49d9f209eba69af6d1e74c88768b4ea6949635bf37202294d9123b4821c1f`;
   full gate 986/0, 31 PASS + 2 SKIP.
 
 The next window reads `CMDMEM`, then `CMDSTEP`, then `VOLT`. Do not rebind
@@ -503,3 +503,16 @@ Next: do not post the VOLT groups until the OBJVOLT client object and the
 INIT loop have run. Until that is implemented, `v100_p0_volt_uv=0` keeps the
 driver on the stable 1290 path. Issue: `QuixiAI/nvdriver#353`, comment
 `7358815069`.
+
+Fail-closed guard `e1591e2`: `volt_groups` defaults to 0. A
+`v100_p0_volt_uv` override now logs
+
+```
+GV100 PMU VOLT skipped ...: OBJVOLT/INIT client-loop state not implemented;
+keeping the boot rail and the 1290 MHz cap
+```
+
+and returns without posting any VOLT group, so the PMU cannot halt and the
+ACR unload cannot leave `414300ff dead0007`. The experimental upload remains
+behind `volt_groups=1` for the day the OBJVOLT object/INIT client loop is
+ported. Module `7cb49d9f...`; full gate 989/0, 31 PASS + 2 SKIP.
