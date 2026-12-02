@@ -127,6 +127,15 @@ pub const fn booter_firmware_names(
     }
 }
 
+/// Firmware filename for cold-boot AD10x SEC2 Scrubber ucode (`SecurescrubUcode_AD10X`),
+/// matching standard `linux-firmware` placement under `nvidia/ad102/gsp/`.
+pub const fn scrubber_firmware_name(family: GspFirmwareChipFamily) -> Option<&'static str> {
+    match family {
+        GspFirmwareChipFamily::Ad10x => Some("nvidia/ad102/gsp/scrubber-580.bin"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +176,14 @@ mod tests {
         ] {
             assert!(bootloader_for(f).is_none());
         }
+    }
+
+    #[test]
+    fn ad10x_scrubber_path_uses_gsp_directory() {
+        assert_eq!(
+            scrubber_firmware_name(GspFirmwareChipFamily::Ad10x),
+            Some("nvidia/ad102/gsp/scrubber-580.bin")
+        );
+        assert_eq!(scrubber_firmware_name(GspFirmwareChipFamily::Ga10x), None);
     }
 }

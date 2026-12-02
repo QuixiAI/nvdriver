@@ -1767,7 +1767,11 @@ impl Ga10xGsp {
         if !ad102_scrubber_needed(&mut io).unwrap_or(false) {
             return Ok(());
         }
-        let (data, size, handle) = match self.request_fw_path("nvidia/ad102/sec2/scrubber-580.bin")
+        let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
+            .unwrap_or("nvidia/ad102/gsp/scrubber-580.bin");
+        let (data, size, handle) = match self
+            .request_fw_path(primary)
+            .or_else(|_| self.request_fw_path("nvidia/ad102/sec2/scrubber-580.bin"))
         {
             Ok(fw) => fw,
             Err(e) => {
@@ -1786,7 +1790,7 @@ impl Ga10xGsp {
         let build_res = self.booter_build_from_blob(3, blob, true);
         unsafe { nv_rs_firmware_release(handle) };
         build_res?;
-        let run_res = self.run(3, SEC2, 0, None);
+        let run_res = self.run(3, SEC2, 0, Some(0));
         self.frts.buf.free(&mut self.dma);
         let (m0, m1) = run_res?;
         let scratch15 = self.rd(0x11_80fc);
