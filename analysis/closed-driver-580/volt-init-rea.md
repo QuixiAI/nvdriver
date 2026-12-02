@@ -252,7 +252,7 @@ namespace launcher, and collect the step log before any stock rebind.
 - The VOLT upload moved from immediately after `wait_init` to after
   `fecs_discover`, before the NVDEC/NVENC boots. The pre-SEC2 placement is the
   candidate for `414300ff dead0007`.
-- Module `2c4760889fc99eedb5738da4c090fa98aa87c4e0cff19966bfa8d65d48eed77e`;
+- Module `4b89c91dcc8f23ff3feae14ca9d861ba9424ec08587e706dfa05d39951b750f4`;
   full gate 986/0, 31 PASS + 2 SKIP.
 
 The next window reads `CMDMEM`, then `CMDSTEP`, then `VOLT`. Do not rebind
@@ -545,7 +545,7 @@ client-loop port.
 immediately after PMU INIT, before SEC2/FECS, matching the OEM INIT-client
 placement. Default 0 keeps the post-FECS path; the fail-closed guard
 (`volt_groups=0`) remains the default. Module
-`2c4760889fc99eedb5738da4c090fa98aa87c4e0cff19966bfa8d65d48eed77e`; full
+`4b89c91dcc8f23ff3feae14ca9d861ba9424ec08587e706dfa05d39951b750f4`; full
 gate 989/0, 31 PASS + 2 SKIP.
 
 Next window: `volt_groups=1 volt_early=1 v100_p0_volt_uv=768750`. If the PMU
