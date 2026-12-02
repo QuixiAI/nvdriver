@@ -15,8 +15,8 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `807ff51` |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `e394646f2cd43428845ce6d27bfb4c2ed473ea49e08e299465380d33f4a00d63` |
+| Commit | `4f3e295` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `0e79abc0e6d6fc8864eae62152433b2cd3245b8017f7c0e859a336c4cdc25a1e` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -27,6 +27,7 @@ host's committed hardware policy instead of tracking upstream defaults.
 | `v100_p0_gpc_ndiv` | default 190 (1425 MHz), `0644` | pinned `172` (1290 MHz, below the card's 1380 MHz stock boost), `0444` |
 | `v100_p0_gpc_ndiv_map` | `0644`, per-BDF override | `0444`, empty |
 | Power range (`PMGR_*`, `V100_*`, `PowerPolicyState::gv100_default`) | SXM2 150–300 W | PCIe 100–250 W |
+| `voyager_deny_bdf` | does not exist | read-only, default `0000:02:00.0`; GPU0 is never bound because this build does not consume the InfoROM PBL |
 
 The NVML parity test was updated to the PCIe range. `cargo test -p nv-rs-core
 --lib`: 966 passed, 124 ignored. `cargo fmt` and `clippy -D warnings` pass.
@@ -36,8 +37,9 @@ The NVML parity test was updated to the PCIe range. `cargo test -p nv-rs-core
 
 - No module loaded, no GPU bound, no `install.sh` run. This is a built artifact
   and a commit, nothing else.
-- The InfoROM PBL/RRL retired-page gate is **not** implemented yet. Until it
-  is, GPU0 (`02:00.0`, one retired HBM page) must stay on the stock driver.
+- The InfoROM PBL/RRL retired-page gate is **not** implemented yet. `voyager_deny_bdf`
+  therefore refuses GPU0 (`02:00.0`) outright; that card stays on the stock driver.
+  GPU1 is the only eligible card in this build.
 - The fan path is untouched. Upstream wires `FanCoolerState` only into NVML
   state, not into GV100 first-open; Phase 1 verifies the VBIOS curve and real
   temperatures before any fan patch is considered.
