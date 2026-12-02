@@ -26,4 +26,7 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 temp_max_c,
                             u32 temp_crit_c);
 
+/* Record completion of a full telemetry poll so on-demand sysfs reads observe the 1 Hz cooldown. */
+void nv_rs_hwmon_mark_polled(u32 gpu_id);
+
 #endif

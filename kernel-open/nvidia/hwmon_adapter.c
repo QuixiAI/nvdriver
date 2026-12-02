@@ -305,7 +305,6 @@ void nv_rs_hwmon_update(u32 gpu_id,
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
-            atomic64_set(&slot->last_poll_ns, (s64)ktime_get_ns());
             atomic_set(&slot->temp_mc, (int)(temp_c * 1000u));
             atomic64_set(&slot->power_uw, (s64)power_mw * 1000LL);
             atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
@@ -313,6 +312,22 @@ void nv_rs_hwmon_update(u32 gpu_id,
             atomic_set(&slot->mem_mhz, (int)mem_mhz);
             atomic_set(&slot->gpu_util_pct, (int)gpu_util_pct);
             atomic_set(&slot->mem_util_pct, (int)mem_util_pct);
+            return;
+        }
+    }
+}
+
+void nv_rs_hwmon_mark_polled(u32 gpu_id)
+{
+    int i;
+    s64 now = (s64)ktime_get_ns();
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            s64 prev = atomic64_read(&slot->last_poll_ns);
+            while (prev < now && atomic64_cmpxchg(&slot->last_poll_ns, prev, now) != prev)
+                prev = atomic64_read(&slot->last_poll_ns);
             return;
         }
     }

@@ -265,11 +265,14 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
                 temp_max_c: u32,
                 temp_crit_c: u32,
             );
+            fn nv_rs_hwmon_mark_polled(gpu_id: u32);
         }
         if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
             #[cfg(not(test))]
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
         }
+        #[cfg(not(test))]
+        nv_rs_hwmon_mark_polled(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return;
