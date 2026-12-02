@@ -456,6 +456,40 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
+        // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets BIOS_GET_INFO_V2
+        // (0x20800810: count, 15 inline { index, data }; 124 bytes) so VBIOS version comes from the live GPU.
+        0x2080_0802 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n == 0 || n > 15 || nested.len() < n * 8 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(124);
+            wr(v2, 0, n as u32);
+            for i in 0..n {
+                wr(v2, 4 + i * 8, rd(nested, i * 8));
+            }
+            let r = g.rm_control(client, object, 0x2080_0810, v2);
+            if r == Ok(0) {
+                for i in 0..n {
+                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                }
+            }
+            match r {
+                Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
+                Ok(st) => {
+                    wr(top, 28, st);
+                    trace(
+                        b"control BIOS_GET_INFO (object, count, status)\0",
+                        object,
+                        n as u32,
+                        st,
+                        0,
+                    );
+                    return Some(0);
+                }
+            }
+        }
         // NV2080_CTRL_CMD_GR_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets GR_GET_INFO_V2
         // (0x20801228: count, 58 inline { index, data }, route info at +472; 488 bytes)
         0x2080_1201 if params.len() >= 32 => {
