@@ -1503,10 +1503,23 @@ mod tests {
         use crate::gpu::gsp_boot::GspFirmwareChipFamily;
         use crate::gpu::gsp_ucode;
 
-        let id = BootId::from_pmc_boot(0x1770_00a1, 0x1770_0000);
+        let id = BootId::from_pmc_boot(0xb770_00a1, 0x1770_00a1);
         let family = GspFirmwareChipFamily::from_boot_id(&id);
         assert_eq!(family, GspFirmwareChipFamily::Ga10x);
         assert!(gsp_ucode::bootloader_for(family).is_some());
+        let profile = id.profile().expect("GA107 profile");
+        assert_eq!(profile.boot42_arch, 0x17);
+        assert_eq!(profile.boot42_impl, 0x7);
+        assert_eq!(profile.compute_class, 0xc7c0);
+        assert_eq!(profile.three_d_class, 0xc797);
+        assert_eq!(profile.channel_class, 0xc56f);
+        assert_eq!(profile.copy_engine_class, 0xc7b5);
+        assert_eq!(profile.usermode_class, Some(0xc461));
+        assert_eq!(profile.gsp_firmware, Some("gsp_ga10x.bin"));
+        assert_eq!(
+            GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(0x1770_00a1, 0x1770_0000)),
+            GspFirmwareChipFamily::Ga10x
+        );
 
         // Headless Optimus GA107M (4 GiB VRAM, VGA workspace register = 0):
         // VGA workspace defaults to top 1 MiB, FRTS reserves 1 MiB below it.
