@@ -14,12 +14,18 @@ cd "$(dirname "$0")/../.." || exit 2
 UPDATE=
 [ "${1:-}" = "--update" ] && UPDATE=--update-baseline
 mkdir -p captures/ours captures/baseline
+workloads='nvidia-smi-L nvidia-smi cuda-basic'
+for name in $workloads; do
+    case "$name" in
+        nvidia-smi-L) set -- nvidia-smi -L ;;
+        nvidia-smi) set -- nvidia-smi ;;
+        cuda-basic) set -- python3 tools/ioctl_capture/cuda_basic.py ;;
+    esac
+    CAPTURE_SUDO=sudo sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- "$@" || exit $?
+done
+
 rc=0
-for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python3 tools/ioctl_capture/cuda_basic.py"; do
-    name=${w%%:*}
-    cmd=${w#*:}
-    # shellcheck disable=SC2086
-    CAPTURE_SUDO=sudo sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null || rc=1
+for name in $workloads; do
     python3 tools/ioctl_capture/replay_diff.py diff captures/golden/stock-620.73.04.json "$name" \
         "captures/ours/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done
