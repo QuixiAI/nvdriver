@@ -1,0 +1,71 @@
+# Voyager fork — V100-PCIE-32GB policy and qualification
+
+Host: Voyager. 2× Tesla V100-PCIE-32GB (`10de:1db6`), SM70, kernel
+`7.2.9-2-cachyos-server`, NVIDIA userspace `580.178.04`, CUDA 12.9.
+
+This fork exists for one reason: R580 is the last NVIDIA branch for Volta, and
+NVIDIA's own open kernel modules start at Turing. When R580 stops building,
+`nvidia_rs.ko` is the only open kernel path for these cards. We pin it to this
+host's committed hardware policy instead of tracking upstream defaults.
+
+## Lineage
+
+| | |
+|---|---|
+| Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
+| Branch | `voyager/safe` |
+| Tag | `voyager/phase0` |
+| Commit | `807ff51` |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `e394646f2cd43428845ce6d27bfb4c2ed473ea49e08e299465380d33f4a00d63` |
+
+## Policy patch (commit `807ff51`)
+
+| Area | Upstream | Voyager |
+|---|---|---|
+| `v100_hbm_ndiv` | default 0, sysfs `0644` (runtime re-clock possible) | pinned `0`, sysfs `0444` |
+| `v100_hbm_ndiv_map` | `0644`, per-BDF override | `0444`, empty |
+| `v100_p0_gpc_ndiv` | default 190 (1425 MHz), `0644` | pinned `172` (1290 MHz, below the card's 1380 MHz stock boost), `0444` |
+| `v100_p0_gpc_ndiv_map` | `0644`, per-BDF override | `0444`, empty |
+| Power range (`PMGR_*`, `V100_*`, `PowerPolicyState::gv100_default`) | SXM2 150–300 W | PCIe 100–250 W |
+
+The NVML parity test was updated to the PCIe range. `cargo test -p nv-rs-core
+--lib`: 966 passed, 124 ignored. `cargo fmt` and `clippy -D warnings` pass.
+`tools/check_kernel_module.py`: 18/18, stack 1000 B.
+
+## Explicitly not done
+
+- No module loaded, no GPU bound, no `install.sh` run. This is a built artifact
+  and a commit, nothing else.
+- The InfoROM PBL/RRL retired-page gate is **not** implemented yet. Until it
+  is, GPU0 (`02:00.0`, one retired HBM page) must stay on the stock driver.
+- The fan path is untouched. Upstream wires `FanCoolerState` only into NVML
+  state, not into GV100 first-open; Phase 1 verifies the VBIOS curve and real
+  temperatures before any fan patch is considered.
+
+## Phase 1 test (GPU1 only, mixed bind)
+
+1. Stop dsx (`target/release/dsx-server`) and netdata; keep stock `nvidia` on
+   GPU0.
+2. Firmware pack:
+   `install -D -m644 target/firmware /lib/firmware/nvidia-rs/580.178.04/gv100.fw`
+3. Unbind `0000:03:00.0` from stock, then:
+   `insmod kernel-open/nvidia_rs.ko runtime_engines=1 pci_target=0000:03:00.0 hardware_inventory=1`
+   (the built defaults are already `v100_hbm_ndiv=0`, `v100_p0_gpc_ndiv=172`).
+4. First open through the namespace launcher:
+   `python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=0000:03:00.0 -- nvidia-smi`
+5. Run, inside the launcher: torch 2.10 GEMM/SDPA, a llama.cpp GGUF, a dsx
+   short prompt, and **pinned H2D/D2H** (`tools/perf_bench.py`).
+6. Verify: `hwmon mem_clock_mhz == 877`, real temps/fan, `nvidia-smi -q -d ECC`
+   clean on GPU1, no Xid, `rmmod` succeeds.
+
+Hard gates: CUDA output matches stock; pinned H2D/D2H not materially below
+stock; zero new ECC; zero Xid; clean unload. A PCIe-copy regression blocks a
+switch for dsx regardless of CUDA parity.
+
+## Rollback
+
+Stay on the stock driver by default. The stock 580.178.04 DKMS modules are in
+place, `/v/backup-pre-nvdriver-20261202-1051.tar.zst` restores the full driver
+stack, and the GRUB `linux-cachyos-lts` entry is the fallback. Never run
+upstream `install.sh` on this host: it writes `install nvidia /bin/false` and
+autoloads `nvidia_rs` at boot.
