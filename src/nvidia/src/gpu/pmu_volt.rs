@@ -55,8 +55,29 @@ pub const RPC_SIZE_VOLT_RAIL_GET_VOLTAGE: usize = 0x18;
 pub const RPC_SIZE_VOLT_SET_VOLTAGE: usize = 0xd8;
 
 /// Strict silicon voltage safety limits (microvolts) for Tesla V100 (GV100).
-pub const MIN_SAFE_VOLT_UV: u32 = 800_000; // 0.80 V
-pub const BOOT_VOLT_UV: u32 = 830_000; // 0.83 V (VBIOS VID0_PWM_1 = 0x43)
+///
+/// `NV_THERM_VID0_PWM_1` (`0x20344`) is the only rail truth on a Level-3-locked
+/// board. The VOLT_DEVICE entry programs `base = 300 mV`, `scale = 1 V` and the
+/// live period, so the duty decodes to `300 mV + duty/period * 1 V`. At the
+/// VBIOS boot duty `0x43` (67) and period 160 that is 718 750 uV (0.719 V),
+/// which matches the upstream README's "~0.72 V". The old 830 000 constant was
+/// a comment-only assumption and disagreed with the driver's own decode.
+pub const BOOT_VID_DUTY: u32 = 67; // NV_THERM_VID0_PWM_1 = 0x43 at boot
+pub const BOOT_VID_PERIOD: u32 = 160; // 0xa0, stock P0 PWM period
+
+/// Decodes a GV100 VID0 PWM duty to the LOGIC rail voltage in microvolts.
+#[inline]
+pub const fn vid_duty_to_uv(duty: u32, period: u32) -> u32 {
+    if period == 0 {
+        return 0;
+    }
+    300_000 + duty * 1_000_000 / period
+}
+
+/// Decoded VBIOS boot voltage (`0x43` at period 160) = 718 750 uV.
+pub const BOOT_VOLT_UV: u32 = vid_duty_to_uv(BOOT_VID_DUTY, BOOT_VID_PERIOD);
+/// Never request below the boot point: the rail is already there.
+pub const MIN_SAFE_VOLT_UV: u32 = BOOT_VOLT_UV;
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
 pub const MAX_VOLT_STEP_UV: u32 = 25_000; // 25 mV max step per RPC
 
@@ -75,30 +96,31 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
     }
 }
 
-/// Calibrated GV100 (Tesla V100-SXM2) target LOGIC rail voltage (uV) for a given GPC NDIV.
+/// Stock GV100 V/F duty for a given GPC NDIV, anchored on live 580.178.04 points:
+/// `NDIV 173 -> duty 68 (0x44)`, `NDIV 179 -> duty 72 (0x48)`, slope `+2/3` duty
+/// per NDIV. `NDIV 172 -> 67 (0x43)`, `184 -> 75 (0x4b)`, `190 -> 79 (0x4f)`.
+#[inline]
+pub const fn stock_vid_duty_for_ndiv(ndiv: u16) -> u32 {
+    if ndiv <= 172 {
+        return BOOT_VID_DUTY;
+    }
+    BOOT_VID_DUTY + ((ndiv as u32 - 172) * 2 + 1) / 3
+}
+
+/// Calibrated GV100 (Tesla V100) target LOGIC rail voltage (uV) for a given GPC NDIV.
 ///
-/// - `NDIV <= 172 (1290.0 MHz)` -> `830_000 uV` (0.83 V, verified stable on all 8/8 bins)
-/// - `NDIV  = 190 (1425.0 MHz)` -> `950_000 uV` (0.95 V, v0.2.0 default sweet spot)
-/// - `NDIV  = 204 (1530.0 MHz)` -> `1_015_000 uV` (1.015 V, V100-SXM2 factory peak boost)
+/// Derived from the stock V/F duty curve above, decoded through the same
+/// `vid_duty_to_uv` law the VOLT_DEVICE entry programs:
+/// - `NDIV 172 (1290.0 MHz)` -> 718 750 uV (boot)
+/// - `NDIV 184 (1380.0 MHz)` -> 768 750 uV
+/// - `NDIV 190 (1425.0 MHz)` -> 793 750 uV
+/// - `NDIV 204 (1530.0 MHz)` -> 850 000 uV
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
-    if ndiv <= 172 {
-        return BOOT_VOLT_UV;
-    }
-    if ndiv >= 204 {
-        return 1_015_000;
-    }
-    // Linear ramp from (172 -> 830 mV) to (190 -> 950 mV) to (204 -> 1015 mV).
-    let uv = if ndiv <= 190 {
-        let d = (ndiv - 172) as u32;
-        BOOT_VOLT_UV + (d * 120_000) / 18
-    } else {
-        let d = (ndiv - 190) as u32;
-        950_000 + (d * 65_000) / 14
-    };
-    // Round to 5,000 uV (5 mV) PWM step resolution matching VBIOS P[20].
-    let rounded = ((uv + 2_500) / 5_000) * 5_000;
-    clamp_safe_volt_uv(rounded)
+    clamp_safe_volt_uv(vid_duty_to_uv(
+        stock_vid_duty_for_ndiv(ndiv),
+        BOOT_VID_PERIOD,
+    ))
 }
 
 /// Computes the next safe voltage step from `current_uv` toward `target_uv` (`<= 25 mV` delta).
@@ -473,16 +495,21 @@ mod tests {
     fn voltage_clamps_and_vf_curve_are_safe() {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
-        assert_eq!(target_volt_uv_for_ndiv(172), 830_000);
-        assert_eq!(target_volt_uv_for_ndiv(190), 950_000);
-        assert_eq!(target_volt_uv_for_ndiv(204), 1_015_000);
+        assert_eq!(MIN_SAFE_VOLT_UV, BOOT_VOLT_UV);
+        assert_eq!(vid_duty_to_uv(67, 160), 718_750);
+        assert_eq!(stock_vid_duty_for_ndiv(173), 68);
+        assert_eq!(stock_vid_duty_for_ndiv(179), 72);
+        assert_eq!(target_volt_uv_for_ndiv(172), 718_750);
+        assert_eq!(target_volt_uv_for_ndiv(184), 768_750);
+        assert_eq!(target_volt_uv_for_ndiv(190), 793_750);
+        assert_eq!(target_volt_uv_for_ndiv(204), 850_000);
         assert!(target_volt_uv_for_ndiv(250) <= MAX_SAFE_VOLT_UV);
     }
 
     #[test]
     fn voltage_stepping_respects_25mv_cap() {
-        let mut cur = 830_000;
-        let target = 950_000;
+        let mut cur = BOOT_VOLT_UV;
+        let target = target_volt_uv_for_ndiv(190);
         let mut steps = 0;
         while cur != target {
             let next = next_volt_step_uv(cur, target);
@@ -490,7 +517,7 @@ mod tests {
             cur = next;
             steps += 1;
         }
-        assert_eq!(steps, 5); // 830 -> 855 -> 880 -> 905 -> 930 -> 950
+        assert_eq!(steps, 3); // 718.75 -> 743.75 -> 768.75 -> 793.75 mV
     }
 
     #[test]
@@ -522,7 +549,7 @@ mod tests {
     #[test]
     fn volt_set_voltage_rpc_matches_580_178_04_layout() {
         let mut rpc = [0u8; RPC_SIZE_VOLT_SET_VOLTAGE];
-        init_volt_set_voltage_rpc(&mut rpc, VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, 950_000);
+        init_volt_set_voltage_rpc(&mut rpc, VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, 793_750);
         assert_eq!(rpc[1], UNIT_VOLT);
         assert_eq!(rpc[2], FUNC_VOLT_SET_VOLTAGE);
         assert_eq!(rpc[0x10], VOLT_CLIENT_PERF_CORE_VF_SEQ);
@@ -530,7 +557,7 @@ mod tests {
         assert_eq!(rpc[0x18], 0);
         assert_eq!(
             u32::from_le_bytes(rpc[0x1c..0x20].try_into().unwrap()),
-            950_000
+            793_750
         );
         // Verify overvolt request is hard-clamped to 1.05 V.
         init_volt_set_voltage_rpc(&mut rpc, VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, 1_400_000);

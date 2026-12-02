@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(stack.set_power_limit_mw(250_000), NvStatus::OK);
         assert_eq!(stack.power_limit_mw, 250_000);
 
-        // Ramp UP from 172 (1290 MHz, 830 mV) to 204 (1530 MHz, 1015 mV):
+        // Ramp UP from 172 (1290 MHz, 718.75 mV) to 204 (1530 MHz, 850 mV):
         // voltage steps MUST precede SetGpcNdiv(204).
         let mut steps = [VfStep::SetGpcNdiv(0); 16];
         let count = stack.plan_vf_transition(204, &mut steps);
@@ -259,9 +259,9 @@ mod tests {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
 
-        // Commit 1530 MHz @ 1015 mV, then ramp DOWN to 172:
+        // Commit 1530 MHz @ 850 mV, then ramp DOWN to 172:
         // SetGpcNdiv(172) MUST precede voltage drops.
-        stack.commit_vf(204, 1_015_000);
+        stack.commit_vf(204, 850_000);
         let down = stack.plan_vf_transition(172, &mut steps);
         assert!(down >= 2);
         assert_eq!(steps[0], VfStep::SetGpcNdiv(172));

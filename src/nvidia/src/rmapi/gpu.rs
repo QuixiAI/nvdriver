@@ -2684,7 +2684,7 @@ impl GpuFacts {
             power_limit_mw: crate::rmapi::nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
-            live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            live_volt_uv: crate::gpu::pmu_volt::BOOT_VOLT_UV, // 0.719 V VBIOS boot decode
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [0; 16],

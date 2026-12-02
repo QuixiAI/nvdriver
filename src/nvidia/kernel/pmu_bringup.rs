@@ -110,6 +110,7 @@ unsafe extern "C" {
         target_uv: u32,
         pwm_before: u32,
         pwm_after: u32,
+        period: u32,
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_nvlink_enabled() -> bool;
@@ -3670,7 +3671,7 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     let raw_period = io.registers.read32(0x0002_0340).unwrap_or(0xa0) & 0x0fff;
     let raw_period = if raw_period == 0 { 0xa0 } else { raw_period };
     let boot_duty = pwm_before & 0x0fff;
-    let hw_boot_uv = 300_000u32.saturating_add((boot_duty.saturating_mul(1_000_000)) / raw_period);
+    let hw_boot_uv = pmu_volt::vid_duty_to_uv(boot_duty, raw_period);
 
     let mut dev_hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
     pmu_volt::write_volt_device_grp_hdr(&mut dev_hdr, 0x01);
@@ -3835,6 +3836,7 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
             target_uv,
             pwm_before,
             pwm_after,
+            raw_period,
         );
     }
     let raised = load_st == 0 && set_st == 0 && (pwm_after & 0x0fff) > (pwm_before & 0x0fff);

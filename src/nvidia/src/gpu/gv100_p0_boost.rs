@@ -486,7 +486,7 @@ mod tests {
         }
 
         /// V100-PCIE-32GB in the field: `0x20324 = 0x8f`, CPU VID writes ignored,
-        /// rail parked at the VBIOS boot duty `0x43` (67/160, ~0.83 V).
+        /// rail parked at the VBIOS boot duty `0x43` (67/160, ~0.719 V).
         fn with_locked_vid(boot0: u32) -> Self {
             let mut gpu = Self::new(boot0);
             gpu.vid_locked = true;

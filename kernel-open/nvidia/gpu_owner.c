@@ -170,10 +170,11 @@ void nv_rs_vid_blocked_log(u32 gpu_id, u32 wanted, u32 got)
             gpu_id, wanted, got);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
-                          u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
+                          u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after,
+                          u32 period)
 {
-    pr_info("nvidia_rs: GV100 PMU VOLT gpu=0x%08x load=0x%x get=0x%x set=0x%x uv=%u->%u vid0_pwm1=0x%08x->0x%08x\n",
-            gpu_id, load_st, get_st, set_st, boot_uv, target_uv, pwm_before, pwm_after);
+    pr_info("nvidia_rs: GV100 PMU VOLT gpu=0x%08x load=0x%x get=0x%x set=0x%x uv=%u->%u period=%u vid0_pwm1=0x%08x->0x%08x\n",
+            gpu_id, load_st, get_st, set_st, boot_uv, target_uv, period, pwm_before, pwm_after);
 }
 void nv_rs_pmgr_power_log(u32 gpu_id, u32 load_st, u32 poll_st, u32 ch0_mw, u32 ch7_mw)
 {

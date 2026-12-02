@@ -211,7 +211,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     slot->pdev = pdev;
     atomic_set(&slot->temp_mc, 35000);
     atomic_set(&slot->power_uw, 39500000);
-    atomic_set(&slot->volt_mv, 800);
+    atomic_set(&slot->volt_mv, 719);
     atomic_set(&slot->gpc_mhz, 555);
     atomic_set(&slot->mem_mhz, 877);
     atomic_set(&slot->gpu_util_pct, 0);
