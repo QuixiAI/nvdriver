@@ -779,6 +779,91 @@ pub mod mmu_v2_pascal {
         pub is_page_table: bool,
     }
 
+    /// One 2 MiB Pascal BAR1 page-table span backed by owned VRAM.
+    ///
+    /// The caller must zero all five table pages before writing the returned
+    /// entries. Unused directory slots and PTEs must remain invalid.
+    pub struct Bar1VramSpan {
+        table: u64,
+        data: u64,
+        pages: u16,
+    }
+
+    impl Bar1VramSpan {
+        pub const PAGE: u64 = 0x1000;
+        pub const VA: u64 = 0x20_0000;
+        pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
+
+        pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
+            if table == 0
+                || data == 0
+                || bytes == 0
+                || bytes > Self::VA
+                || (table | data | bytes) & (Self::PAGE - 1) != 0
+            {
+                return None;
+            }
+            let table_end = table.checked_add(Self::TABLE_BYTES)?;
+            let data_end = data.checked_add(bytes)?;
+            if table_end > 1 << 37 || data_end > 1 << 37 || (table < data_end && data < table_end) {
+                return None;
+            }
+            Some(Self {
+                table,
+                data,
+                pages: (bytes / Self::PAGE) as u16,
+            })
+        }
+
+        pub fn directories(&self) -> [(u64, u64); 4] {
+            let single = |page| {
+                encode_pde_single(PdeSingleParams {
+                    aperture: Aperture::VideoMemory,
+                    volatile: false,
+                    addr: self.table + page * Self::PAGE,
+                })
+            };
+            let dual = encode_pde_multi(PdeMultiParams {
+                aperture_big: Aperture::Invalid,
+                vol_big: false,
+                addr_big: 0,
+                aperture_small: Aperture::VideoMemory,
+                vol_small: false,
+                addr_small: self.table + 4 * Self::PAGE,
+            });
+            // VA = 2 MiB uses PDE0 index 1 and zero for the upper indices.
+            [
+                (0, single(1)),
+                (Self::PAGE, single(2)),
+                (2 * Self::PAGE, single(3)),
+                (3 * Self::PAGE + 16 + 8, dual[1]),
+            ]
+        }
+
+        pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let word = encode_pte(PteParams {
+                valid: true,
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                encrypted: false,
+                privilege: false,
+                read_only: false,
+                atomic_disable: true,
+                phys_addr: self.data + page * Self::PAGE,
+                peer_id: 0,
+                comptagline: 0,
+                kind: 0,
+            });
+            // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
+            // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
+            Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        }
+    }
+
     /// Exact `_nv040762rm` (`gmmuFmtInitLevels_GP10X`): 6 levels covering 49-bit VA.
     pub const fn init_levels_gp10x() -> [LevelFmt; 6] {
         [
@@ -1921,6 +2006,41 @@ mod tests {
                 val: 0x8000_00c1
             }
         );
+    }
+
+    #[test]
+    fn pascal_bar1_vram_span_has_distinct_userd_pages() {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+        let table = 0x3fcd_fa000;
+        let data = 0x3fce_00000;
+        let span = Span::new(table, data, Span::VA).unwrap();
+        for index in 0..512 {
+            let (offset, pte) = span.pte(index).unwrap();
+            assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
+            assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(
+                ((pte >> 8) & 0x01ff_ffff) << 12,
+                data + u64::from(index) * Span::PAGE
+            );
+        }
+        assert!(span.pte(512).is_none());
+        assert!(Span::new(data, data, Span::PAGE).is_none());
+        assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
+        assert_eq!(
+            span.directories(),
+            [
+                (0, 0x3fcdfb02),
+                (0x1000, 0x3fcdfc02),
+                (0x2000, 0x3fcdfd02),
+                (0x3018, 0x3fcdfe02),
+            ],
+        );
+        assert_eq!(span.pte(0), Some((0x4000, 0x3fce0081)));
+        assert_eq!(span.pte(511), Some((0x4ff8, 0x3fcfff81)));
+        let limit = 1u64 << 37;
+        assert!(Span::new(table, limit - Span::PAGE, Span::PAGE).is_some());
+        assert!(Span::new(table, limit, Span::PAGE).is_none());
+        assert!(Span::new(table, data + 1, Span::PAGE).is_none());
     }
 
     #[test]
