@@ -70,13 +70,15 @@ pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
 
 /// Calibrated GV100 VID0 PWM duty for a given GPC NDIV (period = 160).
 ///
-/// Derived from live stock 580.178.04 VF points on Tesla V100-SXM2-32GB:
+/// Reference points measured from live stock 580.178.04 V/F points:
 /// - `NDIV 173 (1297.5 MHz)` -> `duty 68 (0x44)`
 /// - `NDIV 179 (1342.5 MHz)` -> `duty 72 (0x48)`
-/// - Extrapolated slope `+2/3` duty per NDIV + 1-step margin:
-///   - `NDIV 160 (1200.0 MHz)` -> `duty 62 (0x3e)`
-///   - `NDIV 184 (1380.0 MHz)` -> `duty 76 (0x4c)`
-///   - `NDIV 204 (1530.0 MHz)` -> `duty 90 (0x5a)`
+///
+/// The fit below deliberately runs 3-4 duty steps above those points (higher
+/// duty = higher voltage), so the fork never sits below the stock V/F curve:
+/// - `NDIV 160 (1200.0 MHz)` -> `duty 62 (0x3e)`
+/// - `NDIV 184 (1380.0 MHz)` -> `duty 79 (0x4f)` (stock point ~76; +3 margin)
+/// - `NDIV 204 (1530.0 MHz)` -> `duty 92 (0x5c)`
 #[inline]
 pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 160 {
@@ -88,6 +90,32 @@ pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
         96
     } else {
         duty
+    }
+}
+
+/// The card's stock P0 boost point (Tesla V100-PCIE-32GB: 1380 MHz).
+pub const STOCK_GPC_NDIV: u16 = 184;
+
+/// Upper NDIV the stock-turbo opt-in may program. Anything above the stock
+/// point stays on the conservative cap, so this can never become an OC hatch.
+pub const STOCK_TURBO_MAX_NDIV: u16 = STOCK_GPC_NDIV;
+
+/// Decides the GPC NDIV actually programmed.
+///
+/// - `volt_raised` is the PMU VOLT path (`v100_p0_volt_uv != 0` and accepted).
+/// - `allow_stock` is the `voyager_stock_turbo` module parameter.
+///
+/// Without PMU VOLT the P0 boost writes the stock VID-duty table itself, so the
+/// stock 1380 MHz point is safe to request when the operator opts in. 185..204
+/// remains capped: the only extra point this unlocks is the stock one.
+#[inline]
+pub const fn cap_gpc_ndiv(req: u16, volt_raised: bool, allow_stock: bool) -> u16 {
+    if allow_stock && req <= STOCK_TURBO_MAX_NDIV {
+        req
+    } else if req > 172 && !volt_raised {
+        172
+    } else {
+        req
     }
 }
 
@@ -508,6 +536,27 @@ mod tests {
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             74
         );
+    }
+
+    #[test]
+    fn stock_turbo_cap_is_stock_point_only() {
+        // Default policy: 184 is capped to 172 (1290 MHz).
+        assert_eq!(cap_gpc_ndiv(184, false, false), 172);
+        // Opt-in: the stock point and the staircase below it pass through.
+        assert_eq!(cap_gpc_ndiv(184, false, true), 184);
+        assert_eq!(cap_gpc_ndiv(180, false, true), 180);
+        assert_eq!(cap_gpc_ndiv(176, false, true), 176);
+        assert_eq!(cap_gpc_ndiv(172, false, true), 172);
+        // Anything above the stock point is still refused (no overclock).
+        assert_eq!(cap_gpc_ndiv(185, false, true), 172);
+        assert_eq!(cap_gpc_ndiv(187, false, true), 172);
+        assert_eq!(cap_gpc_ndiv(190, false, true), 172);
+        assert_eq!(cap_gpc_ndiv(204, false, true), 172);
+        // The PMU VOLT path keeps its existing behaviour.
+        assert_eq!(cap_gpc_ndiv(190, true, false), 190);
+        assert_eq!(cap_gpc_ndiv(204, true, false), 204);
+        // And it is not silently clamped below 172.
+        assert_eq!(cap_gpc_ndiv(74, false, true), 74);
     }
 
     #[test]

@@ -88,6 +88,7 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
+    fn nv_rs_voyager_stock_turbo() -> u32;
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_pci_bdf(
@@ -97,7 +98,7 @@ unsafe extern "C" {
         dev: *mut u8,
         func: *mut u8,
     ) -> bool;
-    fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz: u32);
+    fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz: u32, vid_duty: u32);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -2556,11 +2557,16 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 // 3) Probe live hardware board power via GV100 PMGR HW I2C INA3221
                                 //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43).
                                 let ina3221_loc = runtime_ina3221_init(io.registers);
-                                let target_gpc = if req_gpc > 172 && !volt_raised {
-                                    172
-                                } else {
-                                    req_gpc
-                                };
+                                // `voyager_stock_turbo` lifts the 172/1290 MHz cap for the
+                                // stock 184/1380 MHz point only. The P0 boost below writes the
+                                // calibrated stock VID duty, so no PMU VOLT unit is needed;
+                                // 185..204 stays capped (see `cap_gpc_ndiv`).
+                                let stock_turbo = unsafe { nv_rs_voyager_stock_turbo() } != 0;
+                                let target_gpc = nv_rs_core::gpu::gv100_p0_boost::cap_gpc_ndiv(
+                                    req_gpc,
+                                    volt_raised,
+                                    stock_turbo,
+                                );
                                 let mut p0_restore = {
                                     match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                         io.registers,
@@ -2573,11 +2579,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             gpc_to_khz,
                                             xbar_to_khz,
                                         } => {
+                                            let vid_duty = io
+                                                .registers
+                                                .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1)
+                                                .unwrap_or(u32::MAX)
+                                                & 0xfff;
                                             unsafe {
                                                 nv_rs_p0_boost_log(
                                                     gpc_from_khz,
                                                     gpc_to_khz,
                                                     xbar_to_khz,
+                                                    vid_duty,
                                                 );
                                             }
                                             Some(saved)
@@ -2648,11 +2660,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
                                         effective_v100_p0_gpc_ndiv(regs.pci_token());
-                                    let new_gpc = if new_req_gpc > 172 && !volt_raised {
-                                        172
-                                    } else {
-                                        new_req_gpc
-                                    };
+                                    let new_gpc = nv_rs_core::gpu::gv100_p0_boost::cap_gpc_ndiv(
+                                        new_req_gpc,
+                                        volt_raised,
+                                        stock_turbo,
+                                    );
                                     if new_gpc != applied_gpc_ndiv && new_gpc > 0 {
                                         if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
                                             gpc_from_khz,
@@ -2670,10 +2682,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 st.cur_gpc_ndiv = new_gpc;
                                             }
                                             unsafe {
+                                                let vid_duty = regs
+                                                    .read32(
+                                                        nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1,
+                                                    )
+                                                    .unwrap_or(u32::MAX)
+                                                    & 0xfff;
                                                 nv_rs_p0_boost_log(
                                                     gpc_from_khz,
                                                     gpc_to_khz,
                                                     xbar_to_khz,
+                                                    vid_duty,
                                                 );
                                             }
                                         }

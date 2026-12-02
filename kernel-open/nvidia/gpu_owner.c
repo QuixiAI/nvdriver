@@ -127,6 +127,14 @@ u32 nv_rs_v100_p0_volt_uv(void) {
         return 1050000u;
     return v100_p0_volt_uv;
 }
+/* Voyager policy: opt in to the stock 184/1380 MHz P0 point without the PMU
+ * VOLT unit. The P0 boost writes the calibrated stock VID-duty table itself,
+ * so the 172/1290 MHz safety cap can be lifted for that one point. Values
+ * above 184 are still capped; this is not an overclock hatch. Default 0. */
+static unsigned int voyager_stock_turbo = 0;
+module_param(voyager_stock_turbo, uint, 0444);
+MODULE_PARM_DESC(voyager_stock_turbo, "Voyager policy: 0 = cap GPC at 172/1290 MHz (safe default); 1 = allow the stock V/F point up to 184/1380 MHz through the P0 VID table, no PMU VOLT; >184 still capped");
+u32 nv_rs_voyager_stock_turbo(void) { return READ_ONCE(voyager_stock_turbo); }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
@@ -143,12 +151,13 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
-void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
+void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz, u32 vid_duty)
 {
-    pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n",
+    pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz, VID duty %u (0x%x)\n",
             gpc_from_khz / 1000, (gpc_from_khz % 1000) / 100,
             gpc_to_khz / 1000, (gpc_to_khz % 1000) / 100,
-            xbar_to_khz / 1000, (xbar_to_khz % 1000) / 100);
+            xbar_to_khz / 1000, (xbar_to_khz % 1000) / 100,
+            vid_duty, vid_duty);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
