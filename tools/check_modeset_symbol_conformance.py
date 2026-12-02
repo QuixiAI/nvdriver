@@ -267,6 +267,7 @@ def main() -> int:
     }
     passed = all(checks.values())
 
+    mismatched_crc_symbols = {m["symbol"] for m in crc_mismatches}
     report = {
         "passed": passed,
         "modversions_enabled": modversions_enabled,
@@ -278,7 +279,7 @@ def main() -> int:
         "required_symbol_count": len(required_from_nvidia),
         "bridge_exported_count": len(required_from_nvidia) - len(missing_bridge_exports),
         "exact_crc_match_count": (
-            len(required_from_nvidia) - len(crc_mismatches) if stock_mv_enabled else 0
+            len(required_from_nvidia) - len(mismatched_crc_symbols) if stock_mv_enabled else 0
         ),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "symbol_crcs": {
