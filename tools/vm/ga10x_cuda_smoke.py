@@ -377,11 +377,27 @@ def main():
     ctx_mp = mp.get_context("spawn")
     q = ctx_mp.Queue()
     procs = [ctx_mp.Process(target=_worker, args=(i, q)) for i in (1, 2)]
-    for p in procs:
-        p.start()
-    results = sorted(q.get(timeout=30) for _ in procs)
-    for p in procs:
-        p.join(timeout=15)
+    results = []
+    try:
+        for p in procs:
+            p.start()
+        results = sorted(q.get(timeout=30) for _ in procs)
+    finally:
+        for p in procs:
+            if p.pid is None:
+                continue
+            p.join(timeout=15)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+        q.close()
+        q.cancel_join_thread()
+    bad_exits = [(i + 1, p.exitcode) for i, p in enumerate(procs) if p.exitcode != 0]
+    if bad_exits:
+        raise RuntimeError(f"multiproc worker non-zero exit codes: {bad_exits}")
     if results != [(1, "OK"), (2, "OK")]:
         raise RuntimeError(f"multiproc failed: {results}")
     print(f"MULTIPROC_2X: OK {results}", flush=True)
