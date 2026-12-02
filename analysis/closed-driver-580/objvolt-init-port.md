@@ -1,0 +1,81 @@
+# OBJVOLT / INIT client-loop port (GV100 580.178.04)
+
+Status: design + evidence. The fail-closed guard (`volt_groups=0`) is the
+safe default; `volt_groups=1` is the experimental path. The 1380 unlock
+requires this port.
+
+## OEM order
+
+INIT client loop (`_nv051847rm` -> `_nv051824rm`): `_nv053004rm(..., 0x2d)`,
+then vtable +68 of every client at `PMU+0x18d8` (link `+0x88`, builder
+`_nv050781rm`).
+
+Commands 1-38 run inside the INIT interrupt pass:
+
+| # | Engine | Surface(s) | Constructor |
+|---|---|---|---|
+| 1-4 | Perf | 0x1d1130, 0x1c0200, 0x1a23b0, 0x15a2a0 | `_nv050927rm`/`_nv050923rm`, `_nv051081rm`, `_nv060328rm`, `_nv060263rm` |
+| 5 | ? | 0x1b6e0 | `_nv060134rm` |
+| 6-9 | Pmgr | 0x1b0d0, 0x132b0, 0x203b0, 0x1bcf0 | `_nv053467rm`, `_nv053437rm`, `_nv051697rm`, `_nv053485rm` |
+| 17-19 | OBJVOLT | 0x1e4b50, 0x1e5770, 0x1e5360 | `_nv060941rm`, `_nv060968rm`, `_nv060945rm` |
+
+VOLT is only posted by `_nv060700rm` when `obj+0x152 == 1`; `_nv060808rm`
+sets that after five constructors. `_nv060807rm` treats 0x56 as a non-fatal
+fallback (groups skipped).
+
+## PMGR group surfaces (from `_nv053467rm`/`_nv053437rm`/`_nv051697rm`/`_nv053485rm`)
+
+Primary:
+
+| Group | classId | offset | hdr | entry | fb size | constructor call |
+|---|---|---|---|---|---|---|
+| PWR_EQUATION | 0x26 | 0x1b0d0 | 0x10 | 0x30 | 0x610 | `_nv017931rm(0x10, ..., 0x30, 0x610)` |
+| PWR_POLICY | 0x27 | 0x132b0 | 0x20 | 0x3f0 | 0x7e20 | `_nv017931rm(0x20, ..., 0x3f0, 0x7e20)` |
+| PWR_DEVICE | 0x28 | 0x203b0 | 0x30 | 0x150 | 0x3240 | `_nv017931rm(0x30, ..., 0x150, 0x3240)` |
+| PWR_CHANNEL | 0x29 | 0x1bcf0 | 0xa0 | 0x1e0 | 0x46c0 | `_nv017931rm(0xa0, ..., 0x1e0, 0x46c0)` |
+
+Secondary surfaces (same constructors, `lVar+0xc0`):
+
+- PWR_DEVICE: `0x10/0x60/0xe20`, `0x10/0x200/0x4220`
+- PWR_POLICY: `0x10/0x240/0x4810`, `0x10/0x520/42000`
+- PWR_CHANNEL: `0x70/2000/0x10890`, `0x80/0x13c0/0x286a0`
+- PWR_EQUATION: none observed.
+
+`_nv053467rm` (PWR_EQUATION) returns 0x56 through `_nv053468rm` for the
+unsupported case and skips the surface; this is the same fallback pattern as
+OBJVOLT.
+
+## Existing assets
+
+- `pmu_pmgr.rs`: unit/class IDs, primary surfaces, header writer
+  (`write_boardobjgrp_e32_header`), `BOARDOBJ_GRP_CMD` and PMGR_LOAD RPC
+  builders, VBIOS P[10]/P[15] parsers, power-monitor status.
+- `pmu_volt.rs`: V/F law, P[20] parser (`ecnt.min(32)`), VOLT group
+  header/entry writers, VOLT RPCs.
+- `pmu_fbq.rs`: command transport, scratch copy into command memory and
+  element, RXFAIL reasons, fail-fast.
+- `pmu_bringup.rs`: `runtime_pmu_volt_init_and_scale`, `volt_groups` /
+  `volt_early` opt-ins, guard.
+
+## Missing
+
+1. PMGR entry writers for all four groups (field layouts from the
+   constructors; `pwr-dump.txt`), including the secondary surfaces.
+2. Perf group constructors 1-4 and command 5; surfaces/entry layouts.
+3. VBIOS P[20]/P[10]/P[15] table bytes threaded into the PMU bring-up.
+4. INIT client-loop runner: `_nv053004rm(..., 0x2d)` then the client
+   callbacks. `receive_init` currently holds `&mut Transport`; `init_done`
+   cannot post. Split the transport borrow or return a command plan from
+   `receive_init`.
+5. Post Perf/Pmgr before VOLT, inside the INIT pass; then VOLT.
+
+## Test plan
+
+- Default `volt_groups=0`: unchanged; `VOLT skipped`, 1290.
+- First `volt_groups=1` test only after the PMGR/Perf group payloads are
+  implemented. Capture `dmesg -w` from before the first open and raise the
+  ring buffer so a failure point is readable.
+- On `414300ff dead0007`: cold power off only.
+
+Evidence: `/home/master/analysis/ghidra-gv100/pwr-dump.txt`,
+`client-dump.txt`, `volt-dump.txt`, `halt-dump.txt`.
