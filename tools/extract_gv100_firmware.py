@@ -86,13 +86,13 @@ MINION_BUNDLES = (0x1143968,)
 #   GM20x (gm20x.fw): _nv016827rm (0x11432b8 ACR HS), _nv016823rm/_nv016824rm (0x1143200/0x1143248 ACR sigs),
 #                     _nv052064rm (0x1143330 PMU HS bl), _nv052095rm/_nv052096rm (0x11437b8/0x1143790 PMU LS)
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
-#                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
-#   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
-#                     _nv052098rm (0x1143768 PMU LS)
+#                     _nv052066rm (0x11432e0 PMU HS bl, HAL 0x1d), _nv052097rm (0x1143740 PMU LS)
+#   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052066rm (0x11432e0 PMU HS bl, HAL 0x1e–0x22),
+#                     _nv052098rm (0x1143768 PMU LS); GP104 _nv055663rm (0x11401d8 SEC2 HS bl)
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
-    "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
-    "gp10x": (0x1143150, 0x1143308, 0x1143768),
+    "gp100": (0x1143290, 0x11431b8, 0x11432e0, 0x1143740),
+    "gp10x": (0x1143150, 0x11432e0, 0x1143768, 0x11401d8),
 }
 
 parser = argparse.ArgumentParser(description=__doc__,
@@ -273,6 +273,24 @@ manifest = {
                 for record in records],
 }
 manifest_text = json.dumps(manifest, indent=1) + "\n"
+# Direct records selected by the stock GP100 mode-0 WPR builder.
+GP100_WPR_DIRECT = (
+    0x1147e20, 0x11492f0, 0x11493f8, 0x11486c0,
+    0x114a478, 0x114a568, 0x1149878,
+    0x1147100, 0x11470d0, 0x11475c8,
+    0x114f6c8, 0x114f6b0, 0x114b108,
+    0x1153898, 0x11538b0, 0x11538f8,
+)
+
+# Direct records read by the stock GP104 WPR builder, plus its GR netlist.
+# These records are present in the shared GP10x pack for explicit GP104 use.
+GP104_WPR_DIRECT = (
+    0x1147130, 0x1147160, 0x11475e0, 0x11484f8,
+    0x1148cc0, 0x11492f0, 0x11493f8, 0x1149e60,
+    0x114a478, 0x114a568, 0x114b120, 0x114f680,
+    0x114f698, 0x1153af0, 0x1153b08, 0x1153b20,
+)
+
 def build_legacy_pack(family_name):
     fam_records = []
     fam_seen = {}
@@ -285,10 +303,18 @@ def build_legacy_pack(family_name):
             rec = descriptor(desc_addr, bundle, word(entry))
             fam_records.append(rec)
             fam_seen[desc_addr] = rec
+    wpr_direct = {"gp100": GP100_WPR_DIRECT, "gp10x": GP104_WPR_DIRECT}
+    for offset in wpr_direct.get(family_name, ()):
+        if offset not in fam_seen:
+            fam_records.append(descriptor(offset))
     blob = pack_container(fam_records)
     out_path = arguments.out.parent / f"{family_name}.fw"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(blob)
+    if arguments.check:
+        if not out_path.exists() or out_path.read_bytes() != blob:
+            raise SystemExit(f"the {family_name} firmware container is stale")
+    else:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(blob)
     print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
           f"sha256 {hashlib.sha256(blob).hexdigest()}")
 
