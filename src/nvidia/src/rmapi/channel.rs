@@ -235,6 +235,9 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    /// GP100 upbring debug hook: stash a scratch counter, read back by the host
+    /// from the runlist trace slot. Default: ignored.
+    fn dbg_note(&mut self, _idx: usize, _val: u32) {}
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
@@ -277,6 +280,21 @@ pub trait Engine {
     /// ring lives right behind it). Return the GPU physical address of a fresh
     /// 4 KiB zeroed engine-owned USERD, or `None` when this driver cannot own one.
     fn internal_userd(&mut self, _gpu: u32) -> Option<u64> {
+        None
+    }
+
+    /// Servicing of `NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS`: read-clear the
+    /// PFIFO and PBDMA interrupt state so a polling client observes progress
+    /// instead of spinning on a latched bit (GP100, measured 2026-12-03).
+    fn service_pfifo_interrupts(&mut self) {}
+
+    /// GPU physical base of the GPFIFO ring page that pairs with an engine-owned
+    /// USERD. P100-fix 2026-12-03: the ring must live in its OWN 4 KiB page, not
+    /// inside the USERD page: PFIFO uses RAMFC 0x18/0x20 as both the GP fetch base
+    /// and the BAKED mirror base, and those collide with the doorbell block when
+    /// the ring shares the USERD page (stock live capture: every channel has a
+    /// dedicated ring page, `0x18 == 0x20 == ring_phys >> 12`).
+    fn internal_ring(&mut self, _gpu: u32, _userd: u64) -> Option<u64> {
         None
     }
 
@@ -1400,6 +1418,7 @@ impl<A: RmAlloc> Table<A> {
         owner_of: &dyn Fn(u32) -> Option<u64>,
         request: &mut ChannelRequest,
     ) -> NvStatus {
+        engine.dbg_note(0, 0xA110_C411);
         if request.params.len() < CHANNEL_PARAMS {
             return status::INVALID_ARGUMENT;
         }
@@ -1894,6 +1913,8 @@ impl<A: RmAlloc> Table<A> {
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
             let flavor = engine.ramfc_flavor(gpu);
+            engine.dbg_note(22, 0xa5a5_0000 | (physical.userd as u32 & 0xffff));
+            engine.dbg_note(23, 0xa5a6_0000 | (((physical.userd >> 32) as u32) & 0xffff));
             result = if flavor == 1 {
                 gp100_ramfc(&parameters, physical.userd, &mut |op| {
                     apply(engine, gpu, instance, op)
@@ -1916,14 +1937,13 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
-        let result = engine.instance_write(
-            gpu,
-            instance,
-            &[
-                (0x08, physical.userd_words[0]),
-                (0x0c, physical.userd_words[1]),
-            ],
-        );
+        // P100-fix 2026-12-03: the Userd phase must NOT touch instance 0x08/0x0c.
+        // Stock live capture (ch0-2, CUDA running, stock 580): RAMFC+0x08 = the GBIF
+        // aperture base 0xfd200000 | (chid & 3) * 0x200 and +0x0c = 3 (the RAMFC
+        // phase values). Writing the userd quad here clobbered them and PFIFO kept
+        // every channel stuck ON_PBDMA / GP-GET 0 with no error: the doorbell was
+        // snooped but the context never activated.
+        let _ = &physical.userd_words;
         engine.instance_end(gpu, instance, Phase::Userd);
         result
     }
@@ -2284,6 +2304,7 @@ impl<A: RmAlloc> Table<A> {
                 None => return status::INVALID_STATE,
             },
         };
+        engine.dbg_note(5, runlist);
         if let Some(group) = self.group_mut(client, handle) {
             group.runlist = runlist;
         }
@@ -2300,7 +2321,10 @@ impl<A: RmAlloc> Table<A> {
         if enable && skip_submit && skip_enable {
             return status::INVALID_ARGUMENT;
         }
+        engine.dbg_note(2, self.member_count(client, handle) as u32);
+        engine.dbg_note(3, self.channels.iter().flatten().count() as u32);
         if self.member_count(client, handle) == 0 || group.in_use {
+            engine.dbg_note(4, 0xDEAD_0001);
             return status::OK;
         }
         if !enable || skip_submit {
@@ -3221,38 +3245,45 @@ fn gp100_ramfc(
     userd: u64,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
+    // P100-fix 2026-12-03 (attempt 7): GF100 RAMFC, nouveau
+    // gf100_chan_ramfc_write (open, GP100-proven) plus the stock-580 live
+    // extras. The decisive additions vs our earlier tables are the ENGINE
+    // ACQUIRE fields: 0x54 = ACQUIRE_TYPE (nouveau's 2, "semaphore"),
+    // 0xa4..0xac = per-engine acquire-method tables, and the semaphore
+    // release method 0xb8; without them PFIFO's context-switch stalls before
+    // it reads the rest of the instance, which is why six content-exact
+    // variants all behaved identically. Stock's chid mirror at 0x00/0x14/0x40
+    // and the 0xf8/0xfc engine-status mirrors are kept.
     let chid = u32::from(parameters.channel_id);
-    let gp = parameters.gpfifo_va;
-    let gp_page = (gp >> 12) as u32;
-    let gp_hi = ((gp >> 32) as u32) & 0xff;
-    let userd_enc = (userd >> 9) as u32;
+    let ring = parameters.gpfifo_va;
+    let entries = if parameters.gpfifo_entries == 0 {
+        256u32
+    } else {
+        u32::from(parameters.gpfifo_entries)
+    };
+    let limit2 = (32 - u32::from(entries.leading_zeros())) - 1;
     sink(Op::Write(&[
         (0x000, chid),
-        (0x008, 0xfd20_0000 | ((chid & 3) << 9)),
-        (0x00c, 3),
-        (0x010, 0xface),
+        (0x008, (userd & 0xffff_ffff) as u32),
+        (0x00c, ((userd >> 32) as u32) & 0xffff),
+        (0x010, 0x0000_face),
         (0x014, chid),
-        (0x018, gp_page),
-        (0x01c, gp_hi | 1),
-        (0x020, gp_page),
-        (0x024, 0x8000_0000 | (gp_hi << 16) | 1),
-        (0x02c, userd_enc),
-        (0x030, 0x7fff_f902),
-        (0x050, chid),
-        (0x054, gp_page),
-        (0x058, gp_hi | 1),
-        (0x05c, gp_page),
-        (0x060, 1),
-        (0x084, 0x6040_0000),
-        (0x088, 0x8000_0000),
+        (0x030, 0xffff_f902),
+        (0x038, 1),
+        (0x03c, 0x0006_c000),
+        (0x040, chid),
+        (0x048, (ring & 0xffff_ffff) as u32),
+        (0x04c, (((ring >> 32) as u32) & 0xffff) | (limit2 << 16)),
+        (0x054, 2),
+        (0x084, 0x2040_0000),
         (0x094, 0x3000_0001),
         (0x09c, 0x0000_0100),
-        (0x0e0, 0x0000_0010),
-        (0x0e4, 0x0000_0020),
-        (0x0e8, chid),
-        (0x0ec, chid),
-        (0x0f4, 0x0000_0100),
+        (0x0a4, 0x1f1f_1f1f),
+        (0x0a8, 0x1f1f_1f1f),
+        (0x0ac, 0x0000_001f),
+        (0x0b8, 0xf800_0000),
         (0x0f8, 0x1000_3080),
+        (0x0fc, 0x1000_0010),
     ]))
 }
 

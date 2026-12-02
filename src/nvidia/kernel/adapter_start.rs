@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_gr_skip() -> bool;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
@@ -1605,6 +1606,8 @@ const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
+const NOTE_LEGACY_GR: u32 = 0x4c47_0007;
+const NOTE_LEGACY_GR_STAGE: u32 = 0x4c47_0008;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -1901,6 +1904,66 @@ fn boot_maxwell_pascal_pre_gsp(
             mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
         {
             let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
+        }
+    }
+
+    // 3b. PGRAPH boot (`GP100`): with no ucode running on FECS, load the NVIDIA
+    //     GP100 GR firmware and start the FECS and GPCCS falcons, the sequence the
+    //     upstream nouveau driver ships for Pascal (`gf100_gr_init` GP100 path).
+    //     A live FECS (taken over hot from another driver) is left as it is.
+    if matches!(
+        profile.id,
+        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+    ) {
+        struct GrIo<'g>(&'g mut crate::gpu::LockedGpuRegisters);
+        impl crate::gr_gp100::Io for GrIo<'_> {
+            fn rd(&mut self, reg: u32) -> u32 {
+                self.0.read(reg).unwrap_or(0xffff_ffff)
+            }
+            fn wr(&mut self, reg: u32, val: u32) {
+                let _ = self.0.write(reg, val);
+            }
+        }
+        // Dev knob: `insmod ... gr_skip=1` hands GR bring-up to userspace
+        // (~/dev/pgob-boot.py) and this stage stands down.
+        if unsafe { nv_rs_gr_skip() }
+        {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR, 0x999) };
+        } else {
+        // The stock 580 driver boots FECS at its own init and the golden
+        // working state is MB0 bit0 set, 0x409100/0x41a100 = 0x60,
+        // 0x409614 = 0x770. Re-booting the falcons mid-session (reload +
+        // reset) leaves them silent, so only boot when the mailbox is
+        // genuinely down — the MB0 handshake bit is the only trustworthy
+        // liveness signal (the halt bit lies: a running FECS shows bit6 set).
+        let mb0 = guard.read(0x409800).unwrap_or(0xffff_ffff);
+        let fecs_alive = mb0 & 1 != 0;
+        if fecs_alive {
+            let fecs_st = guard.read(0x409100).unwrap_or(0xffff_ffff);
+            let rctl = guard.read(0x409614).unwrap_or(0xffff_ffff);
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_GR, 0x100);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_GR, (fecs_st << 16) | (rctl & 0xffff));
+            };
+        } else {
+            let pci_note = pci;
+        match crate::gr_gp100::boot(&mut GrIo(&mut guard), |s| unsafe {
+            nv_rs_bringup_note(pci_note, NOTE_LEGACY_GR_STAGE, s);
+        }) {
+            Ok(sizes) => unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_GR, sizes.main);
+            },
+            Err(code) => {
+                let fecs_ctl = guard.read(0x409614).unwrap_or(0xffff_ffff);
+                let fecs_st = guard.read(0x409100).unwrap_or(0xffff_ffff);
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_LEGACY_GR, 0x200 | code as u32);
+                    nv_rs_bringup_note(pci, NOTE_LEGACY_GR, fecs_ctl);
+                    nv_rs_bringup_note(pci, NOTE_LEGACY_GR, fecs_st);
+                }
+            },
+            }
+        }
         }
     }
 

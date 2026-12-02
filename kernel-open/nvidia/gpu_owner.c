@@ -68,6 +68,11 @@ static bool runtime_engines = true;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+
+static bool gr_skip = false;
+module_param(gr_skip, bool, 0400);
+MODULE_PARM_DESC(gr_skip, "GP100: skip in-driver GR falcon bring-up at first open; userspace owns GR (dev knob)");
+bool nv_rs_gr_skip(void) { return gr_skip; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -429,7 +434,8 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        wait_for_completion(&owner->runtime_stopped);
+        if (!wait_for_completion_timeout(&owner->runtime_stopped, msecs_to_jiffies(2000)))
+            pr_warn("nvidia_rs: runtime stop timed out (2 s), continuing\n");
         owner->runtime_started = false;
         owner->runtime_parked = false;
     }

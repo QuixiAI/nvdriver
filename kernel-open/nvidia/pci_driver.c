@@ -127,13 +127,23 @@ fail_lease:
     nv_rs_pci_put(lease);
     return error;
 }
+void nv_rs_p100_irq_mask(void);
+void nv_rs_p100_irq_close(void);
+int nv_rs_p100_gpu_alive(void);
+
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
+    nv_rs_p100_irq_mask();
+    if (!nv_rs_p100_gpu_alive()) {
+        dev_warn(&pdev->dev, "nvidia_rs: PF not alive at remove, leaking owner (hung-GPU safety)\n");
+        return;
+    }
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_hwmon_unregister(pdev);
+    nv_rs_p100_irq_close();
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
@@ -339,9 +349,19 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 /* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): quiesce
  * runtime engines and clear Bus Master Enable so kexec/reboot cannot observe
  * stray GPU DMA writes into host memory. */
+/* P100-fix 2026-12-03: device_shutdown runs with no escape hatch; a PFIFO MSI
+ * arriving after vectors are freed (or a stop path touching a dead PF) froze the
+ * box at "Syncing filesystems". Mask the GPU's PFIFO interrupt routing first. */
+
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    nv_rs_p100_irq_mask();
+    if (!nv_rs_p100_gpu_alive()) {
+        dev_warn(&pdev->dev, "nvidia_rs: PF not alive at shutdown, skipping engine stop (hung-GPU safety)\n");
+        pci_clear_master(pdev);
+        return;
+    }
     if (owner)
         nv_rs_gpu_owner_runtime_stop(owner);
     pci_clear_master(pdev);

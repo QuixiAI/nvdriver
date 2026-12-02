@@ -5454,7 +5454,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_ARCH_INFO => arch_info(gpu, params),
             // 0x20801702 `_nv058224rm` [D]: NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS (4 bytes).
-            CMD_MC_SERVICE_INTERRUPTS => status::OK,
+            // GP100 libcuda busy-polls this until the out word is cleared:
+            // leaving the caller-prefilled 4 in place loops cuCtxCreate forever
+            // (39x 0x20801702 in the rs ioctl trace, 2026-12-02). Serviced = 0.
+            CMD_MC_SERVICE_INTERRUPTS => {
+                // GP100 libcuda polls until the out word equals the code it
+                // requested (in[0]=4; stock Xid-119 RPC shape `(0x20801702
+                // 0x4)`). Echo the requested code: servicing acknowledged.
+                // P100-fix 2026-12-03: `serviced` means the PFIFO/PBDMA interrupt
+                // state, not just an echo: a latched NV_PFIFO_INTR_0 (bit 29
+                // PBDMA) with the caller spinning made the old stub an infinite
+                // poll. Read-clear PFIFO and every PBDMA intr, then echo.
+                self.engine.service_pfifo_interrupts();
+                let code: u32 = get(params, 0);
+                put(params, 0, code);
+                status::OK
+            },
             // 0x20801703 `_nv058221rm` [D]: NV2080_CTRL_CMD_MC_GET_MANUFACTURER (4 bytes, GPU+0xcf0).
             CMD_MC_GET_MANUFACTURER => {
                 put(params, 0, 0x10de);

@@ -58,6 +58,8 @@ mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
 mod gr_bringup;
+#[allow(dead_code)]
+mod gr_gp100;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;

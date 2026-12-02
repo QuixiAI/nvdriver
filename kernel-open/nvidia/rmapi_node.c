@@ -1393,6 +1393,82 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
     return 0;
 }
 
+static void nv_rs_p100peek(const char *tag)
+{
+    void __iomem *b0 = ioremap(0xb4000000UL, 0x1000000);
+    int ch, row;
+    u32 sv, svh;
+    if (!b0)
+        return;
+    sv = readl(b0 + 0x1700);
+    svh = readl(b0 + 0x1704);
+    pr_info("p100peek[%s] 2100=%08x 252C=%08x rl0st=%08x/echo=%08x rl1st=%08x/echo=%08x\n",
+            tag, readl(b0 + 0x2100), readl(b0 + 0x252c),
+            readl(b0 + 0x2350), readl(b0 + 0x2274),
+            readl(b0 + 0x2360), readl(b0 + 0x2284));
+    for (ch = 0; ch < 1024; ch++) {
+        u32 inst = readl(b0 + 0x800000 + ch * 8);
+        u32 ct = readl(b0 + 0x800000 + ch * 8 + 4);
+        if (inst || ct) {
+            pr_info("p100peek[%s] CCSR ch=%d inst=%08x ctrl=%08x\n", tag, ch, inst, ct);
+            if (inst) {
+                /* INST encodes bit28 | ptr[27:0] (Target_VID bit28 implicit);
+                 * window select spans phys[35:16]: NO 24-bit mask on 0x1700
+                 * (masking aliased 0x3fca6d000 -> 0x03fca6d, read zeros;
+                 * measured 2026-12-02). */
+                u64 phys = (u64)(inst & 0xfffffffu) << 12;
+                writel((u32)(phys >> 16), b0 + 0x1700);
+                writel((u32)(phys >> 32) & 0xff, b0 + 0x1704);
+                udelay(2);
+                pr_info("p100peek[%s] RAMFC ch=%d GET=%08x_%08x PUT=%08x_%08x USERD=%08x_%08x GP=%08x_%08x sz=%08x pop=%08x\n",
+                        tag, ch,
+                        readl(b0 + 0x700004), readl(b0 + 0x700000),
+                        readl(b0 + 0x70000c), readl(b0 + 0x700008),
+                        readl(b0 + 0x700014), readl(b0 + 0x700010),
+                        readl(b0 + 0x70001c), readl(b0 + 0x700018),
+                        readl(b0 + 0x700020), readl(b0 + 0x700024));
+            }
+        }
+    }
+    {
+        u32 base = readl(b0 + 0x2270) & 0xffffff;
+        writel(base, b0 + 0x1700);
+        writel(0, b0 + 0x1704);
+        for (row = 0; row < 12; row += 2)
+            pr_info("p100rl w%02d: %08x %08x\n", row,
+                    readl(b0 + 0x700000 + row * 4), readl(b0 + 0x700000 + row * 4 + 4));
+    }
+    writel(sv, b0 + 0x1700);
+    writel(svh, b0 + 0x1704);
+    iounmap(b0);
+}
+
+static void nv_rs_p100peek_ramrl(void)
+{
+    void __iomem *b0 = ioremap(0xb4000000UL, 0x1000000);
+    int row;
+    u32 sv, svh;
+    if (!b0)
+        return;
+    sv = readl(b0 + 0x1700);
+    svh = readl(b0 + 0x1704);
+    pr_info("p100rl regs: 2270=%08x 2274=%08x 2280=%08x 2284=%08x 2350=%08x 2360=%08x 2100=%08x\n",
+            readl(b0 + 0x2270), readl(b0 + 0x2274),
+            readl(b0 + 0x2280), readl(b0 + 0x2284),
+            readl(b0 + 0x2350), readl(b0 + 0x2360), readl(b0 + 0x2100));
+    {
+        u32 base = readl(b0 + 0x2270) & 0xffffff;
+        writel(base, b0 + 0x1700);
+        writel(0, b0 + 0x1704);
+        for (row = 0; row < 15; row += 2)
+            pr_info("p100rl w%02d: %08x %08x\n", row,
+                    readl(b0 + 0x700000 + row * 4), readl(b0 + 0x700000 + row * 4 + 4));
+    }
+    writel(sv, b0 + 0x1700);
+    writel(svh, b0 + 0x1704);
+    iounmap(b0);
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -1537,9 +1613,24 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
             if (st != 0)
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
+            if (hclass == 0xa06cu || hclass == 0xc06fu || hclass == 0x906fu)
+                pr_info_ratelimited("p100alloc cls=%04x hClient=%08x parent=%08x hNew=%08x st=%08x\n",
+                                    hclass, *(u32 *)(top + 0), *(u32 *)(top + 4),
+                                    *(u32 *)(top + 8), st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 st = *(u32 *)(top + 28);
+            if (cmd == 0xa06c0101) {
+                pr_info_ratelimited("p100sched hClient=%08x hObject=%08x st=%08x\n",
+                                    *(u32 *)(top + 0), *(u32 *)(top + 4), st);
+                static int peek_budget = 2;
+                if (peek_budget-- > 0) {
+                    /* mutex already released at this point; sleeping here is safe */
+                    udelay(3000);
+                    nv_rs_p100peek(st == 0 ? "sched-ok" : "sched-bad");
+                    nv_rs_p100peek_ramrl();
+                }
+            }
             if (st != 0 && cmd != 0x2080182a)
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x\n", cmd, st);
             if (cmd == 0xa06c0101 && st != 0) {
@@ -1772,6 +1863,12 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 
 /* Post a dataless OS event to `owner` (matching stock `nv_post_event` without data).
  * Caller must hold `nv_rs_rmapi_lock` so the file context stays alive. */
+void nv_rs_dbg_pr(u64 tag, u64 a, u64 b)
+{
+    pr_info("p100uvm: tag=%llx a=%llx b=%llx\n", (unsigned long long)tag,
+            (unsigned long long)a, (unsigned long long)b);
+}
+
 void nv_rs_rmapi_file_post(u64 owner)
 {
     struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
@@ -2028,7 +2125,9 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
     }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor >= 0)
-        wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
+        if (!wait_event_timeout(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor),
+                                msecs_to_jiffies(5000)))
+            pr_warn("nvidia_rs: gpu remove idle wait timed out (5 s), forcing remove\n");
     if (owner)
         nv_rs_gpu_owner_runtime_stop(owner);
     nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);

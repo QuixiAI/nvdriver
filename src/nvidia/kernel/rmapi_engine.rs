@@ -40,6 +40,16 @@ unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_irq_prepare(
+        pci: *mut c_void,
+        allowed: u32,
+        max_vectors: u32,
+        ops: *const crate::irq::IrqCallbacks,
+        ctx: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
+    fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
@@ -48,6 +58,7 @@ unsafe extern "C" {
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_uvm_alloc_fault_ring(
         gpu_id: u32,
@@ -307,6 +318,173 @@ const SCHED_DISABLE_REG: u64 = 0x2630;
 const TSG_PREEMPT_REG: u64 = 0x2634;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
+unsafe extern "C" {
+    fn nv_rs_dbg_pr(tag: u64, a: u64, b: u64);
+}
+
+
+// GP100 PFIFO interrupt service (P100-fix 2026-12-03, attempt 7). Stock RM has
+// a real PFIFO ISR; nvidia_rs had NONE, so the first context-switch fault
+// (CCSR status 5, NV_PFIFO_INTR_0 bit 29 PBDMA) latched forever: PBDMA never
+// resumes scheduling and every later doorbell is silently dropped (GP_GET
+// stuck, no error). Register one MSI, service PFIFO + PBDMA in the top half,
+// post engine events in the thread half. `ga10x_events.rs` is the pattern.
+static P100_PCI: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static P100_GPU: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static P100_IRQ: core::sync::atomic::AtomicPtr<c_void> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static P100_POSTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static P100_SCHED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static P100_BIND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static P100_ERR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+
+fn p100_rd(a: u32) -> u32 {
+    let pci = P100_PCI.load(core::sync::atomic::Ordering::Relaxed) as *mut c_void;
+    let mut v = u32::MAX;
+    if !pci.is_null() {
+        unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
+    }
+    v
+}
+
+fn p100_wr(a: u32, v: u32) {
+    let pci = P100_PCI.load(core::sync::atomic::Ordering::Relaxed) as *mut c_void;
+    if !pci.is_null() {
+        unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) };
+    }
+}
+
+unsafe extern "C" fn p100_mask(_ctx: *mut c_void) -> i32 {
+    p100_wr(0x2140, 0);
+    p100_wr(0x180, 0x0000_0100); // MC block: PFIFO leaf bit (gp100_mc_intr_block)
+    0
+}
+
+unsafe extern "C" fn p100_unmask(_ctx: *mut c_void) -> i32 {
+    // MC 0x160 = unit->PCIe-MSI router (gp100_mc_intr_allow); PFIFO is bit 8.
+    // Without it a latched PFIFO condition can never emit the MSI (measured
+    // zero-vector 2026-12-03). Real PBDMA INTR_EN is +0x10c (gf100_runq_init).
+    p100_wr(0x160, p100_rd(0x160) | 0x0000_0100);
+    for i in 0..6u32 {
+        p100_wr(0x40108 + i * 0x2000, 0xffff_ffff);
+        p100_wr(0x4010c + i * 0x2000, 0xffff_feff);
+    }
+    p100_wr(0x2140, 0x7b81_0101);
+    0
+}
+
+unsafe extern "C" fn p100_top(_ctx: *mut c_void, _vector: u32) -> u32 {
+    // P100-fix 2026-12-03 v2: full dispatch mirroring nouveau gf100_fifo_intr
+    // (offsets proven: real PBDMA INTR=+0x108 INTREN=+0x10c, per-runq fault
+    // addr/data at +0xc0/+0xc4, runq mask 0x25a0, sched error 0x254c).
+    let en = p100_rd(0x2140);
+    let intr = p100_rd(0x2100);
+    let st = intr & en;
+    if st == 0 {
+        return crate::irq::NONE;
+    }
+    if st & 0x0000_0001 != 0 {
+        P100_BIND.store(p100_rd(0x252c), core::sync::atomic::Ordering::Relaxed);
+        p100_wr(0x2100, 0x0000_0001);
+    }
+    if st & 0x0000_0100 != 0 {
+        P100_SCHED.store(p100_rd(0x254c), core::sync::atomic::Ordering::Relaxed);
+        p100_wr(0x2100, 0x0000_0100);
+    }
+    if st & 0x0100_0000 != 0 {
+        p100_wr(0x2100, 0x0100_0000);
+    }
+    if st & 0x1000_0000 != 0 {
+        let mask = p100_rd(0x259c);
+        for i in 0..32u32 {
+            if mask & (1 << i) != 0 {
+                p100_wr(0x259c, 1 << i);
+            }
+        }
+        p100_wr(0x2100, 0x1000_0000);
+    }
+    if st & 0x2000_0000 != 0 {
+        let mask = p100_rd(0x25a0);
+        for i in 0..6u32 {
+            if mask & (1 << i) != 0 {
+                P100_ERR.store(p100_rd(0x40108 + i * 0x2000), core::sync::atomic::Ordering::Relaxed);
+                p100_wr(0x400c0 + i * 0x2000, 0x0806_0008);
+                p100_wr(0x40108 + i * 0x2000, 0xffff_ffff);
+                p100_wr(0x25a0, 1 << i);
+            }
+        }
+        p100_wr(0x2100, 0x2000_0000);
+    }
+    if st & 0x4000_0000 != 0 {
+        p100_wr(0x2a00, p100_rd(0x2a00));
+    }
+    if st & 0x8000_0000 != 0 {
+        let mask = p100_rd(0x25a4);
+        for i in 0..16u32 {
+            if mask & (1 << i) != 0 {
+                p100_wr(0x25a8 + 4 * i, p100_rd(0x25a8 + 4 * i));
+            }
+        }
+    }
+    let rest = p100_rd(0x2100) & en;
+    if rest != 0 {
+        p100_wr(0x2100, rest);
+    }
+    crate::irq::WAKE_THREAD
+}
+
+unsafe extern "C" fn p100_thread(_ctx: *mut c_void, _vector: u32) {
+    let gpu = P100_GPU.load(core::sync::atomic::Ordering::Relaxed);
+    let posts = P100_POSTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let sc = P100_SCHED.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let bd = P100_BIND.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let er = P100_ERR.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if sc != 0 || bd != 0 || er != 0 {
+        unsafe { nv_rs_dbg_pr(0x7e, u64::from(sc), (u64::from(bd) << 32) | u64::from(er)) };
+    }
+    if posts < 4 {
+        unsafe { nv_rs_dbg_pr(0x7d, u64::from(p100_rd(0x2100)), u64::from(gpu)) };
+    }
+    // wake every engine-event slot that has a registered file (GR0/CE0..9).
+    let rc = unsafe { nv_rs_rmapi_engine_events(gpu, 0x07ff) };
+    if rc == -16 {
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_p100_irq_close() {
+    // Detach/remove: free handlers + vectors + lease/module refs, else rmmod
+    // stays EBUSY forever (prepare took try_module_get).
+    let irq = P100_IRQ.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+    if !irq.is_null() {
+        unsafe { nv_rs_irq_close(irq) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_p100_gpu_alive() -> i32 {
+    let v = p100_rd(0x0);
+    i32::from(v == 0x0000_10de)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_p100_irq_mask() {
+    // Shutdown/reboot and remove entry: stop PFIFO routing before anything can
+    // free vectors or power down the PF. One write, no reads, dead-GPU safe to
+    // skip when the lease is gone.
+    if P100_PCI.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        let _ = p100_mask(core::ptr::null_mut());
+    }
+}
+
+static P100_OPS: crate::irq::IrqCallbacks = crate::irq::IrqCallbacks {
+    mask: p100_mask,
+    unmask: p100_unmask,
+    top: p100_top,
+    thread: p100_thread,
+};
+
 const RUNLIST_BYTES: u64 = 0x2_0000;
 
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
@@ -507,6 +685,29 @@ pub struct LiveEngine {
     pub dbg_grp: u32,
     pub dbg_chan: u32,
     pub dbg_sched: u32,
+    /// Pascal TSG header backpatch: physical address of each header word0 and
+    /// its member count, filled as `runlist_channel` adds channels since the
+    /// last header. Stock GP100 headers encode the member COUNT in length
+    /// [31:26] (measured: TSG7 with 8 members = 0x22012007 -> length 8; ours
+    /// wrote the builder's engine-count field 2 -> PFIFO BIND_ERROR).
+    /// bind() call counts split by channel id: <8 = UVM block, >=8 = user block.
+    /// Stashed to the trace slot (SLOT+0x44 / +0x48) for host readback.
+    pub dbg_notes: [u32; 24],
+    pub dbg_bind_lo: u32,
+    pub dbg_bind_hi: u32,
+    /// GP100: last USER (non-internal) runlist 0 layout, so an internal UVM
+    /// CE submit can replay user channels + its own on the shared runlist.
+    /// Stock GP100 keeps one runlist 0 for user + UVM channels; an
+    /// internal-only rewrite drops user channels 2..7 behind a length-2
+    /// header, and PFIFO answers BIND_ERROR (measured 2026-12-02).
+    pub rl_user_tsg: u32,
+    pub rl_user_ch: [u16; 64],
+    pub rl_user_inst: [u32; 64],
+    pub rl_user_n: usize,
+    pub tsg_hdr_addr: [u64; 16],
+    pub tsg_hdr_val: [u32; 16],
+    pub tsg_hdr_len: [u32; 16],
+    pub tsg_hdr_n: usize,
     pub dbg_last_begin_internal: u32,
     pub dbg_uvm_submits: u32,
     /// True while an internal (UVM/scrub) submit is being rebuilt: GP100 TSG CCSR
@@ -533,6 +734,23 @@ pub struct LiveEngine {
 }
 
 impl LiveEngine {
+    fn rl_base_reg(&self, rl: u32) -> u64 {
+        if self.arch_mode.is_legacy_8b_runlist() {
+            0x2270 + 16 * u64::from(rl)
+        } else {
+            RUNLIST_BASE_REG
+        }
+    }
+
+    fn rl_submit_reg(&self, rl: u32) -> u64 {
+        if self.arch_mode.is_legacy_8b_runlist() {
+            0x2274 + 16 * u64::from(rl)
+        } else {
+            RUNLIST_SUBMIT_REG
+        }
+    }
+
+
     pub const fn new() -> Self {
         Self {
             active: false,
@@ -587,6 +805,17 @@ impl LiveEngine {
             dbg_grp: 0,
             dbg_chan: 0,
             dbg_sched: 0,
+            dbg_notes: [0; 24],
+            dbg_bind_lo: 0,
+            dbg_bind_hi: 0,
+            rl_user_tsg: 0,
+            rl_user_ch: [0; 64],
+            rl_user_inst: [0; 64],
+            rl_user_n: 0,
+            tsg_hdr_addr: [0; 16],
+            tsg_hdr_val: [0; 16],
+            tsg_hdr_len: [0; 16],
+            tsg_hdr_n: 0,
             dbg_last_begin_internal: 0,
             dbg_uvm_submits: 0,
             rl_internal: false,
@@ -888,36 +1117,82 @@ impl LiveEngine {
         Some(next)
     }
 
+    /// Program the PRAMIN window pair for one physical address. The low
+    /// register (0x1700) indexes 64 KB pages inside the first 4 GiB only;
+    /// NV_PFB_FTCS_FBSR_PAGE_HI? no - the second window register at 0x1704
+    /// carries phys[47:32] (proved on GP100 by an A/B sysfs BAR0 write test,
+    /// 2026-12-02: 0xC0FFEE11 low-only vs 0xC0FFEE22 with 0x1704=3 landed at
+    /// distinct 16 GB-range pages). Without it every instance/RAMFC/userd
+    /// write above 4 GiB aliases to phys & 0xffffffff and the GPU rejects
+    /// channel binds with ctrl=0x11000002.
+    fn pramin_win(&self, phys: u64) {
+        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
+        self.wr32(PRAMIN_WIN_REG + 4, (phys >> 32) as u32);
+    }
+
     fn pramin_write32(&self, phys: u64, val: u32) {
         let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
+        let saved_hi = self.rd32(PRAMIN_WIN_REG + 4);
+        self.pramin_win(phys);
         self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
         self.wr32(PRAMIN_WIN_REG, saved);
+        self.wr32(PRAMIN_WIN_REG + 4, saved_hi);
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
         let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
+        let saved_hi = self.rd32(PRAMIN_WIN_REG + 4);
+        self.pramin_win(phys);
         let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
         self.wr32(PRAMIN_WIN_REG, saved);
+        self.wr32(PRAMIN_WIN_REG + 4, saved_hi);
         val
     }
 
+    /// GP100 takeover: adopted (stock-built) channels declare the GR engine in
+    /// their instance block, so every dispatch asks PFIFO for a FECS context
+    /// switch — and FECS is not running under this driver. Zero the GR engine
+    /// context pointer pair before submitting; CUDA compute work then needs no
+    /// engine switch at all. Dumps the pre-strip words as bring-up notes
+    /// (code 0x524c, value = chid<<24 | field<<16 | lo16(value? no: value)).
+    fn strip_gr_engine_bits(&self) {
+        for ch in 0..16u32 {
+            let bind = self.rd32(0x3000 + u64::from(ch) * 8);
+            if bind & 0x8000_0000 == 0 || bind == 0xffff_ffff {
+                continue;
+            }
+            let inst = u64::from(bind & 0x000f_ffff) << 12;
+            let fields: [(u32, &str); 4] = [(0xf8, "f8"), (0xfc, "fc"), (0x210, "210"), (0x214, "214")];
+            for (off, _n) in fields {
+                let v = self.pramin_read32(inst + u64::from(off));
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x524c, (ch << 24) | (off << 12) | (v >> 16));
+                    nv_rs_bringup_note(self.pci, 0x524d, v & 0xffff);
+                }
+            }
+            self.pramin_write32(inst + 0x210, 0);
+            self.pramin_write32(inst + 0x214, 0);
+        }
+    }
+
+
     fn pramin_zero(&self, phys: u64, bytes: u64) {
         let saved = self.rd32(PRAMIN_WIN_REG);
+        let saved_hi = self.rd32(PRAMIN_WIN_REG + 4);
         let mut off = 0u64;
-        let mut cur_win = u32::MAX;
+        let mut cur_win = u64::MAX;
         while off < bytes {
             let addr = phys + off;
-            let win = (addr >> 16) as u32;
+            let win = addr >> 16;
             if win != cur_win {
-                self.wr32(PRAMIN_WIN_REG, win);
+                self.pramin_win(addr);
                 cur_win = win;
             }
             self.wr32(PRAMIN_BASE + (addr & 0xffff), 0);
             off += 4;
         }
         self.wr32(PRAMIN_WIN_REG, saved);
+        self.wr32(PRAMIN_WIN_REG + 4, saved_hi);
     }
 
     fn pramin_write64(&self, phys: u64, val: u64) {
@@ -2512,8 +2787,10 @@ impl LiveEngine {
                         let idx = usize::from(self.runlist_flip[rl]);
                         let buf = self.runlist_bufs[rl][idx];
                         self.flush_bus();
-                        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-                        self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20);
+                        let rl32 = rl as u32;
+                        let (breg, sreg) = (self.rl_base_reg(rl32), self.rl_submit_reg(rl32));
+                        self.wr32(breg, (buf >> 12) as u32);
+                        self.wr32(sreg, (rl32 << 20));
                         self.runlist_flip[rl] ^= 1;
                     }
                 }
@@ -2780,6 +3057,138 @@ impl LiveEngine {
         self.vram_floor = total.saturating_sub(reserved);
         self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
         self.reset_mig_and_pmu_defaults(true);
+        // GP100 PFIFO hygiene at takeover: the POR PBDMA_MAP (0x2390+i*4) maps
+        // pbdma_i to runlists {i, i+5}; a STALE RL1 SUBMIT echo from a previous
+        // driver session survives module reload (no GPU reset), so PFIFO keeps
+        // re-parsing a freed buffer on rl1 -> pbdma3/4/5 NO_CTXSW_SEG storm and
+        // rl0 channels never context-switch (measured 2026-12-02: ctrl stays
+        // ON_PBDMA/busy, RAMFC untouched, doorbell rings land). Block every
+        // runlist except 0 (all GP100 traffic is rl0: hw_runlist=0) and W1C the
+        // latched errors.
+        if self.arch_mode.is_pascal() {
+            self.wr32(0x2630, 0xffff_ffff & !1);
+            // Stale RL1 SUBMIT echo from a prior driver session survives module
+            // reload (no FLreset): PFIFO keeps re-parsing a freed buffer ->
+            // pbdma3/4/5 NO_CTXSW_SEG storm poisons rl0 context-switches.
+            // Park RL1 on our zeroed buffer with length 0 (valid base, no
+            // entries: clean parse now USERD_BASE is programmed; the old
+            // BIND_ERROR from empty submits was SNOOP_WITHOUT_BAR1, 252C=2).
+            for rl in 1..4u32 {
+                let buf = self.runlist_bufs[rl as usize][0];
+                if buf != 0 {
+                    self.pramin_zero(buf, RUNLIST_BYTES);
+                    self.wr32(self.rl_base_reg(rl), (buf >> 12) as u32);
+                    self.wr32(self.rl_base_reg(rl) + 4, (buf >> 44) as u32 & 0xff);
+                    self.wr32(self.rl_submit_reg(rl), (rl << 20));
+                }
+            }
+            self.wr32(0x2630, 0x2);
+            unsafe {
+                let mut d = [0u32; 8];
+                for (i, w) in d.iter_mut().enumerate() {
+                    *w = self.rd32(0x100138 + i as u64 * 4);
+                }
+                let a = ((d[0] as u64) << 32) | d[1] as u64;
+                let b = ((d[2] as u64) << 32) | d[3] as u64;
+                nv_rs_dbg_pr(0x79, a, b);
+                let a = ((d[4] as u64) << 32) | d[5] as u64;
+                let b = ((d[6] as u64) << 32) | d[7] as u64;
+                nv_rs_dbg_pr(0x7a, a, b);
+            }
+            // P100-fix 2026-12-03 (2): a channel that survived the previous
+            // driver session (client killed, CCSR never released) sits ON_PBDMA
+            // busy/error forever; its source line makes NV_PFIFO_INTR_0 bit 29
+            // un-W1C-able and libcuda spins on MC_SERVICE_INTERRUPTS. Drain RL0
+            // with a real zero-length submit (the engine's empty-submit guard
+            // used to skip the register write entirely), then release every
+            // stale CCSR slot before clearing the interrupt state.
+            {
+                let buf = self.runlist_bufs[0][0];
+                if buf != 0 {
+                    self.pramin_zero(buf, RUNLIST_BYTES);
+                    self.wr32(self.rl_base_reg(0), (buf >> 12) as u32);
+                    self.wr32(self.rl_base_reg(0) + 4, (buf >> 44) as u32 & 0xff);
+                    self.wr32(self.rl_submit_reg(0), 0);
+                    self.runlist_flip[0] ^= 1;
+                }
+            }
+            for ch in 0..self.num_channels {
+                let c = 0x800004 + 8 * u64::from(ch);
+                if self.rd32(c) != 0 {
+                    self.wr32(0x800000 + 8 * u64::from(ch), 0);
+                    self.wr32(c, 0x800);
+                }
+            }
+            // P100-fix 2026-12-03: the hygiene mask that W1C-ed PBDMA intrs and
+            // cleared NV_PFIFO_INTR_EN_0 made the latched 0x2100 bit 29 (PBDMA)
+            // un-clearable (masked source re-asserts) and libcuda spun on
+            // MC_SERVICE_INTERRUPTS forever. Stock live 580 during CUDA:
+            // 0x2140 = 0x7b810101, 0x4014c (per PBDMA, i < 6) = 0x1f. Match it;
+            // MSI vectors are never requested, so enabling the routing bits
+            // costs nothing and makes the W1C in service_pfifo_interrupts land.
+            for i in 0..6u64 {
+                self.wr32(0x40148 + i * 0x2000, 0xffff_ffff);
+                self.wr32(0x4014c + i * 0x2000, 0x1f);
+            }
+            self.wr32(0x2100, 0xffff_ffff);
+            self.wr32(0x2140, 0x7b81_0101);
+            {
+                let irq = P100_IRQ.load(core::sync::atomic::Ordering::Acquire);
+                if irq.is_null() && !self.pci.is_null() {
+                    P100_PCI.store(self.pci as usize, core::sync::atomic::Ordering::Release);
+                    P100_GPU.store(self.gpu_id, core::sync::atomic::Ordering::Release);
+                    let mut out: *mut c_void = core::ptr::null_mut();
+                    let rc = unsafe {
+                        nv_rs_irq_prepare(
+                            self.pci,
+                            crate::irq::MSI,
+                            1,
+                            &P100_OPS,
+                            &P100_OPS as *const _ as *mut c_void,
+                            &mut out,
+                        )
+                    };
+                    if rc == 0 {
+                        P100_IRQ.store(out, core::sync::atomic::Ordering::Release);
+                        let arc = unsafe { nv_rs_irq_arm(out) };
+                        unsafe { nv_rs_dbg_pr(0x7c, u64::from(rc as u32), u64::from(arc as u32)) };
+                        {
+                            // P100-fix 2026-12-03: nouveau gf100_fifo_init_pbdmas.
+                            // If RS never assigned engines to PBDMAs (0x2208-0x221c)
+                            // or left 0x2204=0, no runqueue is dispatched: doorbell
+                            // ignored, GP_GET stuck - exactly our symptom.
+                            let b0 = self.rd32(0x2204);
+                            let b8 = self.rd32(0x2208);
+                            let mc0 = self.rd32(0x160);
+                            unsafe { nv_rs_dbg_pr(0x7f, (u64::from(mc0) << 32) | u64::from(b0), u64::from(b8)) };
+                            self.wr32(0x2204, 0x0000_003f);
+                            self.wr32(0x2208, 0xffff_fffe); // PGRAPH  -> PBDMA0
+                            self.wr32(0x220c, 0xffff_fffd); // PVP     -> PBDMA1
+                            self.wr32(0x2210, 0xffff_fffd); // PMSPP   -> PBDMA1
+                            self.wr32(0x2214, 0xffff_fffd); // PMSVLD  -> PBDMA1
+                            self.wr32(0x2218, 0xffff_fffb); // PCE0    -> PBDMA2
+                            self.wr32(0x221c, 0xffff_fffd); // PCE1    -> PBDMA1
+                            let a4 = self.rd32(0x2a04);
+                            self.wr32(0x2a04, a4 | 0xbfff_ffff);
+                            self.wr32(0x2628, 1); // ENGINE_INTR_EN
+                            // P100-fix probe: is FECS/GR alive at takeover? (GR idle
+                            // here: safe reads; nouveau uses the same for idle checks.)
+                            {
+                                let g0 = self.rd32(0x400700);
+                                let g1 = self.rd32(0x40060c);
+                                let mb = self.rd32(0x409804);
+                                let fc = self.rd32(0x409b00);
+                                unsafe { nv_rs_dbg_pr(0x80, (u64::from(g0) << 32) | u64::from(g1), (u64::from(mb) << 32) | u64::from(fc)) };
+                            }
+                            // MC router: PFIFO (bit 8) + FAULT (bit 9) leaves to MSI.
+                            self.wr32(0x160, self.rd32(0x160) | 0x0000_0300);
+                        }
+                    } else {
+                        unsafe { nv_rs_dbg_pr(0x7c, u64::from(rc as u32), 0) };
+                    }
+                }
+            }
+        }
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -2789,7 +3198,11 @@ impl LiveEngine {
         }
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
-                if let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) {
+                // 64 KB alignment REQUIRED on the legacy window path (pramin
+                // addressing = page phys>>16 + offset phys & 0xffff): with 4 KB
+                // alignment entries landed 64 KB below the fetched base (GP100
+                // PFIFO BIND_ERROR, measured 2026-12-02).
+                if let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1_0000) {
                     self.runlist_bufs[rl][b] = addr;
                 }
             }
@@ -3267,18 +3680,57 @@ impl Engine for LiveEngine {
             self.flush_bus();
             self.userd_pool = pool;
             self.userd_next = pool;
+            // NV_PFIFO USERD aperture (nouveau gk104_fifo_init): PFIFO snoops
+            // USERD through the BAR1 FB window; without it every bound
+            // channel raises BIND_ERROR 252C=2 SNOOP_WITHOUT_BAR1 at the
+            // first runlist submit (measured 2026-12-02). pool < 256 MB is
+            // the FB aperture offset itself; bit 28 = valid.
+            if self.arch_mode.is_pascal() {
+                self.wr32(0x2254, 0x1000_0000 | ((pool >> 12) as u32 & 0x000f_ffff));
+                // 0x2258 USERD aperture SIZE, 64 KB units in bits [5:0]... stock
+                // P100 reads 2254=1000fdf0 2258=00000020 with its userd at
+                // FB 0x0fdf0000: 0x20 = 0x200000 >> 17 (32 KB units). Our pool
+                // is 1 MB -> 0x200000 >> 17 = 0x40 (same 2 MB code: our ring is
+                // inside; size only bounds the snoop window, larger is safe).
+                self.wr32(0x2258, 0x20);
+            }
         }
         let address = self.userd_next;
         self.userd_next += 0x1000;
         Some(address)
+    }
+    fn service_pfifo_interrupts(&mut self) {
+        let intr = self.rd32(0x2100);
+        if intr != 0 {
+            unsafe { nv_rs_dbg_pr(0x7b, u64::from(intr), u64::from(self.rd32(0x252c))) };
+        }
+        for i in 0..6u64 {
+            let v = self.rd32(0x40148 + i * 0x2000);
+            if v != 0 {
+                self.wr32(0x40148 + i * 0x2000, v);
+            }
+        }
+        self.wr32(0x2100, 0xffff_ffff);
+        let _ = self.rd32(0x2100);
     }
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
     }
 
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
+        // Blocks hosting cached UVM CE channel ids are kernel-owned: user chid
+        // allocation must skip them. On GP100 UVM registered chids 0-7 first;
+        // handing those to user channels duplicated CCSR binds and runlist
+        // entries (GPU BIND_ERROR / doorbells to a foreign channel).
+        let mut channel_blocks = 0u64;
+        for rl in 0..MAX_RUNLISTS {
+            for i in 0..self.uvm_rl_entries[rl].len() {
+                let (_tsg, ch, _inst, _userd) = self.uvm_rl_entries[rl].as_slice()[i];
+                channel_blocks |= 1u64 << (ch as u32 / 8);
+            }
+        }
         KernelIds {
-            channel_blocks: 0,
+            channel_blocks,
             groups: 0,
             channels: self.num_channels,
         }
@@ -3480,9 +3932,57 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn dbg_note(&mut self, idx: usize, val: u32) {
+        if idx < 24 {
+            self.dbg_notes[idx] = val;
+            // Write through immediately: events often land between submits, and
+            // the next submit may never come.
+            let rl = self.runlist_active as usize;
+            if rl < MAX_RUNLISTS && self.active && !self.pci.is_null() {
+                for fb in 0..2 {
+                    let buf = self.runlist_bufs[rl][fb];
+                    if buf != 0 {
+                        self.pramin_write32(buf + 0x0001_EF80 + 0x4C + 4 * (idx as u64), val);
+                    }
+                }
+            }
+        }
+    }
+
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
         self.record_channel(channel);
+        let pre = self.rd32(CCSR_BASE + 8 * u64::from(channel));
+        if channel == 0 {
+            self.dbg_note(1, pre);
+        }
+        if pre != 0 {
+            // Stock RM replaces an occupied CCSR slot (free old channel ->
+            // unbind -> bind). A bind over a still-bound slot raises
+            // NV_PFIFO_INTR_BIND_ERROR code 2 (BIND_NOT_UNBOUND, measured
+            // 2026-12-02): UVM REGISTER_CHANNEL re-registers chids 0-7 the
+            // engine already bound. Clear INST first, then rebind.
+            self.wr32(CCSR_BASE + 8 * u64::from(channel), 0);
+        }
+        if channel < 8 {
+            self.dbg_bind_lo = self.dbg_bind_lo.saturating_add(1);
+        } else {
+            self.dbg_bind_hi = self.dbg_bind_hi.saturating_add(1);
+        }
+        if channel == 0 {
+            self.dbg_note(6, self.rd32(CCSR_BASE));
+            self.dbg_note(7, word);
+        }
+        self.dbg_note(11, self.rd32(0x252c));
+        // Sticky-intr locator: per-chid bind sequence numbers + INST pre-state
+        // (slots 12/13 are outside the host reader; extend it to see).
+        if (channel as usize) < self.rl_user_n.max(16) {
+            self.dbg_notes[12 + (channel as usize) % 12] =
+                self.dbg_notes[12 + (channel as usize) % 12].wrapping_add(0x10000).wrapping_add(1);
+        }
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        if channel == 0 {
+            self.dbg_note(8, self.rd32(CCSR_BASE));
+        }
         status::OK
     }
 
@@ -3493,10 +3993,19 @@ impl Engine for LiveEngine {
         if self.arch_mode.is_maxwell() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
         } else if self.arch_mode.is_pascal() {
-            // GP100 CONTROL bit 0 is ENABLE: live stock 580 keeps every bound channel
-            // at ctrl=0x1 (TSG leader 0x3). A 0x400 set leaves ctrl unchanged on this
-            // part (measured), so Volta's NV_PCCSR_CHANNEL_CONTROL_SET map is not it.
-            self.wr32(reg, cur | 0x1);
+            // tu104 dev_fifo.ref (same CCSR block as GP100): ENABLE bit 0 is
+            // R-IVF (read-only); the write path is the -W-VF strobes
+            // ENABLE_SET (bit 10, 0x400) / ENABLE_CLR (bit 11, 0x800). A
+            // plain bit-0 write is ignored (measured: 11000003 read back
+            // 11000002). Stock keeps ctrl=0x1/0x3 at steady state because
+            // the SET strobe raises the read-only bit.
+            if channel == 0 {
+                self.dbg_note(9, cur | 0x400);
+            }
+            self.wr32(reg, cur | 0x400);
+            if channel == 0 {
+                self.dbg_note(10, self.rd32(reg));
+            }
         } else {
             // Volta: ENABLE_SET is bit 10 (0x400). Bit 8 (0x100) is FORCE_CTX_RELOAD.
             self.wr32(reg, cur | 0x400);
@@ -3511,7 +4020,8 @@ impl Engine for LiveEngine {
         if self.arch_mode.is_maxwell() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
         } else if self.arch_mode.is_pascal() {
-            self.wr32(reg, cur & !0x3);
+            // ENABLE is R-IVF here: disable through the ENABLE_CLR strobe.
+            self.wr32(reg, cur | 0x800);
         } else {
             self.wr32(reg, cur | 0x800);
         }
@@ -3579,7 +4089,47 @@ impl Engine for LiveEngine {
                 let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
             }
         }
-        let n = if self.arch_mode.is_pascal() { 0 } else { self.uvm_rl_entries[rl].len() };
+        if self.arch_mode.is_pascal() && self.rl_internal && runlist == 0 && self.rl_user_n > 0 {
+            // Replay the last user runlist 0 layout before the UVM CE group:
+            // both live on runlist 0 on this generation, and an internal-only
+            // rewrite truncates the runlist to the UVM member count (header
+            // 0a00e000 over stale entries; BIND_ERROR; cuCtxCreate spin).
+            if let Ok(words) =
+                nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
+                    tsg: (self.rl_user_tsg & 0xfff) as u16,
+                    channel: self.rl_user_ch[0],
+                    runqueue: 0,
+                    instance_address: (self.rl_user_inst[0] as u64) << 12,
+                    instance_aperture: Aperture::Video,
+                    userd_address: (self.rl_user_inst[0] as u64) << 12,
+                    userd_aperture: Aperture::Video,
+                    timeslice_scale: 3,
+                    timeslice_timeout: 0x80,
+                })
+            {
+                let mut hdr = [words[0], words[1], words[2], self.rl_user_inst[0]];
+                hdr[1] = (self.rl_user_n as u32).min(0x3f).max(1);
+                let _ = self.runlist_group(gpu, hdr);
+                for ui in 0..self.rl_user_n {
+                    let ch = self.rl_user_ch[ui] as u32;
+                    let pg = self.rl_user_inst[ui];
+                    let _ = self.runlist_channel(
+                        gpu,
+                        [
+                            ch,
+                            pg,
+                            ((pg & 0x000f_ffff) << 12) | ch,
+                            (pg >> 20) & 0x1ff,
+                        ],
+                    );
+                }
+            }
+        }
+        let n = self.uvm_rl_entries[rl].len();
+        // One TSG header for the whole UVM CE group, then all members: stock GP100
+        // RAMRL puts the member COUNT in the header length field (one header per
+        // group, not per channel). [measured vs live 580 2026-12-02]
+        let mut header_done = false;
         for i in 0..n {
             let (tsg, ch, inst, userd) = self.uvm_rl_entries[rl].as_slice()[i];
             if let Ok(words) =
@@ -3595,7 +4145,14 @@ impl Engine for LiveEngine {
                     timeslice_timeout: 0x80,
                 })
             {
-                let _ = self.runlist_group(gpu, [words[0], words[1], words[2], (inst >> 12) as u32]);
+                if !header_done {
+                    let mut hdr = [words[0], words[1], words[2], (inst >> 12) as u32];
+                    if self.arch_mode.is_pascal() {
+                        hdr[1] = (n as u32).min(0x3f).max(1);
+                    }
+                    let _ = self.runlist_group(gpu, hdr);
+                    header_done = true;
+                }
                 let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
             }
         }
@@ -3616,7 +4173,14 @@ impl Engine for LiveEngine {
             // tsg_id[11:0] | type 1<<13 | scale[17:14] | timeout[25:18] | length[31:26];
             // word1 is the undocumented instance pointer, zero in stock.
             let scale = (header[0] >> 16) & 0xf;
-            let timeout = (header[0] >> 24) & 0xff;
+            // GP100 stock RAMRL headers always carry timeout 0x80 (measured:
+            // 0x0600e002 and 0x22012007 both have timeout[25:18]=0x80). A zero
+            // timeout makes PFIFO reject the parse: fresh BIND_ERROR, channels
+            // disabled (ctrl 0x11000000), map valid bit cleared.
+            let timeout = match (header[0] >> 24) & 0xff {
+                0 => 0x80,
+                t => t,
+            };
             let length = header[1] & 0x3f;
             let w0 = (tsg_id & 0xfff)
                 | (1u32 << 13)
@@ -3626,6 +4190,16 @@ impl Engine for LiveEngine {
             self.pramin_write32(base, w0);
             self.pramin_write32(base + 4, 0);
             self.runlist_write_pos += 8;
+            if self.arch_mode.is_pascal() && !self.rl_internal && self.runlist_active == 0 {
+                self.rl_user_tsg = tsg_id;
+                self.rl_user_n = 0;
+            }
+            if self.tsg_hdr_n < 16 {
+                self.tsg_hdr_addr[self.tsg_hdr_n] = base;
+                self.tsg_hdr_val[self.tsg_hdr_n] = w0;
+                self.tsg_hdr_len[self.tsg_hdr_n] = 0;
+                self.tsg_hdr_n += 1;
+            }
             if self.rl_trace_len < 40 {
                 self.rl_trace[self.rl_trace_len] = 0xffff;
                 self.rl_trace_len += 1;
@@ -3673,6 +4247,17 @@ impl Engine for LiveEngine {
             self.pramin_write32(base, chid);
             self.pramin_write32(base + 4, inst_page);
             self.runlist_write_pos += 8;
+            if self.tsg_hdr_n > 0 {
+                let last = self.tsg_hdr_n - 1;
+                self.tsg_hdr_len[last] = self.tsg_hdr_len[last].saturating_add(1);
+            }
+            if self.arch_mode.is_pascal() && !self.rl_internal && self.runlist_active == 0
+                && self.rl_user_n < 64
+            {
+                self.rl_user_ch[self.rl_user_n] = chid as u16;
+                self.rl_user_inst[self.rl_user_n] = inst_page;
+                self.rl_user_n += 1;
+            }
             if self.rl_trace_len < 40 {
                 self.rl_trace[self.rl_trace_len] = chid as u16;
                 self.rl_trace_len += 1;
@@ -3729,7 +4314,12 @@ impl Engine for LiveEngine {
         self.flush_bus();
     }
 
+
     fn runlist_submit(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
+        if self.arch_mode.is_pascal() {
+            self.strip_gr_engine_bits();
+        }
+
         let rl = runlist as usize;
         if rl >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
@@ -3772,6 +4362,15 @@ impl Engine for LiveEngine {
             }
             self.flush_bus();
         }
+        if self.arch_mode.is_pascal() {
+            for i in 0..self.tsg_hdr_n {
+                let members = self.tsg_hdr_len[i].min(0x3f).max(1);
+                let w0 = (self.tsg_hdr_val[i] & !(0x3f << 26)) | (members << 26);
+                self.pramin_write32(self.tsg_hdr_addr[i], w0);
+            }
+            self.flush_bus();
+            self.tsg_hdr_n = 0;
+        }
         {
             // Trace stash: last submits recorded at buf + RUNLIST_BYTES - 0x80 as
             // [magic 0x1R17, rl, n, t0..t11] so a userspace dumper can see exactly
@@ -3789,6 +4388,12 @@ impl Engine for LiveEngine {
                 self.pramin_write32(b2 + SLOT, 0x0001_5118 | (rl as u32) << 16);
                 self.pramin_write32(b2 + SLOT + 4, self.rl_trace_len as u32);
                 self.pramin_write32(b2 + SLOT + 0x40, self.runlist_entries);
+                self.pramin_write32(b2 + SLOT + 0x44, self.dbg_bind_lo);
+                self.pramin_write32(b2 + SLOT + 0x48, self.dbg_bind_hi);
+                for ni in 0..24usize {
+                    let na = ni as u64;
+                    self.pramin_write32(b2 + SLOT + 0x4C + 4 * na, self.dbg_notes[ni]);
+                }
                 let mut ti = 0;
                 while ti < tn {
                     let w = self.rl_trace[ti] as u32;
@@ -3799,8 +4404,19 @@ impl Engine for LiveEngine {
             self.flush_bus();
         }
         self.flush_bus();
-        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-        self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
+        let (breg, sreg) = (self.rl_base_reg(runlist), self.rl_submit_reg(runlist));
+        if self.arch_mode.is_pascal() && self.runlist_entries == 0 {
+            // Attach-time internal submit on an empty table: a zero-length
+            // parse of the all-zero buffer latches NV_PFIFO_INTR_0 BIND_ERROR
+            // (code 2 BIND_NOT_UNBOUND, seen before the first user bind;
+            // measured 2026-12-02). Stock never submits an empty runlist.
+            self.wr32(0x2100, 0xffff_ffff);  // W1C BIND_ERROR: boot-latched bit made libcuda MC_SERVICE_INTERRUPTS spin (2026-12-02)
+            let _ = self.rd32(0x252c);
+            self.runlist_flip[rl] ^= 1;
+            return status::OK;
+        }
+        self.wr32(breg, (buf >> 12) as u32);
+        self.wr32(sreg, (runlist << 20) | self.runlist_entries);
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
@@ -3810,7 +4426,7 @@ impl Engine for LiveEngine {
         // with stride 8 (live 580 shows 0x10000010 per engine slot on this GPU,
         // 2026-12-02). Maxwell/Pascal use the new bank; Volta keeps the legacy one.
         let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
-            0x2350u64 + 8 * u64::from(runlist)
+            0x2350u64 + 16 * u64::from(runlist)
         } else {
             0x2284u64 + 8 * u64::from(runlist)
         };
@@ -5047,6 +5663,14 @@ impl LiveEnginePool {
 }
 
 impl Engine for LiveEnginePool {
+    fn dbg_note(&mut self, idx: usize, val: u32) {
+        for e in self.engines.iter_mut() {
+            if idx < 24 {
+                e.dbg_note(idx, val);
+            }
+        }
+    }
+
     fn internal_userd(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu)?.internal_userd(gpu)
     }

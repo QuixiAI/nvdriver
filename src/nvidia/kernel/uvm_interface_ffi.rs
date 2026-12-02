@@ -634,6 +634,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_destroy(tsg: u64) -> u32 {
     }
 }
 
+unsafe extern "C" {
+    fn nv_rs_dbg_pr(tag: u64, a: u64, b: u64);
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
@@ -657,6 +661,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
+        nv_rs_dbg_pr(1, tsg, if userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0 { 1 } else { 0 });
         let iface = iface_mut();
         let p = *params;
         match iface.channel_allocate(tsg, p) {
@@ -701,6 +706,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                         runlist,
                                         &scratch[..n],
                                     );
+                                    nv_rs_dbg_pr(5, u64::from(runlist), u64::from(hw_chid));
                                     out_runlist = runlist;
                                     out_chid = u32::from(hw_chid);
                                     out_bar0 = bar0 as u64;
