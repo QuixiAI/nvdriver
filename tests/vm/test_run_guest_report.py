@@ -62,6 +62,12 @@ class GuestReportTests(unittest.TestCase):
         errors = self.run_fixture(no_qemu)
         self.assertTrue(any(error.startswith("cannot launch EDU guest:") for error in errors))
 
+    def test_qemu_stderr_cannot_supply_guest_pass_markers(self):
+        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
+        result = subprocess.CompletedProcess([], 0, "", serial)
+        errors = self.run_fixture(lambda *args, **kwargs: result)
+        self.assertIn("expected one MSI and one INTx result", errors)
+
     def test_missing_build_artifact_writes_a_failed_report(self):
         (self.root / "target/vm/vmlinuz").unlink()
         outcome = subprocess.CompletedProcess([], 1, "", "synthetic missing kernel")

@@ -273,7 +273,7 @@ echo "NV_RS_VFIO_RUN_START"
 export GPU_BDF GPU_BDFS GPU_BDF_LIST GPU_COUNT
 {workload_script(guest_cmd, guest_timeout)}
 RC=$?
-echo "NV_RS_VFIO_RUN_END rc=$RC"
+printf '\\nNV_RS_VFIO_RUN_END rc=%s\\n' "$RC"
 {unload_block}
 dmesg | grep -E 'nvidia_rs|NVRM|4752001a|BUG|Oops' | tail -n 80
 sync
@@ -298,24 +298,29 @@ poweroff -f
 
 
 def guest_result(output: str) -> tuple[int | None, bool, dict | None]:
-    statuses = []
-    rmmod_ok = False
+    lines = [line.strip() for line in output.splitlines()]
+    starts = [index for index, line in enumerate(lines) if line == "NV_RS_VFIO_RUN_START"]
+    ends = [index for index, line in enumerate(lines) if line.startswith("NV_RS_VFIO_RUN_END")]
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        return None, False, None
+    start, end = starts[0], ends[0]
+    status = re.fullmatch(r"NV_RS_VFIO_RUN_END rc=([0-9]{1,3})", lines[end])
+    unloads = [(index, line) for index, line in enumerate(lines)
+               if line in ("NV_RS_VFIO_RMMOD_OK", "NV_RS_VFIO_RMMOD_FAIL")]
+    rmmod_ok = len(unloads) == 1 and unloads[0][0] > end and unloads[0][1] == "NV_RS_VFIO_RMMOD_OK"
     suite = None
-    for line in output.splitlines():
-        line = line.strip()
-        if line.startswith("NV_RS_VFIO_RUN_END rc="):
-            match = re.fullmatch(r"NV_RS_VFIO_RUN_END rc=([0-9]{1,3})", line)
-            statuses.append(int(match[1]) if match else None)
-        elif line == "NV_RS_VFIO_RMMOD_OK":
-            rmmod_ok = True
-        elif line.startswith("{") and '"passed"' in line:
-            try:
-                result = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(result, dict) and "passed" in result:
-                suite = result
-    return statuses[0] if len(statuses) == 1 else None, rmmod_ok, suite
+    for line in lines[start + 1:end]:
+        if not line.startswith("{") or '"passed"' not in line:
+            continue
+        try:
+            result = json.loads(line)
+        except json.JSONDecodeError:
+            return None, rmmod_ok, None
+        # Custom workloads can report several subtests. Preserve the first
+        # unsuccessful report so that a later success cannot hide it.
+        if isinstance(result, dict) and "passed" in result and (suite is None or suite["passed"] is True):
+            suite = result
+    return int(status[1]) if status else None, rmmod_ok, suite
 
 
 def main() -> int:
@@ -442,23 +447,29 @@ def main() -> int:
 
     t0 = time.monotonic()
     timed_out = False
+    launch_error = None
     try:
         # Run the deadline at the same privilege level as QEMU so a timed
         # out unprivileged caller doesn't leave a root-owned VM running.
         proc = subprocess.run(qemu_cmd, capture_output=True, encoding="utf-8", errors="replace",
                               timeout=args.timeout + GUEST_KILL_GRACE + 10)
-        out = proc.stdout + proc.stderr
+        serial, diagnostics = proc.stdout, proc.stderr
         rc = proc.returncode
         timed_out = rc in (124, 137)
     except subprocess.TimeoutExpired as e:
         timed_out = True
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
+        serial = (e.stdout or b"").decode(errors="replace")
+        diagnostics = (e.stderr or b"").decode(errors="replace")
+        rc = None
+    except OSError as e:
+        launch_error = str(e)
+        serial, diagnostics = "", launch_error
         rc = None
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
-    log_out.write_text(out)
-    run_rc, rmmod_ok, suite_json = guest_result(out)
-    clean_unload = ("4752001a 00000000" in out) if args.driver == "rust" else True
+    log_out.write_text(serial + ("\n[QEMU stderr]\n" + diagnostics if diagnostics else ""))
+    run_rc, rmmod_ok, suite_json = guest_result(serial)
+    clean_unload = ("4752001a 00000000" in serial) if args.driver == "rust" else True
     suite_ok = suite_json.get("passed") is True if suite_json is not None else args.cmd != DEFAULT_WORKLOAD
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
         suite_ok
@@ -472,6 +483,7 @@ def main() -> int:
         "host_timeout_seconds": args.timeout,
         "guest_timeout_seconds": guest_seconds,
         "timed_out": timed_out,
+        "qemu_launch_error": launch_error,
         "qemu_rc": rc,
         "guest_run_rc": run_rc,
         "rmmod_ok": rmmod_ok,

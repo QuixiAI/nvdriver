@@ -1,5 +1,8 @@
 """Exercise VFIO target checks without opening or binding a GPU."""
 
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 import subprocess
 import sys
 import tempfile
@@ -69,8 +72,57 @@ class VfioGuestTests(unittest.TestCase):
 
     def test_requires_unload_marker_on_its_own_line(self):
         self.assertFalse(run_vfio_guest.guest_result("output NV_RS_VFIO_RMMOD_OK")[1])
-        log = 'NV_RS_VFIO_RUN_END rc=0\n{"passed": true}\nNV_RS_VFIO_RMMOD_OK\n'
+        log = 'NV_RS_VFIO_RUN_START\n{"passed": true}\nNV_RS_VFIO_RUN_END rc=0\nNV_RS_VFIO_RMMOD_OK\n'
         self.assertEqual(run_vfio_guest.guest_result(log), (0, True, {"passed": True}))
+
+    def test_requires_ordered_vfio_run_and_unload_markers(self):
+        for log in [
+            "NV_RS_VFIO_RUN_END rc=0\nNV_RS_VFIO_RMMOD_OK\n",
+            "NV_RS_VFIO_RUN_END rc=0\nNV_RS_VFIO_RUN_START\nNV_RS_VFIO_RMMOD_OK\n",
+            "NV_RS_VFIO_RUN_START\nNV_RS_VFIO_RMMOD_OK\nNV_RS_VFIO_RUN_END rc=0\n",
+            "NV_RS_VFIO_RUN_START\nNV_RS_VFIO_RUN_END rc=0\nNV_RS_VFIO_RMMOD_OK\nNV_RS_VFIO_RMMOD_FAIL\n",
+        ]:
+            with self.subTest(log=log):
+                status, unload, _ = run_vfio_guest.guest_result(log)
+                self.assertFalse(status == 0 and unload)
+
+    def test_suite_result_must_come_from_workload_and_preserves_failures(self):
+        start = "NV_RS_VFIO_RUN_START\n"
+        end = "NV_RS_VFIO_RUN_END rc=0\nNV_RS_VFIO_RMMOD_OK\n"
+        good = '{"passed": true}\n'
+        self.assertIsNone(run_vfio_guest.guest_result(start + end + good)[2])
+        self.assertEqual(run_vfio_guest.guest_result(start + '{"passed": false}\n' + good + end),
+                         (0, True, {"passed": False}))
+        self.assertEqual(run_vfio_guest.guest_result(start + good + '{"passed": true, "codec": "hevc"}\n' + end),
+                         (0, True, {"passed": True, "codec": "hevc"}))
+
+    def test_qemu_launch_failure_replaces_a_stale_success_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "taint").write_text("0\n")
+            (root / "kvm").touch()
+            (root / "reports").mkdir()
+            report = root / "reports/vfio-guest-0000_b3_00_0-rust.json"
+            report.write_text('{"passed": true}')
+            paths = {"/proc/sys/kernel/tainted": root / "taint", "/dev/kvm": root / "kvm"}
+            with (
+                patch.object(sys, "argv", ["run_vfio_guest.py", "--no-rebind"]),
+                patch.object(run_vfio_guest, "ROOT", root),
+                patch.object(run_vfio_guest, "OUT", root / "target"),
+                patch.object(run_vfio_guest, "Path", side_effect=paths.__getitem__),
+                patch.object(run_vfio_guest, "validate_device", return_value="vfio-pci"),
+                patch.object(run_vfio_guest, "build_initramfs"),
+                patch.object(run_vfio_guest.shutil, "which", return_value="/fixture/qemu"),
+                patch.object(run_vfio_guest.subprocess, "check_output", return_value=""),
+                patch.object(run_vfio_guest.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0), FileNotFoundError("synthetic missing launcher"),
+                ]),
+                redirect_stdout(StringIO()),
+            ):
+                self.assertEqual(run_vfio_guest.main(), 1)
+            current = json.loads(report.read_text())
+            self.assertIs(current["passed"], False)
+            self.assertIn("synthetic missing launcher", current["qemu_launch_error"])
 
     def test_guest_timeout_falls_back_to_old_busybox_syntax(self):
         stanza = run_vfio_guest.workload_script("exit 7", 12)

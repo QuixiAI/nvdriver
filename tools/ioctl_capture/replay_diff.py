@@ -33,7 +33,12 @@ def node_kind(dev):
 
 
 def u32(b, off):
-    return struct.unpack_from("<I", b, off)[0] if len(b) >= off + 4 else None
+    return struct.unpack_from("<I", b, off)[0]
+
+
+def require_output(top, minimum, ioctl_name):
+    if len(top) < minimum:
+        raise ValueError(f"truncated {ioctl_name} output: expected at least {minimum} bytes, got {len(top)}")
 
 
 def step_of(rec):
@@ -42,14 +47,22 @@ def step_of(rec):
     kind = node_kind(rec["dev"])
     if rec["rc"] < 0:
         return {"kind": "ioctl", "node": kind, "nr": nr, "status": f"errno{rec['errno']}"}
-    if kind in ("ctl", "gpu") and int(rec["request"], 16) >> 8 & 0xFF == 0x46:
-        if nr == 0x2A:
-            return {"kind": "control", "cmd": u32(top, 8), "size": u32(top, 24), "status": u32(top, 28)}
-        if nr == 0x2B:
-            sz_off, st_off = (32, 40) if len(top) >= 48 else (24, 28)
-            return {"kind": "alloc", "class": u32(top, 12), "size": u32(top, sz_off), "status": u32(top, st_off)}
-        if nr == 0x29:
-            return {"kind": "free", "status": u32(top, 12)}
+    if kind in ("ctl", "gpu"):
+        request = int(rec["request"], 16)
+        if (request & 0xFF) != nr:
+            raise ValueError("ioctl request and record number disagree")
+        if (request >> 8) & 0xFF == 0x46:
+            if nr == 0x2A:
+                require_output(top, 32, "RM_CONTROL")
+                return {"kind": "control", "cmd": u32(top, 8), "size": u32(top, 24), "status": u32(top, 28)}
+            if nr == 0x2B:
+                encoded_size = (request >> 16) & 0x3FFF
+                sz_off, st_off = (32, 40) if encoded_size >= 48 else (24, 28)
+                require_output(top, st_off + 4, "RM_ALLOC")
+                return {"kind": "alloc", "class": u32(top, 12), "size": u32(top, sz_off), "status": u32(top, st_off)}
+            if nr == 0x29:
+                require_output(top, 16, "RM_FREE")
+                return {"kind": "free", "status": u32(top, 12)}
     return {"kind": "ioctl", "node": kind, "nr": nr, "status": "ok"}
 
 
@@ -101,7 +114,8 @@ def cmd_golden(a):
 
 
 def sig(step):
-    return key(step) + f" status={step['status']}"
+    size = f" size={step['size']}" if "size" in step else ""
+    return key(step) + f" status={step['status']}" + size
 
 
 def diff_workload(name, gold, cand):

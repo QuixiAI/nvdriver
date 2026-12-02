@@ -55,6 +55,40 @@ class ReplayDiffTests(unittest.TestCase):
                 self.assertIn(reason, result.stderr)
                 self.assertEqual(self.baseline.read_text(), '["previous"]')
 
+    def test_short_extended_rm_alloc_cannot_update_baseline(self):
+        self.baseline.write_text('["previous"]')
+        record = dict(self.record, dev="/dev/nvidiactl", nr="0x2b",
+                      request=hex((48 << 16) | (ord("F") << 8) | 0x2b), out="00" * 32)
+        self.trace.write_text(json.dumps(record) + "\n")
+        result = self.compare("--baseline", str(self.baseline), "--update-baseline")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("truncated RM_ALLOC", result.stderr)
+        self.assertEqual(self.baseline.read_text(), '["previous"]')
+
+    def test_decodes_compact_and_extended_rm_alloc_outputs(self):
+        for length, size_offset, status_offset in ((32, 24, 28), (48, 32, 40)):
+            with self.subTest(length=length):
+                top = bytearray(length)
+                top[12:16] = (17).to_bytes(4, "little")
+                top[size_offset:size_offset + 4] = (64).to_bytes(4, "little")
+                top[status_offset:status_offset + 4] = (5).to_bytes(4, "little")
+                record = dict(self.record, dev="/dev/nvidiactl", nr="0x2b",
+                              request=hex((length << 16) | (ord("F") << 8) | 0x2b), out=top.hex())
+                self.assertEqual(replay_diff.step_of(record), {"kind": "alloc", "class": 17, "size": 64, "status": 5})
+
+    def test_baseline_distinguishes_extra_control_parameter_sizes(self):
+        control = dict(self.record, dev="/dev/nvidiactl", nr="0x2a",
+                       request=hex((32 << 16) | (ord("F") << 8) | 0x2a))
+        flag = ["--baseline", str(self.baseline)]
+        for size in (16, 64):
+            top = bytearray(32)
+            top[24:28] = size.to_bytes(4, "little")
+            self.trace.write_text(json.dumps(self.record) + "\n" +
+                                  json.dumps(dict(control, out=top.hex())) + "\n")
+            result = self.compare(*flag, *(["--update-baseline"] if size == 16 else []))
+            self.assertEqual(result.returncode, 0 if size == 16 else 1, result.stdout)
+        self.assertIn("size=64", result.stdout)
+
     def test_atomic_write_preserves_prior_baseline_on_serialization_error(self):
         self.baseline.write_text('["previous"]')
         with patch.object(replay_diff.json, "dump", side_effect=OSError("simulated full disk")):

@@ -11,18 +11,27 @@ suffix='-iommu' if options.iommu else ''
 timeout=False
 validation_errors=[]
 try:
- p=subprocess.run(args,capture_output=True,encoding="utf-8",errors="replace",timeout=90);out=p.stdout+p.stderr;code=p.returncode
+    process = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+    serial, diagnostics = process.stdout, process.stderr
+    code = process.returncode
 except subprocess.TimeoutExpired as e:
- timeout=True;out=(e.stdout or b'').decode(errors='replace')+(e.stderr or b'').decode(errors='replace');code=None
+    timeout = True
+    serial = (e.stdout or b"").decode(errors="replace")
+    diagnostics = (e.stderr or b"").decode(errors="replace")
+    code = None
 except OSError as e:
- out="";code=None
- validation_errors.append(f"cannot launch EDU guest: {e}")
+    serial = diagnostics = ""
+    code = None
+    validation_errors.append(f"cannot launch EDU guest: {e}")
 
 reports=R/'reports'
 reports.mkdir(exist_ok=True)
-(reports/f'vm-adapter{suffix}-serial.log').write_text(out)
+log = serial
+if diagnostics:
+    log += "\n[QEMU stderr]\n" + diagnostics
+(reports / f"vm-adapter{suffix}-serial.log").write_text(log)
 results=[]
-for match in module_result_lines(out):
+for match in module_result_lines(serial):
  try:
   result=json.loads(match)
  except json.JSONDecodeError:
@@ -32,7 +41,7 @@ for match in module_result_lines(out):
   validation_errors.append("EDU guest result is not a JSON object")
   continue
  results.append(result)
-validation_errors.extend(validate_guest_results(results,out,options.iommu))
+validation_errors.extend(validate_guest_results(results,serial,options.iommu))
 
 input_hashes={}
 for artifact in (O/'vmlinuz',O/'initramfs.cpio.gz',R/'target/vm-module/nv_rs_edu_test.ko'):

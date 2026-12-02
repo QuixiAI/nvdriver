@@ -20,8 +20,10 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript.
   `diff` checks status and size directly when the sequence of step keys matches, and aligns
   other sequences before comparing them. Baseline entries cover one occurrence each. An absent
-  baseline starts with zero allowances. Empty or unreadable captures leave the prior baseline
-  in place, and successful updates replace it atomically.
+  baseline starts with zero allowances. Unmatched RM control and allocation steps include the
+  parameter size in the baseline, so previous size-less entries for those steps need reconfirming.
+  Empty captures and records with missing required RM output fields leave the prior baseline in
+  place. Successful updates replace it atomically.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
