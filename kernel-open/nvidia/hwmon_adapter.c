@@ -28,8 +28,8 @@ struct nv_rs_hwmon_slot {
     atomic_t temp_mc;
     atomic_t temp_max_mc;
     atomic_t temp_crit_mc;
-    atomic_t power_uw;
-    atomic_t power_cap_uw;
+    atomic64_t power_uw;
+    atomic64_t power_cap_uw;
     atomic_t volt_mv;
     atomic_t gpc_mhz;
     atomic_t mem_mhz;
@@ -99,14 +99,14 @@ static int nv_rs_hwmon_read(struct device *dev,
         return -EOPNOTSUPP;
     case hwmon_power:
         if (attr == hwmon_power_average) {
-            int uw = atomic_read(&slot->power_uw);
+            s64 uw = atomic64_read(&slot->power_uw);
             if (uw <= 0)
                 return -ENODATA;
             *val = (long)uw;
             return 0;
         }
         if (attr == hwmon_power_cap) {
-            *val = (long)atomic_read(&slot->power_cap_uw);
+            *val = (long)atomic64_read(&slot->power_cap_uw);
             return 0;
         }
         return -EOPNOTSUPP;
@@ -215,8 +215,8 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     atomic_set(&slot->temp_mc, 35000);
     atomic_set(&slot->temp_max_mc, 83000);
     atomic_set(&slot->temp_crit_mc, 90000);
-    atomic_set(&slot->power_uw, 39500000);
-    atomic_set(&slot->power_cap_uw, 300000000);
+    atomic64_set(&slot->power_uw, 39500000LL);
+    atomic64_set(&slot->power_cap_uw, 300000000LL);
     atomic_set(&slot->volt_mv, 800);
     atomic_set(&slot->gpc_mhz, 555);
     atomic_set(&slot->mem_mhz, 877);
@@ -279,7 +279,7 @@ void nv_rs_hwmon_update(u32 gpu_id,
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
             atomic_set(&slot->temp_mc, (int)(temp_c * 1000u));
-            atomic_set(&slot->power_uw, (int)(power_mw * 1000u));
+            atomic64_set(&slot->power_uw, (s64)power_mw * 1000LL);
             atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
             atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
             atomic_set(&slot->mem_mhz, (int)mem_mhz);
@@ -300,7 +300,7 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
             if (power_cap_mw != 0)
-                atomic_set(&slot->power_cap_uw, (int)(power_cap_mw * 1000u));
+                atomic64_set(&slot->power_cap_uw, (s64)power_cap_mw * 1000LL);
             if (temp_max_c != 0)
                 atomic_set(&slot->temp_max_mc, (int)(temp_max_c * 1000u));
             if (temp_crit_c != 0)
