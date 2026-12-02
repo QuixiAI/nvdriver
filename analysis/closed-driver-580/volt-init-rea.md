@@ -292,3 +292,45 @@ Next window: read `CMDMEM`, then `CMDSTEP`, then `VOLT`/`RXFAIL`. Step 15
 plus an `RXFAIL` reason names the reply bug; step 12/13/14 names
 publication; step 16 with a real `0x56` is the only case that justifies the
 VOLT device object / VFE→THERM task-stack work.
+
+## OEM INIT-loop evidence the field report missed (2026-12-02, Ghidra)
+
+Fresh decompilation of `_nv060700rm`, `_nv060808rm`, `_nv060807rm`,
+`_nv051824rm`, `_nv051847rm` (Ghidra project `gv100-580`; dumps
+`/home/master/analysis/ghidra-gv100/client-dump.txt` and
+`client2-dump.txt`):
+
+- `_nv060700rm` is the VOLT client's post-init callback, not a load. It
+  returns 0 immediately when `obj+0x152 == 0`. Only when that byte is set
+  does it check `+0x180`, `+0x158` and `+0x420`, then call `_nv053004rm` to
+  post the three `BOARDOBJ_GRP_CMD` groups.
+- `_nv060808rm` sets `+0x152 = 1` only after **five** constructors succeed:
+  `_nv060704rm` -> `_nv060971rm` -> `_nv060941rm` -> `_nv060945rm` ->
+  `_nv060977rm`. The fifth reads `rm+0x2120` and its `+0x9ed`/`+0x9ee`
+  flags, then binds `rm+0x1e08` through `_nv060874rm` into `+0x6a8`.
+- `_nv060807rm` treats a `0x56` from `_nv060808rm` as a **non-fatal
+  fallback**: it continues through `_nv060129rm`, `_nv049786rm`,
+  `_nv060929rm`, `_nv060938rm`, `_nv060927rm` and the `_nv060800rm` path
+  instead of aborting. In that case `+0x152` stays 0 and the groups are
+  never sent.
+- `_nv051824rm` is the INIT client loop: `_nv053004rm(...)` then walks the
+  list at `PMU+0x18d8` (`+0x88` link) calling every client's vtable +68.
+  `_nv051847rm` runs it inside the INIT interrupt pass and only sets the
+  state word to 4 after it returns 0.
+- Therefore the three VOLT groups are **commands 17-19 of the INIT client
+  loop** (Perf 1-4, Pmgr 6-9, VOLT 17-19, Therm 24-27, Clock 30-34), not a
+  standalone post-FECS upload. The field report's
+  `VFE -> THERM -> VOLT -> CLK -> PMGR -> PERF` order is not the OEM's
+  loop order.
+- The device-object flags gate each operation: `+0x9b6` (SET), `+0x9b7`
+  (GET/GRP), `+0x9d1` (POLICY), `+0x9dd` (RAIL/GET), `+0x9ed`/`+0x9ee`
+  (fifth constructor), `+0x152` (overall supported). Our driver has none of
+  them; it writes synthetic surfaces and posts the groups directly.
+
+Implication: the upstream "send `VFE_LOAD`/`THERM_LOAD` then VOLT" experiment
+does not reproduce the OEM sequence. The OEM either posts the three groups as
+client callbacks after the Perf/Pmgr groups, or, when `+0x152 == 0`, skips
+them entirely. `0x56` from `_nv060808rm` is a fallback signal in the OEM, not
+the PMU's answer to a standalone VOLT RPC. The next implementation step is to
+reproduce the OEM's client-object construction and INIT-loop placement (or at
+least the Perf/Pmgr groups before VOLT), not to invent a new VFE/THERM payload.
