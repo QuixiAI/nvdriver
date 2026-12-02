@@ -18,6 +18,7 @@
 //! so only the families whose image is present here are accepted.
 
 use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+use crate::gpu::gsp_image::GspFwRelease;
 
 /// One bootloader ucode image plus the descriptor fields the WPR metadata needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,12 +76,44 @@ pub const FALCON_BL_TU102: &[u8] = include_bytes!("ucode/falcon_bl_tu102.bin");
 pub const FALCON_BL_START_TAG: u32 = 0xfd;
 pub const FALCON_BL_CODE_SIZE: u32 = 0x200;
 
-/// Booter Load and Unload for a firmware family, or `None` when none is bundled.
-pub const fn booters_for(family: GspFirmwareChipFamily) -> Option<(&'static [u8], &'static [u8])> {
-    match family {
-        GspFirmwareChipFamily::Tu10x => Some((BOOTER_LOAD_TU102, BOOTER_UNLOAD_TU102)),
-        GspFirmwareChipFamily::Tu11x => Some((BOOTER_LOAD_TU116, BOOTER_UNLOAD_TU116)),
-        GspFirmwareChipFamily::Ga10x => Some((BOOTER_LOAD_GA102, BOOTER_UNLOAD_GA102)),
+/// The Booters of tag 580.196.07 (`tools/extract_gsp_bindata.py --release 580.196.07`; the notices in
+/// `licenses/gsp-rm-boot-ga102-mit.txt` and `licenses/gsp-booter-tu10x-mit.txt`): new ucode for every family, same
+/// layout. The bootloaders of 580.196.07 are byte-identical to 580.178.04's.
+const BOOTERS_580_196: [(&[u8], &[u8]); 3] = [
+    (
+        include_bytes!("ucode/580.196.07/booter_load_tu102.bin"),
+        include_bytes!("ucode/580.196.07/booter_unload_tu102.bin"),
+    ),
+    (
+        include_bytes!("ucode/580.196.07/booter_load_tu116.bin"),
+        include_bytes!("ucode/580.196.07/booter_unload_tu116.bin"),
+    ),
+    (
+        include_bytes!("ucode/580.196.07/booter_load_ga102.bin"),
+        include_bytes!("ucode/580.196.07/booter_unload_ga102.bin"),
+    ),
+];
+
+/// Booter Load and Unload for a firmware family and GSP-RM release, or `None` when none is bundled.
+pub const fn booters_for(
+    family: GspFirmwareChipFamily,
+    release: GspFwRelease,
+) -> Option<(&'static [u8], &'static [u8])> {
+    let i = match family {
+        GspFirmwareChipFamily::Tu10x => 0,
+        GspFirmwareChipFamily::Tu11x => 1,
+        GspFirmwareChipFamily::Ga10x => 2,
+        _ => return None,
+    };
+    match release {
+        GspFwRelease::V580_178_04 => Some(
+            [
+                (BOOTER_LOAD_TU102, BOOTER_UNLOAD_TU102),
+                (BOOTER_LOAD_TU116, BOOTER_UNLOAD_TU116),
+                (BOOTER_LOAD_GA102, BOOTER_UNLOAD_GA102),
+            ][i],
+        ),
+        GspFwRelease::V580_196_07 => Some(BOOTERS_580_196[i]),
         _ => None,
     }
 }
@@ -192,12 +225,31 @@ mod tests {
 
     #[test]
     fn turing_booters_follow_the_chip_hal() {
-        let (l, u) = booters_for(GspFirmwareChipFamily::Tu10x).unwrap();
+        use GspFirmwareChipFamily::*;
+        let v = GspFwRelease::V580_178_04;
+        let (l, u) = booters_for(Tu10x, v).unwrap();
         assert_eq!((l.len(), u.len()), (59272, 39304));
-        let (l, u) = booters_for(GspFirmwareChipFamily::Tu11x).unwrap();
+        let (l, u) = booters_for(Tu11x, v).unwrap();
         assert_eq!((l.len(), u.len()), (59016, 39048));
         assert_eq!(FALCON_BL_TU102.len(), 768);
-        assert!(booters_for(GspFirmwareChipFamily::Ga100).is_none());
+        assert!(booters_for(Ga100, v).is_none());
+    }
+
+    #[test]
+    fn booters_follow_the_gsp_release() {
+        use GspFirmwareChipFamily::*;
+        let n = GspFwRelease::V580_196_07;
+        for (f, load, unload) in [
+            (Tu10x, 59784, 40328),
+            (Tu11x, 59784, 40328),
+            (Ga10x, 61816, 42616),
+        ] {
+            let (l, u) = booters_for(f, n).unwrap();
+            assert_eq!((l.len(), u.len()), (load, unload), "{f:?}");
+            let (ol, _) = booters_for(f, GspFwRelease::V580_178_04).unwrap();
+            assert_ne!(l, ol, "{f:?}");
+        }
+        assert!(booters_for(Tu10x, GspFwRelease::V620_73_04).is_none());
     }
 
     #[test]

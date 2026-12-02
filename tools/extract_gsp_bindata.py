@@ -6,7 +6,10 @@ Booters are written as nvfw_bin_hdr + nvfw_hs_header_v2 + nvfw_hs_load_header_v2
 signatures (the layout nouveau and linux-firmware use, and ga10x_gsp::parse_booter reads). --check compares
 instead of writing; the GA102 images already in the tree reproduce byte for byte.
 
-    python3 tools/extract_gsp_bindata.py --ogkm ~/open-gpu-kernel-modules [--check]
+The images in ucode/ come from tag 580.178.04. --release 580.196.07 writes the Booters of a checkout of that tag
+into ucode/580.196.07/ (its bootloaders are byte-identical to 580.178.04's, so they are not duplicated).
+
+    python3 tools/extract_gsp_bindata.py --ogkm ~/open-gpu-kernel-modules [--release 580.196.07] [--check]
 """
 import argparse
 import pathlib
@@ -57,15 +60,20 @@ def booter(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ogkm", required=True, type=pathlib.Path)
+    ap.add_argument("--release", help="write the Booters into ucode/<release>/")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
     gen = a.ogkm / "src/nvidia/generated"
     images = {name: booter(gen / f"g_bindata_kgspGetBinArchive{src}.c") for name, src in BOOTERS.items()}
-    bl = labels(gen / "g_bindata_ksec2GetBinArchiveBlUcode_TU102.c")
-    images["falcon_bl_tu102.bin"] = bl["BINDATA_LABEL_UCODE_IMAGE"]
+    out = UCODE / a.release if a.release else UCODE
+    if not a.release:
+        bl = labels(gen / "g_bindata_ksec2GetBinArchiveBlUcode_TU102.c")
+        images["falcon_bl_tu102.bin"] = bl["BINDATA_LABEL_UCODE_IMAGE"]
+    if not a.check:
+        out.mkdir(exist_ok=True)
     bad = 0
     for name, data in images.items():
-        path = UCODE / name
+        path = out / name
         if a.check:
             same = path.exists() and path.read_bytes() == data
             print(("ok   " if same else "DIFF ") + name)

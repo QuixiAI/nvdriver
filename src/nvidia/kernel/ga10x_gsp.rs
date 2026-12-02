@@ -97,7 +97,6 @@ const GSP: u32 = 0x11_0000;
 const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
-const GSP_RM_VERSION: &str = "580.178.04";
 const QUEUE_BYTES: u64 = 0x4_0000;
 const IMAGE_RUN: u64 = 0x20_0000;
 const MAX_IMAGE_RUNS: usize = 48;
@@ -361,8 +360,7 @@ struct Hs {
 }
 
 use nv_rs_core::gpu::gsp_ucode::{
-    booters_for, BOOTER_LOAD_GA102 as BOOTER_LOAD, BOOTER_UNLOAD_GA102 as BOOTER_UNLOAD,
-    FALCON_BL_CODE_SIZE, FALCON_BL_START_TAG, FALCON_BL_TU102,
+    booters_for, FALCON_BL_CODE_SIZE, FALCON_BL_START_TAG, FALCON_BL_TU102,
 };
 
 const HS_NAMES: [&[u8]; 4] = [
@@ -384,6 +382,8 @@ fn rom_slice(p: *mut u8) -> &'static [u8] {
 pub(crate) struct Ga10xGsp {
     pub pci: *mut c_void,
     pub regs: Regs,
+    /// The GSP-RM release booted: the firmware file, its `.fwversion` and the Booters (all-zero = 580.178.04).
+    release: nv_rs_core::gpu::gsp_image::GspFwRelease,
     fwsec2: fw::FwsecV2,
     /// A Turing boot has started FWSEC-FRTS: from here on the falcons may hold our addresses and WPR2 may be ours.
     frts_started: bool,
@@ -656,7 +656,7 @@ impl Ga10xGsp {
     /// non-secure code at IMEM 0, secure code after it, data at DMEM 0, BOOTVEC 0.
     #[inline(never)]
     fn tu_booter(&mut self, which: u8, mbox0: u32, mbox1: u32) -> Result<(u32, u32), i32> {
-        let (load, unload) = booters_for(self.fw_family).ok_or(EOPNOTSUPP)?;
+        let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
         let blob = if which == 1 { unload } else { load };
         let bt = fw::parse_booter(blob).map_err(fw_errno)?;
         let u = bt.ucode;
@@ -741,10 +741,11 @@ impl Ga10xGsp {
         })?;
         let size = u.sig_size as usize;
         let at = sigs_off as usize + idx as usize * size;
-        let src: &[u8] = match sig_src {
-            1 => rom_slice(self.vbios),
-            2 => BOOTER_LOAD,
-            3 => BOOTER_UNLOAD,
+        let booters = booters_for(self.fw_family, self.release);
+        let src: &[u8] = match (sig_src, booters) {
+            (1, _) => rom_slice(self.vbios),
+            (2, Some((load, _))) => load,
+            (3, Some((_, unload))) => unload,
             _ => return Err(EINVAL),
         };
         let sig = fw::span(src, at, size).map_err(fw_errno)?;
@@ -1061,11 +1062,8 @@ impl Ga10xGsp {
     fn booter_build(&mut self, which: u8) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
         if self.fw_family == GspFirmwareChipFamily::Ga10x {
-            let blob = if which == 1 {
-                BOOTER_UNLOAD
-            } else {
-                BOOTER_LOAD
-            };
+            let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
+            let blob = if which == 1 { unload } else { load };
             return self.booter_build_from_blob(which, blob, false);
         }
         let (load_name, unload_name) =
@@ -1179,15 +1177,13 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
-        // `ga10x_gsp.rs` speaks the 580.178.04 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8,
-        // `GspStaticConfigInfo` 0x700), so request the 580.178.04 firmware matching `self.fw_family`
+        use nv_rs_core::gpu::gsp_image;
+        // `ga10x_gsp.rs` speaks the 580 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8, `GspStaticConfigInfo`
+        // 0x700), shared by 580.178.04 and 580.196.07, so request that release's firmware for `self.fw_family`
         // directly (never cross-loading `gsp_ga10x.bin` on Turing/GA100/Hopper/Blackwell or R620).
-        let Some(name) = gsp_image::firmware_filename_cstr_for_release(
-            self.fw_family,
-            GspFwRelease::V580_178_04,
-        ) else {
-            self.error(b"gsp firmware: no 580.178.04 image for family\0", 0, 0, 0, 0);
+        let Some(name) = gsp_image::firmware_filename_cstr_for_release(self.fw_family, self.release)
+        else {
+            self.error(b"gsp firmware: no image of this release for the family\0", 0, 0, 0, 0);
             return Err(EOPNOTSUPP);
         };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
@@ -1209,8 +1205,8 @@ impl Ga10xGsp {
     #[inline(never)]
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         let elf = GspFirmware::parse(file).map_err(|_| EINVAL)?;
-        if !elf.validate_version(GSP_RM_VERSION) {
-            self.error(b"gsp firmware: unsupported .fwversion (want 580.178.04)\0", 0, 0, 0, 0);
+        if !elf.validate_version(self.release.fw_version()) {
+            self.error(b"gsp firmware: .fwversion is not the release booted\0", 0, 0, 0, 0);
             return Err(EINVAL);
         }
         let image = elf.fwimage().ok_or(EINVAL)?;
@@ -1912,6 +1908,20 @@ impl Ga10xGsp {
         let boot42 = self.rd(0xa00);
         self.boot_id = BootId::from_pmc_boot(boot0, boot42);
         self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
+        let mut ver = [0u8; 64];
+        let n = nv_rs_core::rmapi::client::copy_driver_version(&mut ver);
+        self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
+        // only the families whose 580.196.07 Booters are bundled (TU102, TU116, GA102) boot that release
+        if booters_for(self.fw_family, self.release).is_none() {
+            self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
+        }
+        self.note(
+            b"GSP-RM release (580.196.07 = 1, else 580.178.04)\0",
+            u64::from(self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07),
+            0,
+            0,
+            0,
+        );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
         if self.fw_family.boot_mode().is_none() {
@@ -1990,7 +2000,7 @@ impl Ga10xGsp {
         })?;
         if self.turing() {
             // the Booters go into SEC2 from the bundled images at each run: only their layout is checked now
-            let (load, unload) = booters_for(self.fw_family).ok_or(EOPNOTSUPP)?;
+            let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
             fw::parse_booter(load)
                 .and(fw::parse_booter(unload))
                 .map_err(fw_errno)?;
@@ -2548,12 +2558,13 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
-    // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots GSP-RM 580.178.04
-    // (its .fwversion is checked) and speaks that ABI whatever `gsp_abi` says, so userspace must be 580.178.04
+    // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
+    // (580.196.07 on TU102 / TU116 / GA102 when driver_version is 580.196.07, else 580.178.04; its .fwversion is
+    // checked) and speaks that ABI whatever `gsp_abi` says, so userspace must match driver_version
     if crate::gsp_bringup::gsp_abi() != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
         note(
             pci,
-            b"GSP-RM 580.178.04 (gsp_abi is for gsp_bringup's path, not this one: userspace must be 580.178.04)\0",
+            b"GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)\0",
             0,
             0,
             0,
