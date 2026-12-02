@@ -65,29 +65,73 @@ class TestVfioGuestHelpers(unittest.TestCase):
 
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            dev = Path(td)
-            node = dev / "nvidia0"
-            node.write_bytes(b"")
-            by_path = dev / "dri/by-path"
-            by_path.mkdir(parents=True)
-            card = dev / "dri/card2"
-            card.write_bytes(b"")
-            (by_path / "pci-0000:01:00.0-card").symlink_to(card)
+            root = Path(td)
+            dev = root / "dev"
+            proc = root / "proc"
+            sysfs = root / "sys"
+            (dev / "dri/by-path").mkdir(parents=True)
+            node0 = dev / "nvidia0"
+            node1 = dev / "nvidia1"
+            ctl = dev / "nvidiactl"
+            for n in (node0, node1, ctl):
+                n.write_bytes(b"")
+            card0 = dev / "dri/card0"
+            card1 = dev / "dri/card1"
+            for c in (card0, card1):
+                c.write_bytes(b"")
+            (dev / "dri/by-path/pci-0000:01:00.0-card").symlink_to(card0)
+            (dev / "dri/by-path/pci-0000:02:00.0-card").symlink_to(card1)
 
-            # Active holder -> RuntimeError.
-            with node.open("rb"):
+            # Two GPUs under /proc/driver/nvidia/gpus: GPU 0 = 0000:01:00.0, GPU 1 = 0000:02:00.0.
+            g0 = proc / "driver/nvidia/gpus/0000:01:00.0"
+            g1 = proc / "driver/nvidia/gpus/0000:02:00.0"
+            g0.mkdir(parents=True)
+            g1.mkdir(parents=True)
+            (g0 / "information").write_text("Model: GPU0\nDevice Minor: \t 0\n")
+            (g1 / "information").write_text("Model: GPU1\nDevice Minor: \t 1\n")
+
+            # Another GPU's client holding nvidia1 + nvidiactl must NOT block idle GPU 0.
+            with node1.open("rb"), ctl.open("rb"):
+                vfio.check_no_active_gpu_clients(
+                    "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                )
+
+            # Active holder on target GPU's nvidia0 -> RuntimeError.
+            with node0.open("rb"):
                 with self.assertRaises(RuntimeError) as ctx:
-                    vfio.check_no_active_gpu_clients("0000:01:00.0", dev_root=dev)
+                    vfio.check_no_active_gpu_clients(
+                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                    )
                 self.assertIn("refusing to unbind 0000:01:00.0", str(ctx.exception))
 
+            # Active holder on target GPU's DRI card -> RuntimeError.
+            with card0.open("rb"):
+                with self.assertRaises(RuntimeError):
+                    vfio.check_no_active_gpu_clients(
+                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                    )
+
             # Closed -> allowed.
-            vfio.check_no_active_gpu_clients("0000:01:00.0", dev_root=dev)
+            vfio.check_no_active_gpu_clients(
+                "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+            )
+
+            # Single-GPU host: shared nvidiactl holder blocks unbind of the sole GPU.
+            (g1 / "information").unlink()
+            g1.rmdir()
+            with ctl.open("rb"):
+                with self.assertRaises(RuntimeError):
+                    vfio.check_no_active_gpu_clients(
+                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                    )
 
             # Unexpected fuser error -> fail closed.
             fake_err = subprocess.CompletedProcess(["fuser"], 2, "", "fuser failed")
             with mock.patch.object(vfio.subprocess, "run", return_value=fake_err):
                 with self.assertRaises(RuntimeError):
-                    vfio.check_no_active_gpu_clients("0000:01:00.0", dev_root=dev)
+                    vfio.check_no_active_gpu_clients(
+                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                    )
 
 
 if __name__ == "__main__":

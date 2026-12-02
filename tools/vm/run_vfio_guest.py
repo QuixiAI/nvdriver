@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -87,22 +88,85 @@ def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedP
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
 
-def check_no_active_gpu_clients(bdf: str, dev_root: Path = Path("/dev")) -> None:
+def target_gpu_dev_nodes(
+    bdf: str,
+    dev_root: Path = Path("/dev"),
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+) -> list[str]:
+    """Resolve device nodes belonging to the target GPU `bdf`.
+
+    Resolves the GPU's exact `/dev/nvidia<minor>` from `/proc/driver/nvidia/gpus/<bdf>/information`
+    and its DRM nodes from `/sys/bus/pci/devices/<bdf>/drm` and `/dev/dri/by-path/pci-<bdf>-*`,
+    avoiding false rejections when another GPU on a multi-GPU host is busy. Shared control nodes
+    (`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm*`) are included only when `bdf` is
+    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop).
+    """
+    nodes: list[str] = []
+    seen: set[str] = set()
+
+    def add_node(path: Path) -> None:
+        if not (path.is_char_device() or path.is_file()):
+            return
+        resolved = str(path.resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            nodes.append(resolved)
+
+    gpus_dir = proc_root / "driver/nvidia/gpus"
+    gpu_dirs = sorted(p for p in gpus_dir.iterdir() if p.is_dir()) if gpus_dir.exists() else []
+    target_info: Path | None = None
+    for gd in gpu_dirs:
+        if gd.name.lower() == bdf.lower():
+            candidate = gd / "information"
+            if candidate.is_file():
+                target_info = candidate
+            break
+
+    minor_found = False
+    if target_info is not None:
+        m = re.search(r"^\s*Device Minor:\s*(\d+)\s*$", target_info.read_text(errors="replace"), re.M)
+        if m:
+            minor_found = True
+            add_node(dev_root / f"nvidia{m.group(1)}")
+
+    # Target GPU's DRM card/render nodes from sysfs and /dev/dri/by-path.
+    sys_drm = sys_root / "bus/pci/devices" / bdf / "drm"
+    if sys_drm.exists():
+        for entry in sorted(sys_drm.iterdir()):
+            if entry.name.startswith(("card", "renderD")):
+                add_node(dev_root / "dri" / entry.name)
+    by_path = dev_root / "dri/by-path"
+    if by_path.exists():
+        for p in sorted(by_path.glob(f"pci-{bdf}-*")):
+            add_node(p)
+
+    # Include shared NVIDIA control/modeset nodes only when this is the sole NVIDIA GPU
+    # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
+    if len(gpu_dirs) == 1 and target_info is not None:
+        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
+            add_node(dev_root / shared)
+    elif not minor_found and not gpu_dirs and dev_root.exists():
+        # Procfs unavailable: fall back conservatively to all nvidia* nodes if no minor was resolved.
+        for p in sorted(dev_root.glob("nvidia*")):
+            add_node(p)
+
+    return nodes
+
+
+def check_no_active_gpu_clients(
+    bdf: str,
+    dev_root: Path = Path("/dev"),
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+) -> None:
     """Refuse to unbind a GPU from stock nvidia while host clients hold its device nodes.
 
     Stock nvidia.ko's nv_pci_remove() waits indefinitely while nvl->usage_count != 0.
-    Checking both /dev/nvidia* and /dev/dri/by-path/pci-<bdf>-* prevents hanging unbind
-    on Optimus laptops where a compositor or daemon keeps the dGPU open.
+    Checking the target GPU's resolved `/dev/nvidia<minor>` and DRI nodes prevents hanging
+    unbind without blocking on clients attached to a different GPU on multi-GPU hosts.
     """
-    nodes: list[str] = []
-    if dev_root.exists():
-        for p in sorted(dev_root.glob("nvidia*")):
-            if p.is_char_device() or p.is_file():
-                nodes.append(str(p))
-        by_path = dev_root / "dri/by-path"
-        if by_path.exists():
-            for p in sorted(by_path.glob(f"pci-{bdf}-*")):
-                nodes.append(str(p.resolve()))
+    nodes = target_gpu_dev_nodes(bdf, dev_root=dev_root, proc_root=proc_root, sys_root=sys_root)
     if not nodes:
         return
     try:
