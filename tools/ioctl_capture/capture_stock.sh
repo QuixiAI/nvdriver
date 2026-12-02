@@ -108,7 +108,7 @@ run)
     status=$?
     records=$(wc -l < "$trace") || exit 2
     echo "exit=$status records=$records"
-    grep -q '^NV_CAPTURE_ERROR:' "$build/stderr"
+    grep -aqF 'NV_CAPTURE_ERROR:' "$build/stderr"
     trace_status=$?
     mv -fT -- "$build/stdout" "$out.stdout" || exit 2
     mv -fT -- "$build/stderr" "$out.stderr" || exit 2

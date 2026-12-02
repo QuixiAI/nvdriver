@@ -28,8 +28,13 @@ static void late_ioctl(void)
     emit(1, 0xcc, 8);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "quick-exit") == 0) {
+        emit(1, 0xbb, PAYLOAD);
+        emit(1, 0x22, 64);
+        _exit(0);
+    }
     if (atexit(late_ioctl))
         return 2;
     emit(1, 0x11, 16);

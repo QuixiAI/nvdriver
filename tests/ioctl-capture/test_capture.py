@@ -45,6 +45,15 @@ class CaptureTests(unittest.TestCase):
                 counts[(value[0], len(value))] += 1
             self.assertEqual(counts, {(0x11, 16): 1, (0xAA, 65536): 24, (0xBB, 65536): 24,
                                       (0x22, 64): 180, (0xCC, 8): 1})
+            trace.unlink()
+            result = subprocess.run([workload, "quick-exit"], env=env, timeout=20,
+                                    capture_output=True, check=True)
+            self.assertNotIn(b"NV_CAPTURE_ERROR", result.stderr)
+            if expect_ring:
+                self.assertNotIn(b"io_uring unavailable", result.stderr)
+            with trace.open() as stream:
+                sizes = [len(bytes.fromhex(json.loads(line)["pin"])) for line in stream]
+            self.assertEqual(sizes, [65536, 64])
 
     def test_sync_capture(self):
         self.check_capture([])
@@ -79,7 +88,7 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(failed.returncode, 7, failed.stderr)
             self.assertTrue(trace.is_symlink())
             incomplete = subprocess.run(command + ['printf "partial\\n" > "$NV_CAPTURE_OUT"; '
-                                                    'printf "NV_CAPTURE_ERROR: simulated\\n" >&2'],
+                                                    'printf "progressNV_CAPTURE_ERROR: simulated\\n" >&2'],
                                         timeout=10, capture_output=True)
             self.assertEqual(incomplete.returncode, 1, incomplete.stderr)
             self.assertTrue(trace.is_symlink())

@@ -69,79 +69,35 @@ static int append_bytes(const char *buf, size_t len) {
 }
 
 #ifdef NV_CAPTURE_IO_URING
-enum { BATCH_BYTES = 1 << 16 };
-/* Submit only complete records. Alternate buffers so the next batch can be
- * assembled while the kernel owns the previous one. */
-static struct {
-    struct io_uring ring;
-    pid_t owner;
-    unsigned active;
-    size_t used;
-    size_t pending;
-    int error;
-    char batches[2][BATCH_BYTES];
-} capture_ring;
+static struct io_uring capture_ring;
+static pid_t ring_owner;
 
-static int finish_append(void) {
-    if (capture_ring.error || !capture_ring.pending) return capture_ring.error;
-
-    struct io_uring_cqe *cqe;
+static int append_with_ring(size_t len) {
+    /* Complete each append before returning to the workload. _exit() and
+     * exec can both bypass normal exit handlers. */
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&capture_ring);
+    if (!sqe) return EIO;
+    io_uring_prep_write(sqe, capture_fd, record, len, (uint64_t)-1);
     int rc;
-    do rc = io_uring_wait_cqe(&capture_ring.ring, &cqe); while (rc == -EINTR);
-    if (rc < 0) return capture_ring.error = -rc;
+    do rc = io_uring_submit_and_wait(&capture_ring, 1); while (rc == -EINTR);
+    if (rc < 0) return -rc;
+    struct io_uring_cqe *cqe;
+    do rc = io_uring_wait_cqe(&capture_ring, &cqe); while (rc == -EINTR);
+    if (rc < 0) return -rc;
 
     rc = cqe->res;
-    io_uring_cqe_seen(&capture_ring.ring, cqe);
-    size_t pending = capture_ring.pending;
-    capture_ring.pending = 0;
-    if (rc == -EINTR || rc == -EOPNOTSUPP) {
-        return capture_ring.error = append_bytes(capture_ring.batches[capture_ring.active ^ 1], pending);
-    }
-    if (rc < 0) return capture_ring.error = -rc;
+    io_uring_cqe_seen(&capture_ring, cqe);
+    if (rc == -EINTR || rc == -EOPNOTSUPP) return append_bytes(record, len);
+    if (rc < 0) return -rc;
     /* A suffix would be a separate append and could cross another writer's
      * record. Treat a short regular-file write as an incomplete trace. */
-    return capture_ring.error = (size_t)rc == pending ? 0 : EIO;
-}
-
-static int submit_batch(void) {
-    int err = finish_append();
-    if (err || !capture_ring.used) return err;
-
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&capture_ring.ring);
-    if (!sqe) return capture_ring.error = EIO;
-    io_uring_prep_write(sqe, capture_fd, capture_ring.batches[capture_ring.active],
-                        capture_ring.used, (uint64_t)-1);
-    sqe->flags |= IOSQE_ASYNC;
-    int rc;
-    do rc = io_uring_submit(&capture_ring.ring); while (rc == -EINTR);
-    if (rc != 1) return capture_ring.error = rc < 0 ? -rc : EIO;
-    capture_ring.pending = capture_ring.used;
-    capture_ring.used = 0;
-    capture_ring.active ^= 1;
-    return 0;
-}
-
-static int drain_output(void) {
-    int err = submit_batch();
-    return err ? err : finish_append();
+    return (size_t)rc == len ? 0 : EIO;
 }
 #endif
 
 static int append_record(size_t len, pid_t pid) {
 #ifdef NV_CAPTURE_IO_URING
-    if (capture_ring.owner == pid) {
-        if (len > BATCH_BYTES) {
-            int err = drain_output();
-            return err ? err : append_bytes(record, len);
-        }
-        if (len > BATCH_BYTES - capture_ring.used) {
-            int err = submit_batch();
-            if (err) return err;
-        }
-        memcpy(capture_ring.batches[capture_ring.active] + capture_ring.used, record, len);
-        capture_ring.used += len;
-        return 0;
-    }
+    if (ring_owner == pid) return append_with_ring(len);
 #else
     (void)pid;
 #endif
@@ -153,11 +109,9 @@ static void finish_async_output(void) {
     int cancel_state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     pthread_mutex_lock(&lock);
-    if (capture_ring.owner == getpid()) {
-        int err = drain_output();
-        if (err) report_output_error(err);
-        io_uring_queue_exit(&capture_ring.ring);
-        capture_ring.owner = 0;
+    if (ring_owner == getpid()) {
+        io_uring_queue_exit(&capture_ring);
+        ring_owner = 0;
     }
     /* Earlier atexit handlers can still issue ioctls. Keep the close-on-exec
      * descriptor available for synchronous appends until process teardown. */
@@ -170,12 +124,6 @@ static void before_fork(void) {
     saved_fork_errno = errno;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &saved_fork_cancel);
     pthread_mutex_lock(&lock);
-#ifdef NV_CAPTURE_IO_URING
-    if (capture_ring.owner == getpid()) {
-        int err = drain_output();
-        if (err) report_output_error(err);
-    }
-#endif
 }
 
 static void after_fork(void) {
@@ -213,13 +161,13 @@ static void open_output(void) {
     capture_fd = fd;
 #ifdef NV_CAPTURE_IO_URING
     if (path) {
-        int rc = io_uring_queue_init(2, &capture_ring.ring, 0);
+        int rc = io_uring_queue_init(2, &capture_ring, 0);
         if (rc < 0) {
             dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: %s\n", strerror(-rc));
         } else if (atexit(finish_async_output)) {
-            io_uring_queue_exit(&capture_ring.ring);
+            io_uring_queue_exit(&capture_ring);
         } else {
-            capture_ring.owner = getpid();
+            ring_owner = getpid();
         }
     }
 #endif

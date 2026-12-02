@@ -30,12 +30,11 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.
 
-Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed to try async writes
-to the JSONL capture file. The recorder batches whole records into writes of up to 64 KiB and
-keeps one append in flight while the workload continues. Larger records use a single synchronous
-append. The recorder drains buffered records before a normal fork or exit. Forked children and
-late exit handlers append synchronously. Forced termination can lose buffered data. The recorder
-uses synchronous writes when the kernel disallows ring setup.
+Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed to use the ring for
+appends to the JSONL capture file. The recorder completes each whole-record append before returning
+from the ioctl wrapper, including when the application later calls `_exit` or `exec`. Forked
+children and late exit handlers use synchronous writes. The recorder also uses synchronous writes
+when the kernel disallows ring setup.
 This setting applies to trace output. CUDA and RM/UVM calls use their existing interfaces.
 Recordings can contain process data. The capture script stages files privately and publishes a new
 trace only after a nonempty capture succeeds. Failed and timed-out captures leave the previous trace

@@ -20,7 +20,8 @@ import json
 import re
 import subprocess
 import sys
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -435,26 +436,58 @@ def read_sources(files, production: bool):
     return records
 
 
-INCLUDE_RE = re.compile(r'include!\s*\(\s*"([^"]+)"\s*\)')
+INCLUDE_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+INCLUDE_RE = re.compile(
+    r'\binclude\s*!\s*([(\[{])\s*(?:"([^"\\\n]+)"|r(#{0,255})"([^"\n]+)"\3)'
+    r'\s*,?\s*([)\]}])'
+)
+
+
+def follow_includes(edges, roots, *, include_test_edges):
+    reached = set(roots)
+    pending = list(reached)
+    while pending:
+        for target, test_edge in edges.get(pending.pop(), ()):
+            if target not in reached and (include_test_edges or not test_edge):
+                reached.add(target)
+                pending.append(target)
+    return reached
 
 
 def test_fixtures(sources, root: Path = ROOT):
     """Return files included only from test code."""
-    test_includes = set()
-    prod_includes = set()
+    edges = defaultdict(list)
+    included = set()
+    production_sources = set()
+    test_roots = set()
     for path, _lines, uncommented, structural, mask in sources:
-        is_test = is_test_file(path) or path.relative_to(root).as_posix() in TEST_SUPPORT
-        for i, uline in enumerate(uncommented):
-            for m in INCLUDE_RE.finditer(uline):
-                if not structural[i].startswith("include!", m.start()):
-                    continue
-                target = (path.parent / m.group(1)).resolve()
-                try:
-                    target_rel = target.relative_to(root).as_posix()
-                except ValueError:
-                    continue
-                (test_includes if is_test or mask[i] else prod_includes).add(target_rel)
-    return test_includes - prod_includes
+        source = path.relative_to(root).as_posix()
+        is_test = is_test_file(path) or source in TEST_SUPPORT
+        if not is_test:
+            production_sources.add(source)
+        if not any("include" in tokens for tokens in structural):
+            continue
+
+        offsets = [0]
+        for line in uncommented:
+            offsets.append(offsets[-1] + len(line) + 1)
+        for m in INCLUDE_RE.finditer("\n".join(uncommented)):
+            i = bisect_right(offsets, m.start()) - 1
+            if INCLUDE_DELIMITERS[m[1]] != m[5] or not structural[i].startswith("include", m.start() - offsets[i]):
+                continue
+            target = (path.parent / (m[2] or m[4])).resolve()
+            try:
+                target_rel = target.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            is_test_edge = is_test or mask[i]
+            edges[source].append((target_rel, is_test_edge))
+            included.add(target_rel)
+            if is_test_edge:
+                test_roots.add(target_rel)
+
+    production = follow_includes(edges, production_sources - included, include_test_edges=False)
+    return follow_includes(edges, test_roots, include_test_edges=True) - production
 
 
 def production_exclusion(path, lines, fixtures, root):

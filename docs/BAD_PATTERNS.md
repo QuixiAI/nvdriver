@@ -27,9 +27,9 @@ tree.
   production file is masked the same way its `_tests.rs` file is);
 - files named `*_tests.rs`, `*_test.rs` or `tests.rs`;
 - generated files (an ABI codec marker in the first three lines);
-- files that are only `include!`d from inside a `#[cfg(test)]` item — a
-  `*_vectors.rs` table is compiled into whichever module includes it, so masking
-  the includer masks the fixture. Fixtures included from production code
+- files reached only through test code's literal `include!` paths, including
+  nested includes. The scanner recognizes parenthesis, bracket, and brace
+  delimiters across line breaks. Fixtures reached from production code
   (`clock_owned_templates.rs`) stay in scope;
 - `gpu/engine_live_support.rs`, which is source-tree test support whose only
   users are `#[cfg(test)]` modules.

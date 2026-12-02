@@ -203,6 +203,29 @@ class AuditBadPatternsTests(unittest.TestCase):
             self.assertEqual(sum(by_pat["B"].values()), 0)
             self.assertEqual(sum(by_pat["U"].values()), 0)
 
+    def test_include_context_flows_through_nested_fixtures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            cases = {
+                "lib.rs": 'include /* comment */ ! { "production.rs" }\n'
+                          'const TEXT: &str = r#"include![\"nested.rs\"]"#;\n'
+                          'pub fn uncalled() {}\n'
+                          '#[cfg(test)]\nmod tests {\n'
+                          'include!(\n "fixture.rs",\n);\n}\n',
+                "fixture.rs": 'include!["nested.rs"];\ninclude!("shared.rs");\n',
+                "nested.rs": 'fn nested() { panic!(); uncalled(); }\n',
+                "production.rs": 'include!(r#"shared.rs"#);\n',
+                "shared.rs": 'fn shared() { panic!(); }\n',
+            }
+            for name, content in cases.items():
+                (src / name).write_text(content)
+            _, hits, stats = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual(stats["skipped_fixtures"], 2)
+            self.assertEqual([Path(hit[1]).name for hit in hits if hit[0] == "P"], ["shared.rs"])
+            self.assertEqual(reachability.scan(root), [("uncalled", src.relative_to(root) / "lib.rs", 3)])
+
     def test_keepalive_matches_guard_or_lock_rhs_not_binding_name_or_comment(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
