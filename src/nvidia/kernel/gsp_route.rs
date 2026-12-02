@@ -469,39 +469,47 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets BIOS_GET_INFO_V2
-        // (0x20800810: count, 15 inline { index, data }; 124 bytes) so VBIOS version comes from the live GPU.
+        // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested, up to 32 entries in v1);
+        // GSP-RM gets BIOS_GET_INFO_V2 (0x20800810: count, 15 inline { index, data }; 124 bytes) in bounded
+        // chunks of at most 15 entries so live VBIOS values are returned for all valid v1 list lengths.
         0x2080_0802 if params.len() >= 16 => {
             let n = rd(params, 0) as usize;
-            if n == 0 || n > 15 || nested.len() < n * 8 {
+            if n == 0 || n > 32 || nested.len() < n * 8 {
                 wr(top, 28, ST_INVALID_ARGUMENT);
                 return Some(0);
             }
-            let v2 = scratch(124);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            let r = g.rm_control(client, object, 0x2080_0810, v2);
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+            let mut offset = 0usize;
+            let mut final_st = 0u32;
+            while offset < n {
+                let chunk = (n - offset).min(15);
+                let v2 = scratch(124);
+                wr(v2, 0, chunk as u32);
+                for i in 0..chunk {
+                    wr(v2, 4 + i * 8, rd(nested, (offset + i) * 8));
                 }
-            }
-            match r {
-                Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
-                Ok(st) => {
-                    wr(top, 28, st);
-                    trace(
-                        b"control BIOS_GET_INFO (object, count, status)\0",
-                        object,
-                        n as u32,
-                        st,
-                        0,
-                    );
-                    return Some(0);
+                match g.rm_control(client, object, 0x2080_0810, v2) {
+                    Ok(0) => {
+                        for i in 0..chunk {
+                            wr(nested, (offset + i) * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                        }
+                    }
+                    Ok(ST_NOT_SUPPORTED) | Err(_) if offset == 0 => return None,
+                    r => {
+                        final_st = status(r);
+                        break;
+                    }
                 }
+                offset += chunk;
             }
+            wr(top, 28, final_st);
+            trace(
+                b"control BIOS_GET_INFO (object, count, status)\0",
+                object,
+                n as u32,
+                final_st,
+                0,
+            );
+            return Some(0);
         }
         // NV2080_CTRL_CMD_BUS_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets BUS_GET_INFO_V2
         // (0x20801823: count, 52 inline { index, data }; 420 bytes) so PCIe link/bus facts come from the live GPU.
