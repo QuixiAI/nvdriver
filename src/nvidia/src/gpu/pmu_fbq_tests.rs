@@ -660,6 +660,13 @@ fn a_failed_wait_leaves_no_pending_request() {
         Err(NvStatus(0x999))
     );
     assert_eq!(transport.pending, None);
+    assert!(transport.failed);
+    // The failed flag stops the next command before it touches the PMU.
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(INVALID_STATE)
+    );
 }
 
 /// A transport with exactly one queued element, for the `receive_fail`

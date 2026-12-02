@@ -838,6 +838,10 @@ impl Transport {
             Ok(status) => status,
             Err(status) => {
                 io.command_step(unit, function, 15, status);
+                // A wait that ends in an error (a PMU halt, a transport
+                // failure) leaves the PMU in an unknown state. Stop the
+                // transport instead of posting the next command into it.
+                self.failed = true;
                 return Err(status);
             }
         };
