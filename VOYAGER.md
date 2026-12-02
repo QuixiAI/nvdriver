@@ -15,8 +15,8 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `0aa3265` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`, pmu-volt-bounds `79d2930`, pmu-scratch `16647a3`, halt-failfast `e13927e`, volt-failclosed `e1591e2`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `7cb49d9f209eba69af6d1e74c88768b4ea6949635bf37202294d9123b4821c1f` |
+| Commit | `0aa3265` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`, pmu-volt-bounds `79d2930`, pmu-scratch `16647a3`, halt-failfast `e13927e`, volt-failclosed `e1591e2`, volt-early `37f7aef`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `2c4760889fc99eedb5738da4c090fa98aa87c4e0cff19966bfa8d65d48eed77e` |
 
 ## Policy patch (commit `807ff51`)
 

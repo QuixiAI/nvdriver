@@ -252,7 +252,7 @@ namespace launcher, and collect the step log before any stock rebind.
 - The VOLT upload moved from immediately after `wait_init` to after
   `fecs_discover`, before the NVDEC/NVENC boots. The pre-SEC2 placement is the
   candidate for `414300ff dead0007`.
-- Module `7cb49d9f209eba69af6d1e74c88768b4ea6949635bf37202294d9123b4821c1f`;
+- Module `2c4760889fc99eedb5738da4c090fa98aa87c4e0cff19966bfa8d65d48eed77e`;
   full gate 986/0, 31 PASS + 2 SKIP.
 
 The next window reads `CMDMEM`, then `CMDSTEP`, then `VOLT`. Do not rebind
@@ -538,3 +538,17 @@ nvidia_rs: GV100 PMU VOLT skipped gpu=0x00000300 target=768750 uV:
 The fail-closed guard closes the crash/power-cycle path. The experimental
 upload remains `volt_groups=1`; the next real unlock is the OBJVOLT/INIT
 client-loop port.
+
+## Early-timing opt-in (`37f7aef`)
+
+`volt_early=1` (requires `volt_groups=1`) posts the three VOLT groups
+immediately after PMU INIT, before SEC2/FECS, matching the OEM INIT-client
+placement. Default 0 keeps the post-FECS path; the fail-closed guard
+(`volt_groups=0`) remains the default. Module
+`2c4760889fc99eedb5738da4c090fa98aa87c4e0cff19966bfa8d65d48eed77e`; full
+gate 989/0, 31 PASS + 2 SKIP.
+
+Next window: `volt_groups=1 volt_early=1 v100_p0_volt_uv=768750`. If the PMU
+still halts at PC 0x560/EXCI 0x11, the timing alone is not enough and the full
+OBJVOLT/INIT client-loop port is required. If it does not halt, read the VOLT
+status and the VID0 PWM duty before restoring stock.
