@@ -65,11 +65,20 @@ SECTIONS = {
 COMPILED = {k: [re.compile(p) for p in v] for k, v in SECTIONS.items()}
 STRICT_SECTIONS = ("P", "B", "U", "C", "Q")
 
+CFG_TEST_RE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*(?:test\s*\)\s*\]|all\s*\(\s*test\b[^]]*\])"
+)
+IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_']")
+KEEPALIVE_CALLEE_RE = re.compile(
+    r"(?:(?:^|::|\.)[A-Za-z0-9_]*(?:guard|Guard)|Guard::[A-Za-z0-9_]+|(?:^|::|\.)lock)$"
+)
 
-def source_files():
+
+def source_files(trees=SRC_TREES):
     files = []
-    for tree in SRC_TREES:
-        files.extend(tree.rglob("*.rs"))
+    for tree in trees:
+        if tree.exists():
+            files.extend(tree.rglob("*.rs"))
     return sorted(files)
 
 
@@ -86,32 +95,201 @@ def is_generated(lines) -> bool:
     return False
 
 
-def test_mask(lines):
-    """True for lines inside a #[cfg(test)] item, tracked by brace depth."""
+def _raw_string_hashes(line: str, pos: int) -> int | None:
+    """If `line[pos]` starts a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`,
+    `cr#"..."#`), return the `#` count; otherwise return `None`."""
+    if line[pos] != "r":
+        return None
+    if pos > 0:
+        prev = line[pos - 1]
+        if prev in ("b", "c"):
+            if pos > 1 and IDENT_CHAR_RE.match(line[pos - 2]):
+                return None
+        elif IDENT_CHAR_RE.match(prev):
+            return None
+    j = pos + 1
+    n = len(line)
+    while j < n and line[j] == "#":
+        j += 1
+    if j < n and line[j] == '"':
+        return j - (pos + 1)
+    return None
+
+
+def lex_rust_lines(lines) -> tuple[list[str], list[str]]:
+    """Return `(uncommented, structural)` for `lines`.
+
+    - `uncommented[i]` replaces `//` and nested `/* ... */` comments with spaces
+      while keeping string and character literals intact.
+    - `structural[i]` additionally replaces string, raw-string, and character
+      literals with spaces so structural punctuation (`{`, `}`, `;`, `?`, etc.)
+      reflects Rust tokens only.
+    """
+    uncommented: list[str] = []
+    structural: list[str] = []
+    block_depth = 0
+    in_string = False
+    raw_hashes: int | None = None
+
+    for line in lines:
+        n = len(line)
+        unc = [" "] * n
+        struc = [" "] * n
+        pos = 0
+        while pos < n:
+            if block_depth > 0:
+                if line[pos : pos + 2] == "/*":
+                    block_depth += 1
+                    pos += 2
+                elif line[pos : pos + 2] == "*/":
+                    block_depth -= 1
+                    pos += 2
+                else:
+                    pos += 1
+                continue
+
+            if in_string:
+                if line[pos] == "\\" and pos + 1 < n:
+                    unc[pos] = line[pos]
+                    unc[pos + 1] = line[pos + 1]
+                    pos += 2
+                elif line[pos] == '"':
+                    unc[pos] = '"'
+                    in_string = False
+                    pos += 1
+                else:
+                    unc[pos] = line[pos]
+                    pos += 1
+                continue
+
+            if raw_hashes is not None:
+                if (
+                    line[pos] == '"'
+                    and line[pos + 1 : pos + 1 + raw_hashes] == "#" * raw_hashes
+                ):
+                    end = pos + 1 + raw_hashes
+                    for k in range(pos, end):
+                        unc[k] = line[k]
+                    raw_hashes = None
+                    pos = end
+                else:
+                    unc[pos] = line[pos]
+                    pos += 1
+                continue
+
+            two = line[pos : pos + 2]
+            if two == "//":
+                break
+            if two == "/*":
+                block_depth = 1
+                pos += 2
+                continue
+
+            hashes = _raw_string_hashes(line, pos)
+            if hashes is not None:
+                # Blank any leading `b`/`c` prefix in `structural` as well.
+                if pos > 0 and line[pos - 1] in ("b", "c"):
+                    struc[pos - 1] = " "
+                end_open = pos + 2 + hashes
+                for k in range(pos, end_open):
+                    unc[k] = line[k]
+                raw_hashes = hashes
+                pos = end_open
+                continue
+
+            ch = line[pos]
+            if ch == '"':
+                if pos > 0 and line[pos - 1] in ("b", "c"):
+                    struc[pos - 1] = " "
+                unc[pos] = '"'
+                in_string = True
+                pos += 1
+                continue
+
+            if ch == "'":
+                # Distinguish character literals (`'x'`, `'\n'`, `'\''`, `'\u{..}'`)
+                # from lifetimes (`'a`, `'static`, `'_`).
+                if pos + 1 < n and line[pos + 1] == "\\":
+                    end_q = line.find("'", pos + 3)
+                    if end_q != -1:
+                        if pos > 0 and line[pos - 1] == "b":
+                            struc[pos - 1] = " "
+                        for k in range(pos, end_q + 1):
+                            unc[k] = line[k]
+                        pos = end_q + 1
+                        continue
+                elif pos + 2 < n and line[pos + 2] == "'" and line[pos + 1] != "'":
+                    if pos > 0 and line[pos - 1] == "b":
+                        struc[pos - 1] = " "
+                    for k in range(pos, pos + 3):
+                        unc[k] = line[k]
+                    pos += 3
+                    continue
+
+            unc[pos] = ch
+            struc[pos] = ch
+            pos += 1
+
+        uncommented.append("".join(unc))
+        structural.append("".join(struc))
+
+    return uncommented, structural
+
+
+def test_mask(lines, structural=None):
+    """True for lines inside a #[cfg(test)] item, tracked by structural tokens.
+
+    Handles both brace-delimited items (`#[cfg(test)] mod tests { ... }`) and
+    semicolon-terminated items (`#[cfg(test)] mod tests;`) while ignoring braces
+    and semicolons inside comments and literals.
+    """
+    if structural is None:
+        _, structural = lex_rust_lines(lines)
     mask = [False] * len(lines)
-    depth = 0
+    brace_depth = 0
+    group_depth = 0
     in_test = False
     test_depth = 0
     pending = False
-    for i, line in enumerate(lines):
-        if "#[cfg(test)]" in line or "cfg(all(test" in line:
-            pending = True
-        opens, closes = line.count("{"), line.count("}")
-        if pending and opens:
-            in_test, test_depth, pending = True, depth, False
-        mask[i] = in_test
-        depth += opens - closes
-        if in_test and depth <= test_depth:
-            in_test = False
+
+    for i, sline in enumerate(structural):
+        line_masked = in_test or pending
+        k = 0
+        n = len(sline)
+        while k < n:
+            if not in_test and not pending:
+                m = CFG_TEST_RE.match(sline, k)
+                if m:
+                    pending = True
+                    if not sline[:k].strip():
+                        line_masked = True
+                    k = m.end()
+                    continue
+            ch = sline[k]
+            if ch in "([":
+                group_depth += 1
+            elif ch in ")]":
+                group_depth = max(0, group_depth - 1)
+            elif ch == "{":
+                if pending and group_depth == 0:
+                    in_test = True
+                    test_depth = brace_depth
+                    pending = False
+                    line_masked = True
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                if in_test and brace_depth <= test_depth:
+                    in_test = False
+            elif ch == ";" and pending and group_depth == 0:
+                line_masked = True
+                pending = False
+            k += 1
+        mask[i] = line_masked
     return mask
 
 
-def is_comment(line: str) -> bool:
-    s = line.lstrip()
-    return s.startswith(("//", "*"))
-
-
-def statement_span(lines, i):
+def statement_span(structural, i):
     """`(first_line, last_line)` of the statement containing line index `i`.
 
     A statement may start several lines above the line the gate matched (a
@@ -120,79 +298,308 @@ def statement_span(lines, i):
     """
     start = i
     while start > 0:
-        previous = lines[start - 1].rstrip()
-        if previous.endswith((";", "{", "}", "//")) or not previous:
+        previous = structural[start - 1].rstrip()
+        if previous.endswith((";", "{", "}")) or not previous:
             break
         start -= 1
     end = i
-    while end < len(lines) - 1:
-        text = lines[end].rstrip()
+    while end < len(structural) - 1:
+        text = structural[end].rstrip()
         end += 1
         if text.endswith((";", "{")):
             break
     return start, end - 1
 
 
-def statement_text(lines, start, until):
-    """Logical statement starting at `start`, ending at the first line that ends
-    with `until`. Lets the scanner see a `?` operator that closes a multi-line
-    expression."""
+def statement_text(structural, start, until):
+    """Logical statement starting at `start`, ending at the first line whose
+    comment/literal-stripped form ends with `until`."""
     out = []
-    for j in range(start, min(start + 40, len(lines))):
-        out.append(lines[j])
-        if lines[j].rstrip().endswith(until):
+    for j in range(start, min(start + 40, len(structural))):
+        out.append(structural[j])
+        if structural[j].rstrip().endswith(until):
             break
     return "\n".join(out)
 
 
-def propagates_result(lines, start, until):
-    """True when a discarded expression already returns the error via `?`."""
-    return "?" in statement_text(lines, start, until)
+def _extract_let_rhs(stmt: str) -> str | None:
+    """Return the RHS expression of `let _[name] [: ty] = <rhs>;` in `stmt`."""
+    m = re.search(r"\blet[ \t]+_[A-Za-z0-9_]*(?:[ \t]*:[^=;]+)?[ \t]*=(?!=)", stmt)
+    if not m:
+        return None
+    pos = m.end()
+    depth = 0
+    for idx in range(pos, len(stmt)):
+        ch = stmt[idx]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
+            return stmt[pos:idx].strip()
+    return stmt[pos:].strip()
 
 
-def test_fixtures(files):
-    """Files that are only `include!`d from inside a `#[cfg(test)]` item.
+def _extract_cond_let_rhs(stmt: str) -> str | None:
+    """Return `<rhs>` in `(if|while) let Ok(...) = <rhs> {` (or let-chain `&&`)."""
+    m = re.search(r"\b(?:if|while)[ \t]+let[ \t]+Ok[ \t]*\(", stmt)
+    if not m:
+        return None
+    # Advance past balanced `Ok(...)`.
+    pos = m.end() - 1
+    paren_depth = 0
+    while pos < len(stmt):
+        if stmt[pos] == "(":
+            paren_depth += 1
+        elif stmt[pos] == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                pos += 1
+                break
+        pos += 1
+    else:
+        return None
+
+    eq = re.match(r"[ \t\n]*=(?!=)", stmt[pos:])
+    if not eq:
+        return None
+    expr_start = pos + eq.end()
+    group_depth = 0
+    idx = expr_start
+    while idx < len(stmt):
+        ch = stmt[idx]
+        if ch in "([":
+            group_depth += 1
+        elif ch in ")]":
+            group_depth = max(0, group_depth - 1)
+        elif group_depth == 0:
+            if ch == "{":
+                return stmt[expr_start:idx].strip()
+            if stmt[idx : idx + 2] == "&&":
+                return stmt[expr_start:idx].strip()
+        idx += 1
+    return stmt[expr_start:].strip()
+
+
+def propagates_result(structural, start, until) -> bool:
+    """True when the discarded expression itself propagates `Err` via `?`."""
+    stmt = statement_text(structural, start, until)
+    if until == ";":
+        expr = _extract_let_rhs(stmt)
+    elif until == "{":
+        expr = _extract_cond_let_rhs(stmt)
+    else:
+        expr = None
+    return bool(expr and expr.rstrip().endswith("?"))
+
+
+def is_keepalive_expr(structural, start) -> bool:
+    """True when `let _name = <rhs>;` binds a guard/lock call rather than
+    discarding an arbitrary result that happens to mention `guard`."""
+    stmt = statement_text(structural, start, ";")
+    rhs = _extract_let_rhs(stmt)
+    if not rhs:
+        return False
+    # Strip an outer `unsafe { ... }` block if present.
+    m_unsafe = re.match(r"^unsafe\s*\{(.*)\}$", rhs, flags=re.DOTALL)
+    if m_unsafe:
+        rhs = m_unsafe.group(1).strip()
+    open_paren = rhs.find("(")
+    if open_paren <= 0:
+        return False
+    depth = 0
+    for idx in range(open_paren, len(rhs)):
+        if rhs[idx] == "(":
+            depth += 1
+        elif rhs[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                if rhs[idx + 1 :].strip():
+                    return False
+                break
+    else:
+        return False
+    callee = re.sub(r"\s+", "", rhs[:open_paren])
+    return bool(KEEPALIVE_CALLEE_RE.search(callee))
+
+
+def test_fixtures(files, root: Path = ROOT):
+    """Files that are *only* `include!`d from test contexts.
 
     A `*_vectors.rs` table is compiled into whichever module includes it, so
-    masking the including module masks the fixture. Fixtures included from
-    production code (`clock_owned_templates.rs`) stay in scope.
+    masking the including test module masks a test-only fixture. Any target also
+    included from production code stays in scope.
     """
-    fixtures = set()
+    test_includes = set()
+    prod_includes = set()
     for path in files:
-        lines = path.read_text(errors="replace").splitlines()
-        mask = test_mask(lines)
-        for i, line in enumerate(lines):
-            if not mask[i]:
-                continue
-            m = re.search(r'include!\("([^"]+)"\)', line)
-            if not m:
-                continue
-            target = (path.parent / m.group(1)).resolve()
-            try:
-                fixtures.add(target.relative_to(ROOT).as_posix())
-            except ValueError:
-                continue
-    return fixtures
+        try:
+            rel_posix = path.relative_to(root).as_posix()
+            lines = path.read_text(errors="replace").splitlines()
+        except (OSError, ValueError):
+            continue
+        uncommented, structural = lex_rust_lines(lines)
+        file_is_test = is_test_file(path) or rel_posix in TEST_SUPPORT
+        mask = [True] * len(lines) if file_is_test else test_mask(lines, structural)
+        for i, uline in enumerate(uncommented):
+            for m in re.finditer(r'include!\s*\(\s*"([^"]+)"\s*\)', uline):
+                target = (path.parent / m.group(1)).resolve()
+                try:
+                    target_rel = target.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if mask[i]:
+                    test_includes.add(target_rel)
+                else:
+                    prod_includes.add(target_rel)
+    return test_includes - prod_includes
 
 
-def scan(production: bool):
+def _strip_toml_comment(line: str) -> str:
+    in_dq = False
+    in_sq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "#":
+                return line[:i]
+        i += 1
+    return line
+
+
+def _brace_delta_outside_toml_strings(text: str) -> int:
+    in_dq = False
+    in_sq = False
+    delta = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "{":
+                delta += 1
+            elif ch == "}":
+                delta -= 1
+        i += 1
+    return delta
+
+
+TOML_GIT_RE = re.compile(r"""(?:^|[,{\s])git[ \t]*=[ \t]*(?:"[^"]+"|'[^']+')""")
+TOML_PIN_RE = re.compile(
+    r"""(?:^|[,{\s])(?:rev|tag|branch)[ \t]*=[ \t]*(?:"[^"]+"|'[^']+')"""
+)
+TOML_WILDCARD_INLINE_RE = re.compile(
+    r"""(?:^|[,{\s])version[ \t]*=[ \t]*(?:"\*"|'\*')"""
+)
+TOML_WILDCARD_KV_RE = re.compile(
+    r"""^[ \t]*[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"\*"|'\*')[ \t]*$"""
+)
+
+
+def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
+    """Check `Cargo.toml` for wildcard versions and unpinned `git` dependencies
+    across both single/multi-line inline tables and `[...]` table sections."""
+    rel_posix = manifest.relative_to(root).as_posix()
+    raw_lines = manifest.read_text(errors="replace").splitlines()
+    clean_lines = [_strip_toml_comment(ln) for ln in raw_lines]
+
+    q_hits = []
+    brace_depth = 0
+    inline_entries: list[tuple[int, str, str]] = []
+    section_entries: list[tuple[int, str, str]] = []
+
+    def flush_section():
+        if not section_entries:
+            return
+        section_text = "\n".join(cl for _, cl, _ in section_entries)
+        has_pin = bool(TOML_PIN_RE.search(section_text))
+        for lineno, cl, raw in section_entries:
+            if TOML_WILDCARD_KV_RE.match(cl):
+                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "wildcard"))
+            elif TOML_GIT_RE.search(cl) and not has_pin:
+                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "unpinned git"))
+        section_entries.clear()
+
+    def flush_inline():
+        if not inline_entries:
+            return
+        inline_text = "\n".join(cl for _, cl, _ in inline_entries)
+        has_pin = bool(TOML_PIN_RE.search(inline_text))
+        for lineno, cl, raw in inline_entries:
+            if TOML_WILDCARD_INLINE_RE.search(cl):
+                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "wildcard"))
+            if TOML_GIT_RE.search(cl) and not has_pin:
+                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "unpinned git"))
+        inline_entries.clear()
+
+    for lineno, (raw, cl) in enumerate(zip(raw_lines, clean_lines), 1):
+        delta = _brace_delta_outside_toml_strings(cl)
+        if brace_depth == 0 and "{" not in cl:
+            if re.match(r"^[ \t]*\[", cl):
+                flush_section()
+                continue
+            section_entries.append((lineno, cl, raw))
+        else:
+            inline_entries.append((lineno, cl, raw))
+            brace_depth += delta
+            if brace_depth <= 0:
+                brace_depth = 0
+                flush_inline()
+
+    flush_inline()
+    flush_section()
+    q_hits.sort(key=lambda item: item[2])
+    return q_hits
+
+
+def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
     """Return (section -> pattern counts, list of hits, stats)."""
     by_pattern = {section: Counter() for section in SECTIONS}
     hits = []  # (section, relative_path, lineno, text, pattern)
-    files = source_files()
+    files = source_files(src_trees)
     scanned = 0
     skipped_test_files = skipped_generated = skipped_support = 0
     skipped_fixtures = 0
-    fixtures = test_fixtures(files) if production else set()
+    fixtures = test_fixtures(files, root=root) if production else set()
 
+    scoped_files = []
     for path in files:
-        rel = path.relative_to(ROOT)
+        rel = path.relative_to(root)
+        rel_posix = rel.as_posix()
         try:
             lines = path.read_text(errors="replace").splitlines()
         except OSError:
             continue
         if production:
-            if rel.as_posix() in TEST_SUPPORT:
+            if rel_posix in TEST_SUPPORT:
                 skipped_support += 1
                 continue
             if is_test_file(path):
@@ -201,28 +608,34 @@ def scan(production: bool):
             if is_generated(lines):
                 skipped_generated += 1
                 continue
-            if rel.as_posix() in fixtures:
+            if rel_posix in fixtures:
                 skipped_fixtures += 1
                 continue
         scanned += 1
-        mask = test_mask(lines) if production else [False] * len(lines)
+        uncommented, structural = lex_rust_lines(lines)
+        mask = test_mask(lines, structural) if production else [False] * len(lines)
+        scoped_files.append((rel_posix, lines, uncommented, structural, mask))
+
+    for rel_posix, lines, uncommented, structural, mask in scoped_files:
         for i, line in enumerate(lines):
-            if mask[i] or is_comment(line) or "audit-allow:" in line:
+            uline = uncommented[i]
+            if mask[i] or not uline.strip() or "audit-allow:" in line:
                 continue
             for section in SECTIONS:
                 for pat in COMPILED[section]:
-                    # nvdriver delta: a statement whose expression already ends in
-                    # `?` propagates the Err, so only the value is dropped. That is
-                    # the sanctioned "call for effect" form, not a swallow.
+                    # nvdriver delta: a statement whose discarded expression
+                    # itself ends in `?` propagates the Err, so only the value
+                    # is dropped. That is the sanctioned "call for effect" form,
+                    # not a swallow.
                     if section == "B":
                         if pat.pattern in (
                             r"let[ \t]+_[ \t]*=",
-                        ) and propagates_result(lines, i, ";"):
+                        ) and propagates_result(structural, i, ";"):
                             continue
                         if pat.pattern in (
                             r"if[ \t]+let[ \t]+Ok\(",
                             r"while[ \t]+let[ \t]+Ok\(",
-                        ) and propagates_result(lines, i, "{"):
+                        ) and propagates_result(structural, i, "{"):
                             continue
                         if pat.pattern in (r"\.ok\(\)[ \t]*;", r"\.err\(\)[ \t]*;"):
                             # `.ok();` / `.err();` as the tail of an assignment
@@ -230,76 +643,54 @@ def scan(production: bool):
                             # `let x = f(\n …\n).ok();`) converts the Result into
                             # a value that is used; only a bare statement
                             # discards.
-                            first, last = statement_span(lines, i)
-                            stmt = "\n".join(lines[first : last + 1])
+                            first, last = statement_span(structural, i)
+                            stmt = "\n".join(structural[first : last + 1])
                             if re.search(
                                 r"(let[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*=[^=]"
                                 r"|self\.[A-Za-z_0-9.]+[ \t]*=[^=])",
                                 stmt,
                             ):
                                 continue
-                    if pat.search(line):
+                    if pat.search(uline):
                         by_pattern[section][pat.pattern] += 1
-                        hits.append((section, rel.as_posix(), i + 1, line.strip(), pat.pattern))
+                        hits.append((section, rel_posix, i + 1, line.strip(), pat.pattern))
 
     # Named `let _uned = ...` binding (excluding the RAII guard idiom).
     named = re.compile(r"let[ \t]+_[A-Za-z0-9_]+[ \t]*=")
-    for path in files:
-        rel = path.relative_to(ROOT)
-        if production and (
-            rel.as_posix() in TEST_SUPPORT
-            or is_test_file(path)
-            or is_generated(path.read_text(errors="replace").splitlines())
-        ):
-            continue
-        lines = path.read_text(errors="replace").splitlines()
-        mask = test_mask(lines) if production else [False] * len(lines)
+    for rel_posix, lines, uncommented, structural, mask in scoped_files:
         for i, line in enumerate(lines):
-            if mask[i] or is_comment(line) or "audit-allow:" in line:
+            uline = uncommented[i]
+            if mask[i] or not uline.strip() or "audit-allow:" in line:
                 continue
             # The RAII keep-alive idiom: the named binding is the point, so
             # `let _g = some_guard()` / `let _guard = ClientGuard::lock()` is not
-            # a discard. peregrine's rule matches the `guard()` callee; this
-            # workspace spells keep-alives `…guard` and `…::lock()`.
-            keepalive = re.search(r"guard|Guard|\.lock\(\)", line)
-            if named.search(line) and not keepalive and not propagates_result(
-                lines, i, ";"
+            # a discard. Match guard/lock calls in the RHS expression rather than
+            # searching the binding name or comments.
+            if (
+                named.search(uline)
+                and not is_keepalive_expr(structural, i)
+                and not propagates_result(structural, i, ";")
             ):
                 label = "let _named = (non-guard)"
                 by_pattern["B"][label] += 1
-                hits.append(("B", rel.as_posix(), i + 1, line.strip(), label))
+                hits.append(("B", rel_posix, i + 1, line.strip(), label))
 
     # transmute is a strict footgun everywhere (no lifetime-erasure exemption).
-    for path in files:
-        rel = path.relative_to(ROOT)
-        if production and (
-            rel.as_posix() in TEST_SUPPORT
-            or is_test_file(path)
-            or is_generated(path.read_text(errors="replace").splitlines())
-        ):
-            continue
-        lines = path.read_text(errors="replace").splitlines()
-        mask = test_mask(lines) if production else [False] * len(lines)
+    for rel_posix, lines, uncommented, _structural, mask in scoped_files:
         for i, line in enumerate(lines):
-            if mask[i] or is_comment(line) or "audit-allow:" in line:
+            uline = uncommented[i]
+            if mask[i] or not uline.strip() or "audit-allow:" in line:
                 continue
-            if re.search(r"\btransmute\b", line):
+            if re.search(r"\btransmute\b", uline):
                 by_pattern["U"]["\\btransmute\\b"] += 1
-                hits.append(("U", rel.as_posix(), i + 1, line.strip(), "\\btransmute\\b"))
+                hits.append(("U", rel_posix, i + 1, line.strip(), "\\btransmute\\b"))
 
     # Q: Cargo.toml hygiene (independent of source trees).
     q_hits = []
-    for manifest in sorted(ROOT.rglob("Cargo.toml")):
-        if "target" in manifest.parts:
+    for manifest in sorted(root.rglob("Cargo.toml")):
+        if "target" in manifest.relative_to(root).parts:
             continue
-        rel = manifest.relative_to(ROOT)
-        for i, line in enumerate(manifest.read_text(errors="replace").splitlines(), 1):
-            if re.match(r'^[ \t]*[a-z0-9_-]+[ \t]*=[ \t]*"\*"', line):
-                q_hits.append(("Q", rel.as_posix(), i, line.strip(), "wildcard"))
-            elif re.search(r'git[ \t]*=[ \t]*"[^"]+"', line) and not re.search(
-                r"(rev|tag|branch)[ \t]*=", line
-            ):
-                q_hits.append(("Q", rel.as_posix(), i, line.strip(), "unpinned git"))
+        q_hits.extend(scan_cargo_manifest(manifest, root=root))
     by_pattern["Q"]["wildcard/unpinned git"] = len(q_hits)
     hits.extend(q_hits)
 
@@ -339,7 +730,20 @@ def write_baseline(path: Path, hits, production: bool):
     return counts
 
 
-def print_section(section, by_pattern, hits, new_keys, report_hits):
+def compute_baseline_totals(totals, new_counts):
+    """Derive per-section `(new_totals, known_totals)` from multiset `new_counts`."""
+    new_totals = {s: 0 for s in totals}
+    known_totals = dict(totals)
+    if new_counts is not None:
+        for (s, _path, _text), count in new_counts.items():
+            if s in new_totals:
+                new_totals[s] += count
+        for s in totals:
+            known_totals[s] = totals[s] - new_totals[s]
+    return new_totals, known_totals
+
+
+def print_section(section, by_pattern, hits, new_counts, baseline, report_hits):
     label = {
         "P": "panicking error handling",
         "B": "silent error swallowing",
@@ -352,19 +756,28 @@ def print_section(section, by_pattern, hits, new_keys, report_hits):
     gate = "STRICT" if section in STRICT_SECTIONS else "INFO"
     total = sum(by_pattern[section].values())
     new_count = 0
-    if new_keys is not None:
+    if new_counts is not None:
         new_count = sum(
-            1 for h in hits if section == h[0] and baseline_key(h) in new_keys
+            count for (sec, _p, _t), count in new_counts.items() if sec == section
         )
     suffix = ""
-    if new_keys is not None:
+    if new_counts is not None:
         suffix = f"  [new={new_count} known={total - new_count}]"
     print(f"[{section}] {label:<34} ({gate}){suffix}")
     for pat, count in by_pattern[section].items():
         if count:
             print(f"  {pat:<40} {count}")
-    if report_hits and new_keys is not None:
-        shown = [h for h in hits if h[0] == section and baseline_key(h) in new_keys]
+    if report_hits and new_counts is not None:
+        seen = Counter()
+        known = baseline if baseline is not None else Counter()
+        shown = []
+        for h in hits:
+            if h[0] != section:
+                continue
+            key = baseline_key(h)
+            seen[key] += 1
+            if seen[key] > known[key]:
+                shown.append(h)
         for _s, path, lineno, text, _pat in shown:
             print(f"      {path}:{lineno}: {text}")
     elif report_hits:
@@ -373,24 +786,49 @@ def print_section(section, by_pattern, hits, new_keys, report_hits):
             print(f"      {path}:{lineno}: {text}")
 
 
-def main() -> int:
+def run_reachability(reach: Path, strict: bool, write_baseline_mode: bool):
+    """Run the companion `[R]` reachability script and report `(line, detail_lines, r_status)`."""
+    if not reach.exists():
+        return "[R] reachability (INFO): skipped (no scripts/audit-reachability.py)", [], 0
+    cmd = [sys.executable, str(reach)]
+    if not strict:
+        cmd.append("--list")
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return "[R] reachability (INFO): failed", [], "failed"
+
+    if out.returncode != 0:
+        err_lines = (out.stderr or out.stdout or "").strip().splitlines()
+        detail = err_lines[0] if err_lines else f"exit {out.returncode}"
+        return f"[R] reachability (INFO): failed ({detail})", [], "failed"
+
+    out_lines = out.stdout.splitlines()
+    line = out_lines[0] if out_lines else "[R] reachability (INFO): 0"
+    m = re.search(r"(\d+)\s*$", line)
+    r_total = int(m.group(1)) if m else 0
+    extra = out_lines[1:] if (not strict and not write_baseline_mode and len(out_lines) > 1) else []
+    return line, extra, r_total
+
+
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("--strict", action="store_true", help="fail on strict-section hits")
     ap.add_argument("--production", action="store_true", help="mask tests/generated files")
     ap.add_argument("--baseline", action="store_true", help="compare to the baseline file")
     ap.add_argument("--write-baseline", action="store_true", help="write the baseline file")
     ap.add_argument("--baseline-file", type=Path, default=BASELINE_DEFAULT)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     by_pattern, hits, stats = scan(args.production)
 
     baseline = None
-    new_keys = None
+    new_counts = None
     stale = Counter()
     if args.write_baseline:
         counts = write_baseline(args.baseline_file, hits, args.production)
         baseline = counts
-        new_keys = set()
+        new_counts = Counter()
         print(f"wrote baseline: {args.baseline_file} ({sum(counts.values())} hits)")
     elif args.baseline:
         if not args.baseline_file.exists():
@@ -410,7 +848,6 @@ def main() -> int:
         current = Counter(baseline_key(h) for h in hits)
         new_counts = current - baseline
         stale = baseline - current
-        new_keys = set(new_counts)
 
     mode = "production" if args.production else "raw"
     print(
@@ -427,40 +864,20 @@ def main() -> int:
     )
     report_hits = ((not args.strict) or args.baseline) and not args.write_baseline
     for section in ("P", "B", "U", "I", "L", "C", "Q"):
-        print_section(section, by_pattern, hits, new_keys, report_hits)
+        print_section(section, by_pattern, hits, new_counts, baseline, report_hits)
 
     # R: reachability companion (informational).
     reach = ROOT / "scripts/audit-reachability.py"
-    r_total = 0
-    if reach.exists():
-        cmd = [sys.executable, str(reach)]
-        if not args.strict:
-            cmd.append("--list")
-        try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            line = out.stdout.splitlines()[0] if out.stdout else "[R] reachability (INFO): 0"
-            print(line)
-            m = re.search(r"(\d+)\s*$", line)
-            r_total = int(m.group(1)) if m else 0
-            if not args.strict and not args.write_baseline and out.stdout:
-                print("\n".join(out.stdout.splitlines()[1:]))
-        except (OSError, subprocess.SubprocessError):
-            print("[R] reachability (INFO): failed")
-    else:
-        print("[R] reachability (INFO): skipped (no scripts/audit-reachability.py)")
+    r_line, r_extra, r_total = run_reachability(reach, args.strict, args.write_baseline)
+    print(r_line)
+    if r_extra:
+        print("\n".join(r_extra))
 
     totals = {s: sum(by_pattern[s].values()) for s in ("P", "B", "U", "C", "Q", "I", "L")}
-    new_totals = {s: 0 for s in totals}
-    known_totals = dict(totals)
-    if new_keys is not None:
-        for s, path, _ln, text, _pat in hits:
-            if (s, path, text) in new_keys:
-                new_totals[s] += 1
-        for s in totals:
-            known_totals[s] = totals[s] - new_totals[s]
+    new_totals, known_totals = compute_baseline_totals(totals, new_counts)
 
     print("---")
-    if new_keys is not None:
+    if new_counts is not None:
         summary = "  ".join(
             f"{s}={totals[s]} (new={new_totals[s]}, known={known_totals[s]})"
             for s in ("P", "B", "U", "C", "Q")

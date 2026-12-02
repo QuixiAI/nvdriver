@@ -76,11 +76,14 @@ the source error; the question is only whether the drop is silent. It is not:
 .map_err(|source| crate::note::mapped("gpu/clock_inputs.rs:94", NvStatus::INVALID_ARGUMENT, source))?
 ```
 
-The site is named, the source error is bound and handed to a documented sink, and
-a `(origin, status)` pair lands in a lock-free ring that a debugger reads
-directly (`#![no_std]` gives no log sink). `note::translated` covers the
-non-`NvStatus` error types; `note::dropped` covers optional-artifact presence
-checks and `match` arms that map an error to a concrete alternative.
+The site is named and the source error is bound and handed to a documented sink.
+In production and `nvidia_rs.ko` kernel builds, these helpers compile down to
+zero-cost `#[inline(always)]` pass-throughs with no global statics, no atomics,
+and no relocation or stack overhead. Enabling the `note-ring` Cargo feature (or
+running under `#[cfg(test)]`) activates a lock-free `(origin, status)` ring for
+offline diagnostics. `note::translated` covers the non-`NvStatus` error types;
+`note::dropped` covers optional-artifact presence checks and `match` arms that
+map an error to a concrete alternative.
 
 The remaining discards are the statement-level ones: MMIO writes whose failure
 the original driver also ignores, rollback/unwind calls, and bookkeeping inserts.
@@ -114,11 +117,11 @@ No wildcard versions, no unpinned git dependencies.
 
 Nothing outside the forbidden set exists.
 
-## [L] `let Ok(x) = … else { … }` — informational (27)
+## [L] `let Ok(x) = … else { … }` — informational (30)
 
 The let-else twin of `[B]`: best-effort probes. Reported for review.
 
-## [R] Shipped but unreachable — informational (821)
+## [R] Shipped but unreachable — informational (855)
 
 `pub fn`s with no production reference outside tests, fixtures, or the
 kernel-side C shim. This workspace legitimately exports API its binaries do not
@@ -132,9 +135,9 @@ clean.
 **P=0, B=0, U=0, C=0, Q=0, I=0** and exits 0. The baseline
 (`scripts/audit-baseline.json`) is empty — there is no legacy debt left, so the
 ratchet's only job is to keep it that way. `cargo test --workspace` is green
-(962 passed), as are `cargo fmt --all -- --check` and
+(985 passed), as are `cargo fmt --all -- --check` and
 `cargo clippy --workspace --all-targets -- -D warnings`.
 
-The gate is wired into `tools/validate_all.sh` as the `audit` step.
+The gate is wired into `tools/validate_all.sh` as the `bad_patterns` step.
 
 *Regenerate these numbers by running the gate, not by editing them.*

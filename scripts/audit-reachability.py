@@ -6,10 +6,11 @@ catches a defect class the grep-based audit structurally cannot: code that
 compiles, passes its own unit tests, is documented as live, and is reached by
 no production path.
 
-Method: collect every `pub fn` under the Cargo workspace src trees, then count
-references outside (a) its own definition, (b) `use` / `pub use` re-exports, and
-(c) `#[cfg(test)]` regions. Zero remaining references means nothing but tests
-can reach it.
+Method: collect every `pub fn` in the Cargo workspace src trees and in the
+kernel staticlib crate (`src/nvidia/kernel/`, built by rustc rather than
+Cargo), then count references outside (a) its own definition, (b) `use` /
+`pub use` re-exports, and (c) `#[cfg(test)]` regions. Zero remaining references
+means nothing but tests can reach it.
 
 Informational, not a hard gate: a workspace legitimately carries public API for
 its kernel-side callers and future consumers, so a nonzero count is expected.
@@ -23,6 +24,9 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from audit_bad_patterns import lex_rust_lines, test_mask as _shared_test_mask  # noqa: E402
+
 # `pub fn`, `pub(crate) fn`, `pub unsafe fn`, `pub async fn`, `pub const fn`,
 # `pub extern "C" fn`.
 DEF_RE = re.compile(
@@ -32,35 +36,29 @@ DEF_RE = re.compile(
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def test_mask(lines):
-    """True for lines inside a `#[cfg(test)]` item, tracked by brace depth."""
-    mask = [False] * len(lines)
-    depth = 0
-    in_test = False
-    test_depth = 0
-    pending = False
-    for i, ln in enumerate(lines):
-        if "#[cfg(test)]" in ln or "cfg(all(test" in ln:
-            pending = True
-        opens, closes = ln.count("{"), ln.count("}")
-        if pending and opens:
-            in_test, test_depth, pending = True, depth, False
-        mask[i] = in_test
-        depth += opens - closes
-        if in_test and depth <= test_depth:
-            in_test = False
-    return mask
+def test_mask(lines, structural=None):
+    """True for lines inside a `#[cfg(test)]` item, tracked by structural tokens."""
+    return _shared_test_mask(lines, structural)
 
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
+    # `src/**/src/**/*.rs` covers the Cargo workspace members. The kernel crate
+    # (`src/nvidia/kernel/`) is not a Cargo member — it is a rustc staticlib
+    # built by `src/nvidia/kernel/run-host-fixtures.sh` — so its path has only
+    # one `src` component and the glob above silently skipped all 86 files.
+    # Scanning it is not optional: its `extern "C"` exports are the callers for
+    # a large part of `src/nvidia/src/`, so omitting it inflates the count in
+    # the GPU modules as well as hiding the kernel crate's own dead code.
+    candidates = set(root.glob("src/**/src/**/*.rs"))
+    candidates |= set(root.glob("src/nvidia/kernel/**/*.rs"))
     files = sorted(
         p
-        for p in root.glob("src/**/src/**/*.rs")
+        for p in candidates
         # Test-only modules live inside src/ here (unlike peregrine's
         # crates/*/tests), so they must be excluded explicitly: the parent's
         # #[cfg(test)] attribute is not visible when the file is read alone.
-        if not p.name.endswith(("_tests.rs", "_vectors.rs"))
+        if not p.name.endswith(("_tests.rs", "_test.rs", "_vectors.rs"))
         and p.name != "tests.rs"
     )
 
@@ -68,29 +66,24 @@ def main() -> int:
     refs: Counter[str] = Counter()
     for f in files:
         lines = f.read_text(errors="replace").splitlines()
-        mask = test_mask(lines)
-        in_block = False
-        for i, ln in enumerate(lines):
-            stripped = ln.strip()
-            was_in_block = in_block
-            if "/*" in stripped and "*/" not in stripped:
-                in_block = True
-            elif "*/" in stripped:
-                in_block = False
-            if was_in_block or stripped.startswith(("//", "///", "#!")):
+        uncommented, structural = lex_rust_lines(lines)
+        mask = test_mask(lines, structural)
+        for i, uline in enumerate(uncommented):
+            stripped = uline.strip()
+            if not stripped or stripped.startswith("#!"):
                 continue
             if mask[i]:
                 continue
-            m = DEF_RE.match(ln)
+            m = DEF_RE.match(uline)
             if m:
                 name = m.group(1)
                 defs.setdefault(name, []).append((f, i + 1))
                 # Drop the declaration itself before counting references, so a
                 # symbol cannot vouch for its own reachability.
-                rest = ln[: m.start(1)] + ln[m.end(1) :]
+                rest = uline[: m.start(1)] + uline[m.end(1) :]
                 refs.update(IDENT_RE.findall(rest))
             elif not stripped.startswith(("use ", "pub use")):
-                refs.update(IDENT_RE.findall(ln))
+                refs.update(IDENT_RE.findall(uline))
 
     suspect = []
     for name, sites in sorted(defs.items()):

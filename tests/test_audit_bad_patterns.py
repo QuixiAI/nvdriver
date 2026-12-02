@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/audit_bad_patterns.py and scripts/audit-reachability.py."""
+from collections import Counter
+import importlib.util
+import io
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import audit_bad_patterns as abp  # noqa: E402
+
+
+def _load_reachability():
+    spec = importlib.util.spec_from_file_location(
+        "audit_reachability", ROOT / "scripts/audit-reachability.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+reachability = _load_reachability()
+
+
+class AuditBadPatternsTests(unittest.TestCase):
+    def test_braces_in_literals_and_comments_do_not_end_test_mask(self):
+        lines = [
+            "#[cfg(test)]",
+            "mod tests {",
+            '    const CLOSE: &str = "}";',
+            '    const RAW: &str = r#"}"#;',
+            "    const CH: char = '}';",
+            "    // }",
+            "    /* } */",
+            "    #[test]",
+            "    fn checks() {",
+            '        panic!("still inside test");',
+            "    }",
+            "}",
+            "pub fn prod() {",
+            '    panic!("in prod");',
+            "}",
+        ]
+        for fn in (abp.test_mask, reachability.test_mask):
+            mask = fn(lines)
+            self.assertTrue(all(mask[:12]), mask)
+            self.assertFalse(any(mask[12:]), mask)
+
+    def test_semicolon_cfg_test_item_does_not_mask_following_prod_fn(self):
+        lines = [
+            "#[cfg(test)]",
+            "mod tests;",
+            "",
+            "pub fn prod(buf: [u8; 4]) {",
+            '    panic!("must not be masked");',
+            "}",
+            "#[cfg(test)]",
+            "fn helper(buf: [u8; 4]) {",
+            '    panic!("masked helper");',
+            "}",
+        ]
+        for fn in (abp.test_mask, reachability.test_mask):
+            mask = fn(lines)
+            self.assertEqual(mask[:2], [True, True])
+            self.assertEqual(mask[3:6], [False, False, False])
+            self.assertEqual(mask[6:], [True, True, True, True])
+
+    def test_dereference_assignment_is_scanned_while_block_comments_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "\n".join(
+                    [
+                        "/*",
+                        " * inside block comment: foo().unwrap();",
+                        " */",
+                        "pub fn set(slot: &mut u32, opt: Option<u32>) {",
+                        "    *slot = opt.unwrap();",
+                        "}",
+                    ]
+                )
+                + "\n"
+            )
+            by_pat, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual(sum(by_pat["P"].values()), 1)
+            self.assertEqual(hits[0][2], 5)
+
+    def test_propagates_result_checks_discarded_expression_not_inner_arg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "\n".join(
+                    [
+                        "pub fn demo() -> Result<(), u32> {",
+                        "    let _ = write32(address(1)?, 0);",
+                        "    let _ = write32(0, 0)?;",
+                        "    if let Ok(v) = read32(address(1)?) {",
+                        "        consume(v);",
+                        "    }",
+                        "    if let Ok(v) = read32(0)? {",
+                        "        consume(v);",
+                        "    }",
+                        "    Ok(())",
+                        "}",
+                    ]
+                )
+                + "\n"
+            )
+            by_pat, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            b_lines = [lineno for sec, _p, lineno, _t, _pat in hits if sec == "B"]
+            self.assertEqual(b_lines, [2, 4])
+            self.assertEqual(sum(by_pat["B"].values()), 2)
+
+    def test_dual_use_include_stays_in_production_and_test_only_fixture_excluded_everywhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "\n".join(
+                    [
+                        'include!("shared_table.rs");',
+                        "#[cfg(test)]",
+                        "mod tests {",
+                        '    include!("shared_table.rs");',
+                        '    include!("fixture_only.rs");',
+                        "}",
+                    ]
+                )
+                + "\n"
+            )
+            (src / "shared_table.rs").write_text(
+                "pub fn bad_shared(x: Option<u32>) -> u32 { x.unwrap() }\n"
+            )
+            # Test-only fixture carrying `let _unused = ...` and `transmute`
+            # exercises passes 2 and 3 as well as pass 1.
+            (src / "fixture_only.rs").write_text(
+                "\n".join(
+                    [
+                        "fn f() {",
+                        "    let _unused = work();",
+                        "    let y: u32 = unsafe { core::mem::transmute(1u32) };",
+                        "}",
+                    ]
+                )
+                + "\n"
+            )
+            by_pat, hits, stats = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual(stats["skipped_fixtures"], 1)
+            self.assertEqual([h[1] for h in hits if h[0] == "P"], ["src/nvidia/src/shared_table.rs"])
+            self.assertEqual(sum(by_pat["B"].values()), 0)
+            self.assertEqual(sum(by_pat["U"].values()), 0)
+
+    def test_keepalive_matches_guard_or_lock_rhs_not_binding_name_or_comment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "\n".join(
+                    [
+                        "pub fn demo() {",
+                        "    let _guard_result = write32(0, 0);",
+                        "    let _dropped = write32(0, 0); // guard comment",
+                        "    let _g1 = ClientGuard::lock();",
+                        "    let _g2 = acquire_guard();",
+                        "    let _g3 = mutex.lock();",
+                        "}",
+                    ]
+                )
+                + "\n"
+            )
+            by_pat, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            b_lines = [lineno for sec, _p, lineno, _t, _pat in hits if sec == "B"]
+            self.assertEqual(b_lines, [2, 3])
+            self.assertEqual(sum(by_pat["B"].values()), 2)
+
+    def test_cargo_manifest_multiline_and_table_git_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "Cargo.toml"
+            manifest.write_text(
+                "\n".join(
+                    [
+                        "[package]",
+                        'name = "demo"',
+                        'version = "0.1.0"',
+                        "",
+                        "[dependencies]",
+                        "pinned_inline = {",
+                        '    git = "https://example.com/pinned.git",',
+                        '    rev = "0123456",',
+                        "}",
+                        "unpinned_inline = {",
+                        '    git = "https://example.com/unpinned.git",',
+                        "}",
+                        'wild = "*"',
+                        "",
+                        "[dependencies.pinned_table]",
+                        'git = "https://example.com/table-ok.git"',
+                        'tag = "v1.0.0"',
+                        "",
+                        "[dependencies.unpinned_table]",
+                        'git = "https://example.com/table-bad.git"',
+                    ]
+                )
+                + "\n"
+            )
+            q_hits = abp.scan_cargo_manifest(manifest, root=root)
+            self.assertEqual(
+                [(lineno, kind) for _s, _p, lineno, _t, kind in q_hits],
+                [(11, "unpinned git"), (13, "wildcard"), (20, "unpinned git")],
+            )
+
+    def test_baseline_multiset_counts_preserved_in_section_and_summary(self):
+        hits = [
+            ("B", "src/a.rs", 10, "let _ = work();", r"let[ \t]+_[ \t]*="),
+            ("B", "src/a.rs", 20, "let _ = work();", r"let[ \t]+_[ \t]*="),
+        ]
+        by_pattern = {s: Counter() for s in abp.SECTIONS}
+        by_pattern["B"][r"let[ \t]+_[ \t]*="] = 2
+        baseline = Counter({("B", "src/a.rs", "let _ = work();"): 1})
+        current = Counter(abp.baseline_key(h) for h in hits)
+        new_counts = current - baseline
+
+        totals = {s: sum(by_pattern[s].values()) for s in ("P", "B", "U", "C", "Q", "I", "L")}
+        new_totals, known_totals = abp.compute_baseline_totals(totals, new_counts)
+        self.assertEqual(new_totals["B"], 1)
+        self.assertEqual(known_totals["B"], 1)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            abp.print_section("B", by_pattern, hits, new_counts, baseline, True)
+        rendered = buf.getvalue()
+        self.assertIn("[new=1 known=1]", rendered)
+        self.assertIn("src/a.rs:20: let _ = work();", rendered)
+        self.assertNotIn("src/a.rs:10:", rendered)
+
+    def test_reachability_nonzero_exit_reports_failure_not_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "audit-reachability.py"
+            bad.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n")
+            line, extra, r_total = abp.run_reachability(bad, strict=False, write_baseline_mode=False)
+            self.assertIn("failed", line)
+            self.assertIn("boom", line)
+            self.assertEqual(extra, [])
+            self.assertEqual(r_total, "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

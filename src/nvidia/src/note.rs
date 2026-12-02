@@ -4,42 +4,54 @@
 //! carry a Rust error type. The translation sites therefore have to drop the
 //! source error; the question is only whether the drop is *silent*. It is not:
 //! every translation goes through [`mapped`] / [`translated`] / [`dropped`],
-//! which name the site, take the source error by value so the binding cannot be
-//! renamed away from the gate that watches for it, and append `(origin, status)`
-//! to a lock-free ring.
+//! which name the site and take the source error by value so the binding cannot
+//! be renamed away from the gate that watches for it.
 //!
-//! `#![no_std]` kernel builds have no log sink, so the record is a ring rather
-//! than a print. `RING` and `WRITES` are ordinary statics, so a debugger (or an
-//! Xid diagnostic dump) reads them directly; there is deliberately no reader
-//! function to go stale. Each entry is `(fnv1a(origin) << 32) | status`, where
-//! `status == u32::MAX` marks a deliberate drop.
-
-use core::sync::atomic::{AtomicU64, Ordering};
+//! In production and `nvidia_rs.ko` kernel builds, these helpers compile down
+//! to zero-cost `#[inline(always)]` pass-throughs with no global statics, no
+//! atomics, and no stack or relocation overhead. Enabling the `note-ring` Cargo
+//! feature (and `#[cfg(test)]`) activates the lock-free `(origin, status)` ring
+//! for offline diagnostics.
 
 use nv_rs_abi::NvStatus;
 
-/// Depth of the ring; older entries are overwritten.
-pub(crate) const DEPTH: usize = 512;
+#[cfg(any(test, feature = "note-ring"))]
+mod ring {
+    use core::sync::atomic::{AtomicU64, Ordering};
 
-/// `(origin hash << 32) | status`.
-pub(crate) static RING: [AtomicU64; DEPTH] = [const { AtomicU64::new(0) }; DEPTH];
-/// Total recordings ever made; the monotonic index of an entry.
-pub(crate) static WRITES: AtomicU64 = AtomicU64::new(0);
+    /// Depth of the ring; older entries are overwritten.
+    pub(crate) const DEPTH: usize = 512;
 
-fn hash(origin: &'static str) -> u32 {
-    let mut hash = 0x811c_9dc5;
-    for byte in origin.as_bytes() {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0193);
+    /// `(origin hash << 32) | status`.
+    pub(crate) static RING: [AtomicU64; DEPTH] = [const { AtomicU64::new(0) }; DEPTH];
+    /// Total recordings ever made; the monotonic index of an entry.
+    pub(crate) static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn hash(origin: &'static str) -> u32 {
+        let mut hash = 0x811c_9dc5;
+        for byte in origin.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
     }
-    hash
+
+    pub(crate) fn record(origin: &'static str, status: u32) {
+        let packed = (u64::from(hash(origin)) << 32) | u64::from(status);
+        let index = WRITES.fetch_add(1, Ordering::AcqRel);
+        RING[(index as usize) % DEPTH].store(packed, Ordering::Release);
+    }
 }
 
+#[cfg(any(test, feature = "note-ring"))]
+#[inline]
 fn record(origin: &'static str, status: u32) {
-    let packed = (u64::from(hash(origin)) << 32) | u64::from(status);
-    let index = WRITES.fetch_add(1, Ordering::AcqRel);
-    RING[(index as usize) % DEPTH].store(packed, Ordering::Release);
+    ring::record(origin, status);
 }
+
+#[cfg(not(any(test, feature = "note-ring")))]
+#[inline(always)]
+fn record(_origin: &'static str, _status: u32) {}
 
 /// Translate a source error into an RM status at a named site.
 ///
@@ -49,7 +61,7 @@ fn record(origin: &'static str, status: u32) {
 /// `executed` status, say) still propagates it through its own channel, and the
 /// ones that reach this function are the pure `Result`-to-status conversions
 /// where the only information is "this failed".
-#[inline]
+#[inline(always)]
 pub fn mapped<T>(origin: &'static str, status: NvStatus, _source: T) -> NvStatus {
     record(origin, status.0);
     status
@@ -59,8 +71,8 @@ pub fn mapped<T>(origin: &'static str, status: NvStatus, _source: T) -> NvStatus
 ///
 /// The same contract as [`mapped`] for the error types this crate carries
 /// internally (`Error`, `SafetyError`, `I2cError`, …): the source error is
-/// bound, the mapped value is chosen at the site, and the ring records the site.
-#[inline]
+/// bound and the mapped value is chosen at the site.
+#[inline(always)]
 pub fn translated<S, T>(origin: &'static str, status: S, _source: T) -> S {
     record(origin, 0);
     status
@@ -72,13 +84,16 @@ pub fn translated<S, T>(origin: &'static str, status: S, _source: T) -> S {
 /// answer for the caller, and where a `match` arm maps an error to a concrete
 /// alternative value. The alternative is stated at the call site; this only
 /// makes the drop non-silent.
-#[inline]
+#[inline(always)]
 pub fn dropped<T>(origin: &'static str, _source: T) {
     record(origin, u32::MAX);
 }
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::Ordering;
+
+    use super::ring::{hash, DEPTH, RING, WRITES};
     use super::*;
 
     #[test]
