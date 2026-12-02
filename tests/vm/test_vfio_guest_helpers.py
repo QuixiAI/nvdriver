@@ -90,36 +90,52 @@ class TestVfioGuestHelpers(unittest.TestCase):
             (g0 / "information").write_text("Model: GPU0\nDevice Minor: \t 0\n")
             (g1 / "information").write_text("Model: GPU1\nDevice Minor: \t 1\n")
 
-            # Another GPU's client holding nvidia1 + nvidiactl must NOT block idle GPU 0.
-            with node1.open("rb"), ctl.open("rb"):
+            held: set[str] = set()
+
+            def fake_fuser(cmd, **_kwargs):
+                self.assertEqual(cmd[:2], ["fuser", "-v"])
+                busy = [n for n in cmd[2:] if n in held]
+                if busy:
+                    return subprocess.CompletedProcess(cmd, 0, "1234", f"{busy[0]}: 1234")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            with (
+                mock.patch.object(vfio.os, "geteuid", return_value=0),
+                mock.patch.object(vfio.subprocess, "run", side_effect=fake_fuser),
+            ):
+                # Another GPU's client holding nvidia1 + nvidiactl must NOT block idle GPU 0.
+                held.update({str(node1.resolve()), str(ctl.resolve())})
                 vfio.check_no_active_gpu_clients(
                     "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                 )
 
-            # Active holder on target GPU's nvidia0 -> RuntimeError.
-            with node0.open("rb"):
+                # Active holder on target GPU's nvidia0 -> RuntimeError.
+                held.clear()
+                held.add(str(node0.resolve()))
                 with self.assertRaises(RuntimeError) as ctx:
                     vfio.check_no_active_gpu_clients(
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
                 self.assertIn("refusing to unbind 0000:01:00.0", str(ctx.exception))
 
-            # Active holder on target GPU's DRI card -> RuntimeError.
-            with card0.open("rb"):
+                # Active holder on target GPU's DRI card -> RuntimeError.
+                held.clear()
+                held.add(str(card0.resolve()))
                 with self.assertRaises(RuntimeError):
                     vfio.check_no_active_gpu_clients(
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
 
-            # Closed -> allowed.
-            vfio.check_no_active_gpu_clients(
-                "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-            )
+                # Closed -> allowed.
+                held.clear()
+                vfio.check_no_active_gpu_clients(
+                    "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                )
 
-            # Single-GPU host: shared nvidiactl holder blocks unbind of the sole GPU.
-            (g1 / "information").unlink()
-            g1.rmdir()
-            with ctl.open("rb"):
+                # Single-GPU host: shared nvidiactl holder blocks unbind of the sole GPU.
+                (g1 / "information").unlink()
+                g1.rmdir()
+                held.add(str(ctl.resolve()))
                 with self.assertRaises(RuntimeError):
                     vfio.check_no_active_gpu_clients(
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
@@ -127,7 +143,10 @@ class TestVfioGuestHelpers(unittest.TestCase):
 
             # Unexpected fuser error -> fail closed.
             fake_err = subprocess.CompletedProcess(["fuser"], 2, "", "fuser failed")
-            with mock.patch.object(vfio.subprocess, "run", return_value=fake_err):
+            with (
+                mock.patch.object(vfio.os, "geteuid", return_value=0),
+                mock.patch.object(vfio.subprocess, "run", return_value=fake_err),
+            ):
                 with self.assertRaises(RuntimeError):
                     vfio.check_no_active_gpu_clients(
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
