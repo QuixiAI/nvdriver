@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,8 +32,21 @@ BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
 
 
+def find_tool(name: str) -> str:
+    return shutil.which(name) or f"/sbin/{name}"
+
+
 def run(*args: str) -> str:
     return subprocess.check_output(args, text=True)
+
+
+def elf_has_versions_section(ko: Path) -> bool:
+    """Return True if the uncompressed .ko ELF contains a __versions section."""
+    for line in run("readelf", "-SW", str(ko)).splitlines():
+        parts = line.split()
+        if "__versions" in parts:
+            return True
+    return False
 
 
 @contextmanager
@@ -64,14 +78,33 @@ def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
     return defined, undefined
 
 
-def parse_modversions(path: Path) -> dict[str, str]:
+def parse_modversions(path: Path) -> tuple[dict[str, str], bool]:
+    """Return (symbol->crc map, modversions_present) for a .ko module.
+
+    On kernels built with CONFIG_MODVERSIONS=n, modules have no __versions ELF
+    section and `modprobe --dump-modversions` exits non-zero (ENODATA). Verify
+    that __versions is genuinely absent before treating modversions as disabled
+    so corrupt/unreadable modules still fail closed.
+    """
     out: dict[str, str] = {}
     with uncompressed_ko(path) as ko:
-        for line in run("modprobe", "--dump-modversions", str(ko)).splitlines():
+        proc = subprocess.run(
+            [find_tool("modprobe"), "--dump-modversions", str(ko)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            if not elf_has_versions_section(ko):
+                return {}, False
+            raise subprocess.CalledProcessError(
+                proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+            )
+        for line in proc.stdout.splitlines():
             parts = line.split()
             if len(parts) == 2:
                 out[parts[1]] = parts[0]
-    return out
+    return out, bool(out)
 
 
 def parse_symvers(path: Path) -> dict[str, str]:
@@ -83,42 +116,93 @@ def parse_symvers(path: Path) -> dict[str, str]:
     return out
 
 
+def symvers_has_modversions(symvers: dict[str, str]) -> bool:
+    """Kbuild emits 0x00000000 CRCs in Module.symvers when CONFIG_MODVERSIONS=n."""
+    return any(crc.lower() != "0x00000000" for crc in symvers.values())
+
+
+def compare_modversions(
+    symbols: list[str],
+    importer_crcs: dict[str, str],
+    importer_has_mv: bool,
+    exporter_symvers: dict[str, str],
+    importer_key: str,
+    exporter_key: str,
+) -> tuple[list[dict[str, str | None]], bool]:
+    """Compare importer modversions against exporter Module.symvers.
+
+    Returns (mismatches, modversions_enabled). When neither side has modversions
+    (CONFIG_MODVERSIONS=n), CRC checks are skipped (ELF symbol checks still run).
+    When only one side has modversions, fail closed on every symbol.
+    """
+    exporter_has_mv = symvers_has_modversions(exporter_symvers)
+    if not importer_has_mv and not exporter_has_mv:
+        return [], False
+    if importer_has_mv != exporter_has_mv:
+        return [
+            {
+                "symbol": s,
+                importer_key: importer_crcs.get(s),
+                exporter_key: exporter_symvers.get(s),
+                "reason": "modversions_state_mismatch",
+            }
+            for s in symbols
+        ], True
+    mismatches = [
+        {
+            "symbol": s,
+            importer_key: importer_crcs.get(s),
+            exporter_key: exporter_symvers.get(s),
+        }
+        for s in symbols
+        if importer_crcs.get(s) != exporter_symvers.get(s)
+    ]
+    return mismatches, True
+
+
 def main() -> int:
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
             print(f"ERROR: missing build artifact: {p}", file=sys.stderr)
             return 2
 
-    stock_uvm_ko = Path(run("modinfo", "-n", "nvidia-uvm").strip())
-    stock_nv_ko = Path(run("modinfo", "-n", "nvidia").strip())
+    stock_uvm_ko = Path(run(find_tool("modinfo"), "-n", "nvidia-uvm").strip())
+    stock_nv_ko = Path(run(find_tool("modinfo"), "-n", "nvidia").strip())
 
     _, stock_uvm_und = parse_elf_symbols(stock_uvm_ko)
     stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
     required_uvm_syms = sorted(stock_uvm_und & stock_nv_def)
 
-    stock_uvm_crcs = parse_modversions(stock_uvm_ko)
+    stock_uvm_crcs, stock_uvm_has_mv = parse_modversions(stock_uvm_ko)
     bridge_symvers = parse_symvers(BRIDGE_SYMVERS)
     bridge_def, bridge_und = parse_elf_symbols(BRIDGE_KO)
-    bridge_modvers = parse_modversions(BRIDGE_KO)
+    bridge_modvers, bridge_has_mv = parse_modversions(BRIDGE_KO)
 
     nv_rs_symvers = parse_symvers(NVIDIA_RS_SYMVERS)
     rust_def, _ = parse_elf_symbols(RUST_OBJ)
 
     missing_bridge_exports = [s for s in required_uvm_syms if s not in bridge_symvers or s not in bridge_def]
-    crc_mismatches = [
-        {"symbol": s, "stock_crc": stock_uvm_crcs.get(s), "bridge_crc": bridge_symvers.get(s)}
-        for s in required_uvm_syms
-        if stock_uvm_crcs.get(s) != bridge_symvers.get(s)
-    ]
+    crc_mismatches, stock_mv_enabled = compare_modversions(
+        required_uvm_syms,
+        stock_uvm_crcs,
+        stock_uvm_has_mv,
+        bridge_symvers,
+        "stock_crc",
+        "bridge_crc",
+    )
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_uvm_iface_"))
     missing_rust_defs = [s for s in bridge_nv_rs_imports if s not in rust_def]
     missing_nv_rs_exports = [s for s in bridge_nv_rs_imports if s not in nv_rs_symvers]
-    bridge_to_nv_rs_crc_mismatches = [
-        {"symbol": s, "bridge_crc": bridge_modvers.get(s), "nv_rs_crc": nv_rs_symvers.get(s)}
-        for s in bridge_nv_rs_imports
-        if bridge_modvers.get(s) != nv_rs_symvers.get(s)
-    ]
+    bridge_to_nv_rs_crc_mismatches, bridge_mv_enabled = compare_modversions(
+        bridge_nv_rs_imports,
+        bridge_modvers,
+        bridge_has_mv,
+        nv_rs_symvers,
+        "bridge_crc",
+        "nv_rs_crc",
+    )
+    modversions_enabled = stock_mv_enabled or bridge_mv_enabled
     nv_rs_direct_uvm_collisions = sorted(s for s in nv_rs_symvers if s.startswith("nvUvmInterface"))
     required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
 
@@ -138,11 +222,14 @@ def main() -> int:
 
     report = {
         "passed": passed,
+        "modversions_enabled": modversions_enabled,
         "stock_uvm_ko": str(stock_uvm_ko),
         "stock_nvidia_ko": str(stock_nv_ko),
         "required_symbol_count": len(required_uvm_syms),
         "bridge_exported_count": len(required_uvm_syms) - len(missing_bridge_exports),
-        "exact_crc_match_count": len(required_uvm_syms) - len(crc_mismatches),
+        "exact_crc_match_count": (
+            len(required_uvm_syms) - len(crc_mismatches) if stock_mv_enabled else 0
+        ),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "checks": checks,
         "missing_bridge_exports": missing_bridge_exports,
@@ -156,6 +243,7 @@ def main() -> int:
     REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": passed,
+        "modversions_enabled": modversions_enabled,
         "required_symbols": len(required_uvm_syms),
         "exact_crc_matches": report["exact_crc_match_count"],
         "rust_ffi_backing": report["rust_ffi_backing_count"],
