@@ -86,6 +86,46 @@ def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedP
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
 
+def check_no_active_gpu_clients(bdf: str, dev_root: Path = Path("/dev")) -> None:
+    """Refuse to unbind a GPU from stock nvidia while host clients hold its device nodes.
+
+    Stock nvidia.ko's nv_pci_remove() waits indefinitely while nvl->usage_count != 0.
+    Checking both /dev/nvidia* and /dev/dri/by-path/pci-<bdf>-* prevents hanging unbind
+    on Optimus laptops where a compositor or daemon keeps the dGPU open.
+    """
+    nodes: list[str] = []
+    if dev_root.exists():
+        for p in sorted(dev_root.glob("nvidia*")):
+            if p.is_char_device() or p.is_file():
+                nodes.append(str(p))
+        by_path = dev_root / "dri/by-path"
+        if by_path.exists():
+            for p in sorted(by_path.glob(f"pci-{bdf}-*")):
+                nodes.append(str(p.resolve()))
+    if not nodes:
+        return
+    try:
+        res = subprocess.run(
+            ["fuser", "-v", *nodes],
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"cannot verify active clients before unbinding {bdf}: {exc}") from exc
+    if res.returncode == 0:
+        detail = (res.stdout + res.stderr).strip()
+        raise RuntimeError(
+            f"refusing to unbind {bdf} from stock nvidia while processes hold GPU nodes:\n{detail}"
+        )
+    if res.returncode != 1:
+        detail = (res.stdout + res.stderr).strip()
+        raise RuntimeError(
+            f"fuser returned unexpected exit code {res.returncode} while checking {bdf}: {detail}"
+        )
+
+
 def ensure_vfio_bound(bdf: str) -> None:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
@@ -99,6 +139,8 @@ def ensure_vfio_bound(bdf: str) -> None:
         drv = drv_link.resolve().name
         if drv == "vfio-pci":
             return
+        if drv == "nvidia":
+            check_no_active_gpu_clients(bdf)
         sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
     sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{bdf}/driver_override >/dev/null")
