@@ -1,0 +1,92 @@
+== build ==
+make -C /home/quack/nvdriver-build/nvdriver/src/nvidia all
+make[1]: Entering directory '/home/quack/nvdriver-build/nvdriver/src/nvidia'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/home/quack/nvdriver-build/nvdriver/src/nvidia'
+make -C /lib/modules/7.0.0-44-generic/build M=/home/quack/nvdriver-build/nvdriver/kernel-open modules
+make[1]: Entering directory '/usr/src/linux-headers-7.0.0-44-generic'
+make[2]: Entering directory '/home/quack/nvdriver-build/nvdriver/kernel-open'
+warning: the compiler differs from the one used to build the kernel
+  The kernel was built by: x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+  You are using:           gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+warning: pahole version differs from the one used to build the kernel
+  The kernel was built with: 131
+  You are using:             0
+make[2]: Leaving directory '/home/quack/nvdriver-build/nvdriver/kernel-open'
+make[1]: Leaving directory '/usr/src/linux-headers-7.0.0-44-generic'
+cd /home/quack/nvdriver-build/nvdriver && python3 tools/check_kernel_module.py
+{"passed": true, "checks": {"data_relocation_targets_resolve_to_instructions": true, "module_present": true, "no_SIMD_x87_registers": true, "no_ARM64_NEON_FP": true, "no_ARM64_x18_clobber_under_scs": true, "no_naked_ret_under_rethunk": true, "no_bare_indirect_branch_under_retpoline": true, "no_unhardened_sls_return": true, "no_Rust_unwind_sections": true, "bounded_fixed_function_stack": true, "no_dynamic_RSP_subtraction": true, "no_RSP_redzone_reference": true, "endbr64_at_data_relocation_targets": true, "protocol_exports_present": true, "no_unresolved_private_or_Rust_runtime_symbols": true, "no_unsupported_GOT_relocations": true, "distinct_diagnostic_module_name": true, "no_PCI_aliases": true}, "largest_stack": 1000, "functions_without_endbr": 1912, "data_relocations_to_code": 222, "data_relocation_targets_without_endbr": 222, "data_relocations_with_nonzero_addend": 0, "unresolved_code_targets": 0, "ambiguous_truncated_names": 0, "unattributable_duplicate_names": 0, "ibt_gate_enforced": false}
+make -C /home/quack/nvdriver-build/nvdriver/src/nvidia all
+make[1]: Entering directory '/home/quack/nvdriver-build/nvdriver/src/nvidia'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/home/quack/nvdriver-build/nvdriver/src/nvidia'
+make -C /lib/modules/7.0.0-44-generic/build M=/home/quack/nvdriver-build/nvdriver/kernel-open modules
+make[1]: Entering directory '/usr/src/linux-headers-7.0.0-44-generic'
+make[2]: Entering directory '/home/quack/nvdriver-build/nvdriver/kernel-open'
+warning: the compiler differs from the one used to build the kernel
+  The kernel was built by: x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+  You are using:           gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+warning: pahole version differs from the one used to build the kernel
+  The kernel was built with: 131
+  You are using:             0
+make[2]: Leaving directory '/home/quack/nvdriver-build/nvdriver/kernel-open'
+make[1]: Leaving directory '/usr/src/linux-headers-7.0.0-44-generic'
+cd /home/quack/nvdriver-build/nvdriver && python3 tools/check_kernel_module.py
+{"passed": true, "checks": {"data_relocation_targets_resolve_to_instructions": true, "module_present": true, "no_SIMD_x87_registers": true, "no_ARM64_NEON_FP": true, "no_ARM64_x18_clobber_under_scs": true, "no_naked_ret_under_rethunk": true, "no_bare_indirect_branch_under_retpoline": true, "no_unhardened_sls_return": true, "no_Rust_unwind_sections": true, "bounded_fixed_function_stack": true, "no_dynamic_RSP_subtraction": true, "no_RSP_redzone_reference": true, "endbr64_at_data_relocation_targets": true, "protocol_exports_present": true, "no_unresolved_private_or_Rust_runtime_symbols": true, "no_unsupported_GOT_relocations": true, "distinct_diagnostic_module_name": true, "no_PCI_aliases": true}, "largest_stack": 1000, "functions_without_endbr": 1912, "data_relocations_to_code": 222, "data_relocation_targets_without_endbr": 222, "data_relocations_with_nonzero_addend": 0, "unresolved_code_targets": 0, "ambiguous_truncated_names": 0, "unattributable_duplicate_names": 0, "ibt_gate_enforced": false}
+make -C /lib/modules/7.0.0-44-generic/build M=/home/quack/nvdriver-build/nvdriver/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=/home/quack/nvdriver-build/nvdriver/kernel-open/Module.symvers modules
+make[1]: Entering directory '/usr/src/linux-headers-7.0.0-44-generic'
+make[2]: Entering directory '/home/quack/nvdriver-build/nvdriver/kernel-open/uvm_bridge'
+warning: the compiler differs from the one used to build the kernel
+  The kernel was built by: x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+  You are using:           gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+warning: pahole version differs from the one used to build the kernel
+  The kernel was built with: 131
+  You are using:             0
+make[2]: Leaving directory '/home/quack/nvdriver-build/nvdriver/kernel-open/uvm_bridge'
+make[1]: Leaving directory '/usr/src/linux-headers-7.0.0-44-generic'
+cd /home/quack/nvdriver-build/nvdriver && python3 tools/check_uvm_symbol_conformance.py
+{"passed": true, "required_symbols": 77, "exact_crc_matches": 77, "rust_ffi_backing": 76, "checks": {"stock_uvm_required_symbol_count_76": true, "all_stock_uvm_symbols_exported_by_bridge": true, "all_stock_uvm_modversions_crcs_match": true, "all_76_rust_ffi_handlers_linked_and_exported": true, "bridge_to_nvidia_rs_modversions_crcs_match": true, "no_direct_nvUvmInterface_collision_in_nvidia_rs": true}}
+make -C /home/quack/nvdriver-build/nvdriver/src/nvidia all
+make[1]: Entering directory '/home/quack/nvdriver-build/nvdriver/src/nvidia'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/home/quack/nvdriver-build/nvdriver/src/nvidia'
+make -C /lib/modules/7.0.0-44-generic/build M=/home/quack/nvdriver-build/nvdriver/kernel-open modules
+make[1]: Entering directory '/usr/src/linux-headers-7.0.0-44-generic'
+make[2]: Entering directory '/home/quack/nvdriver-build/nvdriver/kernel-open'
+warning: the compiler differs from the one used to build the kernel
+  The kernel was built by: x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+  You are using:           gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+warning: pahole version differs from the one used to build the kernel
+  The kernel was built with: 131
+  You are using:             0
+make[2]: Leaving directory '/home/quack/nvdriver-build/nvdriver/kernel-open'
+make[1]: Leaving directory '/usr/src/linux-headers-7.0.0-44-generic'
+cd /home/quack/nvdriver-build/nvdriver && python3 tools/check_kernel_module.py
+{"passed": true, "checks": {"data_relocation_targets_resolve_to_instructions": true, "module_present": true, "no_SIMD_x87_registers": true, "no_ARM64_NEON_FP": true, "no_ARM64_x18_clobber_under_scs": true, "no_naked_ret_under_rethunk": true, "no_bare_indirect_branch_under_retpoline": true, "no_unhardened_sls_return": true, "no_Rust_unwind_sections": true, "bounded_fixed_function_stack": true, "no_dynamic_RSP_subtraction": true, "no_RSP_redzone_reference": true, "endbr64_at_data_relocation_targets": true, "protocol_exports_present": true, "no_unresolved_private_or_Rust_runtime_symbols": true, "no_unsupported_GOT_relocations": true, "distinct_diagnostic_module_name": true, "no_PCI_aliases": true}, "largest_stack": 1000, "functions_without_endbr": 1912, "data_relocations_to_code": 222, "data_relocation_targets_without_endbr": 222, "data_relocations_with_nonzero_addend": 0, "unresolved_code_targets": 0, "ambiguous_truncated_names": 0, "unattributable_duplicate_names": 0, "ibt_gate_enforced": false}
+make -C /lib/modules/7.0.0-44-generic/build M=/home/quack/nvdriver-build/nvdriver/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=/home/quack/nvdriver-build/nvdriver/kernel-open/Module.symvers modules
+make[1]: Entering directory '/usr/src/linux-headers-7.0.0-44-generic'
+make[2]: Entering directory '/home/quack/nvdriver-build/nvdriver/kernel-open/modeset_bridge'
+warning: the compiler differs from the one used to build the kernel
+  The kernel was built by: x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+  You are using:           gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+warning: pahole version differs from the one used to build the kernel
+  The kernel was built with: 131
+  You are using:             0
+make[2]: Leaving directory '/home/quack/nvdriver-build/nvdriver/kernel-open/modeset_bridge'
+make[1]: Leaving directory '/usr/src/linux-headers-7.0.0-44-generic'
+cd /home/quack/nvdriver-build/nvdriver && python3 tools/check_modeset_symbol_conformance.py
+{"passed": true, "required_symbols": 2, "exact_crc_matches": 2, "rust_ffi_backing": 8, "symbol_crcs": {"nv_vma_start_write": {"stock": "0x06317661", "bridge": "0x06317661"}, "nvidia_get_rm_ops": {"stock": "0x3f7d91db", "bridge": "0x3f7d91db"}}, "checks": {"stock_required_nvidia_symbol_count_nonzero": true, "all_stock_modeset_drm_nvidia_symbols_exported_by_bridge": true, "all_stock_modeset_drm_modversions_crcs_match": true, "all_bridge_rust_ffi_handlers_linked_and_exported": true, "bridge_to_nvidia_rs_modversions_crcs_match": true, "no_direct_nvidia_get_rm_ops_collision_in_nvidia_rs": true}}
+== unload ==
+== install ==
+Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary ...
+85 records, 472613 bytes, sha256 681b0cee99790916693178bafef281d648113f6f653abb5a50ac9e43f803aecc
+gm20x.fw: 16 records, 150800 bytes, sha256 57a65111d17cb6c8bddd6dafb0603a16c0d0a5d6ac7f2c53db1d3ef95bd6d0ba
+gp100.fw: 10 records, 98216 bytes, sha256 b61c875bf3baeee493bc446c128b8f7a16ba86fe43c802fe41d5f4c4480e8f5c
+gp10x.fw: 10 records, 135376 bytes, sha256 f6c9c31d6321b3474c9bf54868ff8633d4143e671df880a70cfdbb16b02088c8
+== configure modprobe & autoload ==
+== configure udev drop-in /dev/nvidia* symlinks ==
+== reload ==
+modprobe: ERROR: could not insert 'nvidia_rs_uvm_bridge': Exec format error
+modprobe: ERROR: could not insert 'nvidia_rs_modeset_bridge': Exec format error
+ABORT: stock nvidia.ko is loaded; refusing to overwrite /dev/nvidia*.
+INSTALL_RC=1
