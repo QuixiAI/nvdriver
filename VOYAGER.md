@@ -63,8 +63,9 @@ Level-3 overlay, not a cap bypass.**
 ## Working rules (upstream baseline + Voyager deltas)
 
 `AGENTS.md` in this repo is the upstream project rulebook and is **not modified
-here**: the 7-step REA loop, exact-logic parity, the 31/31
-`tools/validate_all.sh` gate, the docs pointer map, and the
+here**: the 7-step REA loop, exact-logic parity, the `tools/validate_all.sh`
+gate (31 PASS + 2 environmental SKIPs locally: `native_compute`,
+`gsp_620_headers`), the docs pointer map, and the
 `[T]/[O]/[A]/[D]/[E]` evidence categories stay as upstream wrote them.
 
 Voyager deltas (this host, this fork):
@@ -89,8 +90,9 @@ Voyager deltas (this host, this fork):
 
 ## Explicitly not done
 
-- No module loaded, no GPU bound, no `install.sh` run. This is a built artifact
-  and a commit, nothing else.
+- The last window loaded the fork on GPU1, ran the 184/1 refusal and the 172/0
+  control, then restored stock `580.178.04`; no fork module is loaded now. No
+  `install.sh` was run.
 - The InfoROM PBL/RRL retired-page gate is **not** implemented yet. `voyager_deny_bdf`
   therefore refuses GPU0 (`02:00.0`) outright; that card stays on the stock driver.
   GPU1 is the only eligible card in this build.
@@ -106,9 +108,9 @@ Voyager deltas (this host, this fork):
 
 ## Phase 1 test (GPU1 only, mixed bind)
 
-1. Stop dsx (`target/release/dsx-server`), `nvidia-persistenced` and netdata
-   (their open fds block the sysfs unbind); keep stock `nvidia` on
-   GPU0.
+1. Stop the active 120B route (currently OSS120 `ft serve` on `:8020`),
+   `nvidia-persistenced` and netdata (their open fds block the sysfs unbind);
+   keep stock `nvidia` on GPU0. `dsx` is stopped and is not the route.
 2. Firmware pack:
    `install -D -m644 target/firmware /lib/firmware/nvidia-rs/580.178.04/gv100.fw`
 3. Unbind `0000:03:00.0` from stock, then:
