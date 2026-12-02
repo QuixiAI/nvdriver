@@ -184,6 +184,11 @@ pub fn runlist_command(
         (u32::from(runlist) << 20) | u32::from(entries),
     ])
 }
+/// The page-sized engine-owned USERD region of a parameterless (pre-Volta) channel:
+/// the 0x200 doorbell block plus the GPFIFO ring behind it, inside one 4 KiB page.
+pub const RAMFC_PAGE_BYTES: u64 = 0x1000;
+/// NVIDIA's USERD doorbell block size (GP100: `kchannelSetDefaultUserd_GM107` clears
+/// the first 0x200 bytes; GPFIFO entries start at +0x200).
 /// Original027749 (FIFO+3a0), applied after RAMFC construction. The USERD
 /// pointer also belongs in RAMFC8/c; runlist fields do not replace this step.
 pub fn userd_words(address: u64, aperture: Aperture) -> Result<[u32; 2], Error> {

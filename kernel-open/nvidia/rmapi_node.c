@@ -1487,6 +1487,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             length = 0;
             goto copy_top;
         }
+
         if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in, &nested_out,
                                     &nested_len) == 1 && nested_len) {
             nested = kvmalloc(nested_len, GFP_KERNEL);

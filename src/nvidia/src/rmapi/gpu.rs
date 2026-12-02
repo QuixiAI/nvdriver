@@ -4453,6 +4453,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
+            // gp100-cuda: pre-Volta CUDA queries the address space through the channel
+            // handle before mapping its USERD doorbell (stock 580 GP100 capture: d01 on
+            // the 0xc06f answers type 2 = FBMEM, matching the video-backed USERD page
+            // `map_memory` maps for `Kind::Channel`). Volta+ userlands never issue this
+            // query on a channel, so their exact refusal stays untouched.
+            Kind::Channel => {
+                if self
+                    .classes
+                    .channels
+                    .channel_userd(client, handle)
+                    .is_some_and(|(_, userd)| userd != 0)
+                {
+                    memory::ADDR_SPACE_FBMEM
+                } else {
+                    return status::NOT_SUPPORTED;
+                }
+            }
             _ => return status::NOT_SUPPORTED,
         };
         put(params, 8, kind);

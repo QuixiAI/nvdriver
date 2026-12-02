@@ -442,6 +442,10 @@ pub struct LiveEngine {
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
+    /// gp100-cuda: BAR1-visible carve that backs the engine-owned USERD pages of
+    /// parameterless (pre-Volta) channel allocations. 0 = not carved yet.
+    pub userd_pool: u64,
+    pub userd_next: u64,
     pub vram_floor: u64,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
@@ -522,6 +526,8 @@ impl LiveEngine {
             bar1_identity_base: 0,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
+            userd_pool: 0,
+            userd_next: 0,
             vram_floor: 0x7_e000_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
@@ -3160,6 +3166,42 @@ impl RegisterIo for LiveEngine {
 }
 
 impl Engine for LiveEngine {
+    /// gp100-cuda: an engine-owned USERD page for a parameterless channel alloc:
+    /// one zeroed VRAM 4 KiB page (the doorbell block plus the ring the engine
+    /// schedules). Freed with the engine (channels of a dead engine are dead too).
+    /// gp100-cuda: an engine-owned USERD page for a parameterless channel alloc.
+    /// Measured on GP100 against stock 580: the doorbell the driver answers for an
+    /// internally built channel is a BAR1 aperture address just below the 256 MiB
+    /// BAR1 window (BAR1 base + 0xfdf3000 on the P100), so these pages must live in
+    /// BAR1-visible video memory. Carve a 1 MiB pool there once (the engine's
+    /// regular cursor sits in the top VRAM band) and bump-allocate 4 KiB USERDs
+    /// from it; when the pool is exhausted the previous channels are gone with the
+    /// engine's users, so the pool is reused from its start.
+    fn internal_userd(&mut self, _gpu: u32) -> Option<u64> {
+        // Only the pre-Volta (legacy-attach) chips ask for this build; GV100 userlands
+        // always name a USERD memory, so their flow never reaches the hook, and the
+        // refusal stays exact for them.
+        if !self.arch_mode.is_legacy_8b_runlist() {
+            return None;
+        }
+        if self.userd_pool == 0 || self.userd_next >= self.userd_pool + 0x10_0000 {
+            let saved_cursor = self.vram_cursor;
+            let saved_floor = self.vram_floor;
+            self.vram_cursor = saved_cursor.min(0x1000_0000);
+            self.vram_floor = 0x0fc0_0000;
+            let pool = self.alloc_vram(0x10_0000, 0x10_0000);
+            self.vram_cursor = saved_cursor;
+            self.vram_floor = saved_floor;
+            let pool = pool?;
+            self.pramin_zero(pool, 0x10_0000);
+            self.flush_bus();
+            self.userd_pool = pool;
+            self.userd_next = pool;
+        }
+        let address = self.userd_next;
+        self.userd_next += 0x1000;
+        Some(address)
+    }
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
     }
@@ -4687,6 +4729,10 @@ impl LiveEnginePool {
 }
 
 impl Engine for LiveEnginePool {
+    fn internal_userd(&mut self, gpu: u32) -> Option<u64> {
+        self.by_gpu_mut(gpu)?.internal_userd(gpu)
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }

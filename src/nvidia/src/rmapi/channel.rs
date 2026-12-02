@@ -267,6 +267,15 @@ pub trait Engine {
     /// subcontext-mode group points there while no context share holds VEID 0. Level 6.
     fn dummy_page(&mut self, gpu: u32) -> Option<u64>;
 
+    /// gp100-cuda: pre-Volta userlands allocate a channel with `paramsSize 0`
+    /// (GP100-era CUDA). The original RM then builds the channel with an RM-owned
+    /// USERD page (`kfifoSetupUserD_GM107` zeroes the doorbell block and the GPFIFO
+    /// ring lives right behind it). Return the GPU physical address of a fresh
+    /// 4 KiB zeroed engine-owned USERD, or `None` when this driver cannot own one.
+    fn internal_userd(&mut self, _gpu: u32) -> Option<u64> {
+        None
+    }
+
     /// `kchangrpAllocFaultMethodBuffers_GV100` + `kchangrpMapFaultMethodBuffers_GV100`:
     /// one zeroed system-memory buffer of `gpuGetCeFaultMethodBufferSize` bytes per
     /// runqueue, mapped CPU-invisible into BAR2 (`kbusMapCpuInvisibleBar2Aperture`: BAR2
@@ -1596,24 +1605,42 @@ impl<A: RmAlloc> Table<A> {
         // kchannelCreateUserdMemDesc_GV100.
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
-        if userd_memory == 0 {
-            cleanup_rm_group(self, engine);
-            // The preallocated USERD of the BAR1 block; not implemented.
-            return status::NOT_SUPPORTED;
-        }
-        let Some(memory) = resolver.memory(request.client, userd_memory) else {
-            cleanup_rm_group(self, engine);
-            return status::OBJECT_NOT_FOUND;
+        // gp100-cuda: `userd_memory == 0` is the pre-Volta channel build (measured
+        // on GP100 against stock 580: CUDA declares paramsSize 0, the channel fields
+        // it writes are zero, and the original driver answers with an internally
+        // built USERD page and never reads the stale leading words). The engine owns
+        // that page (`Engine::internal_userd`); engines that do not answer keep the
+        // old refusal.
+        let internal_userd = if userd_memory == 0 {
+            match engine.internal_userd(request.gpu) {
+                Some(address) if userd_offset == 0 => address,
+                _ => {
+                    cleanup_rm_group(self, engine);
+                    // The preallocated USERD of the BAR1 block; not implemented.
+                    return status::NOT_SUPPORTED;
+                }
+            }
+        } else {
+            0
         };
-        let Backing::Video { offset: base, .. } = memory.backing else {
-            cleanup_rm_group(self, engine);
-            // USERD in system memory is not established.
-            return status::NOT_SUPPORTED;
+        let (base, size) = if internal_userd != 0 {
+            (internal_userd, fifo::RAMFC_PAGE_BYTES)
+        } else {
+            let Some(memory) = resolver.memory(request.client, userd_memory) else {
+                cleanup_rm_group(self, engine);
+                return status::OBJECT_NOT_FOUND;
+            };
+            let Backing::Video { offset: base, .. } = memory.backing else {
+                cleanup_rm_group(self, engine);
+                // USERD in system memory is not established.
+                return status::NOT_SUPPORTED;
+            };
+            (base, memory.size)
         };
         let Some(userd) = base.checked_add(userd_offset).filter(|_| {
             (userd_offset & !0x1ff)
                 .checked_add(fifo::USERD_BYTES as u64)
-                .is_some_and(|end| end <= memory.size)
+                .is_some_and(|end| end <= size)
         }) else {
             cleanup_rm_group(self, engine);
             return status::INVALID_ADDRESS;
@@ -1638,8 +1665,17 @@ impl<A: RmAlloc> Table<A> {
                 return status;
             }
         };
-        let gpfifo = quad(request.params, 8);
-        let entries = word(request.params, 0x10);
+        let mut gpfifo = quad(request.params, 8);
+        let mut entries = word(request.params, 0x10);
+        if internal_userd != 0 {
+            // The original parameterless build places the GPFIFO ring inside the
+            // channel's own USERD page, behind the 0x200 doorbell block, and picks
+            // the class default entry count.
+            gpfifo = internal_userd + fifo::USERD_BYTES as u64;
+            if entries == 0 {
+                entries = 256;
+            }
+        }
         // The physical channel (class 0xc572, `_nv019338rm` -> `_nv019368rm`): an internal
         // child of the channel's parent (the group or device) with a generated handle,
         // and a dependant of this channel.
