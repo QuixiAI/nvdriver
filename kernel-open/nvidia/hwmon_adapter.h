@@ -20,4 +20,10 @@ void nv_rs_hwmon_update(u32 gpu_id,
                         u32 gpu_util_pct,
                         u32 mem_util_pct);
 
+/* Update per-GPU power cap and thermal limits (non-zero arguments replace current values). */
+void nv_rs_hwmon_set_limits(u32 gpu_id,
+                            u32 power_cap_mw,
+                            u32 temp_max_c,
+                            u32 temp_crit_c);
+
 #endif
