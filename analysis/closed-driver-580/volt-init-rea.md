@@ -516,3 +516,25 @@ and returns without posting any VOLT group, so the PMU cannot halt and the
 ACR unload cannot leave `414300ff dead0007`. The experimental upload remains
 behind `volt_groups=1` for the day the OBJVOLT object/INIT client loop is
 ported. Module `7cb49d9f...`; full gate 989/0, 31 PASS + 2 SKIP.
+
+## Guard window 2026-12-02 21:28: VOLT skipped, no halt
+
+Module `7cb49d9f...` with `v100_p0_volt_uv=768750` and `volt_groups` at its
+default 0:
+
+```
+nvidia_rs: GV100 PMU VOLT skipped gpu=0x00000300 target=768750 uV:
+           OBJVOLT/INIT client-loop state not implemented;
+           keeping the boot rail and the 1290 MHz cap
+```
+
+- No `CMDSTEP` line, no `NOTE_DUMP`/halt block, no `414300ff dead0007`.
+- First open succeeded; `nvidia-smi` showed the card at 35 C, 0 MiB, 250 W.
+- Unbind + `rmmod` + stock restore passed; both V100-PCIE-32GB back on
+  `580.178.04`, 0 MiB, ECC 0/0, 877 MHz; `nvidia-persistenced` and `netdata`
+  restarted.
+- OSS120 reload started afterwards.
+
+The fail-closed guard closes the crash/power-cycle path. The experimental
+upload remains `volt_groups=1`; the next real unlock is the OBJVOLT/INIT
+client-loop port.
