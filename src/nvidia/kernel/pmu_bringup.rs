@@ -113,6 +113,7 @@ unsafe extern "C" {
         period: u32,
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
+    fn nv_rs_cmdmem_log(gpu_id: u32, present: u32, blocks: u32, largest_free: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
         gpu_id: u32,
@@ -3664,6 +3665,23 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
 
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
+
+    // Diagnostic for the R1 VOLT path: the group RPCs need a 3-4 block
+    // contiguous run in the PMU command memory. `load=0xd6d6d6d6` is
+    // 0x80|0x56 from `execute_with_scratch` before posting, so record the
+    // pool state before the first allocation.
+    let mem = {
+        let transport = field!(io, transport);
+        transport.command_memory_state()
+    };
+    match mem {
+        Some((blocks, largest_free)) => unsafe {
+            nv_rs_cmdmem_log(gpu_id, 1, blocks as u32, largest_free);
+        },
+        None => unsafe {
+            nv_rs_cmdmem_log(gpu_id, 0, 0, 0);
+        },
+    }
 
     // 1) Upload VOLT_DEVICE[0] (PWM VID0), VOLT_RAIL[0] (LOGIC), and VOLT_POLICY[0] (SINGLE_RAIL)
     //    BOARDOBJGRP headers + entry[0] structs to their exact 580.178.04 GV100 super-surface

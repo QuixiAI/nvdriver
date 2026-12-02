@@ -397,6 +397,14 @@ impl Transport {
         self.failed
     }
 
+    /// `Some((blocks, largest_free_bytes))` when the INIT command-memory pool
+    /// exists; `None` when `CommandMemory::new` rejected the INIT region.
+    pub fn command_memory_state(&self) -> Option<(usize, u32)> {
+        self.memory
+            .as_ref()
+            .map(|memory| (memory.block_count(), memory.largest_free_bytes()))
+    }
+
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
     /// object's _nv051831rm): nothing is ready or pending afterwards.
     pub fn shut_down(&mut self) {
