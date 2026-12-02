@@ -152,6 +152,9 @@ pub trait Io {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus>;
     /// _nv053004rm(…, 0x2d) and the client notifications after INIT.
     fn init_done(&mut self) -> Result<(), NvStatus>;
+    /// A command-publication step failed. `step` is a small code and
+    /// `status` is the value the caller would get. The default is a no-op.
+    fn command_step(&mut self, _unit: u8, _function: u8, _step: u8, _status: NvStatus) {}
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus>;
     /// The light-secure manager's Falcon lookup (_nv043198rm): `None` when the
     /// Falcon is unknown, else its byte +3ac.
@@ -648,39 +651,98 @@ impl Transport {
         }
         request[0xc..0x10].fill(0);
         request[4] = STATUS_PRESET;
+        let unit = request[1];
+        let function = request[2];
         match request[0] & 3 {
             0 => {}
             1 => return Ok(NO_CALLBACK),
-            _ => return Err(NOT_SUPPORTED),
+            _ => {
+                io.command_step(unit, function, 1, NOT_SUPPORTED);
+                return Err(NOT_SUPPORTED);
+            }
         }
-        let mut timeout = io.timeout_start()?;
+        let mut timeout = match io.timeout_start() {
+            Ok(timeout) => timeout,
+            Err(status) => {
+                io.command_step(unit, function, 2, status);
+                return Err(status);
+            }
+        };
         let sequence = (self.last_sequence + 1) % SEQUENCES;
         let heap_bytes = (request.len().saturating_add(scratch_bytes) + 0x17) & !3;
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
-        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
+        let memory = match self.memory.as_mut() {
+            Some(memory) => memory,
+            None => {
+                io.command_step(unit, function, 3, NOT_SUPPORTED);
+                return Err(NOT_SUPPORTED);
+            }
+        };
         let heap_offset = match memory.allocate(heap_bytes as u16) {
-            Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
+            Allocation::Allocated { offset } => match u16::try_from(offset) {
+                Ok(offset) => offset,
+                Err(_) => {
+                    io.command_step(unit, function, 6, INVALID_STATE);
+                    return Err(INVALID_STATE);
+                }
+            },
             // `_nv055426rm` reports 0x51 and asks the caller to poll again.
             // Do not flatten this to NOT_SUPPORTED: that made the VOLT log
             // read as a PMU rejection when the command was never posted.
-            Allocation::Pending => return Err(NvStatus(0x51)),
-            Allocation::Rejected(status) => return Err(status),
+            Allocation::Pending => {
+                io.command_step(unit, function, 4, NvStatus(0x51));
+                return Err(NvStatus(0x51));
+            }
+            Allocation::Rejected(status) => {
+                io.command_step(unit, function, 5, status);
+                return Err(status);
+            }
         };
         self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let index = match io.read32(queue.head()) {
+            Ok(index) => index,
+            Err(status) => {
+                io.command_step(unit, function, 7, status);
+                return Err(status);
+            }
+        };
+        if let Err(status) = io.read32(queue.head()) {
+            io.command_step(unit, function, 8, status);
+            return Err(status);
+        }
+        if let Err(status) = io.read32(queue.head()) {
+            io.command_step(unit, function, 9, status);
+            return Err(status);
+        }
         if index >= ELEMENTS {
+            io.command_step(unit, function, 10, INVALID_STATE);
             return Err(INVALID_STATE);
         }
         let (header, _) =
-            command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
-                .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
-        io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+            match command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
+            {
+                Some(header) => header,
+                None => {
+                    io.command_step(unit, function, 11, INVALID_STATE);
+                    return Err(INVALID_STATE);
+                }
+            };
+        if let Err(status) =
+            io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)
+        {
+            io.command_step(unit, function, 12, status);
+            return Err(status);
+        }
+        if let Err(status) = io.bus_flush() {
+            io.command_step(unit, function, 13, status);
+            return Err(status);
+        }
+        if let Err(status) = io.write32(queue.head(), (index + 1) % ELEMENTS) {
+            io.command_step(unit, function, 14, status);
+            return Err(status);
+        }
         self.pending = Some(Pending {
             queue,
             sequence,
@@ -694,14 +756,24 @@ impl Transport {
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
         self.pending = None;
-        let status = waited?;
+        let status = match waited {
+            Ok(status) => status,
+            Err(status) => {
+                io.command_step(unit, function, 15, status);
+                return Err(status);
+            }
+        };
         if status != NvStatus::OK {
+            io.command_step(unit, function, 16, status);
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
             return Ok(status);
         }
         Ok(match firmware_status(request[5]) {
-            NvStatus(0x2a) => NOT_SUPPORTED,
+            NvStatus(0x2a) => {
+                io.command_step(unit, function, 17, NOT_SUPPORTED);
+                NOT_SUPPORTED
+            }
             status => status,
         })
     }

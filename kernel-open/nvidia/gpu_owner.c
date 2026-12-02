@@ -186,6 +186,11 @@ void nv_rs_cmdmem_log(u32 gpu_id, u32 present, u32 blocks, u32 largest_free)
     pr_info("nvidia_rs: GV100 PMU CMDMEM gpu=0x%08x present=%u blocks=%u largest_free=%u\n",
             gpu_id, present, blocks, largest_free);
 }
+void nv_rs_cmd_step_log(u32 gpu_id, u32 unit, u32 function, u32 step, u32 status)
+{
+    pr_info("nvidia_rs: PMU CMDSTEP gpu=0x%08x unit=0x%x func=0x%x step=%u status=0x%x\n",
+            gpu_id, unit, function, step, status);
+}
 static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");

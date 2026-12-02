@@ -114,6 +114,7 @@ unsafe extern "C" {
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_cmdmem_log(gpu_id: u32, present: u32, blocks: u32, largest_free: u32);
+    fn nv_rs_cmd_step_log(gpu_id: u32, unit: u32, function: u32, step: u32, status: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
         gpu_id: u32,
@@ -1298,6 +1299,24 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     /// No client engine exists on this path.
     fn init_done(&mut self) -> Result<(), NvStatus> {
         Ok(())
+    }
+    /// Log the failing command-publication step when the VOLT override is
+    /// active. The CMDSTEP line names allocation/surface/flush/head/wait
+    /// instead of leaving a bare `Err(0x56)` in the VOLT status.
+    fn command_step(&mut self, unit: u8, function: u8, step: u8, status: NvStatus) {
+        if unsafe { nv_rs_v100_p0_volt_uv() } == 0 {
+            return;
+        }
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(self.registers.pci_token()) };
+        unsafe {
+            nv_rs_cmd_step_log(
+                gpu_id,
+                u32::from(unit),
+                u32::from(function),
+                u32::from(step),
+                status.0,
+            );
+        }
     }
     fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
         self.section()
@@ -2515,25 +2534,26 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
             if io.budget_left(STEP_INIT) && wait_init(&mut io) {
                 self.steps |= STEP_INIT;
                 self.ran = true;
-                // R1: upload the VOLT groups while the command-memory pool is
-                // still fresh (the original builds them in the INIT stage).
-                // After the video boots the pool had no 3-4 block run left and
-                // `execute_with_scratch` returned 0x80|0x56 before the PMU saw
-                // any group (load=0xd6d6d6d6).
-                #[cfg(not(nv_rs_edu_guest))]
-                if override_uv != 0 && unsafe { nv_rs_runtime_engines() } {
-                    let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
-                    let (raised, live) =
-                        runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
-                    volt_raised = raised;
-                    live_volt_uv = live;
-                }
                 if io.budget_left(STEP_SEC2) {
                     sec2_attempted = true;
                     if sec2_start(&mut io, self.descriptor) {
                         self.steps |= STEP_SEC2;
                         if io.budget_left(STEP_FECS) && fecs_discover(&mut io, loaded) {
                             self.steps |= STEP_FECS;
+                            // R1: upload the VOLT groups after SEC2/FECS and
+                            // before the video boots. The pool is still fresh
+                            // (no NVDEC/NVENC commands yet), and this avoids
+                            // touching the PMU/super-surface before SEC2: the
+                            // pre-SEC2 placement is a candidate for the
+                            // `414300ff dead0007` ACR-region alarm.
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if override_uv != 0 && unsafe { nv_rs_runtime_engines() } {
+                                let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                                let (raised, live) =
+                                    runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
+                                volt_raised = raised;
+                                live_volt_uv = live;
+                            }
                             #[cfg(not(nv_rs_edu_guest))]
                             if unsafe { nv_rs_runtime_engines() } {
                                 if let Some(nvdec_wpr_addr) = self.nvdec_wpr_addr {
