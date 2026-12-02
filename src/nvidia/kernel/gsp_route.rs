@@ -28,6 +28,19 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
+    #[cfg(not(test))]
+    fn nv_rs_hwmon_update(
+        gpu_id: u32,
+        temp_c: u32,
+        power_mw: u32,
+        volt_uv: u32,
+        gpc_mhz: u32,
+        mem_mhz: u32,
+        gpu_util_pct: u32,
+        mem_util_pct: u32,
+    );
+    #[cfg(not(test))]
+    fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
 }
 
 const CLASS_ROOT: u32 = 0;
@@ -595,9 +608,106 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
+    } else if matches!(
+        cmd,
+        0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
+    ) {
+        sync_hwmon_from_gsp_reply(node, m.gpu, cmd, params);
     }
     wr(top, 28, 0);
     Some(0)
+}
+
+/// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`
+/// and Linux `/sys/class/hwmon` without issuing extra RPCs.
+#[inline(never)]
+fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u8]) {
+    use nv_rs_core::rmapi::nvml_ctrl;
+    match cmd {
+        0x2080_a61f => {
+            if let Some(mw) = nvml_ctrl::parse_pmgr_pwr_limit_mw(params) {
+                #[cfg(not(test))]
+                unsafe {
+                    nv_rs_hwmon_set_limits(gpu_id, mw, 0, 0);
+                }
+                let _ = (gpu_id, mw);
+            }
+            return;
+        }
+        0x2080_8546 => {
+            if let Some((ev, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(params) {
+                let (max_c, crit_c) = match ev {
+                    0x0d => (temp_c, 0),
+                    0x16 => (0, temp_c),
+                    _ => return,
+                };
+                #[cfg(not(test))]
+                unsafe {
+                    nv_rs_hwmon_set_limits(gpu_id, 0, max_c, crit_c);
+                }
+                let _ = (gpu_id, max_c, crit_c);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let Some(f) = node.gpus.facts_mut(gpu_id) else {
+        return;
+    };
+    let mut updated = false;
+    match cmd {
+        0x2080_0513 => {
+            if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(params) {
+                f.temp_celsius = c as i32;
+                updated = true;
+            }
+        }
+        0x2080_a613 => {
+            if let Some(mw) = nvml_ctrl::parse_pmgr_pwr_monitor_mw(params) {
+                f.live_power_mw = mw;
+                updated = true;
+            }
+        }
+        0x2080_9004 => {
+            let (gpc, mclk) = nvml_ctrl::parse_clk_info_v2_khz(params);
+            if let Some(khz) = gpc {
+                f.live_gpc_khz = khz;
+                updated = true;
+            }
+            if let Some(khz) = mclk {
+                f.live_mclk_khz = khz;
+                updated = true;
+            }
+        }
+        0x2080_a097 => {
+            let (gpu_pct, mem_pct) = nvml_ctrl::parse_perf_util_v2_pct(params);
+            if let Some(pct) = gpu_pct {
+                f.live_gpu_util_pct = pct;
+                updated = true;
+            }
+            if let Some(pct) = mem_pct {
+                f.live_mem_util_pct = pct;
+                updated = true;
+            }
+        }
+        _ => {}
+    }
+    if updated {
+        #[cfg(not(test))]
+        unsafe {
+            nv_rs_hwmon_update(
+                gpu_id,
+                f.temp_celsius.max(0) as u32,
+                f.live_power_mw,
+                f.live_volt_uv,
+                f.live_gpc_khz / 1000,
+                f.live_mclk_khz / 1000,
+                f.live_gpu_util_pct,
+                f.live_mem_util_pct,
+            );
+        }
+    }
 }
 
 /// Overrides client-VRAM heap indices (`HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12,
