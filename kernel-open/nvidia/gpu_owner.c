@@ -97,9 +97,9 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
-static unsigned int v100_p0_gpc_ndiv = 172;
+static unsigned int v100_p0_gpc_ndiv = 184;
 module_param(v100_p0_gpc_ndiv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Voyager policy: read-only, pinned at 172 = 1290MHz (below the card's 1380MHz stock boost). Upstream defaults 190/1425MHz and 204/1530MHz are overclocks and are not reachable here; 0 would leave the boot 555MHz clock");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Voyager policy: read-only, pinned at 184 = 1380MHz (the card's stock boost). 172 = 1290MHz is the conservative fallback if the stock point is unstable. 187 = 1402.5MHz is the 1.5% guard-band ceiling and is not the default; 190/1425 and 204/1530 are overclocks and are not reachable here");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0444);

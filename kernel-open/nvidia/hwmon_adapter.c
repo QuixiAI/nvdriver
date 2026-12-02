@@ -4,7 +4,7 @@
  *
  * Exposes standard lm-sensors / btop / nvtop / Prometheus node_exporter channels:
  *   - temp1_input (millidegrees C), temp1_max (83000), temp1_crit (90000)
- *   - power1_average (microwatts), power1_cap (300000000)
+ *   - power1_average (microwatts), power1_cap (250000000)
  *   - in0_input (millivolts)
  * plus live GPU clock & utilization sysfs attributes:
  *   - gpc_clock_mhz, mem_clock_mhz, gpu_util_pct, mem_util_pct
@@ -103,7 +103,7 @@ static int nv_rs_hwmon_read(struct device *dev,
             return 0;
         }
         if (attr == hwmon_power_cap) {
-            *val = 300000000L;
+            *val = 250000000L;
             return 0;
         }
         return -EOPNOTSUPP;
