@@ -637,7 +637,9 @@ impl QueueRing {
         if self.pages <= 1 {
             return 0;
         }
-        let used = (self.write_ptr.wrapping_add(self.pages) - self.read_ptr) % self.pages;
+        let w = self.write_ptr % self.pages;
+        let r = self.read_ptr % self.pages;
+        let used = if w >= r { w - r } else { self.pages - r + w };
         self.pages - 1 - used
     }
 
@@ -646,15 +648,16 @@ impl QueueRing {
         if elem_pages == 0 || elem_pages > self.free_pages() {
             return Err(Error::QueueFull);
         }
-        let start = self.write_ptr;
-        self.write_ptr = (self.write_ptr + elem_pages) % self.pages;
+        let start = self.write_ptr % self.pages;
+        self.write_ptr = ((start as u64 + elem_pages as u64) % self.pages as u64) as u32;
         Ok(start)
     }
 
     /// Advances `read_ptr` by `elem_pages` after consuming a message.
     pub fn consume(&mut self, elem_pages: u32) {
         if self.pages != 0 {
-            self.read_ptr = (self.read_ptr + elem_pages) % self.pages;
+            let r = self.read_ptr % self.pages;
+            self.read_ptr = ((r as u64 + elem_pages as u64) % self.pages as u64) as u32;
         }
     }
 }
@@ -1957,5 +1960,22 @@ mod tests {
         assert!(buf[..ecc_len]
             .windows(b"RMEnableEcc".len())
             .any(|w| w == b"RMEnableEcc"));
+    }
+
+    #[test]
+    fn queue_ring_handles_unnormalized_pointers_without_underflow() {
+        let ring = QueueRing {
+            pages: 16,
+            read_ptr: 40,  // normalized = 8
+            write_ptr: 20, // normalized = 4 -> used = 12, free = 3
+        };
+        assert_eq!(ring.free_pages(), 3);
+        let mut ring2 = ring;
+        assert_eq!(ring2.reserve(3), Ok(4));
+        assert_eq!(ring2.write_ptr, 7);
+        assert_eq!(ring2.free_pages(), 0);
+        ring2.consume(4);
+        assert_eq!(ring2.read_ptr, 12);
+        assert_eq!(ring2.free_pages(), 4);
     }
 }

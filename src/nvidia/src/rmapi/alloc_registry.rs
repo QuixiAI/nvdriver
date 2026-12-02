@@ -99,13 +99,25 @@ impl AllocLedger {
         if ptr == 0 || count == 0 {
             return None;
         }
-        let slot = slots.iter_mut().find(|s| s.is_none())?;
-        self.next_token = self.next_token.wrapping_add(1);
-        if self.next_token == 0 {
-            self.next_token = 1;
+        let free_idx = slots.iter().position(|s| s.is_none())?;
+        // Advance next_token past 0 and past any still-live token in case of u64 wrap.
+        let mut token = self.next_token;
+        let mut unique = false;
+        for _ in 0..=slots.len() {
+            token = token.wrapping_add(1);
+            if token == 0 {
+                token = 1;
+            }
+            if !slots.iter().flatten().any(|r| r.token == token) {
+                unique = true;
+                break;
+            }
         }
-        let token = self.next_token;
-        *slot = Some(AllocRecord {
+        if !unique {
+            return None;
+        }
+        self.next_token = token;
+        slots[free_idx] = Some(AllocRecord {
             token,
             ptr,
             count,
@@ -277,6 +289,9 @@ impl DmaMapLedger {
         dm_ptr: usize,
     ) -> bool {
         if alloc_ptr == 0 || dev_ptr == 0 || dm_ptr == 0 {
+            return false;
+        }
+        if Self::find(slots, alloc_ptr, gpu_id, dev_ptr) != 0 {
             return false;
         }
         let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {
@@ -479,6 +494,56 @@ mod tests {
         assert!(!ledger.is_live_gen(0, gen0));
         assert!(ledger.is_live_gen(0, gen_reused));
     }
+
+    #[test]
+    fn bar_validation_and_ledgers_reject_oob_overflow_and_duplicates() {
+        let mut ledger = GpuSlotLedger::new();
+        let gen0 = ledger
+            .activate(
+                0,
+                0x0000_b300,
+                u64::MAX - 0xfff,
+                0x2000,
+                0x20_0000_0000,
+                0x1_0000,
+            )
+            .unwrap();
+        // BAR0 physical address overflow and zero-length are rejected.
+        assert_eq!(ledger.validate_bar0_map(0, gen0, 0, 0), None);
+        assert_eq!(ledger.validate_bar0_map(0, gen0, 0x1000, 0x1000), None);
+
+        // BAR1 raw_off must lie within [aligned_off, aligned_off + aligned_len).
+        assert_eq!(
+            ledger.validate_bar1_map(0, gen0, 0x2000, 0x1000, 0x1fff),
+            None
+        );
+        assert_eq!(
+            ledger.validate_bar1_map(0, gen0, 0x2000, 0x1000, 0x3000),
+            None
+        );
+        assert_eq!(ledger.validate_bar1_map(0, gen0, 0x2000, 0, 0x2000), None);
+
+        // FileMappingLedger rejects physical address overflow.
+        let mut fm = [None; 2];
+        assert_eq!(
+            FileMappingLedger::insert_io(&mut fm, 0x10, u64::MAX - 0x10, 0x100, 1, 6),
+            Err(false)
+        );
+
+        // DmaMapLedger rejects duplicate (alloc_ptr, gpu_id, dev_ptr).
+        let mut dm = [None; 4];
+        assert!(DmaMapLedger::insert(&mut dm, 0x1000, 1, 0xd1, 0xa1));
+        assert!(!DmaMapLedger::insert(&mut dm, 0x1000, 1, 0xd1, 0xa2));
+
+        // AllocLedger skips live tokens on u64 wrap and never returns 0.
+        let mut alloc = AllocLedger::new();
+        let mut slots = [None; 4];
+        let t1 = alloc.insert(&mut slots, 0x1000, 1, false).unwrap();
+        assert_eq!(t1, 1);
+        alloc.next_token = u64::MAX;
+        let t2 = alloc.insert(&mut slots, 0x2000, 1, false).unwrap();
+        assert_eq!(t2, 2);
+    }
 }
 
 /// One-shot per-file mmap context record owned by [`FileMappingLedger`].
@@ -542,7 +607,7 @@ impl FileMappingLedger {
         protection: u32,
         caching: u32,
     ) -> Result<(), bool> {
-        if owner == 0 || io_bytes == 0 {
+        if owner == 0 || io_bytes == 0 || io_phys.checked_add(io_bytes).is_none() {
             return Err(false);
         }
         if slots.iter().flatten().any(|r| r.owner == owner) {
@@ -697,12 +762,15 @@ impl GpuSlotLedger {
         if !s.live
             || s.generation != generation
             || s.bar0 == 0
+            || length == 0
             || offset > s.bar0_size
             || length > s.bar0_size - offset
         {
             return None;
         }
-        Some(s.bar0 + offset)
+        let start = s.bar0.checked_add(offset)?;
+        start.checked_add(length)?;
+        Some(start)
     }
 
     pub fn validate_bar1_map(
@@ -717,11 +785,17 @@ impl GpuSlotLedger {
         if !s.live
             || s.generation != generation
             || s.bar1 == 0
+            || aligned_len == 0
             || aligned_off > s.bar1_size
             || aligned_len > s.bar1_size - aligned_off
+            || raw_off < aligned_off
+            || raw_off - aligned_off >= aligned_len
         {
             return None;
         }
-        Some((s.bar1 + aligned_off, s.bar1 + raw_off))
+        let aligned_phys = s.bar1.checked_add(aligned_off)?;
+        aligned_phys.checked_add(aligned_len)?;
+        let raw_phys = s.bar1.checked_add(raw_off)?;
+        Some((aligned_phys, raw_phys))
     }
 }

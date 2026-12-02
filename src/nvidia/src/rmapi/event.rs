@@ -205,15 +205,29 @@ impl<A: RmAlloc> Table<A> {
             status::INSUFFICIENT_RESOURCES
         } else {
             match self.os.ensure_slot() {
-                Some(slot) => {
-                    self.serial += 1;
-                    *slot = Some(OsEvent {
-                        client,
-                        fd,
-                        file,
-                        serial: self.serial,
-                    });
-                    status::OK
+                Some(_) => {
+                    let mut serial = self.serial;
+                    loop {
+                        serial = serial.wrapping_add(1);
+                        if serial == 0 {
+                            serial = 1;
+                        }
+                        if !self.os.iter().flatten().any(|r| r.serial == serial) {
+                            break;
+                        }
+                    }
+                    self.serial = serial;
+                    if let Some(slot) = self.os.ensure_slot() {
+                        *slot = Some(OsEvent {
+                            client,
+                            fd,
+                            file,
+                            serial,
+                        });
+                        status::OK
+                    } else {
+                        status::INSUFFICIENT_RESOURCES
+                    }
                 }
                 None => status::INSUFFICIENT_RESOURCES,
             }
@@ -338,5 +352,31 @@ impl<A: RmAlloc> Table<A> {
                 *slot = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alloc_os_event_serial_wraps_safely_skipping_zero_and_active() {
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut top1 = [0u8; ESCAPE_BYTES];
+        put(&mut top1, 0, 0xc1d0_0001);
+        put(&mut top1, 8, 10);
+        table.alloc_os_event(1, &mut top1).unwrap();
+        assert_eq!(word(&top1, 12), status::OK.0);
+        let first_serial = table.record(0xc1d0_0001, 10).unwrap().serial;
+        assert_eq!(first_serial, 1);
+
+        // Simulate u64::MAX wrap: must skip 0 and active serial 1, picking 2.
+        table.serial = u64::MAX;
+        let mut top2 = [0u8; ESCAPE_BYTES];
+        put(&mut top2, 0, 0xc1d0_0001);
+        put(&mut top2, 8, 11);
+        table.alloc_os_event(1, &mut top2).unwrap();
+        assert_eq!(word(&top2, 12), status::OK.0);
+        assert_eq!(table.record(0xc1d0_0001, 11).unwrap().serial, 2);
     }
 }

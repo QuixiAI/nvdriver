@@ -599,6 +599,10 @@ pub trait Engine {
     ) -> NvStatus {
         status::OK
     }
+
+    /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
+    /// (used to roll back partial scatter DMA mappings when a later segment fails).
+    fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -1345,33 +1349,45 @@ impl<A: RmAlloc> Table<A> {
 
     /// The error notifier of a new channel: `hObjectError` or the group's, looked up as
     /// a Memory object. A handle that names no usable memory leaves the channel without
-    /// a notifier (the original only asserts).
-    fn notifier(resolver: &dyn Resolver, client: u32, handle: u32) -> Option<Notifier> {
+    /// a notifier (the original only asserts), except non-contiguous scattered video memory
+    /// which is explicitly rejected so notifications are never silently dropped.
+    fn notifier(
+        resolver: &dyn Resolver,
+        client: u32,
+        handle: u32,
+    ) -> Result<Option<Notifier>, NvStatus> {
         if handle == 0 {
-            return None;
+            return Ok(None);
         }
-        let memory = resolver.memory(client, handle)?;
+        let Some(memory) = resolver.memory(client, handle) else {
+            return Ok(None);
+        };
         match memory.backing {
             Backing::System {
                 pages,
                 kernel_mapped,
                 ..
-            } => Some(Notifier {
+            } => Ok(Some(Notifier {
                 memory: handle,
                 pages,
                 video: None,
                 size: memory.size,
                 kernel_mapped,
-            }),
-            Backing::Video { offset, .. } => Some(Notifier {
+            })),
+            Backing::Video {
+                offset,
+                scatter_id: 0,
+                ..
+            } => Ok(Some(Notifier {
                 memory: handle,
                 pages: 0,
                 video: Some(offset),
                 size: memory.size,
                 kernel_mapped: false,
-            }),
+            })),
+            Backing::Video { .. } => Err(status::NOT_SUPPORTED),
             // Virtual memory with a kernel-mapped DMA mapping is not established here.
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -1462,7 +1478,7 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
-        let notifier = Self::notifier(
+        let notifier = match Self::notifier(
             resolver,
             request.client,
             if error != 0 {
@@ -1470,7 +1486,13 @@ impl<A: RmAlloc> Table<A> {
             } else {
                 group.error_notifier
             },
-        );
+        ) {
+            Ok(notifier) => notifier,
+            Err(st) => {
+                cleanup_rm_group(self, engine);
+                return st;
+            }
+        };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
         if members != 0 && group.legacy != (share_handle == 0) {
@@ -1611,9 +1633,14 @@ impl<A: RmAlloc> Table<A> {
                 cleanup_rm_group(self, engine);
                 return status::OBJECT_NOT_FOUND;
             };
-            let Backing::Video { offset: base, .. } = memory.backing else {
+            let Backing::Video {
+                offset: base,
+                scatter_id: 0,
+                ..
+            } = memory.backing
+            else {
                 cleanup_rm_group(self, engine);
-                // USERD in system memory is not established.
+                // USERD in system memory or non-contiguous video memory is not supported.
                 return status::NOT_SUPPORTED;
             };
             let Some(addr) = base.checked_add(userd_offset).filter(|_| {
@@ -2198,6 +2225,9 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
+        if params.len() < 3 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
@@ -2297,6 +2327,9 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
+        if params.len() < 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
@@ -2318,6 +2351,9 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
+        if params.len() < 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
@@ -2402,6 +2438,9 @@ impl<A: RmAlloc> Table<A> {
     /// 0x906f0101 `NV906F_CTRL_GET_CLASS_ENGINEID` (16 bytes: hObject, classEngineID,
     /// classID, engineID).
     pub fn class_engine_id(&self, client: u32, handle: u32, params: &mut [u8]) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let object = word(params, 0);
         if object == 0 {
             return status::OBJECT_NOT_FOUND;
@@ -2433,6 +2472,9 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &mut [u8],
     ) -> NvStatus {
+        if params.len() < 4 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
@@ -2553,6 +2595,9 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+        if let Some(group) = self.group_mut(client, group_handle) {
+            group.in_use = false;
+        }
         let _ = self.submit_runlist(engine, gpu, runlist);
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -2617,6 +2662,9 @@ impl<A: RmAlloc> Table<A> {
     /// from `pChannelHandleList`; on return it holds the channel ids to copy out to
     /// `pChannelList`.
     pub fn channel_list(&self, client: u32, params: &mut [u8], nested: &mut [u8]) -> NvStatus {
+        if params.len() < 4 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let count = word(params, 0) as usize;
         if count == 0 {
             // embedded_param_copy.c: rmapiParamsAcquire on paramCopies[0]
@@ -2651,6 +2699,9 @@ impl<A: RmAlloc> Table<A> {
         client: u32,
         params: &mut [u8],
     ) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         // CliGetKernelChannel.
         let handle = word(params, 0);
         let Some(channel) = self.channel(client, handle) else {
@@ -2756,7 +2807,8 @@ impl<A: RmAlloc> Table<A> {
         let result = engine.promote_ctx(gpu_id, group_id, ch_id, ch_inst, &entries[..entry_count]);
         if result == status::OK && has_main {
             for slot in self.channels.iter_mut().flatten() {
-                if slot.gpu == gpu_id && slot.group == group_handle {
+                if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
+                {
                     slot.bound = true;
                 }
             }
@@ -2807,7 +2859,8 @@ impl<A: RmAlloc> Table<A> {
         let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
-                if slot.gpu == gpu_id && slot.group == group_handle {
+                if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
+                {
                     slot.bound = false;
                 }
             }
@@ -3166,5 +3219,302 @@ fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> 
 impl<A: RmAlloc> RunlistOwner for Table<A> {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
         Table::submit_runlist(self, engine, gpu, runlist)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::rmapi::memory::NoOs;
+
+    struct DummyResolver;
+    impl Resolver for DummyResolver {
+        fn space(&self, _: u32, _: u32) -> Result<SpaceInfo, NvStatus> {
+            Err(status::OBJECT_NOT_FOUND)
+        }
+        fn memory(&self, _: u32, _: u32) -> Option<MemoryInfo> {
+            None
+        }
+    }
+
+    struct PromoteEngine;
+    impl Engine for PromoteEngine {
+        fn present(&self, _: u32) -> bool {
+            true
+        }
+        fn kernel_ids(&mut self, _: u32) -> KernelIds {
+            KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 64,
+            }
+        }
+        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
+            RamfcPolicy {
+                flag_3f9: false,
+                engine_mode_84c: None,
+                subdevice: 0,
+            }
+        }
+        fn timestamp(&mut self, _: u32) -> [u32; 2] {
+            [0, 0]
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            Some(0x1000)
+        }
+        fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+            Ok([0x2000, 0x3000])
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
+            Ok(Instance {
+                address: 0x4000,
+                aperture: Aperture::Video,
+            })
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
+        fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> NvStatus {
+            status::OK
+        }
+        fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
+        fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> NvStatus {
+            status::OK
+        }
+        fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn instance_flush(&mut self, _: u32, _: Instance) {}
+        fn instance_modify(&mut self, _: u32, _: Instance, _: u32, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+            status::OK
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+            status::OK
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
+            Ok((DEFAULT_TIMESLICE_TIMEOUT, DEFAULT_TIMESLICE_SCALE))
+        }
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+            status::OK
+        }
+        fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
+            status::OK
+        }
+        fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [ContextBuffer; CONTEXT_BUFFERS],
+        ) -> Result<usize, NvStatus> {
+            Ok(0)
+        }
+        fn promote_ctx(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: Instance,
+            _: &[PromoteEntry],
+        ) -> NvStatus {
+            status::OK
+        }
+        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
+            status::OK
+        }
+    }
+
+    #[test]
+    fn channel_controls_reject_short_param_buffers() {
+        let mut table = Table::new();
+        let mut engine = NoEngine;
+        let mut os = NoOs;
+        let resolver = DummyResolver;
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, 1, 2, &[0u8; 2]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            table.set_timeslice(&mut engine, 1, 2, &[0u8; 7]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            table.preempt(&mut engine, 1, 2, &[0u8; 7]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            table.class_engine_id(1, 2, &mut [0u8; 15]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            table.work_submit_token(&mut engine, &mut os, 1, 2, &mut [0u8; 3]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            table.channel_list(1, &mut [0u8; 3], &mut []),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            table.context_buffer_size(&mut engine, &resolver, 1, &mut [0u8; 15]),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    #[test]
+    fn promote_and_evict_ctx_do_not_clobber_other_clients_with_same_group_handle() {
+        let mut table = Table::new();
+        let mut engine = PromoteEngine;
+        let shared_group_handle = 0xcaf0_0001u32;
+        let shared_chan_handle = 0xcaf0_0002u32;
+        for (idx, client) in [0xc1d0_0001u32, 0xc1d0_0002u32].into_iter().enumerate() {
+            let g_slot = table.groups.alloc_slot().unwrap();
+            table.groups[g_slot] = Some(Group {
+                client,
+                handle: shared_group_handle,
+                gpu: 0,
+                space: None,
+                error_notifier: 0,
+                engine_param: 0,
+                id: idx as u32,
+                unique_id: (idx + 1) as u32,
+                runlist: 0,
+                runlist_assigned: true,
+                timeslice_us: DEFAULT_TIMESLICE_US,
+                legacy: false,
+                subcontexts: 0,
+                method_buffers: [0x2000, 0x3000],
+                context: 0,
+                graphics_context: 0,
+                legacy_shares: [0; 2],
+                in_use: false,
+            });
+            let c_slot = table.channels.alloc_slot().unwrap();
+            table.channels[c_slot] = Some(Channel {
+                client,
+                handle: shared_chan_handle,
+                physical: 0,
+                gpu: 0,
+                group: shared_group_handle,
+                share: 0,
+                space: 0,
+                veid: 0,
+                id: idx as u32,
+                cid: (idx + 1) as u32,
+                runlist: 0,
+                runlist_set: true,
+                runqueue: 0,
+                flag_3b0: false,
+                instance: Instance {
+                    address: 0x4000 + (idx as u64) * 0x1000,
+                    aperture: Aperture::Video,
+                },
+                userd_memory: 0,
+                userd_base: 0,
+                userd: 0,
+                gpfifo: 0,
+                entries: 16,
+                notifier: None,
+                token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+                disables: 0,
+                bound: false,
+                enabled: false,
+                on_runlist: false,
+                context_bound: false,
+                rm_group: 0,
+            });
+        }
+
+        // Client 1 promotes MAIN buffer -> only client 1's channel becomes bound.
+        let mut promote = [0u8; 560];
+        put(&mut promote, 12, 0xc1d0_0001);
+        put(&mut promote, 16, shared_chan_handle);
+        put(&mut promote, 40, 1); // entryCount = 1, buffer_id = 0 (MAIN)
+        assert_eq!(
+            table.promote_ctx(&mut engine, 0xc1d0_0001, &promote),
+            status::OK
+        );
+        assert!(
+            table
+                .channel(0xc1d0_0001, shared_chan_handle)
+                .unwrap()
+                .bound
+        );
+        assert!(
+            !table
+                .channel(0xc1d0_0002, shared_chan_handle)
+                .unwrap()
+                .bound
+        );
+
+        // Client 2 promotes MAIN buffer, then client 1 evicts -> client 2 stays bound.
+        put(&mut promote, 12, 0xc1d0_0002);
+        assert_eq!(
+            table.promote_ctx(&mut engine, 0xc1d0_0002, &promote),
+            status::OK
+        );
+        assert!(
+            table
+                .channel(0xc1d0_0002, shared_chan_handle)
+                .unwrap()
+                .bound
+        );
+
+        let mut evict = [0u8; 20];
+        put(&mut evict, 12, 0xc1d0_0001);
+        put(&mut evict, 16, shared_chan_handle);
+        assert_eq!(
+            table.evict_ctx(&mut engine, 0xc1d0_0001, &evict),
+            status::OK
+        );
+        assert!(
+            !table
+                .channel(0xc1d0_0001, shared_chan_handle)
+                .unwrap()
+                .bound
+        );
+        assert!(
+            table
+                .channel(0xc1d0_0002, shared_chan_handle)
+                .unwrap()
+                .bound
+        );
     }
 }

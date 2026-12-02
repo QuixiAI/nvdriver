@@ -51,7 +51,10 @@ impl L2CachePartition {
         io: &mut impl RegisterIo,
         requested_bytes: u32,
     ) -> Result<u32, NvStatus> {
-        let bytes_per_way = self.total_l2_bytes / u32::from(self.total_ways.max(1));
+        if self.total_ways == 0 {
+            return Err(NvStatus(0x40));
+        }
+        let bytes_per_way = self.total_l2_bytes / u32::from(self.total_ways);
         if bytes_per_way == 0 {
             return Err(NvStatus(0x40));
         }
@@ -63,6 +66,9 @@ impl L2CachePartition {
         let clamped_ways = ways.min(self.max_persisting_ways);
 
         let cur = io.read32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_2)?;
+        if cur == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
         let next = (cur & !0x001f_0000) | (u32::from(clamped_ways) << 16);
         io.write32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_2, next)?;
         self.active_persisting_ways = clamped_ways;
@@ -79,6 +85,9 @@ impl L2CachePartition {
             return Err(NvStatus(0x1f));
         }
         let cur = io.read32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_3)?;
+        if cur == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
         let next = (cur & !0x1f) | u32::from(ways);
         io.write32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_3, next)?;
         self.max_sysmem_ways = ways;
@@ -130,5 +139,19 @@ mod tests {
         );
         l2.set_max_sysmem_ways(&mut regs, 10).unwrap();
         assert_eq!(regs.mgmt3 & 0x1f, 10);
+
+        regs.mgmt2 = u32::MAX;
+        regs.mgmt3 = u32::MAX;
+        assert_eq!(
+            l2.set_persisting_l2_bytes(&mut regs, 1024 * 1024),
+            Err(NvStatus(0x0f))
+        );
+        assert_eq!(l2.set_max_sysmem_ways(&mut regs, 8), Err(NvStatus(0x0f)));
+
+        l2.total_ways = 0;
+        assert_eq!(
+            l2.set_persisting_l2_bytes(&mut regs, 0),
+            Err(NvStatus(0x40))
+        );
     }
 }

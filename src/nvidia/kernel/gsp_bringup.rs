@@ -9,7 +9,7 @@
 //! REA symbols wired from `nv-kernel.o_binary` (580.178.04):
 //! - `_nv054965rm` / `_nv054967rm`: `rpc_message_header_v` init
 //! - `_nv000343rm` / `_nv000342rm`: `GspMsgQueueSendCommand` / `ReceiveStatusMessage`
-//! - `_nv013893rm`: `CONTINUATION_RECORD` (`0x47`) fragmentation & reassembly
+//! - `_nv013893rm`: `CONTINUATION_RECORD` (`0x47`) fragmentation (send side only, #60)
 //! - `_nv041450rm`: `kgspWaitForRmInitDone` (`GSP_INIT_DONE` `0x1001`, `GSP_RUN_CPU_SEQUENCER` `0x1002`, `GSP_POST_NOCAT_RECORD` `0x1020`)
 //! - `_nv054434rm`: `ALLOC_ROOT` (`0x02`)
 //! - `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`)
@@ -107,6 +107,7 @@ unsafe extern "C" {
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
+    fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
@@ -796,7 +797,7 @@ impl SequencerHost for GspPciHost<'_> {
 /// (`GspPciHost` in live kernel mode, or a synthetic GSP-RM responder in unit tests).
 ///
 /// Mirrors the exact 580.178.04 RPC dispatch sequence (`_nv013008rm` / `_nv013890rm` /
-/// `_nv013893rm` `CONTINUATION_RECORD` fragmentation & reassembly) and handles async
+/// `_nv013893rm` `CONTINUATION_RECORD` fragmentation, send side only) and handles async
 /// `GSP_RUN_CPU_SEQUENCER` (`0x1002`) and `GSP_POST_NOCAT_RECORD` (`0x1020`) events
 /// arriving on the status queue while waiting for a synchronous RPC reply.
 pub struct GspRpcEngine {
@@ -1825,29 +1826,52 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
         bootstrap_begun = true;
-        if unsafe { nv_rs_unlock_ada_tensor() } {
-            use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
+        {
+            use nv_rs_core::gpu::ada_tensor_unlock::{
+                probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus,
+                TensorFp32Rate,
+            };
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-            match try_unlock_ada_tensor(&mut guard) {
-                AdaUnlockStatus::Unlocked {
-                    ss0_after,
-                    ss1_after,
-                    ..
-                } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 1, 0, ss0_after, ss1_after);
-                },
-                AdaUnlockStatus::AlreadyUnlocked => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 2, 0, 0, 0);
-                },
-                AdaUnlockStatus::PlmLocked { plm } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, 0, 0);
-                },
-                AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
-                },
-                AdaUnlockStatus::BusError => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
-                },
+            let probe = probe_tensor_speed_select(&mut guard);
+            let mut final_rate = probe.rate;
+            if unsafe { nv_rs_unlock_ada_tensor() } {
+                match try_unlock_tensor_fp32_acc(&mut guard) {
+                    AdaUnlockStatus::Unlocked {
+                        ss0_after,
+                        ss1_after,
+                        ..
+                    } => {
+                        final_rate = TensorFp32Rate::Full;
+                        unsafe {
+                            nv_rs_ada_tensor_unlock_log(
+                                gpu_id, 1, probe.plm, ss0_after, ss1_after,
+                            );
+                        }
+                    }
+                    AdaUnlockStatus::AlreadyUnlocked => {
+                        final_rate = TensorFp32Rate::Full;
+                        unsafe {
+                            nv_rs_ada_tensor_unlock_log(
+                                gpu_id, 2, probe.plm, probe.ss0, probe.ss1,
+                            );
+                        }
+                    }
+                    AdaUnlockStatus::PlmLocked { plm } => unsafe {
+                        nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, probe.ss0, probe.ss1);
+                    },
+                    AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
+                        nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
+                    },
+                    AdaUnlockStatus::BusError => {
+                        final_rate = TensorFp32Rate::Unknown;
+                        unsafe {
+                            nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
             }
         }
         unsafe {

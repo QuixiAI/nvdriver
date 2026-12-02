@@ -1195,6 +1195,10 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -1218,8 +1222,57 @@ impl LiveEngine {
         Some(())
     }
 
+    /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
+    /// covering `va`, returning `None` if any intermediate table is absent.
+    #[inline(never)]
+    fn walk_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
+        let mut read_next = |entry_addr: u64| -> Option<u64> {
+            let existing = u64::from(self.pramin_read32(entry_addr))
+                | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
+            if (existing & 0x3) == 2 {
+                Some((existing >> 8) << 12)
+            } else {
+                None
+            }
+        };
+        let i3 = (va >> 47) & 0x3;
+        let pde2 = read_next(pde3 + i3 * 8)?;
+        let i2 = (va >> 38) & 0x1ff;
+        let pde1 = read_next(pde2 + i2 * 8)?;
+        let i1 = (va >> 29) & 0x1ff;
+        let pde0 = read_next(pde1 + i1 * 8)?;
+        let i0 = (va >> 21) & 0xff;
+        read_next(pde0 + i0 * 16 + 8)
+    }
+
+    /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
+    /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
+    #[inline(never)]
+    pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
+        if !self.active || self.pci.is_null() || self.rm_default_pdb == 0 || size == 0 {
+            return;
+        }
+        let pde3 = self.rm_default_pdb;
+        let page_count = size.div_ceil(0x1000);
+        let mut idx = 0u64;
+        while idx < page_count {
+            let va = va_base + idx * 0x1000;
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(page_count - idx);
+            if let Some(pte4k) = self.walk_v2_pte4k(pde3, va) {
+                for i in 0..chunk {
+                    self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                }
+            }
+            idx += chunk;
+        }
+        self.flush_bus();
+        self.flush_tlb(pde3);
+    }
+
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
-    /// RM-managed default VA space and invalidates the MMU TLB.
+    /// RM-managed default VA space and invalidates the MMU TLB. Rolls back any partially written
+    /// PTEs if intermediate page-table allocation fails midway.
     #[inline(never)]
     pub fn map_rm_default_vram(
         &mut self,
@@ -1233,11 +1286,21 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
+        vram_phys.checked_add(span - 1)?;
         let kind_bits = (u64::from(pte_kind) & 0xff) << 56;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            let pte4k = self.walk_or_alloc_v2_pte4k(pde3, va)?;
+            let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) else {
+                if idx > 0 {
+                    self.unmap_rm_default_vram(va_base, idx * 0x1000);
+                }
+                return None;
+            };
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
@@ -1327,46 +1390,75 @@ impl LiveEngine {
     /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
     /// and caches them so subsequent RM user runlist rebuilds preserve them.
     #[inline(never)]
-    pub fn uvm_submit_ce_runlist(&mut self, runlist: u32, entries: &[(u16, u16, u64, u64)]) {
-        if !self.active || self.pci.is_null() || (runlist as usize) >= MAX_RUNLISTS {
-            return;
+    pub fn uvm_submit_ce_runlist(
+        &mut self,
+        runlist: u32,
+        entries: &[(u16, u16, u64, u64)],
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if (runlist as usize) >= MAX_RUNLISTS {
+            return status::INVALID_ARGUMENT;
         }
         let rl = runlist as usize;
-        self.uvm_rl_entries[rl].clear_and_free();
+        let mut next = KernelVec::new();
         for &src in entries.iter() {
-            let _ = self.uvm_rl_entries[rl].push(src);
+            if next.push(src).is_none() {
+                next.clear_and_free();
+                return status::NO_MEMORY;
+            }
         }
+        let mut prev = core::mem::replace(&mut self.uvm_rl_entries[rl], next);
         let gpu_id = self.gpu_id;
-        if self.runlist_begin(gpu_id, runlist) != status::OK {
-            return;
+        let st = self.runlist_begin(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
         }
-        let _ = self.runlist_submit(gpu_id, runlist);
+        let st = self.runlist_submit(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
+        }
+        prev.clear_and_free();
+        status::OK
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
     #[inline(never)]
-    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) {
+    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
-        let _ = self.disable(gpu_id, hw_chid);
-        let _ = self.preempt_group(gpu_id, hw_tsg_id, true, None);
+        let st = self.disable(gpu_id, hw_chid);
+        if st != status::OK {
+            return st;
+        }
+        let st = self.preempt_group(gpu_id, hw_tsg_id, true, None);
         self.flush_bus();
+        st
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
     /// snapshot channel status, unbind CCSR, and flush bus.
     #[inline(never)]
-    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) {
+    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
         self.runlist_flush(gpu_id);
-        let _ = self.channel_status(gpu_id, hw_chid);
-        let _ = self.unbind(gpu_id, hw_chid);
+        let ch_st = self.channel_status(gpu_id, hw_chid);
+        if ch_st == u32::MAX {
+            return status::RESOURCE_LOST;
+        }
+        let st = self.unbind(gpu_id, hw_chid);
         self.flush_bus();
+        st
     }
 
     /// Migrates a UVM VA space's top-level PDE3 to UVM's externally allocated page directory
@@ -2212,7 +2304,10 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
-        crate::rmapi_node::signal_hbm_instability(self.gpu_id);
+        crate::rmapi_node::signal_hbm_instability(
+            self.gpu_id,
+            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::CeTimeout,
+        );
         if self.stop_scrub_ce(runlists) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
             ScrubCeOutcome::Unavailable
@@ -3295,6 +3390,10 @@ impl Engine for LiveEngine {
         } else {
             status::NO_MEMORY
         }
+    }
+
+    fn unmap_default_vram(&mut self, _gpu: u32, va: u64, size: u64) {
+        self.unmap_rm_default_vram(va, size);
     }
 
     fn method_buffers_alloc(
@@ -5155,6 +5254,12 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.map_default_vram(gpu, va, vram_phys, size, pte_kind),
             None => status::OK,
+        }
+    }
+
+    fn unmap_default_vram(&mut self, gpu: u32, va: u64, size: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.unmap_default_vram(gpu, va, size);
         }
     }
 }
