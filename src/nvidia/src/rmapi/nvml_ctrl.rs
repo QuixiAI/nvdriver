@@ -1358,9 +1358,9 @@ pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
         }
         let opcode = get(params, base + 8);
         let arg = get(params, base + 12);
-        let is_gpu_temp =
-            (opcode == 0x1500 && arg == 0) || ((opcode == 0x101 || opcode == 0x301) && arg == 1);
-        if is_gpu_temp {
+        // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_CURRENT_TEMP_OPCODE (arg 0 = GPU sensor).
+        // Do not match 0x101 (GET_INFO_TARGET_TYPE) or 0x301 (GET_INFO_PROVIDER_TYPE).
+        if opcode == 0x1500 && arg == 0 {
             let temp = get(params, base + 16);
             if (1..=150).contains(&temp) {
                 return Some(temp);
@@ -1521,6 +1521,20 @@ mod tests {
         put(&mut therm, 24 + 12, 0);
         assert_eq!(thermal_system_execute_v2(50, &mut therm), status::OK);
         assert_eq!(parse_thermal_system_execute_v2_temp_c(&therm), Some(50));
+
+        // 0x101 (GET_INFO_TARGET_TYPE) and 0x301 (GET_INFO_PROVIDER_TYPE) must not be treated as temps.
+        for (op, arg, val) in [(0x101u32, 1u32, 2u32), (0x301u32, 1u32, 4u32)] {
+            let mut q = [0u8; 1432];
+            put(&mut q, 0, 1);
+            put(&mut q, 8, 0x2c);
+            put(&mut q, 20, 1);
+            put(&mut q, 24, 0);
+            put(&mut q, 24 + 4, 1);
+            put(&mut q, 24 + 8, op);
+            put(&mut q, 24 + 12, arg);
+            put(&mut q, 24 + 16, val);
+            assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
+        }
 
         // 0x2080_8546 thermal slowdown (0x0d = 97 C) and shutdown (0x16 = 100 C)
         let mut ev = [0u8; 24];
