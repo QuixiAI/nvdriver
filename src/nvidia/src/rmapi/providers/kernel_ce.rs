@@ -100,8 +100,10 @@ impl CeMapping {
     /// target chip, filling unused `pce2lce` slots with `PCE_ASSIGNED_LCE_NONE` (`0xf`).
     ///
     /// On Maxwell (`GM10x`/`GM20x`), there is no `0x104040` PCE2LCE crossbar (`pce_count == 0`,
-    /// `grce_count == 0`), so the fixed CE0..CE2 topology is returned directly without failing on
-    /// `0xbadfxxxx` reads of unimplemented Pascal/Volta registers.
+    /// `grce_count == 0`), so the fixed Maxwell CE topology is returned directly without failing on
+    /// `0xbadfxxxx` reads of unimplemented Pascal/Volta registers:
+    /// - `GM10x` (`0x110`, e.g. Tesla M10 / Quadro K1200, #245): CE0 (async) + CE2 (GRCE) (`0x05`).
+    /// - `GM20x` (`0x120`, e.g. GM200/GM204/GM206): CE0..CE2 (`0x07`).
     pub fn from_registers_for_arch(
         arch: [u32; 3],
         values: &[u32; PCE_COUNT + GRCE_COUNT],
@@ -110,9 +112,14 @@ impl CeMapping {
         let grce_count = grce_count_for_arch(arch);
         if pce_count == 0 && grce_count == 0 {
             let mut pce2lce = [PCE_ASSIGNED_LCE_NONE; PCE_COUNT];
-            pce2lce[0] = 0;
-            pce2lce[1] = 1;
-            pce2lce[2] = 2;
+            if arch[0] == 0x110 {
+                pce2lce[0] = 0;
+                pce2lce[1] = 2;
+            } else {
+                pce2lce[0] = 0;
+                pce2lce[1] = 1;
+                pce2lce[2] = 2;
+            }
             return Some(Self {
                 pce2lce,
                 grce: [0; GRCE_COUNT],
@@ -336,5 +343,10 @@ mod tests {
             .expect("Maxwell must succeed even when PCE2LCE/GRCE registers read 0xbad");
         // LCE 0, 1, 2 are live; LCE 3..8 are stubbed.
         assert_eq!(mapping.stubbed(), 0x1f8);
+
+        // Maxwell1 GM107 (Tesla M10, #245): CE0 (async) and CE2 (GRCE) are live; CE1 is absent.
+        let gm107 = CeMapping::from_registers_for_arch([0x110, 7, 0xa2], &values)
+            .expect("GM107 must succeed even when PCE2LCE/GRCE registers read 0xbad");
+        assert_eq!(gm107.stubbed(), 0x1fa);
     }
 }

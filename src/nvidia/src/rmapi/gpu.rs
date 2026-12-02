@@ -3447,8 +3447,10 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
 ///   in `CeMapping` (`_nv019120rm` + `_nv057479rm`), falling back to `0x0f` if all PCEs read
 ///   unassigned (`0xf`), and encodes GRCE (`0x01e3` shared / `0x01e1` dedicated) and async CE
 ///   (`0x03e4` / `0x03e8` / `0x03e0`) capability words per `_nv018962rm` + `_nv039741rm`.
-/// - Maxwell (`GM10x`/`GM20x`, `0x110`/`0x120`): exposes the fixed CE0..CE2 topology (`0x07`:
-///   GRCE0 `0x01e1`, async CE1 `0x03e4`, async CE2 `0x03e8`).
+/// - Maxwell (`GM10x`/`GM20x`, `0x110`/`0x120`): in `_nv018962rm`, Maxwell has `0x45b == 0`
+///   (no `0x80` PCE-LCE capability bit), CE2 is GRCE (`0x0361`), and CE0 (plus CE1 on GM20x)
+///   are async CEs (`0x0360`), matching stock 580.178.04 GM107 Tesla M10 capture (`present = 0x05`,
+///   `capsTbl[0] = 0x0360`, `capsTbl[2] = 0x0361`, #245).
 pub fn ce_all_caps_for_arch(
     arch: [u32; 3],
     mapping: &CeMapping,
@@ -3459,36 +3461,39 @@ pub fn ce_all_caps_for_arch(
         return ce_all_caps(active_nvlink_mask, params);
     }
     clear(params);
-    let lce_bits = (1u32 << kernel_ce::LCE_COUNT) - 1;
-    let unstubbed = (!mapping.stubbed()) & lce_bits;
-    let present_mask: u32 = match arch[0] {
-        0x110 | 0x120 => {
-            let m = unstubbed & 0x07;
+    if arch[0] == 0x110 || arch[0] == 0x120 {
+        let lce_bits = (1u32 << kernel_ce::LCE_COUNT) - 1;
+        let unstubbed = (!mapping.stubbed()) & lce_bits;
+        let default_mask = if arch[0] == 0x110 { 0x05 } else { 0x07 };
+        let present_mask = {
+            let m = unstubbed & default_mask;
             if m != 0 {
                 m
             } else {
-                0x07
+                default_mask
             }
-        }
-        0x130 => {
-            if unstubbed != 0 {
-                unstubbed
-            } else {
-                0x0f
+        };
+        let mut lce = 0usize;
+        while lce < 3 {
+            if (present_mask >> lce) & 1 != 0 {
+                // Maxwell `_nv018962rm`: CE2 is GRCE (`0x0361`), CE0/CE1 are async CEs (`0x0360`).
+                let cap: u16 = if lce == 2 { 0x0361 } else { 0x0360 };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
             }
+            lce += 1;
         }
-        _ => {
-            if unstubbed != 0 {
-                unstubbed
-            } else {
-                0x0f
-            }
+        if params.len() >= 0x84 {
+            put(params, 0x80, present_mask);
         }
-    };
-    let grce_limit = match arch[0] {
-        0x110 | 0x120 => 1usize,
-        _ => kernel_ce::GRCE_COUNT,
-    };
+        return status::OK;
+    }
+    let lce_bits = (1u32 << kernel_ce::LCE_COUNT) - 1;
+    let unstubbed = (!mapping.stubbed()) & lce_bits;
+    let present_mask: u32 = if unstubbed != 0 { unstubbed } else { 0x0f };
+    let grce_limit = kernel_ce::GRCE_COUNT;
     let mut async_idx = 0usize;
     let mut lce = 0usize;
     while lce < kernel_ce::LCE_COUNT {

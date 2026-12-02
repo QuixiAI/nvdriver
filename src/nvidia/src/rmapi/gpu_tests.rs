@@ -1541,6 +1541,22 @@ fn ce_all_caps_succeeds_for_pascal_gp102_gp100_and_maxwell_end_to_end() {
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x0000);
 
+    // Maxwell GM107 (Tesla M10, boot0 = 0x117000a2, #245): matches exact stock 580.178.04 reply
+    // (present = 0x05, capsTbl[0] = 0x0360 async CE, capsTbl[2] = 0x0361 GRCE).
+    let mut gm107_vals = [0u32; ATTACH_REGISTERS.len()];
+    for v in &mut gm107_vals[2..13] {
+        *v = 0xbadf_5040;
+    }
+    let (m10_st, m10_params) = run_case(0x1170_00a2, gm107_vals);
+    assert_eq!(m10_st, status::OK.0);
+    assert_eq!(
+        u64::from_le_bytes(m10_params[0x80..0x88].try_into().unwrap()),
+        0x05
+    );
+    assert_eq!(u16::from_le_bytes([m10_params[0], m10_params[1]]), 0x0360);
+    assert_eq!(u16::from_le_bytes([m10_params[2], m10_params[3]]), 0x0000);
+    assert_eq!(u16::from_le_bytes([m10_params[4], m10_params[5]]), 0x0361);
+
     // Maxwell GM206 (boot0 = 0x126000a1): all PCE2LCE/GRCE registers read 0xbadfxxxx.
     let mut gm206_vals = [0u32; ATTACH_REGISTERS.len()];
     for v in &mut gm206_vals[2..13] {
@@ -1552,9 +1568,9 @@ fn ce_all_caps_succeeds_for_pascal_gp102_gp100_and_maxwell_end_to_end() {
         u64::from_le_bytes(mx_params[0x80..0x88].try_into().unwrap()),
         0x07
     );
-    assert_eq!(u16::from_le_bytes([mx_params[0], mx_params[1]]), 0x01e1);
-    assert_eq!(u16::from_le_bytes([mx_params[2], mx_params[3]]), 0x03e4);
-    assert_eq!(u16::from_le_bytes([mx_params[4], mx_params[5]]), 0x03e8);
+    assert_eq!(u16::from_le_bytes([mx_params[0], mx_params[1]]), 0x0360);
+    assert_eq!(u16::from_le_bytes([mx_params[2], mx_params[3]]), 0x0360);
+    assert_eq!(u16::from_le_bytes([mx_params[4], mx_params[5]]), 0x0361);
 }
 
 #[test]
