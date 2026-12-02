@@ -69,8 +69,41 @@ static int append_bytes(const char *buf, size_t len) {
 }
 
 #ifdef NV_CAPTURE_IO_URING
+enum { RING_MIN_RECORD_BYTES = 64 * 1024 };
 static struct io_uring capture_ring;
 static pid_t ring_owner;
+static int ring_active;
+
+static void close_ring(void) {
+    if (ring_active) io_uring_queue_exit(&capture_ring);
+    ring_active = 0;
+    ring_owner = 0;
+}
+
+static void finish_ring(void) {
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    pthread_mutex_lock(&lock);
+    if (ring_owner == getpid()) close_ring();
+    /* Earlier atexit handlers can still append using the trace descriptor. */
+    pthread_mutex_unlock(&lock);
+    pthread_setcancelstate(cancel_state, NULL);
+}
+
+static int start_ring(void) {
+    int rc = io_uring_queue_init(2, &capture_ring, 0);
+    if (rc < 0) {
+        dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: %s\n", strerror(-rc));
+        ring_owner = 0;
+        return 0;
+    }
+    ring_active = 1;
+    if (atexit(finish_ring)) {
+        dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: cannot register cleanup\n");
+        close_ring();
+    }
+    return ring_active;
+}
 
 static int append_with_ring(size_t len) {
     /* Complete each append before returning to the workload. _exit() and
@@ -87,7 +120,12 @@ static int append_with_ring(size_t len) {
 
     rc = cqe->res;
     io_uring_cqe_seen(&capture_ring, cqe);
-    if (rc == -EINTR || rc == -EOPNOTSUPP) return append_bytes(record, len);
+    if (rc == -EOPNOTSUPP) {
+        dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: trace writes are unsupported\n");
+        close_ring();
+        return append_bytes(record, len);
+    }
+    if (rc == -EINTR) return append_bytes(record, len);
     if (rc < 0) return -rc;
     /* A suffix would be a separate append and could cross another writer's
      * record. Treat a short regular-file write as an incomplete trace. */
@@ -97,28 +135,13 @@ static int append_with_ring(size_t len) {
 
 static int append_record(size_t len, pid_t pid) {
 #ifdef NV_CAPTURE_IO_URING
-    if (ring_owner == pid) return append_with_ring(len);
+    if (len >= RING_MIN_RECORD_BYTES && ring_owner == pid && (ring_active || start_ring()))
+        return append_with_ring(len);
 #else
     (void)pid;
 #endif
     return append_bytes(record, len);
 }
-
-#ifdef NV_CAPTURE_IO_URING
-static void finish_async_output(void) {
-    int cancel_state;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
-    pthread_mutex_lock(&lock);
-    if (ring_owner == getpid()) {
-        io_uring_queue_exit(&capture_ring);
-        ring_owner = 0;
-    }
-    /* Earlier atexit handlers can still issue ioctls. Keep the close-on-exec
-     * descriptor available for synchronous appends until process teardown. */
-    pthread_mutex_unlock(&lock);
-    pthread_setcancelstate(cancel_state, NULL);
-}
-#endif
 
 static void before_fork(void) {
     saved_fork_errno = errno;
@@ -160,16 +183,7 @@ static void open_output(void) {
     }
     capture_fd = fd;
 #ifdef NV_CAPTURE_IO_URING
-    if (path) {
-        int rc = io_uring_queue_init(2, &capture_ring, 0);
-        if (rc < 0) {
-            dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: %s\n", strerror(-rc));
-        } else if (atexit(finish_async_output)) {
-            io_uring_queue_exit(&capture_ring);
-        } else {
-            ring_owner = getpid();
-        }
-    }
+    if (path) ring_owner = getpid();
 #endif
 }
 

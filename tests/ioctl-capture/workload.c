@@ -30,6 +30,10 @@ static void late_ioctl(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "small-only") == 0) {
+        emit(1, 0x22, 4096);
+        _exit(0);
+    }
     if (argc == 2 && strcmp(argv[1], "quick-exit") == 0) {
         emit(1, 0xbb, PAYLOAD);
         emit(1, 0x22, 64);

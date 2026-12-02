@@ -17,8 +17,11 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `captures/NAME.jsonl`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
-- `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
-  `diff` aligns a candidate with it step by step and gates on a baseline.
+- `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript.
+  `diff` checks status and size directly when the sequence of step keys matches, and aligns
+  other sequences before comparing them. Baseline entries cover one occurrence each. An absent
+  baseline starts with zero allowances. Empty or unreadable captures leave the prior baseline
+  in place, and successful updates replace it atomically.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
@@ -30,11 +33,12 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.
 
-Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed to use the ring for
-appends to the JSONL capture file. The recorder completes each whole-record append before returning
-from the ioctl wrapper, including when the application later calls `_exit` or `exec`. Forked
-children and late exit handlers use synchronous writes. The recorder also uses synchronous writes
-when the kernel disallows ring setup.
+Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed for hybrid JSONL
+output. Encoded records under 64 KiB use direct writes. The first record at or above 64 KiB
+initializes the ring on demand. Each whole-record append completes before the ioctl wrapper
+returns, including when the application later calls `_exit` or `exec`. Forked children and late
+exit handlers use synchronous writes. The recorder also uses synchronous writes when the kernel
+or filesystem cannot use the ring.
 This setting applies to trace output. CUDA and RM/UVM calls use their existing interfaces.
 Recordings can contain process data. The capture script stages files privately and publishes a new
 trace only after a nonempty capture succeeds. Failed and timed-out captures leave the previous trace

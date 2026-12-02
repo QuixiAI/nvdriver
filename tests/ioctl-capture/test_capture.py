@@ -23,8 +23,10 @@ class CaptureTests(unittest.TestCase):
             workload = work / "workload"
             trace = work / "trace.jsonl"
             cc = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
-            subprocess.run(cc + ["-shared", "-fPIC", "-pthread", str(SOURCE), "-o", str(shim), "-ldl", *flags],
-                           check=True)
+            probe = ([str(FIXTURES / "uring_probe.c"), "-Wl,--wrap=io_uring_queue_init",
+                      "-Wl,--wrap=io_uring_submit_and_wait"] if flags else [])
+            subprocess.run(cc + ["-shared", "-fPIC", "-pthread", str(SOURCE), *probe,
+                                 "-o", str(shim), "-ldl", *flags], check=True)
             subprocess.run(cc + ["-shared", "-fPIC", str(FIXTURES / "fixture.c"), "-o", str(fixture)], check=True)
             subprocess.run(cc + [str(FIXTURES / "workload.c"), "-o", str(workload)], check=True)
             env = dict(os.environ, NV_CAPTURE_OUT=str(trace), LD_PRELOAD=f"{shim}:{fixture}")
@@ -32,6 +34,9 @@ class CaptureTests(unittest.TestCase):
             self.assertNotIn(b"NV_CAPTURE_ERROR", result.stderr)
             if expect_ring:
                 self.assertNotIn(b"io_uring unavailable", result.stderr)
+            if probe and b"io_uring unavailable" not in result.stderr:
+                self.assertEqual(result.stderr.count(b"fixture: ring setup"), 1)
+                self.assertEqual(result.stderr.count(b"fixture: ring submit"), 24)
 
             with trace.open() as stream:
                 records = [json.loads(line) for line in stream]
@@ -51,9 +56,16 @@ class CaptureTests(unittest.TestCase):
             self.assertNotIn(b"NV_CAPTURE_ERROR", result.stderr)
             if expect_ring:
                 self.assertNotIn(b"io_uring unavailable", result.stderr)
+            if probe and b"io_uring unavailable" not in result.stderr:
+                self.assertEqual(result.stderr.count(b"fixture: ring submit"), 1)
             with trace.open() as stream:
                 sizes = [len(bytes.fromhex(json.loads(line)["pin"])) for line in stream]
             self.assertEqual(sizes, [65536, 64])
+            trace.unlink()
+            result = subprocess.run([workload, "small-only"], env=env, timeout=20,
+                                    capture_output=True, check=True)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(len(bytes.fromhex(json.loads(trace.read_text())["pin"])), 4096)
 
     def test_sync_capture(self):
         self.check_capture([])
@@ -78,22 +90,30 @@ class CaptureTests(unittest.TestCase):
             shutil.copy2(SOURCE.with_name("capture_stock.sh"), tools)
             captures = work / "captures"
             captures.mkdir()
+            commands = work / "bin"
+            commands.mkdir()
+            # Exercise shell publication without depending on the test host's GPU health.
+            for name, script in (("cat", "printf '0\\n'\n"), ("ps", "exit 0\n")):
+                stub = commands / name
+                stub.write_text("#!/bin/sh\n" + script)
+                stub.chmod(0o700)
+            env = dict(os.environ, PATH=f"{commands}:{os.environ['PATH']}")
             sentinel = work / "sentinel"
             sentinel.write_text("previous file\n")
             trace = captures / "sample.jsonl"
             trace.symlink_to(sentinel)
             command = ["sh", str(tools / "capture_stock.sh"), "run", "sample", "--", "sh", "-c"]
             failed = subprocess.run(command + ['printf "partial\\n" > "$NV_CAPTURE_OUT"; exit 7'],
-                                    timeout=10, capture_output=True)
+                                    env=env, timeout=10, capture_output=True)
             self.assertEqual(failed.returncode, 7, failed.stderr)
             self.assertTrue(trace.is_symlink())
             incomplete = subprocess.run(command + ['printf "partial\\n" > "$NV_CAPTURE_OUT"; '
                                                     'printf "progressNV_CAPTURE_ERROR: simulated\\n" >&2'],
-                                        timeout=10, capture_output=True)
+                                        env=env, timeout=10, capture_output=True)
             self.assertEqual(incomplete.returncode, 1, incomplete.stderr)
             self.assertTrue(trace.is_symlink())
             subprocess.run(command + ['printf "{}\\n" > "$NV_CAPTURE_OUT"'],
-                           timeout=10, check=True, capture_output=True)
+                           env=env, timeout=10, check=True, capture_output=True)
             self.assertFalse(trace.is_symlink())
             self.assertEqual(trace.read_text(), "{}\n")
             self.assertEqual(trace.stat().st_mode & 0o777, 0o600)

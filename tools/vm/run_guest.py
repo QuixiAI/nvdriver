@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
-import subprocess,json,hashlib,re,argparse,os,pwd
-from guest_results import validate_guest_results
+import subprocess,json,hashlib,argparse,os,pwd
+from guest_results import module_result_lines, validate_guest_results
 parser=argparse.ArgumentParser();parser.add_argument("--iommu",action="store_true");options=parser.parse_args()
 R=Path(__file__).resolve().parents[2];O=R/'target/vm';user=pwd.getpwuid(os.getuid()).pw_name;ram_mb=os.environ.get('NV_RS_VM_RAM_MB','1024');qemu=['qemu-system-x86_64'] if os.access('/dev/kvm',os.R_OK|os.W_OK) else ['sudo','-n','-u',user,'-g','kvm','qemu-system-x86_64'];args=qemu+['-machine','q35,accel=kvm','-cpu','host','-m',ram_mb,'-smp','2','-nodefaults','-display','none','-serial','stdio','-monitor','none','-no-reboot','-nic','none','-device','edu,addr=01.0,dma_mask=4294967295','-kernel',str(O/'vmlinuz'),'-initrd',str(O/'initramfs.cpio.gz'),'-append','console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel']
 if options.iommu:
@@ -11,7 +11,7 @@ suffix='-iommu' if options.iommu else ''
 timeout=False
 validation_errors=[]
 try:
- p=subprocess.run(args,capture_output=True,text=True,timeout=90);out=p.stdout+p.stderr;code=p.returncode
+ p=subprocess.run(args,capture_output=True,encoding="utf-8",errors="replace",timeout=90);out=p.stdout+p.stderr;code=p.returncode
 except subprocess.TimeoutExpired as e:
  timeout=True;out=(e.stdout or b'').decode(errors='replace')+(e.stderr or b'').decode(errors='replace');code=None
 except OSError as e:
@@ -22,7 +22,7 @@ reports=R/'reports'
 reports.mkdir(exist_ok=True)
 (reports/f'vm-adapter{suffix}-serial.log').write_text(out)
 results=[]
-for match in re.findall(r'NV_RS_VM_PASS ([^\r\n]*)',out):
+for match in module_result_lines(out):
  try:
   result=json.loads(match)
  except json.JSONDecodeError:
