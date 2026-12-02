@@ -2504,11 +2504,30 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
         // teardown, whatever it returned: the CPU may run although the
         // started byte (Falcon+582) was never stored.
         let mut sec2_attempted = false;
+        #[cfg(not(nv_rs_edu_guest))]
+        let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut volt_raised = false;
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut live_volt_uv = pmu_volt::BOOT_VOLT_UV;
         if pmu_load(&mut io) {
             self.steps |= STEP_PMU_LOAD;
             if io.budget_left(STEP_INIT) && wait_init(&mut io) {
                 self.steps |= STEP_INIT;
                 self.ran = true;
+                // R1: upload the VOLT groups while the command-memory pool is
+                // still fresh (the original builds them in the INIT stage).
+                // After the video boots the pool had no 3-4 block run left and
+                // `execute_with_scratch` returned 0x80|0x56 before the PMU saw
+                // any group (load=0xd6d6d6d6).
+                #[cfg(not(nv_rs_edu_guest))]
+                if override_uv != 0 && unsafe { nv_rs_runtime_engines() } {
+                    let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                    let (raised, live) =
+                        runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
+                    volt_raised = raised;
+                    live_volt_uv = live;
+                }
                 if io.budget_left(STEP_SEC2) {
                     sec2_attempted = true;
                     if sec2_start(&mut io, self.descriptor) {
@@ -2546,17 +2565,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 pmu_pmgr::init_hw_idle_counters(io.registers);
 
                                 // 2) Optional RM_PMU_UNIT_VOLT (0x0e) Level-3 HS voltage scaling
-                                //    when `v100_p0_volt_uv` is explicitly requested. By default
-                                //    (0), keep the PMU untouched for clean detach and cap GPC
-                                //    NDIV to 172 (1290 MHz) so all 8 silicon bins stay 100% stable.
+                                //    was uploaded immediately after INIT, before the
+                                //    video engines consumed the command-memory pool.
                                 let req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token());
-                                let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
-                                let (volt_raised, live_volt_uv) = if override_uv != 0 {
-                                    let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
-                                    runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv)
-                                } else {
-                                    (false, pmu_volt::BOOT_VOLT_UV)
-                                };
 
                                 // 3) Probe live hardware board power via GV100 PMGR HW I2C INA3221
                                 //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43).

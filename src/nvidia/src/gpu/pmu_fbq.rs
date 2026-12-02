@@ -662,7 +662,11 @@ impl Transport {
         let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
         let heap_offset = match memory.allocate(heap_bytes as u16) {
             Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
-            _ => return Err(NOT_SUPPORTED),
+            // `_nv055426rm` reports 0x51 and asks the caller to poll again.
+            // Do not flatten this to NOT_SUPPORTED: that made the VOLT log
+            // read as a PMU rejection when the command was never posted.
+            Allocation::Pending => return Err(NvStatus(0x51)),
+            Allocation::Rejected(status) => return Err(status),
         };
         self.last_sequence = sequence;
         let index = io.read32(queue.head())?;
