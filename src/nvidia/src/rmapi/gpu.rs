@@ -3472,10 +3472,10 @@ pub fn release_reservation(gpu: &mut GpuProps, client: u32) -> NvStatus {
 /// 0x800292 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 bytes): the handler stores the
 /// capacity 200 in the count word, then `gpuGetClassList` writes the classes and the count.
 /// With more classes than the capacity the status is 0x3a and the count word keeps 200.
-pub fn class_list(stage: Stage, params: &mut [u8]) -> NvStatus {
+pub fn class_list(architecture: u32, stage: Stage, params: &mut [u8]) -> NvStatus {
     put(params, 0, class_db::CLASS_LIST_CAPACITY);
     let (head, list) = params.split_at_mut(4);
-    match class_db::class_list(stage, class_db::CLASS_LIST_CAPACITY, list) {
+    match class_db::class_list_for(architecture, stage, class_db::CLASS_LIST_CAPACITY, list) {
         Ok(count) => {
             head.copy_from_slice(&count.to_le_bytes());
             status::OK
@@ -4699,15 +4699,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         // The class database of the GPU says which engines still own the class.
-        let Some(stage) = self
+        let Some((architecture, stage)) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.class_stage())
+            .and_then(|facts| facts.class_stage().map(|stage| (facts.arch()[0], stage)))
         else {
             return status::NOT_SUPPORTED;
         };
         let class_on = |class: u32, descriptor: u32| {
-            class_db::records(stage).any(|record| record == (class, descriptor))
+            class_db::records_for(architecture, stage)
+                .any(|record| record == (class, descriptor))
         };
         let classes = &mut *self.classes;
         let view = View {
@@ -6124,7 +6125,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CLASS_LIST => match gpu.class_stage() {
-                Some(stage) => class_list(stage, params),
+                Some(stage) => class_list(gpu.arch()[0], stage, params),
                 // The sweep ran but the display fuse was never read from the GPU.
                 None => status::NOT_SUPPORTED,
             },
@@ -6134,7 +6135,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if list_ptr == 0 {
                         let mut count = 0u32;
                         let mut prev = 0u32;
-                        for (cls, _) in class_db::records(stage) {
+                        for (cls, _) in class_db::records_for(gpu.arch()[0], stage) {
                             if cls != prev {
                                 count += 1;
                                 prev = cls;
@@ -6144,7 +6145,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         status::OK
                     } else {
                         let cap = get(params, 0);
-                        match class_db::class_list(stage, cap, self.nested) {
+                        match class_db::class_list_for(gpu.arch()[0], stage, cap, self.nested) {
                             Ok(count) => {
                                 put(params, 0, count);
                                 status::OK

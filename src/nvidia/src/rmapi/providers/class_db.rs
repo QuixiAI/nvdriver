@@ -25,7 +25,8 @@
 //!   from the list (0xc3b5 stays through the other engines) but it changes the engine table.
 //!
 //! Not modelled: the registry key `SuppressClassList` (absent).
-use super::class_db_gv100::DESCRIPTORS;
+use super::class_db_gp100::DESCRIPTORS as DESCRIPTORS_GP100;
+use super::class_db_gv100::DESCRIPTORS as DESCRIPTORS_GV100;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -87,10 +88,60 @@ impl Stage {
 }
 
 /// The database records in order: `_nv030181rm`, then the deletions of the stage.
+/// (GV100 table; chip-selected records live in `records_for`.)
 pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    DESCRIPTORS.iter().copied().filter(move |(class, engine)| {
+    DESCRIPTORS_GV100.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX && *engine != ENGINE_INVALID && !stage.removed(*engine)
     })
+}
+
+/// gp100-cuda: the class descriptor table chosen by chip. The Maxwell/Pascal family
+/// (the architecture field of `GpuFacts::arch`, 0x110..=0x13f) uses the engine table
+/// captured from the stock 580.178.04 driver on GP100; every other chip keeps the
+/// GV100 database bit-identical.
+pub fn descriptors(architecture: u32) -> &'static [(u32, u32)] {
+    if (0x110..=0x13f).contains(&architecture) {
+        &DESCRIPTORS_GP100
+    } else {
+        &DESCRIPTORS_GV100
+    }
+}
+
+/// `records` with the chip's table.
+pub fn records_for(architecture: u32, stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+    descriptors(architecture).iter().copied().filter(move |(class, engine)| {
+        *class != u32::MAX && *engine != ENGINE_INVALID && !stage.removed(*engine)
+    })
+}
+
+/// `class_list` with the chip's table.
+pub fn class_list_for(
+    architecture: u32,
+    stage: Stage,
+    capacity: u32,
+    list: &mut [u8],
+) -> Result<u32, NvStatus> {
+    let mut count = 0u32;
+    let mut previous = 0u32;
+    let mut overflow = false;
+    for (class, _) in records_for(architecture, stage) {
+        if class == previous {
+            continue;
+        }
+        let offset = count as usize * 4;
+        if count < capacity && offset + 4 <= list.len() {
+            list[offset..offset + 4].copy_from_slice(&class.to_le_bytes());
+        } else {
+            overflow = true;
+        }
+        count += 1;
+        previous = class;
+    }
+    if overflow {
+        Err(status::INVALID_PARAM_STRUCT)
+    } else {
+        Ok(count)
+    }
 }
 
 /// `gpuGetClassList` `_nv030463rm` with a list buffer and every engine accepted: writes the
@@ -131,8 +182,20 @@ mod tests {
     const PRESENT: DisplayFuse = DisplayFuse { jtag: 0xa, fuse: 0 };
 
     #[test]
+    fn gp100_lists_the_captured_97_classes() {
+        // The stock 580 driver on this Tesla P100 answers GET_CLASSLIST_V2 with 97
+        // unique classes (golden ioctl capture); the swept stage must match it.
+        assert_eq!(DESCRIPTORS_GP100.len(), 107);
+        assert_eq!(records_for(0x130, Stage::Constructed).count(), 107);
+        let mut list = [0u8; 800];
+        assert_eq!(class_list_for(0x130, Stage::Swept(PRESENT), 200, &mut list), Ok(97));
+        // The GV100 table is untouched by the chip select.
+        assert_eq!(class_list_for(0x140, Stage::Swept(PRESENT), 200, &mut list), Ok(108));
+    }
+
+    #[test]
     fn database_sizes_of_a_gv100() {
-        assert_eq!(DESCRIPTORS.len(), 121);
+        assert_eq!(DESCRIPTORS_GV100.len(), 121);
         assert_eq!(records(Stage::Constructed).count(), 118);
         assert_eq!(records(Stage::Swept(ABSENT)).count(), 109);
         assert_eq!(records(Stage::Swept(PRESENT)).count(), 118);
