@@ -98,3 +98,10 @@ These make a failure cheaper. They do not make the rules above optional.
 - **BMC access.** `ipmitool` is installed. `sudo ipmitool chassis power reset` works from the machine itself even when systemd is hung. Power control from another host needs the BMC's network address and credentials, which only the user has.
 
 Do not change, disarm or work around any of these. If one of them fires, the first job of the next session is to find out why (`/var/crash`, `journalctl -b -1`, `sudo ipmitool sel elist`) and record it in `HANDOFF.md` before any further hardware work.
+
+---
+
+## 3. PR review and merge gate
+
+- **CodeRabbit approval is required before merging code changes.** Agents are only allowed to merge PRs containing code changes after CodeRabbit has reviewed and approved them (no unresolved actionable findings, and never while CodeRabbit is `Review rate limited`, `Review in progress`, or unreviewed).
+- Do not bypass this gate when rate-limited: wait for quota to refill or trigger `@coderabbitai review` once capacity is available, resolve any findings, and confirm CodeRabbit approval on the latest head commit before merging.
