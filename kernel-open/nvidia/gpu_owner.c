@@ -127,6 +127,15 @@ u32 nv_rs_v100_p0_volt_uv(void) {
         return 1050000u;
     return v100_p0_volt_uv;
 }
+/* Opt-in for the experimental R1 VOLT BOARDOBJ_GRP_CMD upload. The OEM posts
+ * these groups inside the INIT client loop after the OBJVOLT object exists
+ * (five constructors, +0x152). Posting them from the post-FECS path halts the
+ * PMU at PC 0x560/EXCI 0x11, and a halted PMU cannot run the ACR unload
+ * (414300ff dead0007). Default 0 keeps the driver on the stable 1290 path. */
+static bool volt_groups = 0;
+module_param(volt_groups, bool, 0444);
+MODULE_PARM_DESC(volt_groups, "Opt-in: post the R1 VOLT BOARDOBJ_GRP_CMD groups from the post-FECS path (default: 0). The OEM posts them inside the INIT client loop after the OBJVOLT object exists; posting them early halts the PMU.");
+bool nv_rs_volt_groups(void) { return volt_groups; }
 /* Voyager policy: opt in to the stock 184/1380 MHz P0 point without the PMU
  * VOLT unit. The P0 boost writes the calibrated stock VID-duty table itself,
  * so the 172/1290 MHz safety cap can be lifted for that one point. Values
@@ -175,6 +184,11 @@ void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
 {
     pr_info("nvidia_rs: GV100 PMU VOLT gpu=0x%08x load=0x%x get=0x%x set=0x%x uv=%u->%u period=%u vid0_pwm1=0x%08x->0x%08x\n",
             gpu_id, load_st, get_st, set_st, boot_uv, target_uv, period, pwm_before, pwm_after);
+}
+void nv_rs_volt_skip_log(u32 gpu_id, u32 target_uv)
+{
+    pr_info("nvidia_rs: GV100 PMU VOLT skipped gpu=0x%08x target=%u uV: OBJVOLT/INIT client-loop state not implemented; keeping the boot rail and the 1290 MHz cap\n",
+            gpu_id, target_uv);
 }
 void nv_rs_pmgr_power_log(u32 gpu_id, u32 load_st, u32 poll_st, u32 ch0_mw, u32 ch7_mw)
 {

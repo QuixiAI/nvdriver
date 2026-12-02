@@ -88,6 +88,8 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
+    fn nv_rs_volt_groups() -> bool;
+    fn nv_rs_volt_skip_log(gpu_id: u32, target_uv: u32);
     fn nv_rs_voyager_stock_turbo() -> u32;
     fn nv_rs_vid_priv_log(gpu_id: u32, mask: u32, locked: u32);
     fn nv_rs_vid_blocked_log(gpu_id: u32, wanted: u32, got: u32);
@@ -3728,6 +3730,15 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     let pwm_before = io.registers.read32(0x0002_0344).unwrap_or(0);
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
     if target_uv <= pmu_volt::BOOT_VOLT_UV {
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
+    // The OEM only posts these groups inside the INIT client loop, after the
+    // OBJVOLT object exists (five constructors, +0x152). Posting them from the
+    // post-FECS path halts the PMU at PC 0x560/EXCI 0x11, and a halted PMU
+    // cannot run the ACR unload (414300ff dead0007). Fail closed until the
+    // client loop is ported; the experimental path is an explicit opt-in.
+    if !unsafe { nv_rs_volt_groups() } {
+        unsafe { nv_rs_volt_skip_log(gpu_id, target_uv) };
         return (false, pmu_volt::BOOT_VOLT_UV);
     }
 
