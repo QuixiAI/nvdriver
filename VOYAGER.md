@@ -15,8 +15,8 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `4f3e295` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `0e79abc0e6d6fc8864eae62152433b2cd3245b8017f7c0e859a336c4cdc25a1e` |
+| Commit | `0192d28` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `eec72e03bb9aae7660ccf03e087525720b75e14a57a5567262af01de6f168f74` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -24,9 +24,9 @@ host's committed hardware policy instead of tracking upstream defaults.
 |---|---|---|
 | `v100_hbm_ndiv` | default 0, sysfs `0644` (runtime re-clock possible) | pinned `0`, sysfs `0444` |
 | `v100_hbm_ndiv_map` | `0644`, per-BDF override | `0444`, empty |
-| `v100_p0_gpc_ndiv` | default 190 (1425 MHz), `0644` | pinned `172` (1290 MHz, below the card's 1380 MHz stock boost), `0444` |
+| `v100_p0_gpc_ndiv` | default 190 (1425 MHz), `0644` | pinned `184` (1380 MHz stock boost), `0444`; `172` (1290) is the conservative fallback; `187` (1402.5) is the 1.5% guard ceiling only |
 | `v100_p0_gpc_ndiv_map` | `0644`, per-BDF override | `0444`, empty |
-| Power range (`PMGR_*`, `V100_*`, `PowerPolicyState::gv100_default`) | SXM2 150–300 W | PCIe 100–250 W |
+| Power range (`PMGR_*`, `V100_*`, `PowerPolicyState::gv100_default`, hwmon `power1_cap`) | SXM2 150–300 W | PCIe 100–250 W |
 | `voyager_deny_bdf` | does not exist | read-only, default `0000:02:00.0`; GPU0 is never bound because this build does not consume the InfoROM PBL |
 
 The NVML parity test was updated to the PCIe range. `cargo test -p nv-rs-core
@@ -52,7 +52,7 @@ The NVML parity test was updated to the PCIe range. `cargo test -p nv-rs-core
    `install -D -m644 target/firmware /lib/firmware/nvidia-rs/580.178.04/gv100.fw`
 3. Unbind `0000:03:00.0` from stock, then:
    `insmod kernel-open/nvidia_rs.ko runtime_engines=1 pci_target=0000:03:00.0 hardware_inventory=1`
-   (the built defaults are already `v100_hbm_ndiv=0`, `v100_p0_gpc_ndiv=172`).
+   (the built defaults are already `v100_hbm_ndiv=0`, `v100_p0_gpc_ndiv=184`).
 4. First open through the namespace launcher:
    `python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=0000:03:00.0 -- nvidia-smi`
 5. Run, inside the launcher: torch 2.10 GEMM/SDPA, a llama.cpp GGUF, a dsx
