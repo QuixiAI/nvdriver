@@ -252,8 +252,43 @@ namespace launcher, and collect the step log before any stock rebind.
 - The VOLT upload moved from immediately after `wait_init` to after
   `fecs_discover`, before the NVDEC/NVENC boots. The pre-SEC2 placement is the
   candidate for `414300ff dead0007`.
-- Module `905a41a92cdd934c3cb062f1a1f1b8c5adcd86b57c9d29a1e5efc7c1b5d085a1`;
+- Module `01d350c19eecec8c1305d5054453553807cfe74d4806a870d2f04710647eac4e`;
   full gate 986/0, 31 PASS + 2 SKIP.
 
 The next window reads `CMDMEM`, then `CMDSTEP`, then `VOLT`. Do not rebind
 stock on `414300ff dead0007`; cold power off.
+
+## Upstream findings and RXFAIL instrumentation (`76187cf`)
+
+The same `load=0xd6d6d6d6 get=0x56 set=0xffff` signature is now reported on
+two independent V100 boards in `QuixiAI/nvdriver` issue #136: a
+V100-SXM2-16GB on a third-party SXM2-to-PCIe adapter (VBIOS 88.00.4F.00.09)
+and a V100-SXM2-32GB on a Supermicro SYS-6028R-T. It is not Voyager-specific.
+
+The thread's conclusion "0x56 comes back for all four RPCs, so it is the
+unit" is not supported by this code. `0xd6` is `0x80|0x56` from `Err`, and a
+real PMU `0x56` reply would set `failed` and make the next calls `0xc0`.
+`get_st`/`set_st` also used `Err(st) => st.0`, so `get=0x56` conflated
+`Ok(0x56)` with `Err(0x56)`. The uniform `d6d6d6d6` is a reply-path or
+publication failure, not four PMU rejections.
+
+New instrumentation:
+
+- `Io::receive_fail(reason, message, want_sequence, head, tail)` with
+  `RX_UNIT_ZERO` (1), `RX_ZERO_LENGTH` (2), `RX_LENGTH_MISMATCH` (3),
+  `RX_SEQUENCE` (4), `RX_NO_PENDING` (5), `RX_PENDING_DONE` (6).
+- `PmuIo` logs `PMU RXFAIL gpu=... reason=... unit=... seq=... want=...
+  head=... tail=... size=... len=...` only while `v100_p0_volt_uv` is set.
+- `get_st` and `set_st` now pack `Err` with `0x80`, so the VOLT line
+  distinguishes `Ok(0x56)` from `Err(0x56)`.
+
+Upstream is 107 commits ahead (`9c5d74c`, 2026-12-02) and has no VOLT fix.
+It still has `MIN_SAFE_VOLT_UV = 800_000` and `BOOT_VOLT_UV = 830_000`; our
+`718_750` decode remains the correct one. `ffb92af` (ECC SEC/DED swap) is not
+in our base. PR #203 fixes the `0x2080e61e` gate, but its sensorless
+open-loop governor steps to 862 MHz and costs ~25%; do not enable it here.
+
+Next window: read `CMDMEM`, then `CMDSTEP`, then `VOLT`/`RXFAIL`. Step 15
+plus an `RXFAIL` reason names the reply bug; step 12/13/14 names
+publication; step 16 with a real `0x56` is the only case that justifies the
+VOLT device object / VFE→THERM task-stack work.

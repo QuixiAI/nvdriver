@@ -15,8 +15,8 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `0aa3265` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `905a41a92cdd934c3cb062f1a1f1b8c5adcd86b57c9d29a1e5efc7c1b5d085a1` |
+| Commit | `0aa3265` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `01d350c19eecec8c1305d5054453553807cfe74d4806a870d2f04710647eac4e` |
 
 ## Policy patch (commit `807ff51`)
 
