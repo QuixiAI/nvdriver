@@ -64,6 +64,24 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str) -> Path:
     return dst
 
 
+def check_clean_unload(out: str, driver: str) -> bool:
+    """Verify clean driver teardown for both pre-GSP (GV100) and GSP-RM (Turing–Blackwell) GPUs."""
+    if driver != "rust":
+        return True
+    for bad in (
+        "BUG:",
+        "Oops:",
+        "unload: falcon reset failed",
+        "unload: GSP mailbox0",
+        "unload: BAR0 reads all-ones",
+    ):
+        if bad in out:
+            return False
+    if "ga10x: GSP-RM up" in out or "ga10x: booter-unload" in out:
+        return "NV_RS_VFIO_RMMOD_OK" in out
+    return "4752001a 00000000" in out
+
+
 def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
@@ -152,6 +170,11 @@ touch /dev/nvidiactl /dev/nvidia-uvm
 mount --bind /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
 mount --bind /dev/nvidia-rs-uvm /dev/nvidia-uvm
 ln -sf ../nvidiactl /dev/char/195:255
+if [ -e /dev/nvidia-rs-modeset ]; then
+    touch /dev/nvidia-modeset
+    mount --bind /dev/nvidia-rs-modeset /dev/nvidia-modeset
+    ln -sf ../nvidia-modeset /dev/char/195:254
+fi
 i=0
 while [ "$i" -lt "$GPU_COUNT" ]; do
     if [ -e "/dev/nvidia-rs-rmapi-gpu$i" ]; then
@@ -236,7 +259,7 @@ echo "NV_RS_VFIO_RUN_START"
 RC=$?
 echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
-dmesg | grep -E 'nvidia_rs|NVRM|4752001a|BUG|Oops' | tail -n 80
+dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
 poweroff -f
 """
@@ -354,7 +377,7 @@ def main() -> int:
             except json.JSONDecodeError:
                 pass
 
-    clean_unload = ("4752001a 00000000" in out) if args.driver == "rust" else True
+    clean_unload = check_clean_unload(out, args.driver)
     rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
         suite_json is None or suite_json.get("passed") is True
