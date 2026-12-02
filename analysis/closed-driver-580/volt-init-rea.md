@@ -207,3 +207,35 @@ Next window, in order:
    - `load=0xd1` → `Allocation::Pending` even at INIT; the pool is fragmented
      before the upload and the earlier command owners must be audited.
    - `load=0xda` → the pool region is too small; `+0x22`/`BLOCK_COUNT`.
+
+## Window result (2026-12-02 18:46, GPU1, `v100_p0_volt_uv=768750`)
+
+First open was triggered with raw `cat /dev/nvidia-rs-rmapi-gpu0` (the wrong
+trigger). The new diagnostic printed:
+
+```
+GV100 PMU CMDMEM gpu=0x00000300 present=1 blocks=64 largest_free=2048
+GV100 PMU VOLT  gpu=0x00000300 load=0xd6d6d6d6 get=0x56 set=0xffff \
+                uv=718750->800000 period=160 vid0_pwm1=0x00000043->0x00000043
+```
+
+Two facts:
+
+1. The pool is **present, 2 KiB (64 blocks), fully free** at the early point.
+   Allocation was not the failure this time. `0xd6d6d6d6` is still
+   `Err(0x56)` from a later `execute_with_scratch` step (surface write, bus
+   flush, head write, or reply matching). A per-step log is required.
+2. The target was `800000`, not `768750`: the C module parameter still clamped
+   at the old 800 mV floor. Fixed in `nv_rs_v100_p0_volt_uv` (source), module
+   rebuilt as `066ad397…`; no hardware run since.
+
+The first-open teardown then logged `bringup note 414300ff dead0007`
+(`REGIONS_STILL_SET`). `rmmod` succeeded, but rebinding stock `nvidia` oopsed
+in `_nv028263rm`/`rm_init_adapter` (CR2=0), `nvidia-smi` stuck in D state, a
+warm reboot hung, and only a cold power off restored the stock driver. This is
+now a hard rule in `AGENTS.md` and `VOYAGER.md`: on `414300ff dead0007`, do not
+rebind and do not reboot; cold power off.
+
+The early VOLT placement (before SEC2) is also a candidate for the ACR alarm.
+The next run should place the upload after `fecs_discover`/SEC2, use the
+namespace launcher, and collect the step log before any stock rebind.

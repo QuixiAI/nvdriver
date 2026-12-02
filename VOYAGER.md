@@ -16,7 +16,7 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
 | Commit | `c6a1217` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `c1e85295f84f86b8b9cee8c90939f111caf16527b208aead5ce951d5dec99a44` |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `066ad397f8e78b3ce9f95d08cce3f93ba454b2c98d584788b706508b4f3ff0a9` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -131,11 +131,46 @@ Voyager deltas (this host, this fork):
 5. Run, inside the launcher: torch 2.10 GEMM/SDPA, a llama.cpp GGUF, a dsx
    short prompt, and **pinned H2D/D2H** (`tools/perf_bench.py`).
 6. Verify: `hwmon mem_clock_mhz == 877`, real temps/fan, `nvidia-smi -q -d ECC`
-   clean on GPU1, no Xid, `rmmod` succeeds.
+   clean on GPU1, no Xid, `rmmod` succeeds. **Before rebinding stock, check
+   `bringup note 414300ff`; if it is `dead0007`, cold power off instead** (see
+   the rebind hazard below).
 
 Hard gates: CUDA output matches stock; pinned H2D/D2H not materially below
 stock; zero new ECC; zero Xid; clean unload. A PCIe-copy regression blocks a
 switch for dsx regardless of CUDA parity.
+
+## Window result and rebind hazard (2026-12-02)
+
+The first open was triggered with `cat /dev/nvidia-rs-rmapi-gpu0` instead of
+the launcher. The PMU command memory was present and fully free
+(`CMDMEM present=1 blocks=64 largest_free=2048`, 2 KiB pool), but the VOLT
+groups still returned `load=0xd6d6d6d6` (`Err(0x56)` before a PMU reply). The
+target was clamped to `800000` by the C side (`nv_rs_v100_p0_volt_uv`), not
+the corrected `768750`; that clamp is fixed in the source but not yet built.
+
+The first-open teardown then logged `bringup note 414300ff dead0007`
+(`REGIONS_STILL_SET`: an ACR/WPR region still read as set). `rmmod` succeeded,
+but rebinding `0000:03:00.0` to stock `nvidia` oopsed in
+`_nv028263rm`/`rm_init_adapter` (CR2=0), leaving `nvidia-smi` in D state. A
+normal `systemctl reboot` hung; `reboot -f` then failed to boot; only a hard
+power off cleared the GPU and let the stock driver probe cleanly. The oops and
+the previous-boot tail are in
+`/home/master/.cache/driver-qa/dmesg-20261202-gpu1-oops.log`.
+
+Rule: **after a fork first open, if `414300ff dead0007` appears, do not
+rebind stock and do not reboot. Cold power off.** A warm reboot leaves the
+ACR regions set and the stock probe crashes or hangs again. If the alarm is
+clear, `rmmod` + rebind is the normal rollback.
+
+Next test constraints:
+
+- Trigger first open only through `tools/rmapi_namespace_launcher.py` with a
+  normal `nvidia-smi`; never raw `cat` on the node.
+- Move the VOLT upload to after `fecs_discover`/SEC2 (not before SEC2); the
+  early placement is a candidate for the ACR alarm.
+- Add the per-step `execute_with_scratch` log before another hardware run, so
+  the `0xd6` names allocation/surface/flush/head/wait instead of "not
+  supported".
 
 ## Rollback
 
