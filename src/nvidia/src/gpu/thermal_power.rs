@@ -331,18 +331,19 @@ pub struct PowerPolicyState {
 }
 
 impl PowerPolicyState {
-    /// Tesla V100 SXM2-32GB (300W TDP, 100W..300W cap range).
+    /// Tesla V100-PCIE-32GB (250W TDP, 100W..250W cap range).
+    /// Voyager policy: 250 W is the committed cap for this host.
     pub const fn gv100_default() -> Self {
         Self {
             disabled: false,
             policy_mask: 0x0000_0001,
-            limit_words: [300_000, 300_000, 100_000, 300_000, 0, 0, 0, 0, 0, 0],
+            limit_words: [250_000, 250_000, 100_000, 250_000, 0, 0, 0, 0, 0, 0],
             policy_type: 1,
             target_flag: 0,
-            limit_mw: 300_000,
+            limit_mw: 250_000,
             min_limit_mw: 100_000,
-            default_limit_mw: 300_000,
-            max_limit_mw: 300_000,
+            default_limit_mw: 250_000,
+            max_limit_mw: 250_000,
         }
     }
 

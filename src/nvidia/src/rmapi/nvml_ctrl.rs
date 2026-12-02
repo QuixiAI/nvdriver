@@ -755,9 +755,9 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
         (0x0214, 0x1),
         (0x03e8, 0x30),
         (0x03ec, 0x3),
-        (0x03f0, 0x249f0), // 150,000 mW (Min Power Limit)
-        (0x03f4, 0x493e0), // 300,000 mW (Default Power Limit)
-        (0x03f8, 0x493e0), // 300,000 mW (Max Power Limit)
+        (0x03f0, 0x186a0), // 100,000 mW (Min Power Limit, V100 PCIe; Voyager policy)
+        (0x03f4, 0x3d090), // 250,000 mW (Default Power Limit; Voyager policy, not SXM2 300 W)
+        (0x03f8, 0x3d090), // 250,000 mW (Max Power Limit; Voyager policy)
         (0x03fc, 0xffff_ffff),
         (0x0400, 0xffff_ffff),
         (0x0404, 0xffff_ffff),
@@ -876,9 +876,10 @@ pub fn pmgr_pwr_monitor_status(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_monitor_status_with_mw(39_500, params)
 }
 
-pub const PMGR_PWR_LIMIT_MIN_MW: u32 = 150_000;
-pub const PMGR_PWR_LIMIT_DEFAULT_MW: u32 = 300_000;
-pub const PMGR_PWR_LIMIT_MAX_MW: u32 = 300_000;
+pub const PMGR_PWR_LIMIT_MIN_MW: u32 = 100_000;
+/// Voyager policy: the committed cap for the V100-PCIE-32GB pair is 250 W, not the SXM2 300 W.
+pub const PMGR_PWR_LIMIT_DEFAULT_MW: u32 = 250_000;
+pub const PMGR_PWR_LIMIT_MAX_MW: u32 = 250_000;
 
 /// 0x2080e61e `_nv058597rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`,
 /// 12 bytes): validates policy index (`<= 0x12`), client index, and `[min, max]` mW bounds

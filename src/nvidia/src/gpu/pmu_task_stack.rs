@@ -29,10 +29,11 @@ pub const FUNC_THERM_LOAD: u8 = 0x02;
 pub const FUNC_CLK_LOAD: u8 = 0x02;
 pub const FUNC_PERF_LOAD: u8 = 0x04;
 
-/// GV100 Tesla V100-SXM2 hardware power limit bounds (milliwatts).
+/// Tesla V100-PCIE-32GB (250 W TDP, 100 W..250 W cap range).
+/// Voyager policy: 250 W is the committed cap for this host, not the SXM2 300 W value.
 pub const V100_MIN_POWER_LIMIT_MW: u32 = 100_000; // 100 W
-pub const V100_DEFAULT_POWER_LIMIT_MW: u32 = 300_000; // 300 W
-pub const V100_MAX_POWER_LIMIT_MW: u32 = 300_000; // 300 W
+pub const V100_DEFAULT_POWER_LIMIT_MW: u32 = 250_000; // 250 W (V100 PCIe)
+pub const V100_MAX_POWER_LIMIT_MW: u32 = 250_000; // 250 W (V100 PCIe)
 
 /// Ordered PMU initialization stages matching `580.178.04`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

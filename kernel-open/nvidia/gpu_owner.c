@@ -73,12 +73,12 @@ module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static unsigned int v100_hbm_ndiv = 0;
-module_param(v100_hbm_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
+module_param(v100_hbm_ndiv, uint, 0444);
+MODULE_PARM_DESC(v100_hbm_ndiv, "Voyager policy: read-only, pinned at 0 = stock 877.5MHz. Overclocking is forbidden on this host (GPU0 retired a page at 1053MHz); the upstream opt-ins 82/80/78/67 are intentionally not reachable here");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
 static char v100_hbm_ndiv_map[256] = "";
-module_param_string(v100_hbm_ndiv_map, v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map), 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv_map, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
+module_param_string(v100_hbm_ndiv_map, v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map), 0444);
+MODULE_PARM_DESC(v100_hbm_ndiv_map, "Voyager policy: read-only and empty (per-BDF HBM overrides disabled on this host)");
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap)
 {
     size_t n;
@@ -97,13 +97,13 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
-static unsigned int v100_p0_gpc_ndiv = 190;
-module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+static unsigned int v100_p0_gpc_ndiv = 172;
+module_param(v100_p0_gpc_ndiv, uint, 0444);
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Voyager policy: read-only, pinned at 172 = 1290MHz (below the card's 1380MHz stock boost). Upstream defaults 190/1425MHz and 204/1530MHz are overclocks and are not reachable here; 0 would leave the boot 555MHz clock");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
-module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv_map, "Optional per-PCI-BDF GV100 P0 GPC NDIV overrides, e.g. '0000:81:00.0=172,82:00.0=190' (runtime-writable via sysfs)");
+module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0444);
+MODULE_PARM_DESC(v100_p0_gpc_ndiv_map, "Voyager policy: read-only and empty (per-BDF GPC overrides disabled on this host)");
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
 {
     size_t n;
