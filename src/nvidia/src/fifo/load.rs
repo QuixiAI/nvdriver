@@ -601,12 +601,60 @@ pub struct UnloadInputs<'a> {
     pub memory_manager_498: bool,
 }
 
+pub const PMC_INTR_0: u32 = 0x100;
+/// `NV_PMC_INTR_0` PFIFO stall bit (`_nv037647rm` `.rodata+0x4d3bf60`, `MC_ENGINE_FIFO = 0x04`).
+pub const PMC_INTR_0_PFIFO: u32 = 0x0000_0100;
 pub const INTERRUPT: u32 = 0x2100;
 pub const INTERRUPT_ENABLE: u32 = 0x2140;
 pub const RUNLIST_EVENTS: u32 = 0x2a00;
 /// Pending bits `unload` cannot service: the function at +718 (bit 8), the
 /// PBDMA service +1f0 (bit 29) and _nv026827rm (bit 31) are not implemented.
 pub const UNSERVICED_INTERRUPTS: u32 = 0xa000_0100;
+
+/// Services pending PFIFO stall interrupts between polls of `NV_PFIFO_PREEMPT`
+/// (`0x2638`) during early-load runlist preemption (`_nv028101rm` -> `_nv037737rm`
+/// -> `_nv037739rm`).
+///
+/// - Returns `Err(NvStatus(0x0f))` (`NV_ERR_GPU_IS_LOST`) if `NV_PMC_INTR_0` reads `u32::MAX`.
+/// - Returns `Ok(0)` immediately if `NV_PMC_INTR_0_PFIFO` (bit 8) is clear so the
+///   preempt wait continues polling `0x2638` until the preempt clears or times out.
+/// - If PFIFO has enabled pending bits in `UNSERVICED_INTERRUPTS` (`0xa000_0100`),
+///   fails closed with `Err(NvStatus::NOT_SUPPORTED)`.
+/// - Otherwise acknowledges the serviceable PFIFO stall bits (including bit 30
+///   `RUNLIST_EVENTS` via `0x2a00` W1C) and returns the serviced mask.
+pub fn service_early_fifo_recovery<R: RegisterIo>(io: &mut R) -> Result<u32, NvStatus> {
+    let pmc_intr = io.read32(PMC_INTR_0)?;
+    if pmc_intr == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
+    if (pmc_intr & PMC_INTR_0_PFIFO) == 0 {
+        return Ok(0);
+    }
+    let pending = io.read32(INTERRUPT)? & io.read32(INTERRUPT_ENABLE)?;
+    if (pending & UNSERVICED_INTERRUPTS) != 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    for (bit, detail) in [
+        (1u32, 0x252cu32),
+        (0x1_0000, 0x256c),
+        (0x80_0000, 0),
+        (0x100_0000, 0x258c),
+    ] {
+        if (pending & bit) != 0 {
+            if detail != 0 {
+                let _ = io.read32(detail)?;
+            }
+            io.write32(INTERRUPT, bit)?;
+        }
+    }
+    if (pending & 0x4000_0000) != 0 {
+        let events = io.read32(RUNLIST_EVENTS)?;
+        if events != 0 {
+            io.write32(RUNLIST_EVENTS, events)?;
+        }
+    }
+    Ok(pending)
+}
 
 /// OBJFIFO+688 _nv028258rm: every runlist with an event is handed to its
 /// owner (_nv028263rm; the owners' function at vtable +b8 is empty and the

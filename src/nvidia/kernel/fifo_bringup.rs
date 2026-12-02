@@ -20,8 +20,11 @@
 //! - The LPWR reference of the scheduling switch is not taken: the engine
 //!   mask of the Lpwr child at +11c0 is taken as zero, which is what the
 //!   transcript shows at this point (no PMU mutex access).
-//! - The preempt wait cannot run the interrupt service _nv037737rm; a
-//!   preempt still pending at its first poll ends the level.
+//! - Between preempt polls, `_nv037737rm` is served for PFIFO via
+//!   `fifo::load::service_early_fifo_recovery`: when `NV_PMC_INTR_0` bit 8
+//!   (PFIFO) is clear or only serviceable PFIFO bits are pending, polling
+//!   continues up to `MAX_PREEMPT_POLLS` / `wait_timeout_us`; unserviced
+//!   enabled PFIFO bits (`UNSERVICED_INTERRUPTS`) still fail closed.
 //!
 //! Afterwards the level logs the key registers, runs the level a caller put
 //! between the load and the unload (`Between`: the Graphics level 7, as the
@@ -141,8 +144,9 @@ const PREEMPT: u32 = 0x2638;
 /// steps of this graph do not make that store, so the image byte is logged
 /// and this value is used.
 pub(crate) const FIRST_OPEN_GPU_911: bool = true;
-/// A bound the original does not have. Every traced poll read zero at once.
-const MAX_PREEMPT_POLLS: u32 = 64;
+/// Bounded poll count for each early-load runlist preempt (`0x2638`), paired
+/// with a 10 us pause per pending poll and guarded by `timeout_check`.
+const MAX_PREEMPT_POLLS: u32 = 256;
 const MAX_RUNLISTS: usize = 16;
 type Cache = EngineCache<22>;
 type Owners = [MaybeUninit<Option<load::Owner>>; MAX_RUNLISTS];
@@ -505,7 +509,11 @@ impl load::Services for FifoIo<'_> {
         Ok(())
     }
     fn service_recovery(&mut self) -> Result<(), NvStatus> {
-        self.stop(STOP_INTERRUPT_SERVICE)
+        match load::service_early_fifo_recovery(self.registers) {
+            Ok(_) => mc_reset::Services::delay_us(self, 10),
+            Err(NvStatus::NOT_SUPPORTED) => self.stop(STOP_INTERRUPT_SERVICE),
+            Err(err) => Err(err),
+        }
     }
 }
 

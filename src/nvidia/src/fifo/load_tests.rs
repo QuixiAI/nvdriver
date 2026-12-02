@@ -754,3 +754,60 @@ fn traced_read_values_reproduce_the_physical_transcript() {
         assert_eq!(*actual, expected, "transcript line {}", 140_621 + index);
     }
 }
+
+#[test]
+fn service_early_fifo_recovery_handles_idle_serviceable_unserviced_and_lost_gpu() {
+    struct MockRegs {
+        regs: std::collections::BTreeMap<u32, u32>,
+        writes: Vec<(u32, u32)>,
+    }
+    impl RegisterIo for MockRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(*self.regs.get(&offset).unwrap_or(&0))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes.push((offset, value));
+            self.regs.insert(offset, value);
+            Ok(())
+        }
+    }
+
+    // 1. No PFIFO interrupt pending in NV_PMC_INTR_0 (0x100) -> Ok(0), no writes (issue #179 cold-boot race).
+    let mut io = MockRegs {
+        regs: std::collections::BTreeMap::new(),
+        writes: Vec::new(),
+    };
+    io.regs.insert(PMC_INTR_0, 0x0000_0200); // non-PFIFO bit only
+    assert_eq!(service_early_fifo_recovery(&mut io), Ok(0));
+    assert!(io.writes.is_empty());
+
+    // 2. Serviceable PFIFO bits (bit 0 + RUNLIST_EVENTS bit 30) are acknowledged cleanly.
+    io.regs.insert(PMC_INTR_0, PMC_INTR_0_PFIFO);
+    io.regs.insert(INTERRUPT, 0x4000_0001);
+    io.regs.insert(INTERRUPT_ENABLE, 0x6181_0101);
+    io.regs.insert(RUNLIST_EVENTS, 0x0000_0005);
+    assert_eq!(service_early_fifo_recovery(&mut io), Ok(0x4000_0001));
+    assert_eq!(
+        io.writes,
+        std::vec![(INTERRUPT, 1), (RUNLIST_EVENTS, 0x0000_0005)]
+    );
+
+    // 3. Enabled unserviced PFIFO interrupt (PBDMA bit 29) fails closed with NOT_SUPPORTED.
+    io.writes.clear();
+    io.regs.insert(INTERRUPT, 0x2000_0000);
+    io.regs.insert(INTERRUPT_ENABLE, 0x6181_0101);
+    assert_eq!(
+        service_early_fifo_recovery(&mut io),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert!(io.writes.is_empty());
+
+    // 4. Unserviced bit that is NOT enabled in INTERRUPT_ENABLE does not spuriously fail.
+    io.regs.insert(INTERRUPT, 0x2000_0000);
+    io.regs.insert(INTERRUPT_ENABLE, 0x4000_0001);
+    assert_eq!(service_early_fifo_recovery(&mut io), Ok(0));
+
+    // 5. Device lost (NV_PMC_INTR_0 == 0xffff_ffff) returns NV_ERR_GPU_IS_LOST (0x0f).
+    io.regs.insert(PMC_INTR_0, u32::MAX);
+    assert_eq!(service_early_fifo_recovery(&mut io), Err(NvStatus(0x0f)));
+}
