@@ -3370,9 +3370,17 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         word(&top, 28)
     };
 
-    // 1. 0x0000_3d0f (R620 OS-Unix client control, 4 bytes) -> NV_OK.
+    // 1. 0x0000_3d0f (R620 NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL, 4 bytes) -> NV_OK
+    //    and explicitly writes `impl = 0` (`NONE`), even when caller pre-fills 0xffffffff.
     let mut p3d0f = std::vec![0u8; 4];
     assert_eq!(run_ctrl(&mut node, client, 0x0000_3d0f, &mut p3d0f), 0);
+    assert_eq!(word(&p3d0f, 0), 0);
+    let mut p3d0f_sentinel = std::vec![0xffu8; 4];
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_3d0f, &mut p3d0f_sentinel),
+        0
+    );
+    assert_eq!(word(&p3d0f_sentinel, 0), 0);
 
     // 2. 0x2080_0110 (NV2080_CTRL_CMD_GPU_GET_NAME_STRING): 68 B (R620) & 132 B (580).
     let mut name620 = std::vec![0u8; 68];

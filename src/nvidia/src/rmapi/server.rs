@@ -1268,8 +1268,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
             }
-            // R620 OS-Unix client control (4 bytes; returns NV_OK in 620.73.04 capture).
-            0x0000_3d0f => status::OK,
+            // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
+            // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).
+            0x0000_3d0f => {
+                if params.len() < 4 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                status::OK
+            }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
             _ => objects.client_control(request.client, request.cmd, params),
