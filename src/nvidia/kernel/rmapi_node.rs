@@ -502,6 +502,48 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
     }
 }
 
+/// Whether the process calling into `/dev/nvidia-rs-uvm` may use the RM object
+/// `(client, handle)` it names in a `uvm_rm_user_object_t` (`rmCtrlFd`, `hClient`, `hObject`).
+/// The original dups that object through RM, so the RM dup share policy applies
+/// (`Server::may_share`): the `/dev/nvidiactl` file behind `control_fd` owns the client, the
+/// client was created by the calling process, the caller is admin, or the object was shared
+/// with it. The caller holds the RM API node's lock (the UVM ioctl path takes it).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_may_use_rm_object(
+    control_fd: i32,
+    client: u32,
+    handle: u32,
+) -> nv_rs_abi::NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+        fn nv_rs_os_tgid() -> u32;
+        fn nv_rs_os_capable_admin() -> bool;
+    }
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        // 0: not a control-node descriptor of this process. Kernel-internal clients are
+        // created with owner 0, so that must not compare equal to anything.
+        let owner = match nv_rs_rmapi_os_ctl_fd_owner(control_fd) {
+            0 => u64::MAX,
+            owner => owner,
+        };
+        let caller = Caller {
+            owner,
+            pid: nv_rs_os_tgid(),
+            admin: nv_rs_os_capable_admin(),
+            gpu_access: 0,
+            pinned: false,
+        };
+        match (&*ptr).server.may_share(&caller, client, handle) {
+            Ok(()) => nv_rs_core::rmapi::status::OK,
+            Err(st) => st,
+        }
+    }
+}
+
 /// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
 /// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -783,7 +825,7 @@ pub(crate) unsafe fn activate_runtime(
         );
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            engines.set_nvlink_ready_and_train(gpu_id);
+            engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
             engines.for_each_nvlink_state(|gid, mask, links| {
                 if let Some(f) = node.gpus.facts_mut(gid) {
                     f.active_nvlink_mask = mask;

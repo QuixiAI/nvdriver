@@ -2915,16 +2915,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     hshub_ok && seq_ok
                                 };
                                 if nvlink_ready {
-                                    // Single-SXM2 / pre-peer-discovery safety (Issue #18): start
-                                    // with DAT_00f8f4a0 entry 0 PCIe map until peer links train.
+                                    // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
+                                    // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
+                                    // PCIe-only GPUs (NVLink fused off) keep Table[0].
                                     let fused_off =
                                         nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
                                             io.registers,
                                         );
-                                    let topo =
-                                        nv_rs_core::gpu::nvlink_gv100::select_gv100_pce2lce_topology(
-                                            fused_off, 0, 0, 0,
-                                        );
+                                    let topo = if fused_off {
+                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[0]
+                                    } else {
+                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[4]
+                                    };
                                     let _ = nv_rs_core::gpu::nvlink_gv100::configure_gv100_ce_pce2lce_for_topology(
                                         io.registers,
                                         topo,

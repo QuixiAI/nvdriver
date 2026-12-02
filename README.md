@@ -86,7 +86,7 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ```
 
 ### Install & Useful Module Options
-Use `./install.sh` (zero-friction defaults: `runtime_engines=1`, `pci_target=*`, `BIND_DEV_NODES=1`, auto-extracts pre-GSP firmware packs + copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, supports Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out). Or override defaults in `/etc/modprobe.d/nvdriver.conf`:
+Use `./install.sh` (zero-friction defaults: `runtime_engines=1`, `pci_target=*`, `BIND_DEV_NODES=1`, auto-extracts pre-GSP firmware packs + copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, supports Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out). `MODPROBE_ARGS` is written to `/etc/modprobe.d/nvdriver.conf`, so the same options apply after a reboot. `./uninstall.sh` reverses the install: it unloads the modules and removes them along with the modprobe.d, modules-load.d, udev and systemd files the installer wrote (`REMOVE_FIRMWARE=1` also removes `/lib/firmware/nvidia-rs`). Or override defaults in `/etc/modprobe.d/nvdriver.conf`:
 
 ```text
 options nvidia_rs pci_target=* runtime_engines=1
@@ -188,7 +188,8 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 ├── docs/                     # Parity/unlock tables & technical write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
 ├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
-└── install.sh                # Installer with Secure Boot MOK signing support
+├── install.sh                # Installer with Secure Boot MOK signing support
+└── uninstall.sh              # Reverses install.sh
 ```
 
 ---
