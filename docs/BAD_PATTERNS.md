@@ -121,13 +121,17 @@ Nothing outside the forbidden set exists.
 
 The let-else twin of `[B]`: best-effort probes. Reported for review.
 
-## [R] Shipped but unreachable — informational (855)
+## [R] Shipped but unreachable — informational
 
 `pub fn`s with no production reference outside tests, fixtures, or the
 kernel-side C shim. This workspace legitimately exports API its binaries do not
 call; the signal is a symbol here that a document calls shipped. Bare-name
 matching means common method names (`new`, `load`, `get`) are unchecked, not
 clean.
+
+The scan uses the production exclusions and counts code tokens. For a flagged
+name, `scripts/audit-reachability.py --list` lists each definition at its own
+source location. The committed wiring inventories record an earlier scan.
 
 ## Current status
 

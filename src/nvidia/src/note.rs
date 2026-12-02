@@ -37,9 +37,18 @@ mod ring {
     }
 
     pub(crate) fn record(origin: &'static str, status: u32) {
+        record_into(&RING, &WRITES, origin, status);
+    }
+
+    pub(super) fn record_into(
+        slots: &[AtomicU64; DEPTH],
+        writes: &AtomicU64,
+        origin: &'static str,
+        status: u32,
+    ) {
         let packed = (u64::from(hash(origin)) << 32) | u64::from(status);
-        let index = WRITES.fetch_add(1, Ordering::AcqRel);
-        RING[(index as usize) % DEPTH].store(packed, Ordering::Release);
+        let index = writes.fetch_add(1, Ordering::AcqRel);
+        slots[(index as usize) % DEPTH].store(packed, Ordering::Release);
     }
 }
 
@@ -91,32 +100,28 @@ pub fn dropped<T>(origin: &'static str, _source: T) {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{AtomicU64, Ordering};
 
-    use super::ring::{hash, DEPTH, RING, WRITES};
+    use super::ring::{hash, record_into, DEPTH};
     use super::*;
 
     #[test]
     fn records_origin_status_and_order() {
-        let before = WRITES.load(Ordering::Acquire);
-        mapped("note.rs:tests:first", NvStatus(0x1f), Err::<(), ()>(()));
-        assert_eq!(hash("note.rs:tests:first"), hash("note.rs:tests:first"));
-        let after = WRITES.load(Ordering::Acquire);
-        assert!(after > before);
-        let packed = RING[((after - 1) as usize) % DEPTH].load(Ordering::Acquire);
-        assert_eq!((packed >> 32) as u32, hash("note.rs:tests:first"));
-        assert_eq!(packed as u32, 0x1f);
-
-        dropped("note.rs:tests:second", Err::<(), ()>(()));
-        let packed =
-            RING[((WRITES.load(Ordering::Acquire) - 1) as usize) % DEPTH].load(Ordering::Acquire);
-        assert_eq!((packed >> 32) as u32, hash("note.rs:tests:second"));
-        assert_eq!(packed as u32, u32::MAX);
-
-        translated("note.rs:tests:third", 7u8, Err::<(), ()>(()));
-        let packed =
-            RING[((WRITES.load(Ordering::Acquire) - 1) as usize) % DEPTH].load(Ordering::Acquire);
-        assert_eq!((packed >> 32) as u32, hash("note.rs:tests:third"));
-        assert_eq!(packed as u32, 0);
+        let slots = [const { AtomicU64::new(0) }; DEPTH];
+        let writes = AtomicU64::new(DEPTH as u64 - 1);
+        for (origin, status, slot) in [
+            ("note.rs:tests:first", 0x1f, DEPTH - 1),
+            ("note.rs:tests:second", u32::MAX, 0),
+            ("note.rs:tests:third", 0, 1),
+        ] {
+            record_into(&slots, &writes, origin, status);
+            let packed = slots[slot].load(Ordering::Acquire);
+            assert_eq!((packed >> 32) as u32, hash(origin));
+            assert_eq!(packed as u32, status);
+        }
+        assert_eq!(writes.load(Ordering::Acquire), DEPTH as u64 + 2);
+        assert_eq!(mapped("first", NvStatus(0x1f), ()), NvStatus(0x1f));
+        dropped("second", ());
+        assert_eq!(translated("third", 7u8, ()), 7);
     }
 }

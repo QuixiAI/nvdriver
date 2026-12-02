@@ -31,13 +31,16 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
   `replay_live.sh` and `replay_diff.py golden`.
 
 Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed to try async writes
-to the JSONL capture file. The recorder batches records into 64 KiB writes, keeps one append in
-flight while the workload continues, and drains the final batch on normal exit. Forced termination
-can lose the final buffered data. It uses synchronous writes when the kernel disallows ring setup.
+to the JSONL capture file. The recorder batches whole records into writes of up to 64 KiB and
+keeps one append in flight while the workload continues. Larger records use a single synchronous
+append. The recorder drains buffered records before a normal fork or exit. Forked children and
+late exit handlers append synchronously. Forced termination can lose buffered data. The recorder
+uses synchronous writes when the kernel disallows ring setup.
 This setting applies to trace output. CUDA and RM/UVM calls use their existing interfaces.
-Recordings can contain process data. The capture script creates new outputs with a private umask
-and stops on failed, empty, or timed-out captures before replay or baseline updates. Each workload
-has a 20-second timeout unless `NV_CAPTURE_TIMEOUT` is set.
+Recordings can contain process data. The capture script stages files privately and publishes a new
+trace only after a nonempty capture succeeds. Failed and timed-out captures leave the previous trace
+available and stop replay before baseline updates. Each workload has a 20-second timeout unless
+`NV_CAPTURE_TIMEOUT` is set.
 
 ## Re-recording (needs the user's explicit yes)
 

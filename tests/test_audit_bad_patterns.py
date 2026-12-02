@@ -29,6 +29,48 @@ reachability = _load_reachability()
 
 
 class AuditBadPatternsTests(unittest.TestCase):
+    def test_macro_delimiters_and_literal_waiver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                'const SAMPLE: &str = r#"panic![\"text\"] and transmute"#;\n'
+                'fn demo() {\n'
+                '    panic! {"audit-allow: merely a literal"};\n'
+                '    todo!["actual macro"];\n'
+                '    unreachable!("sanctioned"); // audit-allow: fixture\n'
+                '}\n'
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(section, line) for section, _, line, _, _ in hits], [("P", 3), ("P", 4)])
+
+    def test_unreadable_source_fails_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").symlink_to(src / "missing.rs")
+            with self.assertRaises(FileNotFoundError):
+                abp.scan(True, root=root, src_trees=(src,))
+
+    def test_reachability_uses_tokens_and_reports_both_definitions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                'const SAMPLE: &str = r#"unreached mentioned only in prose"#;\n'
+                'impl A {\n pub fn unreached() {}\n}\n'
+                'impl B {\n pub fn unreached() {}\n}\n'
+                '#[cfg(test)]\nmod tests { include!("fixture.rs"); }\n'
+            )
+            (src / "fixture.rs").write_text('pub fn fixture_only() { unreached(); }\n')
+            self.assertEqual(reachability.scan(root), [
+                ("unreached", src.relative_to(root) / "lib.rs", 3),
+                ("unreached", src.relative_to(root) / "lib.rs", 6),
+            ])
+
     def test_braces_in_literals_and_comments_do_not_end_test_mask(self):
         lines = [
             "#[cfg(test)]",

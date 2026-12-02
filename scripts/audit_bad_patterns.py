@@ -38,7 +38,8 @@ SECTIONS = {
     "P": [
         r"\.unwrap\(\)", r"\.expect\(", r"\.unwrap_or_default\(\)",
         r"\.unwrap_err\(\)", r"\.expect_err\(",
-        r"panic!\(", r"unreachable!\(", r"todo!\(", r"unimplemented!\(",
+        r"\bpanic\s*!\s*[(\[{]", r"\bunreachable\s*!\s*[(\[{]",
+        r"\btodo\s*!\s*[(\[{]", r"\bunimplemented\s*!\s*[(\[{]",
     ],
     "B": [
         r"let[ \t]+_[ \t]*=",
@@ -423,36 +424,60 @@ def is_keepalive_expr(structural, start) -> bool:
     return bool(KEEPALIVE_CALLEE_RE.search(callee))
 
 
-def test_fixtures(files, root: Path = ROOT):
-    """Files that are *only* `include!`d from test contexts.
+def read_sources(files, production: bool):
+    """Read and tokenize each file once for fixture discovery and scanning."""
+    records = []
+    for path in files:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        uncommented, structural = lex_rust_lines(lines)
+        mask = test_mask(lines, structural) if production else [False] * len(lines)
+        records.append((path, lines, uncommented, structural, mask))
+    return records
 
-    A `*_vectors.rs` table is compiled into whichever module includes it, so
-    masking the including test module masks a test-only fixture. Any target also
-    included from production code stays in scope.
-    """
+
+INCLUDE_RE = re.compile(r'include!\s*\(\s*"([^"]+)"\s*\)')
+
+
+def test_fixtures(sources, root: Path = ROOT):
+    """Return files included only from test code."""
     test_includes = set()
     prod_includes = set()
-    for path in files:
-        try:
-            rel_posix = path.relative_to(root).as_posix()
-            lines = path.read_text(errors="replace").splitlines()
-        except (OSError, ValueError):
-            continue
-        uncommented, structural = lex_rust_lines(lines)
-        file_is_test = is_test_file(path) or rel_posix in TEST_SUPPORT
-        mask = [True] * len(lines) if file_is_test else test_mask(lines, structural)
+    for path, _lines, uncommented, structural, mask in sources:
+        is_test = is_test_file(path) or path.relative_to(root).as_posix() in TEST_SUPPORT
         for i, uline in enumerate(uncommented):
-            for m in re.finditer(r'include!\s*\(\s*"([^"]+)"\s*\)', uline):
+            for m in INCLUDE_RE.finditer(uline):
+                if not structural[i].startswith("include!", m.start()):
+                    continue
                 target = (path.parent / m.group(1)).resolve()
                 try:
                     target_rel = target.relative_to(root).as_posix()
                 except ValueError:
                     continue
-                if mask[i]:
-                    test_includes.add(target_rel)
-                else:
-                    prod_includes.add(target_rel)
+                (test_includes if is_test or mask[i] else prod_includes).add(target_rel)
     return test_includes - prod_includes
+
+
+def production_exclusion(path, lines, fixtures, root):
+    rel = path.relative_to(root).as_posix()
+    if rel in TEST_SUPPORT:
+        return "skipped_support"
+    if is_test_file(path):
+        return "skipped_test_files"
+    if is_generated(lines):
+        return "skipped_generated"
+    if rel in fixtures:
+        return "skipped_fixtures"
+    return None
+
+
+AUDIT_ALLOW = "audit-allow:"
+
+
+def is_waived(raw, uncommented):
+    for marker in re.finditer(AUDIT_ALLOW, raw):
+        if not uncommented.startswith(AUDIT_ALLOW, marker.start()):
+            return True
+    return False
 
 
 def _strip_toml_comment(line: str) -> str:
@@ -528,7 +553,7 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
     """Check `Cargo.toml` for wildcard versions and unpinned `git` dependencies
     across both single/multi-line inline tables and `[...]` table sections."""
     rel_posix = manifest.relative_to(root).as_posix()
-    raw_lines = manifest.read_text(errors="replace").splitlines()
+    raw_lines = manifest.read_text(encoding="utf-8").splitlines()
     clean_lines = [_strip_toml_comment(ln) for ln in raw_lines]
 
     q_hits = []
@@ -584,45 +609,28 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
     """Return (section -> pattern counts, list of hits, stats)."""
     by_pattern = {section: Counter() for section in SECTIONS}
     hits = []  # (section, relative_path, lineno, text, pattern)
-    files = source_files(src_trees)
-    scanned = 0
-    skipped_test_files = skipped_generated = skipped_support = 0
-    skipped_fixtures = 0
-    fixtures = test_fixtures(files, root=root) if production else set()
-
+    sources = read_sources(source_files(src_trees), production)
+    fixtures = test_fixtures(sources, root=root) if production else set()
+    stats = {"files": 0, "skipped_test_files": 0, "skipped_generated": 0,
+             "skipped_support": 0, "skipped_fixtures": 0}
     scoped_files = []
-    for path in files:
-        rel = path.relative_to(root)
-        rel_posix = rel.as_posix()
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError:
+    for path, lines, uncommented, structural, mask in sources:
+        reason = production_exclusion(path, lines, fixtures, root) if production else None
+        if reason:
+            stats[reason] += 1
             continue
-        if production:
-            if rel_posix in TEST_SUPPORT:
-                skipped_support += 1
-                continue
-            if is_test_file(path):
-                skipped_test_files += 1
-                continue
-            if is_generated(lines):
-                skipped_generated += 1
-                continue
-            if rel_posix in fixtures:
-                skipped_fixtures += 1
-                continue
-        scanned += 1
-        uncommented, structural = lex_rust_lines(lines)
-        mask = test_mask(lines, structural) if production else [False] * len(lines)
-        scoped_files.append((rel_posix, lines, uncommented, structural, mask))
+        stats["files"] += 1
+        scoped_files.append((path.relative_to(root).as_posix(), lines, uncommented, structural, mask))
 
     for rel_posix, lines, uncommented, structural, mask in scoped_files:
         for i, line in enumerate(lines):
-            uline = uncommented[i]
-            if mask[i] or not uline.strip() or "audit-allow:" in line:
+            tokens = structural[i]
+            if mask[i] or not tokens.strip() or is_waived(line, uncommented[i]):
                 continue
             for section in SECTIONS:
                 for pat in COMPILED[section]:
+                    if not pat.search(tokens):
+                        continue
                     # nvdriver delta: a statement whose discarded expression
                     # itself ends in `?` propagates the Err, so only the value
                     # is dropped. That is the sanctioned "call for effect" form,
@@ -651,23 +659,22 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                                 stmt,
                             ):
                                 continue
-                    if pat.search(uline):
-                        by_pattern[section][pat.pattern] += 1
-                        hits.append((section, rel_posix, i + 1, line.strip(), pat.pattern))
+                    by_pattern[section][pat.pattern] += 1
+                    hits.append((section, rel_posix, i + 1, line.strip(), pat.pattern))
 
     # Named `let _uned = ...` binding (excluding the RAII guard idiom).
     named = re.compile(r"let[ \t]+_[A-Za-z0-9_]+[ \t]*=")
     for rel_posix, lines, uncommented, structural, mask in scoped_files:
         for i, line in enumerate(lines):
-            uline = uncommented[i]
-            if mask[i] or not uline.strip() or "audit-allow:" in line:
+            tokens = structural[i]
+            if mask[i] or not tokens.strip() or is_waived(line, uncommented[i]):
                 continue
             # The RAII keep-alive idiom: the named binding is the point, so
             # `let _g = some_guard()` / `let _guard = ClientGuard::lock()` is not
             # a discard. Match guard/lock calls in the RHS expression rather than
             # searching the binding name or comments.
             if (
-                named.search(uline)
+                named.search(tokens)
                 and not is_keepalive_expr(structural, i)
                 and not propagates_result(structural, i, ";")
             ):
@@ -676,12 +683,12 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                 hits.append(("B", rel_posix, i + 1, line.strip(), label))
 
     # transmute is a strict footgun everywhere (no lifetime-erasure exemption).
-    for rel_posix, lines, uncommented, _structural, mask in scoped_files:
+    for rel_posix, lines, uncommented, structural, mask in scoped_files:
         for i, line in enumerate(lines):
-            uline = uncommented[i]
-            if mask[i] or not uline.strip() or "audit-allow:" in line:
+            tokens = structural[i]
+            if mask[i] or not tokens.strip() or is_waived(line, uncommented[i]):
                 continue
-            if re.search(r"\btransmute\b", uline):
+            if re.search(r"\btransmute\b", tokens):
                 by_pattern["U"]["\\btransmute\\b"] += 1
                 hits.append(("U", rel_posix, i + 1, line.strip(), "\\btransmute\\b"))
 
@@ -694,13 +701,6 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
     by_pattern["Q"]["wildcard/unpinned git"] = len(q_hits)
     hits.extend(q_hits)
 
-    stats = {
-        "files": scanned,
-        "skipped_test_files": skipped_test_files,
-        "skipped_generated": skipped_generated,
-        "skipped_support": skipped_support,
-        "skipped_fixtures": skipped_fixtures,
-    }
     return by_pattern, hits, stats
 
 
@@ -820,7 +820,11 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline-file", type=Path, default=BASELINE_DEFAULT)
     args = ap.parse_args(argv)
 
-    by_pattern, hits, stats = scan(args.production)
+    try:
+        by_pattern, hits, stats = scan(args.production)
+    except (OSError, UnicodeError) as err:
+        print(f"error: could not read audit input: {err}", file=sys.stderr)
+        return 2
 
     baseline = None
     new_counts = None

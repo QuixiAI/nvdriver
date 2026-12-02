@@ -25,7 +25,9 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from audit_bad_patterns import lex_rust_lines, test_mask as _shared_test_mask  # noqa: E402
+from audit_bad_patterns import (  # noqa: E402
+    production_exclusion, read_sources, test_fixtures, test_mask as _shared_test_mask,
+)
 
 # `pub fn`, `pub(crate) fn`, `pub unsafe fn`, `pub async fn`, `pub const fn`,
 # `pub extern "C" fn`.
@@ -41,8 +43,7 @@ def test_mask(lines, structural=None):
     return _shared_test_mask(lines, structural)
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parent.parent
+def scan(root: Path):
     # `src/**/src/**/*.rs` covers the Cargo workspace members. The kernel crate
     # (`src/nvidia/kernel/`) is not a Cargo member — it is a rustc staticlib
     # built by `src/nvidia/kernel/run-host-fixtures.sh` — so its path has only
@@ -52,44 +53,36 @@ def main() -> int:
     # the GPU modules as well as hiding the kernel crate's own dead code.
     candidates = set(root.glob("src/**/src/**/*.rs"))
     candidates |= set(root.glob("src/nvidia/kernel/**/*.rs"))
-    files = sorted(
-        p
-        for p in candidates
-        # Test-only modules live inside src/ here (unlike peregrine's
-        # crates/*/tests), so they must be excluded explicitly: the parent's
-        # #[cfg(test)] attribute is not visible when the file is read alone.
-        if not p.name.endswith(("_tests.rs", "_test.rs", "_vectors.rs"))
-        and p.name != "tests.rs"
-    )
-
+    sources = read_sources(sorted(candidates), production=True)
+    fixtures = test_fixtures(sources, root=root)
     defs: dict[str, list[tuple[Path, int]]] = {}
     refs: Counter[str] = Counter()
-    for f in files:
-        lines = f.read_text(errors="replace").splitlines()
-        uncommented, structural = lex_rust_lines(lines)
-        mask = test_mask(lines, structural)
-        for i, uline in enumerate(uncommented):
-            stripped = uline.strip()
-            if not stripped or stripped.startswith("#!"):
+    for path, lines, uncommented, structural, mask in sources:
+        if production_exclusion(path, lines, fixtures, root):
+            continue
+        for i, tokens in enumerate(structural):
+            stripped = tokens.strip()
+            if mask[i] or not stripped or stripped.startswith(("#!", "use ", "pub use")):
                 continue
-            if mask[i]:
-                continue
-            m = DEF_RE.match(uline)
-            if m:
-                name = m.group(1)
-                defs.setdefault(name, []).append((f, i + 1))
-                # Drop the declaration itself before counting references, so a
-                # symbol cannot vouch for its own reachability.
-                rest = uline[: m.start(1)] + uline[m.end(1) :]
-                refs.update(IDENT_RE.findall(rest))
-            elif not stripped.startswith(("use ", "pub use")):
-                refs.update(IDENT_RE.findall(uline))
+            # The ABI string is part of extern function syntax, so match the
+            # signature in uncommented text and confirm its name in the tokens.
+            m = DEF_RE.match(uncommented[i])
+            if m and tokens[m.start(1):m.end(1)] == m[1]:
+                defs.setdefault(m[1], []).append((path.relative_to(root), i + 1))
+                tokens = tokens[:m.start(1)] + tokens[m.end(1):]
+            refs.update(IDENT_RE.findall(tokens))
 
-    suspect = []
-    for name, sites in sorted(defs.items()):
-        if refs[name] == 0:
-            dfile, dline = sites[0]
-            suspect.append((name, dfile.relative_to(root), dline))
+    return [(name, path, line) for name, sites in sorted(defs.items()) if not refs[name]
+            for path, line in sites]
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    try:
+        suspect = scan(root)
+    except (OSError, UnicodeError) as err:
+        print(f"error: could not read reachability input: {err}", file=sys.stderr)
+        return 2
 
     print(f"[R] pub fns with no production caller (INFO): {len(suspect)}")
     # Bare-name matching: a method sharing a name with any called function

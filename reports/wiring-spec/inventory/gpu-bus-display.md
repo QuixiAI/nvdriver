@@ -17,7 +17,7 @@ GPU bus / fabric / display (PCIe/PF, MC, IRQ/MSI-X, NVLink, display, SR-IOV, ECC
 | 6 | `alloc_tags` | `src/nvidia/src/gpu/cbc_compbit.rs:76` | 1 |
 | 7 | `free_tags` | `src/nvidia/src/gpu/cbc_compbit.rs:99` | 1 |
 | 8 | `decode_crashcat_packet` | `src/nvidia/src/gpu/crashcat.rs:47` | 1 |
-| 9 | `for_chip` | `src/nvidia/src/gpu/display.rs:194` | 2 |
+| 9 | `DisplayProfile::for_chip`, `MediaEngineProfile::for_chip` | `src/nvidia/src/gpu/display.rs:194`, `src/nvidia/src/gpu/display.rs:325` | 2 |
 | 10 | `is_fused_enabled` | `src/nvidia/src/gpu/display.rs:232` | 1 |
 | 11 | `is_ptop_display_enabled` | `src/nvidia/src/gpu/display.rs:237` | 1 |
 | 12 | `validate_head_index` | `src/nvidia/src/gpu/display.rs:261` | 1 |

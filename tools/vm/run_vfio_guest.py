@@ -32,6 +32,10 @@ VMLINUZ = ROOT / "target/vm/vmlinuz"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
+GUEST_KILL_GRACE = 5
+HOST_OVERHEAD = 30 + GUEST_KILL_GRACE
+HOST_TIMEOUT = Path("/usr/bin/timeout")
+DEFAULT_WORKLOAD = '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 
 KMODS_ORDER = [
     ("netfs", "kernel/fs/netfs/netfs.ko"),
@@ -76,6 +80,46 @@ def ensure_vfio_bound(bdf: str, driver: str | None) -> None:
     write_sysfs("/sys/bus/pci/drivers/vfio-pci/bind", bdf)
 
 
+def workload_timeout(host_seconds: int, guest_seconds: int | None) -> int:
+    maximum = host_seconds - HOST_OVERHEAD
+    if maximum <= 0:
+        raise ValueError(f"--timeout must exceed {HOST_OVERHEAD} seconds for boot, kill grace, and teardown")
+    if guest_seconds is None:
+        return maximum
+    if not 0 < guest_seconds <= maximum:
+        raise ValueError(f"--guest-timeout must be between 1 and {maximum} seconds")
+    return guest_seconds
+
+
+def workload_script(guest_cmd: str, guest_timeout: int) -> str:
+    return f'''set -- /bin/sh -c {shlex.quote(guest_cmd)}
+if [ -x /usr/bin/timeout ] && /usr/bin/timeout -k 1 1 /bin/busybox true 2>/dev/null; then
+    /usr/bin/timeout -k {GUEST_KILL_GRACE} {guest_timeout} "$@"
+else
+    /bin/busybox timeout -s KILL {guest_timeout} "$@"
+fi'''
+
+
+def stage_busybox(fs: Path, binary: Path) -> None:
+    shutil.copy2(binary, fs / "bin/busybox")
+    dependencies = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, timeout=10,
+                                  env={**os.environ, "LC_ALL": "C"})
+    output = dependencies.stdout + dependencies.stderr
+    if output.strip() in ("statically linked", "not a dynamic executable"):
+        return
+    if dependencies.returncode or "=> not found" in output:
+        raise RuntimeError(f"cannot stage BusyBox dependencies: {output.strip()}")
+    for line in output.splitlines():
+        resolved = line.split("=>", 1)[-1].strip().split(" (", 1)[0]
+        library = Path(resolved)
+        if library.is_absolute():
+            destination = (fs / library.relative_to("/")).resolve()
+            if not destination.is_relative_to(fs.resolve()):
+                raise RuntimeError(f"BusyBox dependency escapes the initramfs: {library}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(library, destination)
+
+
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path,
                     initramfs_path: Path, guest_timeout: int) -> None:
     fs = out_dir / "root"
@@ -86,7 +130,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     for link_name, target in (("lib", "usr/lib"), ("lib64", "usr/lib64"), ("sbin", "usr/sbin")):
         (fs / link_name).symlink_to(target)
 
-    shutil.copy2("/usr/bin/busybox", fs / "bin/busybox")
+    stage_busybox(fs, Path("/usr/bin/busybox"))
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
     kver = os.uname().release
@@ -227,7 +271,7 @@ fi
 {load_block}
 echo "NV_RS_VFIO_RUN_START"
 export GPU_BDF GPU_BDFS GPU_BDF_LIST GPU_COUNT
-timeout -k 5 {guest_timeout} /bin/sh -c {shlex.quote(guest_cmd)}
+{workload_script(guest_cmd, guest_timeout)}
 RC=$?
 echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
@@ -253,6 +297,27 @@ poweroff -f
         archive_path.replace(initramfs_path)
 
 
+def guest_result(output: str) -> tuple[int | None, bool, dict | None]:
+    statuses = []
+    rmmod_ok = False
+    suite = None
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("NV_RS_VFIO_RUN_END rc="):
+            match = re.fullmatch(r"NV_RS_VFIO_RUN_END rc=([0-9]{1,3})", line)
+            statuses.append(int(match[1]) if match else None)
+        elif line == "NV_RS_VFIO_RMMOD_OK":
+            rmmod_ok = True
+        elif line.startswith("{") and '"passed"' in line:
+            try:
+                result = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(result, dict) and "passed" in result:
+                suite = result
+    return statuses[0] if len(statuses) == 1 else None, rmmod_ok, suite
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed V100s inside a disposable QEMU/KVM VM")
     ap.add_argument(
@@ -262,12 +327,13 @@ def main() -> int:
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
-    ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
+    ap.add_argument("--timeout", type=int, default=90 + HOST_OVERHEAD, help="QEMU wall-clock timeout in seconds")
+    ap.add_argument("--guest-timeout", type=int, help="Guest workload deadline, defaulting to --timeout minus 35 seconds")
     ap.add_argument("--no-rebind", action="store_true", help="Require GPUs already bound to vfio-pci")
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument(
         "--cmd",
-        default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
+        default=DEFAULT_WORKLOAD,
         help="Command to execute inside the guest VM with /repo read-only and /tmp writable ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
     args = ap.parse_args()
@@ -276,8 +342,10 @@ def main() -> int:
         ap.error("--bdf requires a full PCI address of the form dddd:bb:dd.f")
     if len(set(bdfs)) != len(bdfs):
         ap.error("each PCI address may only be selected once")
-    if args.timeout <= 0:
-        ap.error("--timeout must be positive")
+    try:
+        guest_seconds = workload_timeout(args.timeout, args.guest_timeout)
+    except ValueError as err:
+        ap.error(str(err))
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
@@ -296,6 +364,12 @@ def main() -> int:
     if not Path("/dev/kvm").exists() or not shutil.which("qemu-system-x86_64"):
         print("ABORT: KVM and qemu-system-x86_64 are required", file=sys.stderr)
         return 1
+    try:
+        subprocess.run([HOST_TIMEOUT, "-k", "1", "1", "/bin/true"], check=True,
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        print(f"ABORT: host timeout with -k support is required at {HOST_TIMEOUT}", file=sys.stderr)
+        return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
     out_dir = OUT / tag
@@ -304,7 +378,19 @@ def main() -> int:
     log_out = ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"
 
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, args.timeout)
+    try:
+        build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, guest_seconds)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+        print(f"ABORT: cannot prepare guest: {err}", file=sys.stderr)
+        return 1
+    try:
+        current_drivers = [validate_device(bdf, args.no_rebind) for bdf in bdfs]
+    except (OSError, ValueError, RuntimeError) as err:
+        print(f"ABORT: selected GPU changed during guest preparation: {err}", file=sys.stderr)
+        return 1
+    if current_drivers != drivers:
+        print("ABORT: selected GPU bindings changed during guest preparation", file=sys.stderr)
+        return 1
     if not args.no_rebind:
         for bdf, driver in zip(bdfs, drivers):
             ensure_vfio_bound(bdf, driver)
@@ -312,7 +398,8 @@ def main() -> int:
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = max(4096, 2048 * len(bdfs))
     qemu_cmd = [
-        "sudo", "-n", "qemu-system-x86_64",
+        "sudo", "-n", "--", str(HOST_TIMEOUT), "-k", str(GUEST_KILL_GRACE), str(args.timeout),
+        "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
         "-cpu", "host,host-phys-bits=on",
         "-m", str(ram_mb),
@@ -356,9 +443,13 @@ def main() -> int:
     t0 = time.monotonic()
     timed_out = False
     try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
+        # Run the deadline at the same privilege level as QEMU so a timed
+        # out unprivileged caller doesn't leave a root-owned VM running.
+        proc = subprocess.run(qemu_cmd, capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=args.timeout + GUEST_KILL_GRACE + 10)
         out = proc.stdout + proc.stderr
         rc = proc.returncode
+        timed_out = rc in (124, 137)
     except subprocess.TimeoutExpired as e:
         timed_out = True
         out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
@@ -366,26 +457,11 @@ def main() -> int:
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.write_text(out)
-    run_rc = None
-    suite_json = None
-    for line in out.splitlines():
-        s = line.strip()
-        if "NV_RS_VFIO_RUN_END rc=" in s:
-            tail = s.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
-            try:
-                run_rc = int(tail)
-            except ValueError:
-                pass
-        elif s.startswith("{") and s.endswith("}") and '"passed":' in s:
-            try:
-                suite_json = json.loads(s)
-            except json.JSONDecodeError:
-                pass
-
+    run_rc, rmmod_ok, suite_json = guest_result(out)
     clean_unload = ("4752001a 00000000" in out) if args.driver == "rust" else True
-    rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
+    suite_ok = suite_json.get("passed") is True if suite_json is not None else args.cmd != DEFAULT_WORKLOAD
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
-        suite_json is None or suite_json.get("passed") is True
+        suite_ok
     )
     report = {
         "passed": passed,
@@ -393,6 +469,8 @@ def main() -> int:
         "bdfs": bdfs,
         "driver": args.driver,
         "elapsed_ms": elapsed_ms,
+        "host_timeout_seconds": args.timeout,
+        "guest_timeout_seconds": guest_seconds,
         "timed_out": timed_out,
         "qemu_rc": rc,
         "guest_run_rc": run_rc,

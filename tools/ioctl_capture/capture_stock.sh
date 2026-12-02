@@ -11,8 +11,7 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
-SHIM_DIR=captures/.build
-mkdir -p captures "$SHIM_DIR"
+mkdir -p captures || exit 2
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
     t=$1; shift
@@ -84,8 +83,11 @@ run)
     fi
     [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
 
-    build=$(mktemp -d "$SHIM_DIR/shim.XXXXXXXX") || exit 2
-    trap 'rm -f -- "$build/nv_ioctl_capture.so"; rmdir -- "$build"' EXIT
+    umask 077
+    out=captures/$name
+    build=$(mktemp -d "${out%/*}/.capture.XXXXXXXX") || exit 2
+    trap 'rm -f -- "$build/nv_ioctl_capture.so" "$build/trace.jsonl" "$build/stdout" "$build/stderr"; rmdir -- "$build"' EXIT
+    trap 'exit 1' HUP INT TERM
     shim="$build/nv_ioctl_capture.so"
     if [ "${NV_CAPTURE_IO_URING:-0}" = 1 ]; then
         uring_flags=$(pkg-config --cflags --libs liburing) || exit 2
@@ -97,21 +99,25 @@ run)
         gcc -shared -fPIC -O2 -pthread -o "$shim" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     fi
 
-    umask 077
-    out=captures/$name.jsonl
-    : > "$out" || exit 2
+    trace="$build/trace.jsonl"
+    : > "$trace" || exit 2
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     ${CAPTURE_SUDO:-} timeout -k 5 "$duration" env \
-        NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$shim" "$@" \
-        > "captures/$name.stdout" 2> "captures/$name.stderr"
+        NV_CAPTURE_OUT="$(pwd)/$trace" LD_PRELOAD="$(pwd)/$shim" "$@" \
+        > "$build/stdout" 2> "$build/stderr"
     status=$?
-    records=$(wc -l < "$out") || exit 2
+    records=$(wc -l < "$trace") || exit 2
     echo "exit=$status records=$records"
+    grep -q '^NV_CAPTURE_ERROR:' "$build/stderr"
+    trace_status=$?
+    mv -fT -- "$build/stdout" "$out.stdout" || exit 2
+    mv -fT -- "$build/stderr" "$out.stderr" || exit 2
     [ "$status" -eq 0 ] || exit "$status"
-    if [ "$records" -eq 0 ] || grep -q '^NV_CAPTURE_ERROR:' "captures/$name.stderr"; then
-        echo "capture incomplete: $out (see captures/$name.stderr)" >&2
+    if [ "$records" -eq 0 ] || [ "$trace_status" -ne 1 ]; then
+        echo "capture incomplete: $name (see $out.stderr)" >&2
         exit 1
     fi
+    mv -fT -- "$trace" "$out.jsonl" || exit 2
     ;;
 restore)
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
