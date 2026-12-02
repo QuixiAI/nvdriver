@@ -173,3 +173,37 @@ The next window reads that line before touching the voltage:
 
 Do not retry `v100_p0_volt_uv=768750` before this line is read: the messages
 still never reach the PMU, so the target cannot be observed.
+
+## Fix applied (2026-12-02, `c6a1217`)
+
+The VOLT upload now runs immediately after `wait_init()`, before SEC2 and the
+NVDEC/NVENC boots, so the 3–4 block allocation sees the pool before the later
+commands consume it. The late GET/SET path is unchanged, and `execute_with_scratch`
+now reports `Allocation::Pending` as `0x51` and `Rejected` as its own status
+instead of flattening both to NOT_SUPPORTED.
+
+It is not inside `init_done` because `receive_init` already holds `&mut Transport`;
+`PmuIo` reaches the same transport through `Parts`, so calling `execute` there
+would alias it. The original's `init_done` uses `_nv053004rm`, a non-waiting
+batch poster; the Rust transport has one synchronous `pending` slot and no
+batch-post API. Sending immediately after INIT is the closest safe point.
+
+Module `c1e85295f84f86b8b9cee8c90939f111caf16527b208aead5ce951d5dec99a44`;
+full gate 986/0, 31 PASS + 2 SKIP (native_compute, gsp_620_headers). Nothing
+was loaded; OSS120 stayed live.
+
+Next window, in order:
+
+1. `GV100 PMU CMDMEM present=… blocks=… largest_free=…`
+   - `present=0` → the INIT pool is absent; fix `CommandMemory::new`/`+0x22`.
+   - `present=1`, `largest_free < 96` → still no 4-block run; the pool is
+     already fragmented at INIT (investigate the earlier command owners).
+   - `present=1`, `largest_free >= 96` → the groups now reach the PMU.
+2. `GV100 PMU VOLT … load=… get=… set=…`
+   - `load=0x0` → the groups loaded; the GET/SET result decides the rail.
+   - `load=0x56` (a real `Ok(0x56)`, no high bit) → the unit rejects the
+     synthetic entries or needs the INIT-stage batch; the next work is the
+     VBIOS P-bit entries and the second `0xc10` surface.
+   - `load=0xd1` → `Allocation::Pending` even at INIT; the pool is fragmented
+     before the upload and the earlier command owners must be audited.
+   - `load=0xda` → the pool region is too small; `+0x22`/`BLOCK_COUNT`.

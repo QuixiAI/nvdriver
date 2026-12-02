@@ -15,8 +15,8 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `a570589` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `d437a59aa035ccc47255276222780ce624622cdce9aaec3de5f5eb1eb2e80cab` |
+| Commit | `c6a1217` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `c1e85295f84f86b8b9cee8c90939f111caf16527b208aead5ce951d5dec99a44` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -102,13 +102,16 @@ Voyager deltas (this host, this fork):
   high bit is `0x80|0x56` from `execute_with_scratch`, and a PMU 0x56 would
   have been `Ok(0x56)`, set `failed`, and made the next calls `0xc0`. All four
   calls failed before posting, in the INIT command-memory allocator (missing
-  pool or no 3-4 block run). The `a570589` build logs `CMDMEM present/blocks/
-  largest_free` once before the upload; run that before any voltage retry.
+  pool or no 3-4 block run).
+  `c6a1217` moves the upload to immediately after `wait_init`, before SEC2 and
+  the NVDEC/NVENC boots consume the pool; the CMDMEM log and the VOLT line
+  remain. `execute_with_scratch` now reports `Pending`/`Rejected` as `0x51` and
+  the original status instead of flattening them to NOT_SUPPORTED.
   REA (`616ba2c`, `analysis/closed-driver-580/volt-init-rea.md`) confirms the
   RPC layout and shows the three groups are built in the INIT stage, with a
-  second `0xc10` RAIL/POLICY surface and VBIOS-derived entries — the current
-  post-INIT, synthetic, one-surface upload cannot work. The corrected 184
-  target remains **768,750 uV**.
+  second `0xc10` RAIL/POLICY surface and VBIOS-derived entries. The corrected
+  184 target remains **768,750 uV**; the next window reads the CMDMEM line and
+  whether the group allocation now reaches the PMU.
 - The fan path is untouched. Upstream wires `FanCoolerState` only into NVML
   state, not into GV100 first-open; Phase 1 verifies the VBIOS curve and real
   temperatures before any fan patch is considered.
