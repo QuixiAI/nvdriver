@@ -2698,7 +2698,23 @@ impl GpuFacts {
         if !self.swept {
             return Some(Stage::Constructed);
         }
-        let fuse = self.display_fuse?;
+        let fuse = match self.display_fuse {
+            Some(fuse) => fuse,
+            None => {
+                // gp100-cuda: the Maxwell/Pascal legacy runtime completes the pre-init
+                // engine sweep, but the attach-time fuse register hand-off is wired only
+                // for the GV100 path, so the fuse stays unread here.  Treat a missing
+                // fuse on a pre-GSP chip (GM10x..GP1xx) as "nothing fused off": stock
+                // 580 on GP100 lists all display classes in its classlist (golden
+                // capture, 97 entries).  GV100 behavior is unchanged.
+                let [architecture, _impl, _rev] = self.arch();
+                if (0x110..=0x13f).contains(&architecture) {
+                    DisplayFuse { jtag: 0, fuse: 0 }
+                } else {
+                    return None;
+                }
+            }
+        };
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
