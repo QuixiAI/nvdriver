@@ -5,12 +5,15 @@
 # The userspace (libcuda, libnvidia-ml, GL/Vulkan, nvidia-smi, GSP firmware) stays the stock
 # nixpkgs driver, so NixOS's hardware.nvidia module runs unchanged; only `open`/`mod` (the
 # kernel modules it installs) are swapped. nixosModules.default supplies the rest of the wiring
-# (module aliases and parameters, /dev/nvidia* nodes) when it sees `passthru.nvdriver`.
+# (module aliases and parameters, /dev/nvidia* nodes, the pre-GSP firmware packs) when it sees
+# `passthru.nvdriver`.
 {
   lib,
   src,
   version,
   rustToolchainFor,
+  # tools/extract_gv100_firmware.py
+  extractor,
 }: kernelPackages: {
   # "580.178.04" (built here; nixpkgs does not carry it), an attribute of
   # kernelPackages.nvidiaPackages ("stable", "production", ...), or an NVIDIA driver package for
@@ -20,13 +23,13 @@
 }: let
   inherit (kernelPackages) kernel;
 
-  driver580 = import ./nvidia-580.nix;
+  driver580 = kernelPackages.nvidiaPackages.mkDriver (import ./nvidia-580.nix);
 
   stock =
     if lib.isDerivation userspace
     then userspace
     else if userspace == driver580.version
-    then kernelPackages.nvidiaPackages.mkDriver driver580
+    then driver580
     else kernelPackages.nvidiaPackages.${userspace}
       or (throw "nvdriver: kernelPackages.nvidiaPackages has no \"${userspace}\"");
 
@@ -48,6 +51,13 @@
     inherit src version;
     rustToolchain = rustToolchainFor kernel;
   };
+
+  # from the 580.178.04 installer whatever the userspace; nixosModules.default adds it to
+  # hardware.firmware next to the stock GSP firmware
+  firmware = kernelPackages.callPackage ./firmware.nix {
+    installer = driver580.src;
+    inherit extractor;
+  };
 in
   stock.overrideAttrs (old: {
     passthru =
@@ -59,7 +69,7 @@ in
         # nvidia_rs is built with -Z cf-protection=branch when the kernel has CONFIG_X86_KERNEL_IBT
         ibtSupport = true;
         nvdriver = {
-          inherit kmod gspAbi;
+          inherit kmod firmware gspAbi;
           driverVersion = stock.version;
           # ga10x_gsp=1 boots GSP-RM 580.178.04 whatever the userspace, so only a 580 userspace
           # may use it (README, "Install & Useful Module Options")

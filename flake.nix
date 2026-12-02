@@ -61,6 +61,7 @@
 
     nvidiaPackage = import ./nix/nvidia-package.nix {
       inherit lib src version rustToolchainFor;
+      extractor = ./tools/extract_gv100_firmware.py;
     };
   in {
     lib = {

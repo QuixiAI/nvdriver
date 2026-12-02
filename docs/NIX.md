@@ -24,12 +24,16 @@ Then, in the host's configuration:
 
   # the stock NVIDIA setup, unchanged
   services.xserver.videoDrivers = [ "nvidia" ];
-  hardware.nvidia.open = true;
+  hardware.nvidia.open = true; # false on Maxwell, Pascal and Volta
 
   # the switch: delete this line to go back to the stock driver
   hardware.nvidia.package = inputs.nvdriver.lib.nvidiaPackage config.boot.kernelPackages { };
 }
 ```
+
+`hardware.nvidia.open` is for the stock driver. Its open kernel modules support only Turing and
+newer, so a Maxwell, Pascal or Volta host keeps `false`. nvdriver replaces both the open and the
+closed modules, so the setting does not change what loads while nvdriver is the package.
 
 The running stock `nvidia.ko` cannot be unloaded while a desktop or CUDA program uses it, so
 apply the change with `nixos-rebuild boot` and reboot. The previous generation stays in the boot
@@ -46,13 +50,17 @@ entry keeps the stock driver, and the bootloader gets an extra entry with nvdriv
   imports = [ inputs.nvdriver.nixosModules.default ];
 
   services.xserver.videoDrivers = [ "nvidia" ];
-  hardware.nvidia.open = true;
+  hardware.nvidia.open = true; # false on Maxwell, Pascal and Volta
 
-  specialisation.nvdriver.configuration = { config, ... }: {
-    hardware.nvidia.package = inputs.nvdriver.lib.nvidiaPackage config.boot.kernelPackages { };
+  specialisation.nvdriver.configuration = { config, lib, ... }: {
+    hardware.nvidia.package = lib.mkForce (inputs.nvdriver.lib.nvidiaPackage config.boot.kernelPackages { });
   };
 }
 ```
+
+`lib.mkForce` lets the entry replace a `hardware.nvidia.package` the host already sets for the
+stock driver. `hardware.nvidia.open` stays outside the specialisation: the default entry runs the
+stock driver, and NixOS requires the setting for drivers 560 and newer.
 
 Run `nixos-rebuild boot` (or `nh os boot`), then pick the `nvdriver` entry when booting. nvdriver
 cannot drive a display yet, so a desktop session cannot run on the GPU it owns. Test from SSH or a
@@ -103,6 +111,11 @@ to the GPU gets at most the firmware framebuffer. To load the other modules anyw
   `/dev/nvidia-rs-uvm` onto `/dev/nvidiactl`, `/dev/nvidiaN` and `/dev/nvidia-uvm`, the paths
   unmodified userspace opens (the same as `tools/bind_dev_nodes.sh`). A udev rule starts
   `nvdriver-bind@<node>.service` as each node appears.
+- The firmware packs `install.sh` extracts for GV100, Maxwell and Pascal
+  (`nvidia-rs/580.178.04/{gv100,gm20x,gp100,gp10x}.fw`), added to `hardware.firmware` next to the
+  stock GSP firmware. `tools/extract_gv100_firmware.py` copies them unchanged out of the 580.178.04
+  installer's `nv-kernel.o_binary`, whatever the userspace, so a 620 userspace also downloads that
+  installer.
 - With `hardware.nvidia-container-toolkit.enable`, each bind also restarts
   `nvidia-container-toolkit-cdi-generator.service`. The toolkit does that on the `nvidia`
   module's udev event, which `nvidia_rs` never sends.
@@ -133,6 +146,17 @@ Which release a GPU needs:
 | Turing through Blackwell (GSP-RM) | `"580.178.04"`: nvidia_rs's default path (`ga10x_gsp=1`) boots GSP-RM 580.178.04. A 620 userspace (`"stable"`) sets `ga10x_gsp=0` and uses the `gsp_abi=620` path instead |
 | Maxwell, Pascal, Volta (no GSP) | any of the three |
 
+Turing does not start yet. On the one Turing card tried through the flake (RTX 2070 SUPER,
+TU104), nvidia_rs stops before the GPU's firmware runs: it refuses the card's FWSEC descriptor
+(`ga10x: VBIOS: FWSEC descriptor refused`). That happens before any file is loaded, so the
+userspace version does not matter, and `install.sh` hits it too. Two known gaps (#236) would stop
+that card next:
+
+- nvidia_rs needs a BAR1 of at least 512 MiB. The 2070 SUPER's BAR1 is 256 MiB, and cannot be
+  resized larger.
+- Turing also loads `nvidia/tu102/gsp/booter_load-580.bin` and `booter_unload-580.bin`. Neither
+  `install.sh` nor the flake installs them.
+
 Volta with CUDA 13 also needs [`volta-forever`](https://github.com/nbald/volta-forever).
 `install.sh` installs it; the flake does not package it.
 
@@ -155,7 +179,7 @@ NIXPKGS_ALLOW_UNFREE=1 nix shell --impure nixpkgs#cudaPackages.saxpy -c timeout 
 | `nixosModules.default` (`nvdriver`) | the wiring above |
 | `packages.x86_64-linux.nvdriver-modules` (`default`) | the kernel modules for this flake's nixpkgs `linuxPackages`; a build check, not what a host loads |
 | `packages.x86_64-linux.nvdriver-modules-latest` | the same for `linuxPackages_latest` |
-| `checks.x86_64-linux.*` | both module builds, and `nixos-module`: a NixOS VM test (no GPU) that `nvidia_rs` loads through the stock names with its parameters, that the nodes are bound onto `/dev/nvidia*`, and that the GSP firmware is installed. Without KVM it runs under TCG and takes a few minutes. |
+| `checks.x86_64-linux.*` | both module builds, and `nixos-module`: a NixOS VM test (no GPU) that `nvidia_rs` loads through the stock names with its parameters, that the nodes are bound onto `/dev/nvidia*`, and that the GSP firmware and the pre-GSP firmware packs are installed. Without KVM it runs under TCG and takes a few minutes. |
 | `devShells.x86_64-linux.default` | the pinned toolchain from `rust-toolchain.toml`, Python, kmod, pahole |
 
 The kernel build reads the toolchain pin from `rust-toolchain.toml` (through

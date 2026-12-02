@@ -2,13 +2,14 @@
 # control and UVM nodes and owns nothing (as in tools/vm/run_guest.py), which is enough to
 # check that the stock hardware.nvidia setup plus nixosModules.default loads it under the
 # stock names, with its parameters, and binds the nodes onto /dev/nvidia*. `machine` uses the
-# default userspace (580.178.04); `stable` uses nixpkgs' 620 driver, which moves nvidia_rs to
-# the other GSP-RM boot path.
+# default userspace (580.178.04) and the open-module setting (Turing and newer); `stable` uses
+# nixpkgs' 620 driver, which moves nvidia_rs to the other GSP-RM boot path, and the closed-module
+# setting a Volta or older host uses, under which hardware.nvidia installs `mod`, not `open`.
 {
   pkgs,
   nvdriver,
 }: let
-  node = args: {
+  node = open: args: {
     config,
     lib,
     ...
@@ -18,7 +19,7 @@
     # qemu-vm.nix pins videoDrivers to [ "modesetting" ] with mkVMOverride; at the same priority the
     # lists merge, which is enough to enable hardware.nvidia
     services.xserver.videoDrivers = lib.mkVMOverride ["nvidia"];
-    hardware.nvidia.open = true;
+    hardware.nvidia.open = open;
     hardware.nvidia.package = nvdriver.lib.nvidiaPackage config.boot.kernelPackages args;
     hardware.nvdriver.moduleParams.system_memory_pool_retain_mb = 0;
   };
@@ -27,8 +28,8 @@ in
     name = "nvdriver-nixos-module";
 
     nodes = {
-      machine = node {};
-      stable = node {userspace = "stable";};
+      machine = node true {};
+      stable = node false {userspace = "stable";};
     };
 
     testScript = {nodes, ...}: let
@@ -53,6 +54,7 @@ in
           machine.succeed("grep -x 0 /sys/module/nvidia_rs/parameters/system_memory_pool_retain_mb")
 
       with subtest("a 620 userspace selects gsp_abi=620 and leaves the ga10x path"):
+          stable.succeed("lsmod | grep -w nvidia_rs")
           stable.succeed("grep -x '${stableVersion}' /sys/module/nvidia_rs/parameters/driver_version")
           stable.succeed("grep -x 620 /sys/module/nvidia_rs/parameters/gsp_abi")
           stable.succeed("grep -x N /sys/module/nvidia_rs/parameters/ga10x_gsp")
@@ -63,9 +65,13 @@ in
           machine.succeed("test -c /dev/nvidiactl -a -c /dev/nvidia-uvm")
           machine.succeed("systemctl show -p Result 'nvdriver-bind@nvidia-rs-rmapi-ctl.service' | grep -x Result=success")
 
-      with subtest("the GSP-RM firmware nvidia_rs asks for is installed"):
+      with subtest("the firmware nvidia_rs asks for is installed"):
           machine.succeed("test -e \"$(cat /sys/module/firmware_class/parameters/path)/nvidia/${version}/gsp_tu10x.bin\"")
           stable.succeed("test -e \"$(cat /sys/module/firmware_class/parameters/path)/nvidia/${stableVersion}/gsp_tu10x.bin\"")
+          # the pre-GSP packs come from the 580.178.04 installer whatever the userspace
+          for node in [machine, stable]:
+              for pack in ["gv100", "gm20x", "gp100", "gp10x"]:
+                  node.succeed(f"test -s \"$(cat /sys/module/firmware_class/parameters/path)/nvidia-rs/580.178.04/{pack}.fw\"")
 
       with subtest("the other modules are installed, not loaded, and load when named"):
           machine.succeed("modinfo -n nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem")

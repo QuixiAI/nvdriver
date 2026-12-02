@@ -6,6 +6,7 @@
 #    nvidia_rs_drm are installed, but load only when asked for by name
 #  - nvidia_rs parameters: GPUs to own, GSP-RM boot path and ABI, reported driver version
 #  - /dev/nvidia-rs-* bind-mounted onto the /dev/nvidia* paths libcuda and NVML open
+#  - the GV100/Maxwell/Pascal firmware packs install.sh extracts from the 580.178.04 installer
 {
   config,
   lib,
@@ -94,6 +95,9 @@ in {
         "options nvidia_rs ${lib.concatStringsSep " " (lib.mapAttrsToList (k: v: "${k}=${renderValue v}") config.hardware.nvdriver.moduleParams)}"
       ];
     };
+
+    # nvidia-rs/580.178.04/*.fw, next to the stock GSP firmware hardware.nvidia installs
+    hardware.firmware = [nv.firmware];
 
     services.udev.extraRules = ''
       ACTION=="add", SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nvdriver-bind@%k.service"
