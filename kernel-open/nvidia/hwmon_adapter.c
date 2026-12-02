@@ -49,9 +49,9 @@ static void nv_rs_hwmon_maybe_poll(struct nv_rs_hwmon_slot *slot)
 
     if (!slot || !READ_ONCE(slot->in_use))
         return;
-    now = ktime_get_ns();
     prev = atomic64_read(&slot->last_poll_ns);
-    if (prev != 0 && now >= (u64)prev && (now - (u64)prev) < NV_RS_HWMON_POLL_INTERVAL_NS)
+    now = ktime_get_ns();
+    if (prev > 0 && (now <= (u64)prev || (now - (u64)prev) < NV_RS_HWMON_POLL_INTERVAL_NS))
         return;
     if (atomic64_cmpxchg(&slot->last_poll_ns, prev, (s64)now) != prev)
         return;
