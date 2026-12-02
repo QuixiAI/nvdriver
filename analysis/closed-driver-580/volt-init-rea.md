@@ -334,3 +334,59 @@ them entirely. `0x56` from `_nv060808rm` is a fallback signal in the OEM, not
 the PMU's answer to a standalone VOLT RPC. The next implementation step is to
 reproduce the OEM's client-object construction and INIT-loop placement (or at
 least the Perf/Pmgr groups before VOLT), not to invent a new VFE/THERM payload.
+
+### Public cross-check (2026-12-02)
+
+The INIT-loop placement is not a new hypothesis: the upstream repository's own
+`analysis/closed-driver-580/pmu-implementation-notes.md` already says it. The
+fetched `master` copy is byte-identical to ours
+(sha256 `96916c59ea1c4366f1d952281c4c4e6f08ce3f9f1130a454f65e80840e7c82fa`):
+
+- line 225: commands 17-19, LPQ, `0x14` each, surfaces `0x1e4b50`, `0x1e5770`,
+  `0x1e5360`, engine `OBJVOLT (_nv060808rm)`.
+- lines 241-245: "Commands 1-38 run inside the INIT interrupt pass ... they come
+  from the client loop of the INIT handler (`_nv051847rm` -> `_nv051824rm`:
+  `_nv053004rm(..., 0x2d)`, then vtable +68 of every object on the list at Pmu
+  base +18d8 ...). Every group was constructed in an Init stage; none of the
+  group constructors is reached from a Load."
+
+Raw URL:
+`https://raw.githubusercontent.com/QuixiAI/nvdriver/master/analysis/closed-driver-580/pmu-implementation-notes.md`
+
+The open-source 580.178.04 tree explains why there is no public implementation
+to compare against, and confirms the RM object exists:
+
+- `src/nvidia/inc/kernel/gpu/gpu_child_list.h:187` declares
+  `OBJVOLT` as a GPU child (`GPU_GET_VOLT`, `pVolt`).
+- `src/nvidia/generated/rmconfig.h:648-649,718,735` sets
+  `RMCFG_MODULE_PMUCLIENT 0`, `RMCFG_MODULE_PMU_CLIENT_IMPLEMENTER 0`,
+  `RMCFG_MODULE_VOLT 0`, `RMCFG_MODULE_PMU 0` for the open/GSP profile.
+- `src/nvidia/src/kernel/gpu/pmu/kern_pmu.c` is only the GSP `KernelPmu`
+  wrapper; there is no proprietary `pmu_init.c` or `volt.c` in the drop.
+- `src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080volt.h` is a 38-line stub
+  (includes only), so the internal `VOLT_POLICY_CLIENT_PERF_CORE_VF_SEQ` and the
+  class IDs are not public.
+
+So the five-constructor chain and the `+0x152` gate are new Ghidra evidence,
+not something the open source could have supplied. The upstream notes stop at
+"the group was constructed in an Init stage"; they do not name `_nv060700rm`
+(the poster), `_nv060977rm` (the fifth constructor), or the `0x56` fallback in
+`_nv060807rm`.
+
+Public descriptions of the V/F path agree with the INIT-time, VBIOS-derived
+model: the driver reads the VBIOS configuration and forwards it to the PMU
+performance task during GPU initialization, and the V/F curve is Speedo/CVB
+based (igorslab, "NVIDIA GPU Telemetry: Speedo and Continuous Virtual Binning").
+That argues against synthetic surface entries.
+
+The envytools PMU microcode command table lists firmware error codes
+`0x00..0x07` only; `0x56` is not one of them. It is the RM
+`NV_ERR_NOT_SUPPORTED` status, consistent with `_nv060807rm` using `0x56` as a
+non-fatal fallback from `_nv060808rm`, not as a PMU microcode error.
+
+Refined conclusion: the field report's `VFE -> THERM -> VOLT -> CLK -> PMGR ->
+PERF` experiment is not the OEM sequence, and the evidence was already in the
+upstream repo's own notes. The missing execution detail is the client callback
+`_nv060700rm` and its `+0x152` gate. Measure CMDSTEP/RXFAIL first; if the PMU is
+rejecting, reproduce the INIT client-object path (at minimum Perf/Pmgr before
+VOLT), not bare `VFE_LOAD`/`THERM_LOAD`.
