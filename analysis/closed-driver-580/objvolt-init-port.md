@@ -136,3 +136,20 @@ VBIOS-table layer:
 
 This is the real foundation of the OBJVOLT/INIT port; it is larger than the
 four surface writers and is the next code step.
+
+## Perf group constructors (`perf-dump.txt`)
+
+| Constructor | Primary surface (hdr/entry/size) | Notes |
+|---|---|---|
+| `_nv050927rm` | `0x10 / 0x420 / 0x8410` | Perf group 1 |
+| `_nv050923rm` | `0x10 / 0x420 / 0x8410` | Perf group 2 |
+| `_nv051081rm` | `0x40 / 0x110 / 0x10f30` | Perf group 3 |
+| `_nv060328rm` | `0x30 / 0x1e0 / 0x1de50` + secondary `0x30 / 0x30 / 0x3000` | logs surface `0x1a23b0` |
+| `_nv060263rm` | `0x110 / 0x90 / 0x48110` | Perf group 4 |
+| `_nv060134rm` | `0x10 / 0x10 / 0x210` | command 5 |
+
+The Perf entries are much larger than the VOLT ones (`0x420`, `0x110`,
+`0x1e0`, `0x90`). The full port therefore needs the VBIOS object, the Perf
+entry writers, the four PMGR entry writers, and the INIT loop.
+
+Evidence: `perf-dump.txt`.
