@@ -252,7 +252,7 @@ namespace launcher, and collect the step log before any stock rebind.
 - The VOLT upload moved from immediately after `wait_init` to after
   `fecs_discover`, before the NVDEC/NVENC boots. The pre-SEC2 placement is the
   candidate for `414300ff dead0007`.
-- Module `07f311d8c5b92afa6b75961dd48c203c527d2ccab9d65591931c97b148cffee1`;
+- Module `29bb7a818b32b03e32d69a6373f2405224bca53811987ce6e54f6efb4fb90619`;
   full gate 986/0, 31 PASS + 2 SKIP.
 
 The next window reads `CMDMEM`, then `CMDSTEP`, then `VOLT`. Do not rebind
@@ -455,3 +455,14 @@ both the heap and the 0x800-byte command element. Regression test uses
 disjoint command memory (0x4000) and LPQ (0x8200) regions. Module
 `07f311d8...`; full gate 989/0, 31 PASS + 2 SKIP. Remaining before the next
 window: `_nv052476rm` halt clear and the OBJVOLT/INIT-loop gate.
+
+Fail-fast added in `e13927e`: a wait error now sets `Transport::failed`, so a
+PMU halt aborts the sequence instead of posting the remaining VOLT groups into
+a halted PMU. Module `29bb7a81...`; full gate 989/0, 31 PASS + 2 SKIP.
+
+Public stability cross-check before the next window: `LIST_POISON` fix
+`9021e9d` is in HEAD; issue #117's V100-PCIE-32GB field report has 100%
+deterministic 31B `llama-server` parity and ~99% stock decode with zero
+Xid/oops at stock clocks. The public "beating OEM" claims (Phoronix,
+igorslab, wccftech) are clock-driven (HBM 1107 / GPC 1290), not a different
+driver efficiency; the 1380/1530 VOLT path is still ours to prove.
