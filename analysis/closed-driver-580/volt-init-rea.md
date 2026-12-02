@@ -1,0 +1,155 @@
+# GV100 PMU VOLT — what the 580.178.04 REA actually shows
+
+Date: 2026-12-02. Scope: why `v100_p0_volt_uv` returns `load=0xd6d6d6d6`,
+`get=0x56`, `set=0xffff`, and what must happen before 1380 MHz is testable.
+
+## Artifact and tooling
+
+| Item | Value |
+|---|---|
+| Object | `nv-kernel.o_binary` from `NVIDIA-Linux-x86_64-580.178.04.run` (`kernel/nvidia/`) |
+| SHA-256 | `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b` |
+| Provenance | Matches `original_artifact_sha256` in `reports/gv100-pmu-init-validation.json` |
+| Ghidra | 12.2 (`/opt/ghidra`), headless project `analysis/ghidra-gv100/gv100-580` |
+| Envytools | `nvbios`, `nvagetbios` etc. installed from AUR (`envytools-git`) |
+| Outputs | `analysis/ghidra-gv100/volt-dump.txt`, `volt-framework.txt`, `volt-pbit.txt` |
+
+Ghidra displays every function `0x3207f0` below the ELF `nm` address (the loader
+rebased the object). Example: `_nv060702rm` is `0x9d7220` in `nm` and
+`0x06b46a30` in Ghidra. The addresses in `pmu_volt.rs` are the Ghidra ones.
+
+## The RPC is not the bug
+
+`_nv060702rm` (Ghidra `0x6b46a30`, `nm 0x9d7220`, size `0xd3`) builds exactly
+the message the Rust code builds:
+
+```
+mov $0xe00,%eax ; mov %ax,0(%rbp)   ; unit 0x0e, byte 0 = 0
+movb $0x3,0x2(%rbp)                 ; function 3 (VOLT_LOAD)
+mov $0x10,%ecx                      ; 0x10-byte message
+call _nv052461rm
+```
+
+`_nv060700rm` (Ghidra `0x6b464a0`, `nm 0x9d6c90`, size `0x2f5`) is the group
+poster: it checks the three command-set objects at `+0x180`, `+0x158+0x20` and
+`+0x420`, then calls `_nv053004rm` (the INIT client-loop poster). The three
+groups are the same classes and 0x14-byte LPQ messages the driver already uses.
+
+## Why `0xd6d6d6d6` is not a PMU status
+
+`runtime_pmu_volt_init_and_scale` packs each call as:
+
+```rust
+Ok(st)  => st.0 & 0x7f,
+Err(st) => 0x80 | (st.0 & 0x7f),
+```
+
+so `0xd6` is `0x80 | 0x56` — an `Err(NvStatus(0x56))`, not a PMU reply of
+`NV_ERR_NOT_SUPPORTED`. A PMU reply of `0x56` would be returned as `Ok(0x56)`
+and print `0x56`; the 0x80 bit would never be set.
+
+Worse, `execute_with_scratch` sets `self.failed = true` when the PMU returns a
+non-OK reply. The next call would then return `Err(INVALID_STATE)` and print
+`0xc0`, not `0xd6`. A uniform `0xd6d6d6d6` across all four calls is therefore
+only possible if each call failed **before posting**, at one of these paths:
+
+```rust
+if self.failed { return Err(INVALID_STATE); }        // would be 0xc0
+let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;   // 0xd6
+let heap_offset = match memory.allocate(heap_bytes as u16) {
+    Allocation::Allocated { offset } => ...,
+    _ => return Err(NOT_SUPPORTED),                  // 0xd6 (Pending or Rejected)
+};
+```
+
+`Allocation::Pending` is the original's "0x51, poll again" result
+(`_nv055426rm`); `pmu_command_memory.rs` models it, but `execute_with_scratch`
+collapses it to NOT_SUPPORTED and gives up. The request sizes are:
+
+| RPC | request | scratch | heap bytes | 32-B blocks |
+|---|---:|---:|---:|---:|
+| VOLT_DEVICE group | 0x14 | 0x40 | 0x68 | 4 |
+| VOLT_RAIL group | 0x14 | 0x50 | 0x78 | 4 |
+| VOLT_POLICY group | 0x14 | 0x20 | 0x48 | 3 |
+| VOLT_LOAD | 0x10 | 0 | 0x24 | 2 |
+
+So the first three calls needed a 3–4-block contiguous run and did not get one.
+The PMU never saw a single VOLT message. The 768750 retry would have failed in
+the same place, before the voltage matters.
+
+Two remaining possibilities, distinguishable only by measurement:
+
+1. `self.memory` is `None`: `CommandMemory::new` rejected the INIT region
+   (more than `BLOCK_COUNT = 128` 32-byte blocks, i.e. > 4 KiB).
+2. The pool is present but fragmented/exhausted; `largest_run < 4` blocks.
+
+## The constructors are also incomplete (second-order, but real)
+
+`_nv060941rm` (VOLT_DEVICE, `0x6b3fb50` Ghidra, size `0x3de`) and
+`_nv060968rm` (VOLT_RAIL, `0x6b3a6b0`, size `0x2e5`), `_nv060945rm`
+(VOLT_POLICY, `0x6b43c20`, size `0x3b4`) do not just write one header and one
+entry:
+
+| Group | region 1 | region 2 |
+|---|---|---|
+| DEVICE | `0x10` hdr + `0x40` entries, `0x810` | — |
+| RAIL | `0x20` hdr + `0x50` entries, `0xa20` | `0x10` hdr + `0x60` entries, `0xc10` |
+| POLICY | `0x10` hdr + `0x20` entries, `0x410` | `0x10` hdr + `0x60` entries, `0xc10` |
+
+The driver writes only the primary surface at `0x1e4b50` / `0x1e5770` /
+`0x1e5360`; the second `0xc10` surface is never written. The constructors also
+run in an **Init stage**, not a Load stage: the original's INIT client loop
+contains the three 0x14-byte group posts at positions 17–19 (notes 8.4), and
+`PmuTaskStack` only marks VFE. `Transport::receive_init` calls
+`io.init_done()`, which is `Ok(())` in `pmu_bringup.rs` — a no-op. The
+original's `init_done` is `_nv053004rm(…, 0x2d)` plus the client notifications.
+
+The entries themselves come from the VBIOS `BIT 'P'` tables, not constants:
+
+- `_nv060673rm` / `_nv016574rm` fill the device entry from object fields
+  `+0x872..+0x91c` (PWM type, base/scale, min/max, step, source, GPIO, period).
+- `_nv060766rm` / `_nv060764rm` fill the rail entry from `+0x20..+0x34`,
+  `+0x84..+0x89`, `+0x108/+0x10a` and the equation indices at `+0x1c/+0x20/+0x24`,
+  `+0x38/+0x3c`.
+- `_nv000275rm` (`0x103e` bytes) and `_nv000276rm` (`0x993`) parse the P-bit
+  table into those fields; `_nv060101rm` gets the ROM pointer from `+0x444` and
+  size from `+0x124c/+0x1250`.
+
+`write_volt_device_pwm_entry` and `write_volt_rail_logic_entry` currently
+synthesize `300 mV`, `1 V`, `0xffff` equation indices and a single boot-voltage
+rail. That is not the board's V/F table. Even after the allocator is fixed, the
+PMU is likely to reject these entries or load a curve that cannot reach 1380.
+
+## Correct order of work
+
+1. **Diagnose the pool, not the voltage.** Add a log of
+   `transport.memory` state (`Option`, `block_count`, `largest_free_bytes`)
+   and the `Allocation` result before the VOLT calls. This is a measurement
+   change only; it does not touch the RPCs or the rail.
+2. **Handle `Allocation::Pending` as the original does** (poll until a block
+   frees or the timeout expires) instead of returning NOT_SUPPORTED. If the
+   pool is merely fragmented, this lets the group commands reach the PMU.
+3. **Move the VOLT group construction/posting into `init_done`** (or the INIT
+   client loop), not the P0-boost path. The heap is fresh there, and the unit
+   is initialized there in the original. This is the structural fix.
+4. **Feed the entries from the VBIOS P-bit table** (or replay the stock
+   driver's captured group bytes). The second `0xc10` surface must be included.
+5. Only after those: retry `v100_p0_volt_uv=768750` and read the actual PMU
+   reply. Until the messages reach the PMU, the corrected target is unobservable.
+
+## What is still unknown
+
+- The PMU INIT `+0x20/+0x22` command-memory offset and size on this board
+  (needed to know whether the pool is None or just fragmented).
+- The class/offset of the second `0xc10` surface.
+- Whether VOLT can be loaded with only the three group posts, or whether the
+  full INIT client set (Perf/Pmgr/Therm/ClockManager) must run first.
+- The P-bit entry format for this exact VBIOS; the format strings (`2b1w5d`,
+  `2b1w6d2w`, …) are in the object but the ROM itself has not been dumped.
+
+## Evidence labels
+
+- `[D]` decompiled 580.178.04 `nv-kernel.o_binary` (this dossier).
+- `[T]` original INIT trace positions 17–19 and 0x14 sizes (notes 8.4).
+- `[A]` repo's existing REA notes and `pmu_volt.rs` constants.
+- `[E]` the 2026-12-02 12:06:59 log line (`load=0xd6d6d6d6 get=0x56 set=0xffff`).
