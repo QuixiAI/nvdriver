@@ -353,8 +353,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
-    if (owner)
+    if (owner) {
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
         nv_rs_gpu_owner_runtime_stop(owner);
+    }
     pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
@@ -371,6 +373,9 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
 static void nv_rs_aer_resume(struct pci_dev *pdev)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    if (owner)
+        nv_rs_gpu_owner_set_aer_recovering(owner, false);
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 
