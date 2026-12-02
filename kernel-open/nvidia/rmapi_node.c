@@ -1,3 +1,4 @@
+#include <linux/delay.h>
 // SPDX-License-Identifier: MIT
 /* Character-device adapter of the Rust RM API nodes: one control node and one device node
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
@@ -1541,6 +1542,85 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 st = *(u32 *)(top + 28);
             if (st != 0 && cmd != 0x2080182a)
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x\n", cmd, st);
+            if (cmd == 0xa06c0101 && st != 0) {
+                void __iomem *b0 = ioremap(0xb4000000UL, 0x1000000);
+                if (b0) {
+                    u32 sv = readl(b0 + 0x1700);
+                    u32 w0 = readl(b0 + 0x2270) & 0xffffff;
+                    u32 ci, oo;
+                    pr_info("rlprobe st=%x 2100=%08x 2270=%08x 2274=%08x 2284=%08x ccsr0=%08x/%08x\n",
+                            st, readl(b0 + 0x2100), readl(b0 + 0x2270), readl(b0 + 0x2274),
+                            readl(b0 + 0x2284), readl(b0 + 0x800000), readl(b0 + 0x800004));
+                    pr_info("rlprobe W: 1700=%08x 1704=%08x 1708=%08x\n", readl(b0 + 0x1700), readl(b0 + 0x1704), readl(b0 + 0x1708));
+                    writel(w0, b0 + 0x1700);
+                    pr_info("rlprobe2 RL[%x]: %08x %08x %08x %08x %08x %08x\n", w0,
+                            readl(b0 + 0x700000), readl(b0 + 0x700004), readl(b0 + 0x700008),
+                            readl(b0 + 0x70000c), readl(b0 + 0x700010), readl(b0 + 0x700014));
+                    ci = readl(b0 + 0x800000);
+                    writel(ci & 0xffffff, b0 + 0x1700);
+                    oo = 0x700000 + ((ci & 0xf) << 12);
+                    pr_info("rlprobe2 CI[%x]: %08x %08x %08x %08x %08x\n", ci,
+                            readl(b0 + oo), readl(b0 + oo + 0x08), readl(b0 + oo + 0x18),
+                            readl(b0 + oo + 0x24), readl(b0 + oo + 0x2c));
+                    {
+                        u32 ch, cw, sv2 = readl(b0 + 0x1700);
+                        u32 tries[6];
+                        int ti2;
+                        tries[0] = 0x00000001u;
+                        tries[1] = 0x00010001u;
+                        tries[2] = 0x00010003u;
+                        tries[3] = 0x00000003u;
+                        tries[4] = 0x00000401u;
+                        tries[5] = 0x00000000u;
+                        for (ch = 0; ch < 8; ch++) {
+                            if (!(readl(b0 + 0x800000 + 8 * ch) & 0x80000000u))
+                                continue;
+                            if (!(readl(b0 + 0x800004 + 8 * ch) & 0x3u))
+                                break;
+                        }
+                        pr_info("rlprobe3 ladder ch=%d ctrl=%08x 2284=%08x\n", ch,
+                                readl(b0 + 0x800004 + 8 * ch), readl(b0 + 0x2284));
+                        for (ti2 = 0; ti2 < 6; ti2++) {
+                            writel(tries[ti2], b0 + 0x800004 + 8 * ch);
+                            udelay(200);
+                            cw = readl(b0 + 0x800004 + 8 * ch);
+                            pr_info("rlprobe3 try %08x -> ctrl=%08x 2284=%08x 2100=%08x\n",
+                                    tries[ti2], cw, readl(b0 + 0x2284), readl(b0 + 0x2100));
+                        }
+                        /* rebind with update bit 28 in the INFO word */
+                        cw = readl(b0 + 0x800000 + 8 * ch);
+                        writel(cw, b0 + 0x800000 + 8 * ch);
+                        udelay(200);
+                        pr_info("rlprobe3 rebind -> info=%08x ctrl=%08x 2284=%08x\n",
+                                readl(b0 + 0x800000 + 8 * ch),
+                                readl(b0 + 0x800004 + 8 * ch), readl(b0 + 0x2284));
+                        writel(sv2, b0 + 0x1700);
+                    }
+                    {
+                        u32 rl2, bits[8];
+                        for (rl2 = 0; rl2 < 8; rl2++)
+                            bits[rl2] = readl(b0 + 0x2284 + 8 * rl2);
+                        pr_info("rlprobe4 ENG: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                bits[0], bits[1], bits[2], bits[3],
+                                bits[4], bits[5], bits[6], bits[7]);
+                        for (rl2 = 0; rl2 < 8; rl2++)
+                            pr_info("rlprobe4 RL%u: base=%08x cmd=%08x\n", rl2,
+                                    readl(b0 + 0x2270 + 16 * rl2),
+                                    readl(b0 + 0x2274 + 16 * rl2));
+                        {
+                            u32 ch2;
+                            for (ch2 = 0; ch2 < 64; ch2++) {
+                                u32 info2 = readl(b0 + 0x800000 + 8 * ch2);
+                                u32 ct2 = readl(b0 + 0x800004 + 8 * ch2);
+                                if (info2 || ct2)
+                                    pr_info("rlprobe4 CCSR ch%u %08x/%08x\n", ch2, info2, ct2);
+                            }
+                        }
+                    }
+                    writel(sv, b0 + 0x1700);
+                    iounmap(b0);
+                }
+            }
         }
     }
     for (index = 0; index < write_count; index++) {

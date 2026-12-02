@@ -4621,6 +4621,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             device: Some(device),
         };
         let owner = (scope.isolation_of)(object.client).unwrap_or(scope.caller.owner);
+        // GP100 userland re-allocates the SAME channel handle without freeing it first
+        // (captured live on stock 580: eight successful 0xc06f allocs of handle
+        // 5c000012 between seq 105 and 233, no free in between). Stock RM replaces the
+        // previous channel; rs must do the same or every re-alloc leaks a hardware
+        // channel: stale CCSR binds and stale runlist entries raise
+        // NV_PFIFO_INTR_0 BIND_ERROR on the next schedule submit.
+        if classes
+            .channels
+            .channel(object.client, object.handle)
+            .is_some()
+        {
+            classes
+                .channels
+                .channel_free(&mut *self.engine, object.client, object.handle);
+        }
         let result = classes.channels.channel_alloc(
             &mut *self.engine,
             &view,

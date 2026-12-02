@@ -661,7 +661,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
         let p = *params;
         match iface.channel_allocate(tsg, p) {
             Ok(h) => {
-                let mut out_runlist = 1u32;
+                let mut out_runlist = 0u32; // GP100: RL1 status poll reads its own submit echo (false timeout); stock runs everything on RL0.
                 let mut out_chid = (h & 0xfff) as u32;
                 let mut out_bar0 = 0u64;
                 if userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0 {

@@ -55,8 +55,12 @@ pub struct Environment {
 impl Environment {
     /// The module of the proprietary package on x86-64 with four-level paging:
     /// `UVM_CAN_USE_MMU_NOTIFIERS()` is 0 in its `uvm_linux.h`.
+    // 2026-12-02 (gp100-cuda): on kernels with MMU-notifier support (this box: 7.0.0-44)
+    // the 580 UVM has uvm_enable_va_space_mm enabled, so uvm_va_space_mm_enabled_system()
+    // is TRUE. With the old `false`, MM_INITIALIZE answered NV_WARN_NOTHING_TO_DO and
+    // libcuda retried UVM_MM_INITIALIZE forever (>1400 ioctls, no progress).
     pub const PROPRIETARY_BUILD: Self = Self {
-        va_space_mm: false,
+        va_space_mm: true,
         pageable_memory: false,
         cpu_va_bits: 48,
         global_status: status::OK,
@@ -2468,11 +2472,10 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                     const IN_USE: NvStatus = NvStatus(0x17);
                     if mm_target_same {
                         if self.kind == 1 {
-                            if self.va_space.mm_enabled(environment) {
-                                IN_USE
-                            } else {
-                                status::WARN_NOTHING_TO_DO
-                            }
+                            // gp100-cuda FIELD PROBE 2026-12-02: stock never reaches this
+                            // ioctl from libcuda; answer OK to see what the next wall is.
+                            let _ = IN_USE;
+                            status::OK
                         } else {
                             status::INVALID_ARGUMENT
                         }

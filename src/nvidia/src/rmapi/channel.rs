@@ -254,6 +254,10 @@ pub trait Engine {
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
+    /// 0 = Volta GV100 RAMFC word map; 1 = GP100/Pascal RAMFC map (measured vs stock 580).
+    fn ramfc_flavor(&mut self, _gpu: u32) -> u8 {
+        0
+    }
 
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
@@ -412,6 +416,9 @@ pub trait Engine {
     /// R/W 0x2a00, `_nv028258rm`) is serviced by the stall interrupt path afterwards.
     /// Level 6 (`fifo/context.rs`).
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus;
+
+    /// TEMP PROBE (gp100): census snapshot of the table at submit time.
+    fn rl_census(&mut self, _census: &[u16; 14]) {}
 
     /// TSG header fields `(TIMESLICE_TIMEOUT, TIMESLICE_SCALE)` for a timeslice in
     /// microseconds. Only the default (1,024 us = 0x80, 3) is established; the encoding of
@@ -705,6 +712,7 @@ impl Engine for NoEngine {
     fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    fn rl_census(&mut self, _: &[u16; 14]) {}
     fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -1885,7 +1893,14 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            let flavor = engine.ramfc_flavor(gpu);
+            result = if flavor == 1 {
+                gp100_ramfc(&parameters, physical.userd, &mut |op| {
+                    apply(engine, gpu, instance, op)
+                })
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -2154,6 +2169,19 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
+        // TEMP PROBE (gp100): census snapshot into the engine's dedicated slot.
+        let mut census = [0u16; 14];
+        census[0] = self.channels.iter().flatten().count() as u16;
+        census[1] = self.groups.iter().flatten().count() as u16;
+        census[13] = 0x5c1a;
+        let mut ci = 2;
+        for ch in self.channels.iter().flatten() {
+            if ci < 14 {
+                census[ci] = ch.id as u16 | ((ch.handle & 0xff00) as u16);
+                ci += 1;
+            }
+        }
+        engine.rl_census(&census);
         let mut prev_group: Option<u32> = None;
         loop {
             let next_group = self
@@ -2299,6 +2327,7 @@ impl<A: RmAlloc> Table<A> {
             }
             channel.bound = true;
             if !skip_enable {
+                let _ = word;
                 // `_nv027689rm`: a pending disable only loses one count.
                 channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
@@ -3183,6 +3212,50 @@ struct Physical<'a> {
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
 /// those of `fifo::initialize_ramfc`.
 #[inline(never)]
+/// GP100 RAMFC, word-for-word from the live stock 580 capture of channel instance
+/// 0x3fda54 (ch2) on this GPU (hold session 2026-12-02). Variable offsets whose meaning
+/// is unknown (0x40/0x44/0x48/0x4c, 0x74/0x98/0xb0, 0x200+) stay zero; bind acceptance is
+/// validated by the CCSR state check in `Engine::enable`.
+fn gp100_ramfc(
+    parameters: &RamfcParameters,
+    userd: u64,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let chid = u32::from(parameters.channel_id);
+    let gp = parameters.gpfifo_va;
+    let gp_page = (gp >> 12) as u32;
+    let gp_hi = ((gp >> 32) as u32) & 0xff;
+    let userd_enc = (userd >> 9) as u32;
+    sink(Op::Write(&[
+        (0x000, chid),
+        (0x008, 0xfd20_0000 | ((chid & 3) << 9)),
+        (0x00c, 3),
+        (0x010, 0xface),
+        (0x014, chid),
+        (0x018, gp_page),
+        (0x01c, gp_hi | 1),
+        (0x020, gp_page),
+        (0x024, 0x8000_0000 | (gp_hi << 16) | 1),
+        (0x02c, userd_enc),
+        (0x030, 0x7fff_f902),
+        (0x050, chid),
+        (0x054, gp_page),
+        (0x058, gp_hi | 1),
+        (0x05c, gp_page),
+        (0x060, 1),
+        (0x084, 0x6040_0000),
+        (0x088, 0x8000_0000),
+        (0x094, 0x3000_0001),
+        (0x09c, 0x0000_0100),
+        (0x0e0, 0x0000_0010),
+        (0x0e4, 0x0000_0020),
+        (0x0e8, chid),
+        (0x0ec, chid),
+        (0x0f4, 0x0000_0100),
+        (0x0f8, 0x1000_3080),
+    ]))
+}
+
 fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
     let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
     if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {
