@@ -552,3 +552,28 @@ Next window: `volt_groups=1 volt_early=1 v100_p0_volt_uv=768750`. If the PMU
 still halts at PC 0x560/EXCI 0x11, the timing alone is not enough and the full
 OBJVOLT/INIT client-loop port is required. If it does not halt, read the VOLT
 status and the VID0 PWM duty before restoring stock.
+
+## Early+scratch window 2026-12-02 21:37: failed before the VOLT path was proven
+
+Module `2c476088...`, `volt_groups=1 volt_early=1 v100_p0_gpc_ndiv=184
+v100_p0_volt_uv=768750`. The first open returned no device
+(`nvidia-smi`: `No devices were found`) and the teardown logged
+`414300ff dead0007`.
+
+The dmesg ring retained only the alarm, not the `VOLT`/`CMDSTEP` lines, so
+the failure point is **unproven**: the first open may have failed before the
+early VOLT block, or the early group may have halted the PMU. A cold power
+off restored both V100s.
+
+Consequences:
+
+- Early timing + scratch is **not validated**. Do not claim it works.
+- The early shortcut is not the path; the full OBJVOLT/INIT client-loop port
+  (five constructors, `+0x152`, Perf/Pmgr before VOLT, `_nv060700rm` inside
+  `_nv051824rm`) remains the only known route to 1380.
+- If the early path is revisited, capture `dmesg -w` from before the first
+  open and increase the ring buffer, so the failure point is readable.
+- Default remains `volt_groups=0`: a plain VOLT override is skipped and the
+  driver stays on the stable 1290 path.
+
+Evidence: `/home/master/.cache/driver-qa/window-20261202-early-volt-full.log`.
