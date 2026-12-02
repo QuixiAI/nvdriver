@@ -108,3 +108,31 @@ That is the real size of the OBJVOLT/INIT port. The guard keeps the driver
 stable at 1290 while this is built.
 
 Evidence: `pwr-entry-dump.txt`, `pwr-dump.txt`.
+
+## The VBIOS tables are not reachable from the PMU bring-up
+
+`_nv053368rm` fills the PWR_DEVICE entry from the VBIOS object `GPU+0x22e8`
+(`+0x5a0`, `+0x890`, `+0x8aa`, `+0xb58`, `+0xdd9..+0xe00`). Our tree has no
+equivalent object on the PMU path:
+
+- `devinit_bringup.rs` reads 256 KiB of PROM (`rom::PROM_BASE = 0x300000`)
+  into a local `HeapBuf`, parses the devinit image, and drops the buffer.
+- `gr_bringup::Loaded` carries only the GR golden regions.
+  `GrReloadState.vbios` is `load::Overrides` (P0 boost overrides), not the
+  P[10]/P[15]/P[20] tables.
+- `pmu_bringup.rs` has no VBIOS field in `Parts`/`Start`; the PMU path never
+  sees the P-bit tables.
+
+So before the PMGR/VOLT entry writers can be correct, the port needs a
+VBIOS-table layer:
+
+1. Reuse the devinit PROM read (or a dedicated P-bit reader) and expose the
+   P[10]/P[15]/P[20] table slices.
+2. A `VbiosTables` model with the parsed `VbiosPwrDevice`,
+   `VbiosPwrChannel`, `VbiosVoltDevice` entries.
+3. Pass it into the PMU `Start`/`Parts` (or a read-only reference) so the
+   PMGR/VOLT group builders can fill the entries from the board's tables.
+4. Then the entry writers and the INIT loop.
+
+This is the real foundation of the OBJVOLT/INIT port; it is larger than the
+four surface writers and is the next code step.
