@@ -15,8 +15,8 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `e6abd70` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `aae0290398dc43ab1089e0cf032dd8545e121729f9502440ee1c975b8589259d` |
+| Commit | `5c4d57c` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `edde0f0229e8d223a8f4adf96a3afde88b5beaf5bd6ce9d73c93de93e4e5ca32` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -46,7 +46,13 @@ and keep `busybox` installed for the QEMU initramfs step.
 
 `NV_THERM_VID0_PWM_PRIV_LEVEL_MASK` (`0x20324`) reads **`0x0000008f`** on this
 V100-PCIE-32GB: CPU writes to `VID0_PWM_1` (`0x20344`) need Level-3 HS, so the
-rail stays at the VBIOS boot duty **67/160 (~0.83 V)**. The P0 VID table is
+rail stays at the VBIOS boot duty **67/160 = 718,750 uV (0.719 V)**, decoded
+through the same `300 mV + duty/period x 1 V` law the `VOLT_DEVICE` entry
+programs. The old `BOOT_VOLT_UV = 830,000` was a comment-only assumption;
+`pmu_bringup` already programmed the rail entry from the decode, so the driver
+disagreed with itself. Fixed in `5c4d57c`: `BOOT/MIN_SAFE = 718,750`, and the
+target table is anchored on the stock duty points (`68@173`, `72@179`):
+`184 -> 768,750`, `190 -> 793,750`, `204 -> 850,000`. The P0 VID table is
 inert here; 184/1380 would be a boot-voltage undervolt. The driver reads the
 mask, caps to 172/1290, and `boost_gv100_p0` verifies `VID0_PWM_1` before
 ramping: mismatch above 172 -> `VidBlocked`, boot state restored, fallback to
@@ -63,8 +69,10 @@ Level-3 overlay, not a cap bypass.**
   GPU1 is the only eligible card in this build.
 - `voyager_stock_turbo=1` cannot reach 184/1380 on this host: `0x20324 = 0x8f`
   locks the VID rail at the boot duty, so the driver refuses and stays at
-  172/1290. Reaching the OEM 1380 point needs the PMU `RM_PMU_UNIT_VOLT`
-  Level-3 overlay (the same unit that failed to load at `0xd6d6d6d6`).
+  172/1290. The VOLT overlay still returns `load=0xd6d6d6d6` (masked `0x56`),
+  `get=0x56`, `set=0xffff`; the corrected 184 target is **768,750 uV**, not the
+  old 910,000. Next: retry at the corrected target, then targeted REA of
+  `_nv060700rm` / `_nv060702rm` and the boardobj upload if it still fails.
 - The fan path is untouched. Upstream wires `FanCoolerState` only into NVML
   state, not into GV100 first-open; Phase 1 verifies the VBIOS curve and real
   temperatures before any fan patch is considered.
