@@ -79,3 +79,32 @@ OBJVOLT.
 
 Evidence: `/home/master/analysis/ghidra-gv100/pwr-dump.txt`,
 `client-dump.txt`, `volt-dump.txt`, `halt-dump.txt`.
+
+## The entry writers are VBIOS-object driven, not static
+
+`_nv053368rm` (PWR_DEVICE entry, called through the constructor's `+0xf0`):
+
+- Returns `0x56` unless the VBIOS object `GPU+0x22e8` has `+0x5a0` set and
+  `rm+0x2120` has `+0x84e` set.
+- Calls `_nv017934rm(param_1, param_2)` for the base entry.
+- Fills `entry+0xc`, `+0xd`, `+0xe`, `+0x10`, `+0x12`, `+0x14`, `+0x18`
+  from the VBIOS object `+0xdd9..+0xe00`.
+- Calls `_nv018053rm`; then, if `VBIOS+0xb58` exists, an indirect callback
+  with `entry+0x2a30` and `_nv052695rm(5, VBIOS+0xe02)`.
+
+`_nv053371rm` (another PWR_DEVICE callback) also branches on
+`rm+0x2120+0x814` / `+0x483`, `_nv017945rm`, `_nv018051rm`, and the
+`VBIOS+0xb58` callback at `+0x4010`.
+
+So the missing code is not just four surface writers. It needs:
+
+1. The VBIOS object (`GPU+0x22e8`) with P[10]/P[15]/P[20] fields at
+   `+0x5a0`, `+0x890`, `+0x8aa`, `+0xb58`, `+0xdd9..+0xe00`.
+2. The RM device object (`rm+0x2120`) flags `+0x814`, `+0x84e`, `+0x483`.
+3. The base entry fill `_nv017934rm` and `_nv018053rm`/`_nv018051rm`.
+4. The optional VBIOS callback at `+0xb58`.
+
+That is the real size of the OBJVOLT/INIT port. The guard keeps the driver
+stable at 1290 while this is built.
+
+Evidence: `pwr-entry-dump.txt`, `pwr-dump.txt`.
