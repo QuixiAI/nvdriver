@@ -239,3 +239,21 @@ rebind and do not reboot; cold power off.
 The early VOLT placement (before SEC2) is also a candidate for the ACR alarm.
 The next run should place the upload after `fecs_discover`/SEC2, use the
 namespace launcher, and collect the step log before any stock rebind.
+
+## Fixes applied after the 2026-12-02 window (`25ac4c6`)
+
+- `execute_with_scratch` now calls `Io::command_step(unit, function, step,
+  status)` on every publication failure; `PmuIo` logs it as
+  `PMU CMDSTEP … step=… status=…` only while `v100_p0_volt_uv` is set. Steps:
+  1 request flags, 2 timeout start, 3 missing pool, 4 pending, 5 rejected,
+  6 offset, 7-9 queue head reads, 10 index, 11 header, 12 surface write,
+  13 bus flush, 14 head write, 15 wait error, 16 non-OK reply, 17 firmware
+  0x2a.
+- The VOLT upload moved from immediately after `wait_init` to after
+  `fecs_discover`, before the NVDEC/NVENC boots. The pre-SEC2 placement is the
+  candidate for `414300ff dead0007`.
+- Module `905a41a92cdd934c3cb062f1a1f1b8c5adcd86b57c9d29a1e5efc7c1b5d085a1`;
+  full gate 986/0, 31 PASS + 2 SKIP.
+
+The next window reads `CMDMEM`, then `CMDSTEP`, then `VOLT`. Do not rebind
+stock on `414300ff dead0007`; cold power off.
