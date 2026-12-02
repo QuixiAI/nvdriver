@@ -972,11 +972,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
                             .gpu_uuid_by_id(mem_gpu_id)
                             .or_else(|| iface.device_uuid(device))
                             .unwrap_or([0u8; 16]);
+                        #[cfg(not(nv_rs_edu_guest))]
+                        let contig = u8::from(
+                            is_video
+                                && crate::rmapi_node::is_video_memory_contiguous(
+                                    user_client,
+                                    user_memory,
+                                ),
+                        );
+                        #[cfg(nv_rs_edu_guest)]
+                        let contig = u8::from(is_video);
                         (
                             u32::from(pte_kind),
                             u8::from(!is_video),
                             1u8,
-                            u8::from(is_video),
+                            contig,
                             4096u64,
                             if is_video { token_or_vram } else { 0 },
                             sz,
@@ -1471,18 +1481,68 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     } else {
                         u64::from(obj_kind)
                     };
-                    for i in 0..to_write {
-                        let Some(byte_off) =
-                            i.checked_mul(page_size).and_then(|d| offset.checked_add(d))
-                        else {
+                    if is_video {
+                        if let Some(alloc_page_size) =
+                            crate::rmapi_node::lookup_video_page_size(user_client, user_obj)
+                        {
+                            if alloc_page_size != 0 && page_size > alloc_page_size {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                        }
+                        let Some(map_bytes) = to_write.checked_mul(page_size) else {
                             return NvStatus::INVALID_ARGUMENT.0;
                         };
-                        let phys = if is_video {
-                            let Some(addr) = token_or_vram.checked_add(byte_off) else {
+                        // Preflight every segment before writing any PTE so a rejected
+                        // segment never leaves partially written entries in `pte_buf`.
+                        if let Err(st) = crate::rmapi_node::visit_video_range(
+                            user_client,
+                            user_obj,
+                            offset,
+                            map_bytes,
+                            |seg_delta, seg_phys, seg_len| {
+                                if !seg_delta.is_multiple_of(page_size)
+                                    || !seg_len.is_multiple_of(page_size)
+                                    || !seg_phys.is_multiple_of(page_size)
+                                    || seg_phys.checked_add(seg_len).is_none()
+                                {
+                                    return Err(NvStatus::INVALID_ARGUMENT);
+                                }
+                                Ok(())
+                            },
+                        ) {
+                            return st.0;
+                        }
+                        if let Err(st) = crate::rmapi_node::visit_video_range(
+                            user_client,
+                            user_obj,
+                            offset,
+                            map_bytes,
+                            |seg_delta, seg_phys, seg_len| {
+                                let start_idx = seg_delta / page_size;
+                                let count = seg_len / page_size;
+                                for j in 0..count {
+                                    let phys = seg_phys + j * page_size;
+                                    let pte = if is_peer_vram {
+                                        mmu_v2::make_pte_peer_4k_kind(
+                                            phys, peer_id, prot, cached, kind,
+                                        )
+                                    } else {
+                                        mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
+                                    };
+                                    *pte_buf.add((start_idx + j) as usize) = pte;
+                                }
+                                Ok(())
+                            },
+                        ) {
+                            return st.0;
+                        }
+                    } else {
+                        for i in 0..to_write {
+                            let Some(byte_off) =
+                                i.checked_mul(page_size).and_then(|d| offset.checked_add(d))
+                            else {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             };
-                            addr
-                        } else {
                             let mut p = 0u64;
                             if nv_rs_rmapi_os_page_dma(
                                 vas_gpu_id,
@@ -1493,14 +1553,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                             {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             }
-                            p
-                        };
-                        let pte = if is_peer_vram {
-                            mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
-                        } else {
-                            mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind)
-                        };
-                        *pte_buf.add(i as usize) = pte;
+                            let pte = mmu_v2::make_pte_4k_kind(p, false, prot, cached, kind);
+                            *pte_buf.add(i as usize) = pte;
+                        }
                     }
                 }
             }
@@ -1560,18 +1615,61 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                             return NvStatus::INVALID_ARGUMENT.0;
                         }
                     }
-                    for i in 0..to_write {
-                        let Some(byte_off) =
-                            i.checked_mul(page_size).and_then(|d| offset.checked_add(d))
-                        else {
+                    if is_video {
+                        if let Some(alloc_page_size) =
+                            crate::rmapi_node::lookup_video_page_size(user_client, user_obj)
+                        {
+                            if alloc_page_size != 0 && page_size > alloc_page_size {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                        }
+                        let Some(map_bytes) = to_write.checked_mul(page_size) else {
                             return NvStatus::INVALID_ARGUMENT.0;
                         };
-                        let phys = if is_video {
-                            let Some(addr) = token_or_vram.checked_add(byte_off) else {
+                        // Preflight every segment before writing any physical address so a
+                        // rejected segment never leaves partial output in `phys_buf`.
+                        if let Err(st) = crate::rmapi_node::visit_video_range(
+                            user_client,
+                            user_obj,
+                            offset,
+                            map_bytes,
+                            |seg_delta, seg_phys, seg_len| {
+                                if !seg_delta.is_multiple_of(page_size)
+                                    || !seg_len.is_multiple_of(page_size)
+                                    || !seg_phys.is_multiple_of(page_size)
+                                    || seg_phys.checked_add(seg_len).is_none()
+                                {
+                                    return Err(NvStatus::INVALID_ARGUMENT);
+                                }
+                                Ok(())
+                            },
+                        ) {
+                            return st.0;
+                        }
+                        if let Err(st) = crate::rmapi_node::visit_video_range(
+                            user_client,
+                            user_obj,
+                            offset,
+                            map_bytes,
+                            |seg_delta, seg_phys, seg_len| {
+                                let start_idx = seg_delta / page_size;
+                                let count = seg_len / page_size;
+                                for j in 0..count {
+                                    *phys_buf.add((start_idx + j) as usize) =
+                                        seg_phys + j * page_size;
+                                }
+                                Ok(())
+                            },
+                        ) {
+                            return st.0;
+                        }
+                    } else {
+                        for i in 0..to_write {
+                            let Some(byte_off) =
+                                i.checked_mul(page_size).and_then(|d| offset.checked_add(d))
+                            else {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             };
-                            addr
-                        } else {
                             let mut p = 0u64;
                             if nv_rs_rmapi_os_page_dma(
                                 vas_gpu_id,
@@ -1582,9 +1680,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                             {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             }
-                            p
-                        };
-                        *phys_buf.add(i as usize) = phys;
+                            *phys_buf.add(i as usize) = p;
+                        }
                     }
                 }
             }
