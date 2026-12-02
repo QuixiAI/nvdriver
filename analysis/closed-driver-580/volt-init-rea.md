@@ -252,7 +252,7 @@ namespace launcher, and collect the step log before any stock rebind.
 - The VOLT upload moved from immediately after `wait_init` to after
   `fecs_discover`, before the NVDEC/NVENC boots. The pre-SEC2 placement is the
   candidate for `414300ff dead0007`.
-- Module `3ced3e0a19c720141cb5da115b2d67d76d651eca63eed8ec6b5c026046881852`;
+- Module `07f311d8c5b92afa6b75961dd48c203c527d2ccab9d65591931c97b148cffee1`;
   full gate 986/0, 31 PASS + 2 SKIP.
 
 The next window reads `CMDMEM`, then `CMDSTEP`, then `VOLT`. Do not rebind
@@ -448,3 +448,10 @@ EXCI 0x11, PC 0x560; `0xd6d6d6d6` is the halt path). The PR #227
 is rebuilt as `3ced3e0a...`; full gate 988/0, 31 PASS + 2 SKIP. This scan
 fix is correct but is not the halt cause; the halt still needs the OEM
 `_nv052476rm` clear and the command-element scratch/gate work.
+
+Scratch copy implemented in `16647a3`: `execute_with_scratch_data` writes the
+request into the firmware command memory and copies the VOLT group entry into
+both the heap and the 0x800-byte command element. Regression test uses
+disjoint command memory (0x4000) and LPQ (0x8200) regions. Module
+`07f311d8...`; full gate 989/0, 31 PASS + 2 SKIP. Remaining before the next
+window: `_nv052476rm` halt clear and the OBJVOLT/INIT-loop gate.
