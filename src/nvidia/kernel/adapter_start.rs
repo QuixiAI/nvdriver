@@ -1852,7 +1852,8 @@ fn boot_maxwell_pascal_pre_gsp(
     let mut guard = unsafe { lease.lock_register_io() }?;
 
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+    if runtime && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107) {
+        crate::gp107_firmware::set_chip_dir(profile.id);
         let fb_bytes = nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?;
         if fb_bytes <= 512 << 20 {
             return Err(-19);
@@ -1860,11 +1861,17 @@ fn boot_maxwell_pascal_pre_gsp(
         let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-        let automatic = match crate::gp107_firmware::prepare_runtime_boost(lease, shadow) {
-            Ok(automatic) => automatic,
-            Err(error) => {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
-                None
+        // The signed-PMU boost path carries GP107 board, clock and voltage data. GP104/GP106 run at boot
+        // clocks until their own tables are mapped; never hand them GP107 voltage settings.
+        let automatic = if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+            None
+        } else {
+            match crate::gp107_firmware::prepare_runtime_boost(lease, shadow) {
+                Ok(automatic) => automatic,
+                Err(error) => {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+                    None
+                }
             }
         };
         let (firmware, automatic_board) = match automatic {
@@ -2101,7 +2108,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(
                 {
                     let (runtime, level) = resolve_bringup_mode();
                     let (runtime, level) = if runtime && !runtime_worker
-                        && legacy_profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+                        && matches!(legacy_profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
                     {
                         (false, 0)
                     } else {
