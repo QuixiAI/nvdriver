@@ -258,7 +258,7 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
 /// Static synthetic descriptors for controls handled outside the 580 class export table
 /// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
-    class: 0,
+    class: CLIENT_CLASS_ID,
     id: 0x0000_3d0f,
     flags: 0x48,
     access_right: 0,
@@ -1200,6 +1200,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let synth;
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
             method
+        } else if request.cmd == 0x0000_3d0f
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 4
+        {
+            &SYNTH_CMD_3D0F
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO)
             && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
@@ -1263,6 +1268,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
             }
+            // R620 OS-Unix client control (4 bytes; returns NV_OK in 620.73.04 capture).
+            0x0000_3d0f => status::OK,
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
             _ => objects.client_control(request.client, request.cmd, params),

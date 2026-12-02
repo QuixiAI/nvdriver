@@ -3330,3 +3330,140 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         Some(gb203_id)
     );
 }
+
+#[test]
+fn r620_resized_controls_execute_cleanly_on_gv100() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    if let Some(f) = g.facts.as_mut() {
+        f.gr_fs = Some(GrFloorsweeping {
+            gpc_mask: 0x3f,                                        // 6 GPCs
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0], // 40 TPCs -> 80 SMs
+        });
+    }
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, obj: u32, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&obj.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        if !params.is_empty() {
+            req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        }
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // 1. 0x0000_3d0f (R620 OS-Unix client control, 4 bytes) -> NV_OK.
+    let mut p3d0f = std::vec![0u8; 4];
+    assert_eq!(run_ctrl(&mut node, client, 0x0000_3d0f, &mut p3d0f), 0);
+
+    // 2. 0x2080_0110 (NV2080_CTRL_CMD_GPU_GET_NAME_STRING): 68 B (R620) & 132 B (580).
+    let mut name620 = std::vec![0u8; 68];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GPU_NAME_STRING, &mut name620),
+        0
+    );
+    assert!(name620[4..].starts_with(b"Tesla V100-SXM2-32GB\0"));
+    let mut name620_u16 = std::vec![0u8; 68];
+    name620_u16[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GPU_NAME_STRING, &mut name620_u16),
+        0
+    );
+    assert_eq!(name620_u16[4], b'T');
+    assert_eq!(name620_u16[5], 0);
+    assert_eq!(name620_u16[66], 0);
+    assert_eq!(name620_u16[67], 0);
+
+    let mut name580 = std::vec![0u8; 132];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GPU_NAME_STRING, &mut name580),
+        0
+    );
+    assert!(name580[4..].starts_with(b"Tesla V100-SXM2-32GB\0"));
+
+    // 3. 0x2080_0102 (NV2080_CTRL_CMD_GPU_GET_INFO_V2): 588 B accepts 73 entries; 564 B caps at 70.
+    let mut info620 = std::vec![0u8; 588];
+    info620[0..4].copy_from_slice(&73u32.to_le_bytes());
+    for i in 0..73usize {
+        info620[4 + 8 * i..8 + 8 * i].copy_from_slice(&0x11u32.to_le_bytes());
+    }
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GPU_INFO_V2, &mut info620),
+        0
+    );
+    assert_eq!(word(&info620, 8 + 8 * 72), 1);
+
+    info620[0..4].copy_from_slice(&74u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GPU_INFO_V2, &mut info620),
+        status::INVALID_ARGUMENT.0
+    );
+
+    let mut info580 = std::vec![0u8; 564];
+    info580[0..4].copy_from_slice(&71u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GPU_INFO_V2, &mut info580),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // 4. 0x2080_121b (NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER): 9,240 B (0x2400) vs 10,264 B (0x2800).
+    let mut sm580 = std::vec![0u8; 9240];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GR_GLOBAL_SM_ORDER, &mut sm580),
+        0
+    );
+    assert_eq!(u16::from_le_bytes([sm580[0x2400], sm580[0x2401]]), 80);
+    assert_eq!(u16::from_le_bytes([sm580[0x2402], sm580[0x2403]]), 40);
+
+    let mut sm620 = std::vec![0u8; 10_264];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GR_GLOBAL_SM_ORDER, &mut sm620),
+        0
+    );
+    assert_eq!(u16::from_le_bytes([sm620[0x2800], sm620[0x2801]]), 80);
+    assert_eq!(u16::from_le_bytes([sm620[0x2802], sm620[0x2803]]), 40);
+    // Entry 1 starts at stride 20 (not 18) on R620: gpc=0, tpc=0, sm_in_tpc=1.
+    assert_eq!(u16::from_le_bytes([sm620[20 + 4], sm620[20 + 5]]), 1);
+
+    // 5. Larger R620 resized subdevice controls execute cleanly without truncation or panic.
+    let mut p_a612 = std::vec![0u8; 54_352];
+    assert_eq!(
+        run_ctrl(
+            &mut node,
+            subdev,
+            CMD_PMGR_PWR_MONITOR_GET_INFO,
+            &mut p_a612
+        ),
+        0
+    );
+    let mut p_a618 = std::vec![0u8; 20_512];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_PMGR_PWR_POLICY_GET_INFO, &mut p_a618),
+        0
+    );
+    let mut p_3002 = std::vec![0u8; 27_704];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_NVLINK_STATUS, &mut p_3002),
+        0
+    );
+    let mut p_852e = std::vec![0u8; 1_432];
+    assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
+}

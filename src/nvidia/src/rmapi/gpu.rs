@@ -2884,8 +2884,12 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x20800110 `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` (`_nv057825rm` [A], 132 bytes).
+/// 0x20800110 `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` (`_nv057825rm` [A], 132 bytes in 580,
+/// 68 bytes in R620 `620.73.04`).
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let flags = get(params, 0);
     let name: &[u8] = match gpu.pci_device_id >> 16 {
         0x1db5 => b"Tesla V100-SXM2-32GB",
@@ -2913,18 +2917,21 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
             }
         }
     };
-    for byte in &mut params[4..132] {
+    let str_bytes = params.len() - 4;
+    for byte in &mut params[4..] {
         *byte = core::hint::black_box(0);
     }
     match flags {
         0 => {
-            for (index, &byte) in name.iter().enumerate() {
+            let max_chars = str_bytes.saturating_sub(1);
+            for (index, &byte) in name.iter().take(max_chars).enumerate() {
                 params[4 + index] = byte;
             }
             status::OK
         }
         1 => {
-            for (index, &byte) in name.iter().enumerate() {
+            let max_chars = (str_bytes / 2).saturating_sub(1);
+            for (index, &byte) in name.iter().take(max_chars).enumerate() {
                 params[4 + 2 * index] = byte;
                 params[4 + 2 * index + 1] = 0;
             }
@@ -2999,10 +3006,12 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi(0x0000_d2c3_d23f_25ce, params)
 }
 
-/// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI.
+/// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI
+/// (564 bytes = 70 entries in 580; 588 bytes = 73 entries in R620).
 pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
+    let max_count = params.len().saturating_sub(4) / 8;
     let count = get(params, 0) as usize;
-    if count == 0 || count > 70 {
+    if count == 0 || count > max_count {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
@@ -3362,6 +3371,17 @@ pub fn gr_global_sm_order_for_arch(
     fs: &GrFloorsweeping,
     params: &mut [u8],
 ) -> NvStatus {
+    // 580.178.04: 9,240 bytes = 512 * 18 B (`0x2400`) + `numSmCount`/`numTpc` at `0x2400`.
+    // R620 620.73.04: 10,264 bytes = 512 * 20 B (`0x2800`) + `numSmCount`/`numTpc` at `0x2800`.
+    if params.len() < 9240 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    clear(params);
+    let (entry_stride, tail_offset) = if params.len() >= 10_264 {
+        (20usize, 0x2800usize)
+    } else {
+        (18usize, 0x2400usize)
+    };
     let (sms_per_tpc, _) = gr_arch_sm_params(arch);
     let gpc_count = (fs.gpc_mask.count_ones() as usize).min(fs.tpc_masks.len());
     let mut num_tpc = 0u16;
@@ -3387,7 +3407,7 @@ pub fn gr_global_sm_order_for_arch(
                     if num_sm >= 0x200 {
                         break;
                     }
-                    let base = usize::from(num_sm) * 18;
+                    let base = usize::from(num_sm) * entry_stride;
                     let words: [u16; 9] = [gpc as u16, tpc_id, sm_in_tpc, num_tpc, 0, 0, 0, 0, 0];
                     for (w_idx, &w) in words.iter().enumerate() {
                         let lo = (w & 0xff) as u8;
@@ -3405,10 +3425,10 @@ pub fn gr_global_sm_order_for_arch(
         }
         tpc_round += 1;
     }
-    params[0x2400] = (num_sm & 0xff) as u8;
-    params[0x2401] = (num_sm >> 8) as u8;
-    params[0x2402] = (num_tpc & 0xff) as u8;
-    params[0x2403] = (num_tpc >> 8) as u8;
+    params[tail_offset] = (num_sm & 0xff) as u8;
+    params[tail_offset + 1] = (num_sm >> 8) as u8;
+    params[tail_offset + 2] = (num_tpc & 0xff) as u8;
+    params[tail_offset + 3] = (num_tpc >> 8) as u8;
     status::OK
 }
 
