@@ -136,6 +136,13 @@ static bool volt_groups = 0;
 module_param(volt_groups, bool, 0444);
 MODULE_PARM_DESC(volt_groups, "Opt-in: post the R1 VOLT BOARDOBJ_GRP_CMD groups from the post-FECS path (default: 0). The OEM posts them inside the INIT client loop after the OBJVOLT object exists; posting them early halts the PMU.");
 bool nv_rs_volt_groups(void) { return volt_groups; }
+/* Opt-in for the OEM's early VOLT timing: the three groups are posted
+ * immediately after PMU INIT, before SEC2/FECS, instead of after FECS.
+ * Requires volt_groups=1. Default 0 keeps the current post-FECS path. */
+static bool volt_early = 0;
+module_param(volt_early, bool, 0444);
+MODULE_PARM_DESC(volt_early, "Opt-in: post the R1 VOLT groups immediately after PMU INIT instead of after FECS (requires volt_groups=1; default: 0)");
+bool nv_rs_volt_early(void) { return volt_early; }
 /* Voyager policy: opt in to the stock 184/1380 MHz P0 point without the PMU
  * VOLT unit. The P0 boost writes the calibrated stock VID-duty table itself,
  * so the 172/1290 MHz safety cap can be lifted for that one point. Values

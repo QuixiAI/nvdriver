@@ -89,6 +89,7 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_volt_groups() -> bool;
+    fn nv_rs_volt_early() -> bool;
     fn nv_rs_volt_skip_log(gpu_id: u32, target_uv: u32);
     fn nv_rs_voyager_stock_turbo() -> u32;
     fn nv_rs_vid_priv_log(gpu_id: u32, mask: u32, locked: u32);
@@ -2568,11 +2569,30 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
         let mut volt_raised = false;
         #[cfg(not(nv_rs_edu_guest))]
         let mut live_volt_uv = pmu_volt::BOOT_VOLT_UV;
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut volt_attempted = false;
         if pmu_load(&mut io) {
             self.steps |= STEP_PMU_LOAD;
             if io.budget_left(STEP_INIT) && wait_init(&mut io) {
                 self.steps |= STEP_INIT;
                 self.ran = true;
+                // OEM timing: the three VOLT groups are INIT-client
+                // commands, posted before SEC2/FECS. That placement is an
+                // explicit opt-in because the client object/loop is not
+                // ported yet; the default stays on the post-FECS path.
+                #[cfg(not(nv_rs_edu_guest))]
+                if override_uv != 0
+                    && unsafe { nv_rs_runtime_engines() }
+                    && unsafe { nv_rs_volt_groups() }
+                    && unsafe { nv_rs_volt_early() }
+                {
+                    let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                    let (raised, live) =
+                        runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
+                    volt_raised = raised;
+                    live_volt_uv = live;
+                    volt_attempted = true;
+                }
                 if io.budget_left(STEP_SEC2) {
                     sec2_attempted = true;
                     if sec2_start(&mut io, self.descriptor) {
@@ -2586,12 +2606,16 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                             // pre-SEC2 placement is a candidate for the
                             // `414300ff dead0007` ACR-region alarm.
                             #[cfg(not(nv_rs_edu_guest))]
-                            if override_uv != 0 && unsafe { nv_rs_runtime_engines() } {
+                            if override_uv != 0
+                                && !volt_attempted
+                                && unsafe { nv_rs_runtime_engines() }
+                            {
                                 let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
                                 let (raised, live) =
                                     runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
                                 volt_raised = raised;
                                 live_volt_uv = live;
+                                volt_attempted = true;
                             }
                             #[cfg(not(nv_rs_edu_guest))]
                             if unsafe { nv_rs_runtime_engines() } {
