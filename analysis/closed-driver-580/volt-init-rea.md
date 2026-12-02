@@ -466,3 +466,40 @@ deterministic 31B `llama-server` parity and ~99% stock decode with zero
 Xid/oops at stock clocks. The public "beating OEM" claims (Phoronix,
 igorslab, wccftech) are clock-driven (HBM 1107 / GPC 1290), not a different
 driver efficiency; the 1380/1530 VOLT path is still ours to prove.
+
+## Window 2026-12-02 21:05: scratch copy did not prevent the halt
+
+Module `29bb7a81...` (request into command memory + group entry into both the
+heap and the 0x800-byte element, plus the failed-wait fail-fast) still halted
+the PMU on the first VOLT group:
+
+```
+504d0063 00000200   # halt marker
+504d0064 00000011   # EXCI = 0x11
+504d0065 00000000   # DBG = 0
+504d0066 00000560   # PMU PC = 0x560
+PMU CMDSTEP unit=0xe func=0x0 step=15 status=0x56
+GV100 PMU VOLT ... load=0xc0c0c0d6 get=0xc0 set=0xffff
+```
+
+The fail-fast worked: one CMDSTEP, then `0xc0` for the remaining calls. The
+scratch copy was necessary but not sufficient; the group command is invalid
+until the OBJVOLT object/INIT client-loop state exists (`+0x152`).
+
+Teardown then logged `414300ff dead0007`. That is a **consequence**, not a
+separate ACR bug: the ACR unload image runs on the PMU (`PMU+2e0
+_nv052043rm`, `acr-load-implementation-notes.md`), so a halted PMU cannot
+clear the WPR regions. The local notes already warned that a failed ACR
+unload leaves the regions locked and that the original's cleanup crashed on
+this machine (2026-11-19). Public Xid 62 reports (RTX 2080 Ti, RTX 4070,
+RTX 5070, RTX PRO 6000) all say a full PSU power cycle is the only reliable
+recovery; a warm reset/FLR often fails.
+
+Recovery used: unbind GPU1 from `nvidia_rs`, `rmmod`, then **rocker cold
+power off**, wait, power on. Both V100s returned on stock 580.178.04 with
+ECC 0/0 and 877 MHz.
+
+Next: do not post the VOLT groups until the OBJVOLT client object and the
+INIT loop have run. Until that is implemented, `v100_p0_volt_uv=0` keeps the
+driver on the stable 1290 path. Issue: `QuixiAI/nvdriver#353`, comment
+`7358815069`.
