@@ -450,20 +450,24 @@ impl Ga10xGpu {
             let b = &mut p.get()[..8];
             fw::zero(b);
             b[0] = idx;
-            if self.rm_control(c, s, 0x2080_a61f, b) == Ok(0)
-                && nvml_ctrl::parse_pmgr_pwr_limit_mw(b).is_some()
-            {
-                self.pwr_tgp_policy_idx = idx;
-                self.pwr_tgp_valid = true;
-                break;
+            match self.rm_control(c, s, 0x2080_a61f, b) {
+                Ok(0) if nvml_ctrl::parse_pmgr_pwr_limit_mw(b).is_some() => {
+                    self.pwr_tgp_policy_idx = idx;
+                    self.pwr_tgp_valid = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => return,
             }
         }
         // 0x2080_a612 NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO (11680 bytes): channelMask at +0x008.
         {
             let b = &mut p.get()[..11680];
             fw::zero(b);
-            if self.rm_control(c, s, 0x2080_a612, b) == Ok(0) {
-                self.pwr_channel_mask = fw::rd32(b, 0x008).unwrap_or(0);
+            match self.rm_control(c, s, 0x2080_a612, b) {
+                Ok(0) => self.pwr_channel_mask = fw::rd32(b, 0x008).unwrap_or(0),
+                Ok(_) => {}
+                Err(_) => return,
             }
         }
         // 0x2080_8546 thermal slowdown (0x0d) and shutdown (0x16) limits (24 bytes).
@@ -471,20 +475,26 @@ impl Ga10xGpu {
             let b = &mut p.get()[..24];
             fw::zero(b);
             b[0] = ev;
-            if self.rm_control(c, s, 0x2080_8546, b) == Ok(0) {
-                if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
-                    if id == 0x0d {
-                        self.hwmon_temp_max_c = temp_c;
-                    } else if id == 0x16 {
-                        self.hwmon_temp_crit_c = temp_c;
+            match self.rm_control(c, s, 0x2080_8546, b) {
+                Ok(0) => {
+                    if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
+                        if id == 0x0d {
+                            self.hwmon_temp_max_c = temp_c;
+                        } else if id == 0x16 {
+                            self.hwmon_temp_crit_c = temp_c;
+                        }
                     }
                 }
+                Ok(_) => {}
+                Err(_) => return,
             }
         }
     }
 
     /// Queries live temperature, power draw, power cap, clocks, and utilization from GSP-RM's
     /// internal subdevice and publishes them to `GpuFacts` and `/sys/class/hwmon`.
+    /// Stops the batch immediately on a GSP transport error while still publishing collected
+    /// readings; explicit RM control-status errors continue to remaining sensors.
     /// Caller must hold the RM API node's lock.
     #[inline(never)]
     fn poll_telemetry_locked(&mut self, include_thermal_limits: bool) {
@@ -494,74 +504,88 @@ impl Ga10xGpu {
         };
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
 
+        let mut temp_c = None;
+        let mut gpc_khz = None;
+        let mut mclk_khz = None;
+        let mut gpu_util = None;
+        let mut mem_util = None;
+        let mut power_mw = None;
+        let mut power_cap_mw = 0u32;
+        let mut transport_ok = true;
+
         // 0x2080_0513 NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes): opcode 0x1500 arg 0.
-        let temp_c = {
+        if transport_ok {
             let b = &mut p.get()[..1432];
             fw::zero(b);
             let _ = fw::wr32(b, 0, 1);
             let _ = fw::wr32(b, 8, 0x2c);
             let _ = fw::wr32(b, 20, 1);
             let _ = fw::wr32(b, 24 + 8, 0x1500);
-            if self.rm_control(c, s, 0x2080_0513, b) == Ok(0) {
-                nvml_ctrl::parse_thermal_system_execute_v2_temp_c(b)
-            } else {
-                None
+            match self.rm_control(c, s, 0x2080_0513, b) {
+                Ok(0) => temp_c = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(b),
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
             }
-        };
+        }
 
         // 0x2080_9004 NV2080_CTRL_CMD_CLK_GET_INFO_V2 (1544 bytes): GPCCLK (0x1) + MCLK (0x10).
-        let (gpc_khz, mclk_khz) = {
+        if transport_ok {
             let b = &mut p.get()[..1544];
             fw::zero(b);
             let _ = fw::wr32(b, 4, 2);
             let _ = fw::wr32(b, 8 + 4, 0x0000_0001);
             let _ = fw::wr32(b, 8 + 48 + 4, 0x0000_0010);
-            if self.rm_control(c, s, 0x2080_9004, b) == Ok(0) {
-                nvml_ctrl::parse_clk_info_v2_khz(b)
-            } else {
-                (None, None)
+            match self.rm_control(c, s, 0x2080_9004, b) {
+                Ok(0) => {
+                    let (gpc, mclk) = nvml_ctrl::parse_clk_info_v2_khz(b);
+                    gpc_khz = gpc;
+                    mclk_khz = mclk;
+                }
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
             }
-        };
+        }
 
         // 0x2080_a097 NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2 (1168 bytes): GR (0x1) + FB (0x10).
-        let (gpu_util, mem_util) = {
+        if transport_ok {
             let b = &mut p.get()[..1168];
             fw::zero(b);
             let _ = fw::wr32(b, 0, 2);
             let _ = fw::wr32(b, 4, 0x1);
             let _ = fw::wr32(b, 20, 0x10);
-            if self.rm_control(c, s, 0x2080_a097, b) == Ok(0) {
-                nvml_ctrl::parse_perf_util_v2_pct(b)
-            } else {
-                (None, None)
+            match self.rm_control(c, s, 0x2080_a097, b) {
+                Ok(0) => {
+                    let (gu, mu) = nvml_ctrl::parse_perf_util_v2_pct(b);
+                    gpu_util = gu;
+                    mem_util = mu;
+                }
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
             }
-        };
+        }
 
         // 0x2080_a613 NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS (16916 bytes): totalGpuPowermW.
-        let power_mw = {
+        if transport_ok {
             let b = &mut p.get()[..16916];
             fw::zero(b);
             let _ = fw::wr32(b, 0x004, self.pwr_channel_mask);
-            if self.rm_control(c, s, 0x2080_a613, b) == Ok(0) {
-                nvml_ctrl::parse_pmgr_pwr_monitor_mw(b)
-            } else {
-                None
+            match self.rm_control(c, s, 0x2080_a613, b) {
+                Ok(0) => power_mw = nvml_ctrl::parse_pmgr_pwr_monitor_mw(b),
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
             }
-        };
+        }
 
         // 0x2080_a61f NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET (8 bytes).
-        let power_cap_mw = if self.pwr_tgp_valid {
+        if transport_ok && self.pwr_tgp_valid {
             let b = &mut p.get()[..8];
             fw::zero(b);
             b[0] = self.pwr_tgp_policy_idx;
-            if self.rm_control(c, s, 0x2080_a61f, b) == Ok(0) {
-                nvml_ctrl::parse_pmgr_pwr_limit_mw(b).unwrap_or(0)
-            } else {
-                0
+            match self.rm_control(c, s, 0x2080_a61f, b) {
+                Ok(0) => power_cap_mw = nvml_ctrl::parse_pmgr_pwr_limit_mw(b).unwrap_or(0),
+                Ok(_) | Err(_) => {}
             }
-        } else {
-            0
-        };
+        }
 
         let (temp_max_c, temp_crit_c) = if include_thermal_limits {
             (self.hwmon_temp_max_c, self.hwmon_temp_crit_c)
