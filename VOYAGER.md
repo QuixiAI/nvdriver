@@ -71,7 +71,8 @@ Level-3 overlay, not a cap bypass.**
 
 ## Phase 1 test (GPU1 only, mixed bind)
 
-1. Stop dsx (`target/release/dsx-server`) and netdata; keep stock `nvidia` on
+1. Stop dsx (`target/release/dsx-server`), `nvidia-persistenced` and netdata
+   (their open fds block the sysfs unbind); keep stock `nvidia` on
    GPU0.
 2. Firmware pack:
    `install -D -m644 target/firmware /lib/firmware/nvidia-rs/580.178.04/gv100.fw`
