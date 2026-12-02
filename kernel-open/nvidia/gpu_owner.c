@@ -191,6 +191,14 @@ void nv_rs_cmd_step_log(u32 gpu_id, u32 unit, u32 function, u32 step, u32 status
     pr_info("nvidia_rs: PMU CMDSTEP gpu=0x%08x unit=0x%x func=0x%x step=%u status=0x%x\n",
             gpu_id, unit, function, step, status);
 }
+void nv_rs_pmu_rx_fail_log(u32 gpu_id, u32 reason, u32 unit, u32 sequence, u32 want,
+                           u32 head, u32 tail, u32 size, u32 length)
+{
+    if (nv_rs_v100_p0_volt_uv() == 0)
+        return;
+    pr_info("nvidia_rs: PMU RXFAIL gpu=0x%08x reason=%u unit=0x%x seq=0x%x want=0x%x head=%u tail=%u size=%u len=%u\n",
+            gpu_id, reason, unit, sequence, want, head, tail, size, length);
+}
 static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");

@@ -115,6 +115,17 @@ unsafe extern "C" {
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_cmdmem_log(gpu_id: u32, present: u32, blocks: u32, largest_free: u32);
     fn nv_rs_cmd_step_log(gpu_id: u32, unit: u32, function: u32, step: u32, status: u32);
+    fn nv_rs_pmu_rx_fail_log(
+        gpu_id: u32,
+        reason: u32,
+        unit: u32,
+        sequence: u32,
+        want: u32,
+        head: u32,
+        tail: u32,
+        size: u32,
+        length: u32,
+    );
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
         gpu_id: u32,
@@ -1315,6 +1326,32 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
                 u32::from(function),
                 u32::from(step),
                 status.0,
+            );
+        }
+    }
+    /// Name the reply-queue refusal instead of leaving a bare `Err(0x56)`.
+    /// The C side filters on `v100_p0_volt_uv`, so this is silent unless the
+    /// VOLT override is being tested.
+    fn receive_fail(
+        &mut self,
+        reason: u8,
+        message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
+        want_sequence: u8,
+        head: u32,
+        tail: u32,
+    ) {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(self.registers.pci_token()) };
+        unsafe {
+            nv_rs_pmu_rx_fail_log(
+                gpu_id,
+                u32::from(reason),
+                u32::from(message[0]),
+                u32::from(message[0x14]),
+                u32::from(want_sequence),
+                head,
+                tail,
+                u32::from(message[1]),
+                u32::from(message[0x0a]),
             );
         }
     }
@@ -3827,7 +3864,7 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
         transport.execute(io, &mut get_rpc)
     } {
         Ok(st) => st.0,
-        Err(st) => st.0,
+        Err(st) => 0x80 | (st.0 & 0x7f),
     };
     let boot_uv = if get_st == 0 {
         let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
@@ -3860,7 +3897,7 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
                 transport.execute(io, rpc)
             } {
                 Ok(st) => st.0,
-                Err(st) => st.0,
+                Err(st) => 0x80 | (st.0 & 0x7f),
             };
             if set_st != 0 {
                 break;

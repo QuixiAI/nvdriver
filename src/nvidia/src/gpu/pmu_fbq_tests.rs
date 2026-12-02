@@ -661,3 +661,151 @@ fn a_failed_wait_leaves_no_pending_request() {
     );
     assert_eq!(transport.pending, None);
 }
+
+/// A transport with exactly one queued element, for the `receive_fail`
+/// reason codes. Reads only the message queue, so a refusal is isolated
+/// from posting.
+struct BadReply {
+    message: [u8; MESSAGE_ELEMENT as usize],
+    tail: u32,
+    refusals: Vec<(u8, u8, u8, u8, u32)>,
+}
+
+impl BadReply {
+    fn new(message: [u8; MESSAGE_ELEMENT as usize]) -> Self {
+        Self {
+            message,
+            tail: 0,
+            refusals: Vec::new(),
+        }
+    }
+}
+
+impl Io for BadReply {
+    type Timeout = ();
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        Ok(match offset {
+            MSGQ_HEAD => (self.tail + 1) % ELEMENTS,
+            MSGQ_TAIL => self.tail,
+            other => panic!("unexpected read {other:#x}"),
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        assert_eq!(offset, MSGQ_TAIL);
+        self.tail = value;
+        Ok(())
+    }
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        assert_eq!(offset, MSGQ_OFFSET + self.tail * MESSAGE_ELEMENT);
+        out.copy_from_slice(&self.message[..out.len()]);
+        Ok(())
+    }
+    fn surface_write(&mut self, _: u32, _: &[u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_start(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_check(&mut self, _: &mut (), _: u32) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn falcon_lookup(&mut self, _: u32) -> Result<Option<bool>, NvStatus> {
+        Ok(None)
+    }
+    fn receive_fail(
+        &mut self,
+        reason: u8,
+        message: &[u8; MESSAGE_ELEMENT as usize],
+        want_sequence: u8,
+        _head: u32,
+        tail: u32,
+    ) {
+        self.refusals
+            .push((reason, message[0], message[0x14], want_sequence, tail));
+    }
+}
+
+fn refused(
+    reason: u8,
+    message: [u8; MESSAGE_ELEMENT as usize],
+    pending: Option<Pending>,
+) -> (u8, u8, u8, u8, u32) {
+    let mut model = BadReply::new(message);
+    let mut transport = Transport {
+        pending,
+        ..Transport::default()
+    };
+    let mut reply = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut reply),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(model.refusals.len(), 1);
+    assert_eq!(model.refusals[0].0, reason);
+    model.refusals[0]
+}
+
+#[test]
+fn receive_refusals_name_the_reason() {
+    let reply = |sequence| reply_message(sequence, (1, 1, 1, 0, 0, 0, 4));
+
+    let mut message = reply(1);
+    message[0] = 0;
+    let refusal = refused(RX_UNIT_ZERO, message, None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0, 1, 0));
+
+    let mut message = reply(1);
+    message[0xa] = 0;
+    message[0xb] = 0;
+    message[1] = 8;
+    let refusal = refused(RX_ZERO_LENGTH, message, None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 1, 0));
+
+    let mut message = reply(1);
+    message[1] = 4;
+    let refusal = refused(RX_LENGTH_MISMATCH, message, None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 1, 0));
+
+    let refusal = refused(
+        RX_SEQUENCE,
+        reply(5),
+        Some(Pending {
+            queue: Queue::Low,
+            sequence: 7,
+            index: 0,
+            heap_offset: 0,
+            bytes: 0x10,
+            done: false,
+        }),
+    );
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 5, 7));
+
+    let refusal = refused(RX_NO_PENDING, reply(5), None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 5, 0));
+
+    let refusal = refused(
+        RX_PENDING_DONE,
+        reply(5),
+        Some(Pending {
+            queue: Queue::Low,
+            sequence: 7,
+            index: 0,
+            heap_offset: 0,
+            bytes: 0x10,
+            done: true,
+        }),
+    );
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 5, 7));
+}

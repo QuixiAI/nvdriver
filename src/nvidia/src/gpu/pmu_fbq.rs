@@ -81,6 +81,15 @@ pub const OUT_OF_RANGE: NvStatus = NvStatus(0x3b);
 pub const NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
 
+/// Why `Transport::receive` refused a reply-queue element. Reported through
+/// `Io::receive_fail`; the values are stable for the dmesg line.
+pub const RX_UNIT_ZERO: u8 = 1;
+pub const RX_ZERO_LENGTH: u8 = 2;
+pub const RX_LENGTH_MISMATCH: u8 = 3;
+pub const RX_SEQUENCE: u8 = 4;
+pub const RX_NO_PENDING: u8 = 5;
+pub const RX_PENDING_DONE: u8 = 6;
+
 pub const FALCON_PMU: u32 = 0;
 pub const FALCON_FECS: u32 = 2;
 pub const FALCON_GPCCS: u32 = 3;
@@ -155,6 +164,20 @@ pub trait Io {
     /// A command-publication step failed. `step` is a small code and
     /// `status` is the value the caller would get. The default is a no-op.
     fn command_step(&mut self, _unit: u8, _function: u8, _step: u8, _status: NvStatus) {}
+    /// A reply-queue element was refused. `reason` is one of `RX_*`;
+    /// `message` is the raw 0x40-byte element, `want_sequence` is the
+    /// sequence the waiter held (0 when there was none). The default is a
+    /// no-op; the kernel provider logs it as `PMU RXFAIL` when the VOLT
+    /// override is active.
+    fn receive_fail(
+        &mut self,
+        _reason: u8,
+        _message: &[u8; MESSAGE_ELEMENT as usize],
+        _want_sequence: u8,
+        _head: u32,
+        _tail: u32,
+    ) {
+    }
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus>;
     /// The light-secure manager's Falcon lookup (_nv043198rm): `None` when the
     /// Falcon is unknown, else its byte +3ac.
@@ -510,12 +533,14 @@ impl Transport {
                 return Ok(());
             }
             if message.unit == 0 {
+                io.receive_fail(RX_UNIT_ZERO, &element, 0, head, position);
                 return Err(NOT_SUPPORTED);
             }
             let taken = usize::from(message.bytes).max(4);
             if message.length == 0 && taken > 4 {
                 // The original is done with the element after the header
                 // and takes the body from the element that follows.
+                io.receive_fail(RX_ZERO_LENGTH, &element, 0, head, position);
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
@@ -527,6 +552,7 @@ impl Transport {
                 *kept = core::hint::black_box(*byte);
             }
             if usize::from(message.length) + 4 > taken {
+                io.receive_fail(RX_LENGTH_MISMATCH, &element, 0, head, position);
                 io.write32(MSGQ_TAIL, position)?;
                 return Err(NOT_SUPPORTED);
             }
@@ -544,7 +570,18 @@ impl Transport {
             let (sequence, flags) = (self.message[0x14], self.message[0x15]);
             let pending = match self.pending {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
-                _ => return Err(NOT_SUPPORTED),
+                Some(pending) if pending.done => {
+                    io.receive_fail(RX_PENDING_DONE, &element, pending.sequence, head, position);
+                    return Err(NOT_SUPPORTED);
+                }
+                Some(pending) => {
+                    io.receive_fail(RX_SEQUENCE, &element, pending.sequence, head, position);
+                    return Err(NOT_SUPPORTED);
+                }
+                None => {
+                    io.receive_fail(RX_NO_PENDING, &element, 0, head, position);
+                    return Err(NOT_SUPPORTED);
+                }
             };
             // With flags bit 1 the original copies 0x10 bytes into a buffer
             // of its own: the caller's request keeps what was posted.
