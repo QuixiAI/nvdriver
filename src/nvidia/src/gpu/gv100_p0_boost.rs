@@ -93,6 +93,17 @@ pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
     }
 }
 
+/// `NV_THERM_VID0_PWM_PRIV_LEVEL_MASK` (`0x20324`): bit 7 set means VID writes
+/// require the Level-3 HS-signed PMU VOLT overlay and CPU writes are ignored.
+pub const VID0_PRIV_LEVEL_MASK: u32 = 0x0002_0324;
+pub const VID_PRIV_LEVEL3_MASK: u32 = 0x0000_0080;
+
+/// True when the board will not accept a CPU VID-duty write (Level-3 locked).
+#[inline]
+pub const fn vid_writes_locked(priv_mask: u32) -> bool {
+    priv_mask & VID_PRIV_LEVEL3_MASK != 0
+}
+
 /// The card's stock P0 boost point (Tesla V100-PCIE-32GB: 1380 MHz).
 pub const STOCK_GPC_NDIV: u16 = 184;
 
@@ -167,6 +178,13 @@ pub enum P0BoostStatus {
     NotGv100(u32),
     NafllNotReady(u32),
     InvalidTarget(u16),
+    /// The VID rail did not accept the requested duty (typically
+    /// `0x20324` Level-3 HS lock). Clocks were left at boot and the caller
+    /// must not treat this as a boosted state.
+    VidBlocked {
+        wanted: u32,
+        got: u32,
+    },
 }
 
 const NAFLLS: [u32; 4] = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
@@ -303,6 +321,18 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us);
     delay_us(VR_SETTLE_US);
 
+    // Level-3 HS boards silently ignore the CPU VID write (`0x20324` bit 7).
+    // Above the 172/1290 boot-voltage-safe point, a blocked write means the
+    // clock would rise at boot voltage: refuse before touching the NAFLLs.
+    let applied = rd(regs, VID0_PWM_1) & 0x0fff;
+    if target_gpc_ndiv > 172 && applied < duty {
+        restore_gv100_p0(regs, saved, &mut delay_us);
+        return P0BoostStatus::VidBlocked {
+            wanted: duty,
+            got: applied,
+        };
+    }
+
     // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks.
     wr(regs, LDIV_0, P0_LDIV_VAL);
     wr(regs, LDIV_1, P0_LDIV_VAL);
@@ -432,6 +462,7 @@ mod tests {
 
     struct MockGv100 {
         regs: BTreeMap<u32, u32>,
+        vid_locked: bool,
     }
 
     impl MockGv100 {
@@ -448,7 +479,19 @@ mod tests {
                 regs.insert(base + NAFLL_OFF_DEBUG2, 0x0000_4a20);
                 regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, 0x3020_04ac);
             }
-            Self { regs }
+            Self {
+                regs,
+                vid_locked: false,
+            }
+        }
+
+        /// V100-PCIE-32GB in the field: `0x20324 = 0x8f`, CPU VID writes ignored,
+        /// rail parked at the VBIOS boot duty `0x43` (67/160, ~0.83 V).
+        fn with_locked_vid(boot0: u32) -> Self {
+            let mut gpu = Self::new(boot0);
+            gpu.vid_locked = true;
+            gpu.regs.insert(VID0_PWM_1, 0x0000_0043);
+            gpu
         }
     }
 
@@ -457,6 +500,9 @@ mod tests {
             Ok(*self.regs.get(&offset).unwrap_or(&0))
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == VID0_PWM_1 && self.vid_locked {
+                return Ok(());
+            }
             let stored = if offset == VID0_PWM_1 {
                 value & !VID_PWM_TRIGGER
             } else {
@@ -557,6 +603,37 @@ mod tests {
         assert_eq!(cap_gpc_ndiv(204, true, false), 204);
         // And it is not silently clamped below 172.
         assert_eq!(cap_gpc_ndiv(74, false, true), 74);
+    }
+
+    #[test]
+    fn stock_point_is_refused_when_vid_is_level3_locked() {
+        assert!(vid_writes_locked(0x8f));
+        assert!(!vid_writes_locked(0x0f));
+
+        let mut gpu = MockGv100::with_locked_vid(BOOT0_GV100);
+        assert_eq!(
+            boost_gv100_p0(&mut gpu, STOCK_GPC_NDIV, |_| {}),
+            P0BoostStatus::VidBlocked {
+                wanted: 79,
+                got: 67
+            }
+        );
+        // The refusal restored boot clocks: 1380 was never programmed.
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), 0x43);
+
+        // 172 (1290) is the boot-voltage-safe point and still boosts.
+        assert!(matches!(
+            boost_gv100_p0(&mut gpu, 172, |_| {}),
+            P0BoostStatus::Boosted { .. }
+        ));
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            172
+        );
     }
 
     #[test]

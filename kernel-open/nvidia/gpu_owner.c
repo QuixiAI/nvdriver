@@ -159,6 +159,16 @@ void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz, u32 v
             xbar_to_khz / 1000, (xbar_to_khz % 1000) / 100,
             vid_duty, vid_duty);
 }
+void nv_rs_vid_priv_log(u32 gpu_id, u32 mask, u32 locked)
+{
+    pr_info("nvidia_rs: GV100 VID priv mask 0x%08x level3_locked=%u (gpu=0x%08x)\n",
+            mask, locked, gpu_id);
+}
+void nv_rs_vid_blocked_log(u32 gpu_id, u32 wanted, u32 got)
+{
+    pr_info("nvidia_rs: GV100 VID write blocked gpu=0x%08x wanted=%u got=%u; refusing stock point\n",
+            gpu_id, wanted, got);
+}
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
 {

@@ -89,6 +89,8 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_voyager_stock_turbo() -> u32;
+    fn nv_rs_vid_priv_log(gpu_id: u32, mask: u32, locked: u32);
+    fn nv_rs_vid_blocked_log(gpu_id: u32, wanted: u32, got: u32);
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_pci_bdf(
@@ -2557,16 +2559,36 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 // 3) Probe live hardware board power via GV100 PMGR HW I2C INA3221
                                 //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43).
                                 let ina3221_loc = runtime_ina3221_init(io.registers);
-                                // `voyager_stock_turbo` lifts the 172/1290 MHz cap for the
-                                // stock 184/1380 MHz point only. The P0 boost below writes the
-                                // calibrated stock VID duty, so no PMU VOLT unit is needed;
-                                // 185..204 stays capped (see `cap_gpc_ndiv`).
+                                // `voyager_stock_turbo` lifts the 172/1290 MHz cap for
+                                // the stock 184/1380 MHz point, but only when this board
+                                // accepts a CPU VID write. `0x20324` bit 7 means the rail
+                                // is Level-3 HS-locked: the duty write is ignored and 1380
+                                // would run at boot voltage. Refuse that, not just log it.
                                 let stock_turbo = unsafe { nv_rs_voyager_stock_turbo() } != 0;
+                                let vid_priv = io
+                                    .registers
+                                    .read32(
+                                        nv_rs_core::gpu::gv100_p0_boost::VID0_PRIV_LEVEL_MASK,
+                                    )
+                                    .unwrap_or(0);
+                                let vid_locked = nv_rs_core::gpu::gv100_p0_boost::vid_writes_locked(
+                                    vid_priv,
+                                );
+                                let this_gpu_id =
+                                    unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                                unsafe {
+                                    nv_rs_vid_priv_log(
+                                        this_gpu_id,
+                                        vid_priv,
+                                        vid_locked as u32,
+                                    );
+                                }
                                 let target_gpc = nv_rs_core::gpu::gv100_p0_boost::cap_gpc_ndiv(
                                     req_gpc,
                                     volt_raised,
-                                    stock_turbo,
+                                    stock_turbo && !vid_locked,
                                 );
+                                let mut applied_gpc_ndiv = target_gpc;
                                 let mut p0_restore = {
                                     match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                         io.registers,
@@ -2594,10 +2616,51 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             }
                                             Some(saved)
                                         }
+                                        nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::VidBlocked {
+                                            wanted,
+                                            got,
+                                        } => {
+                                            unsafe {
+                                                nv_rs_vid_blocked_log(this_gpu_id, wanted, got);
+                                            }
+                                            // Rail is locked. Keep the highest point that
+                                            // is safe at boot voltage; never leave the GPU
+                                            // at the 555 MHz boot clock.
+                                            applied_gpc_ndiv = 172;
+                                            match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                io.registers,
+                                                172,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            ) {
+                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                    saved,
+                                                    gpc_from_khz,
+                                                    gpc_to_khz,
+                                                    xbar_to_khz,
+                                                } => {
+                                                    let vid_duty = io
+                                                        .registers
+                                                        .read32(
+                                                            nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1,
+                                                        )
+                                                        .unwrap_or(u32::MAX)
+                                                        & 0xfff;
+                                                    unsafe {
+                                                        nv_rs_p0_boost_log(
+                                                            gpc_from_khz,
+                                                            gpc_to_khz,
+                                                            xbar_to_khz,
+                                                            vid_duty,
+                                                        );
+                                                    }
+                                                    Some(saved)
+                                                }
+                                                _ => None,
+                                            }
+                                        }
                                         _ => None,
                                     }
                                 };
-                                let mut applied_gpc_ndiv = target_gpc;
                                 let init_hbm_ndiv =
                                     effective_v100_hbm_ndiv(io.registers.pci_token());
                                 let (mut hbm_session, init_hbm_st) =
