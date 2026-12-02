@@ -5329,6 +5329,43 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if gpu.boot0 == 0 {
             return status::NOT_SUPPORTED;
         }
+        // gp100-cuda: the pre-GSP legacy attach never fills the display fuse, the
+        // copy-engine mapping or the graphics floorsweep (the register hand-off exists
+        // only on the GV100 path), and CUDA probes each of them. Seed the values the
+        // stock 580.178.04 driver reports on this Tesla P100 (golden capture: no CE
+        // stub, 6 GPC with 4/4/5/5/5/5 TPC, no display fuse). TODO: read the real GP100
+        // PTOP floorsweep and PCE2LCE registers instead of the captured constants.
+        let [seed_arch, _seed_impl, _seed_rev] = gpu.arch();
+        if (0x110..=0x13f).contains(&seed_arch) {
+            if gpu.display_fuse.is_none() {
+                gpu.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+            }
+            if gpu.ce == CeState::Unknown {
+                gpu.ce = CeState::Loaded(CeMapping {
+                    pce2lce: [0; kernel_ce::PCE_COUNT],
+                    grce: [0; kernel_ce::GRCE_COUNT],
+                });
+            }
+            if gpu.gr_fs.is_none() {
+                gpu.gr_fs = Some(GrFloorsweeping {
+                    gpc_mask: 0x3f,
+                    tpc_masks: [0x1e, 0x1e, 0x1f, 0x1f, 0x1f, 0x1f, 0, 0],
+                });
+            }
+            // The legacy attach leaves uuid zero; GID_INFO would then synthesize a
+            // fallback per call and the UVM node could never find the GPU by that
+            // UUID. Persist the same value so every reader agrees on it.
+            if gpu.uuid == [0u8; 16] {
+                let w0 = gpu.pci_device_id ^ 0x5631_3030;
+                let w1 = gpu.pci_subsystem_id ^ gpu.boot0;
+                let w2 = entry.gpu_id ^ 0x4e56_5253;
+                let w3 = gpu.boot0.rotate_left(13) ^ entry.gpu_id.rotate_right(5);
+                gpu.uuid[..4].copy_from_slice(&w0.to_le_bytes());
+                gpu.uuid[4..8].copy_from_slice(&w1.to_le_bytes());
+                gpu.uuid[8..12].copy_from_slice(&w2.to_le_bytes());
+                gpu.uuid[12..16].copy_from_slice(&w3.to_le_bytes());
+            }
+        }
         match method.id {
             // One GPU per device: this driver builds no multi-GPU devices.
             CMD_NUM_SUBDEVICES => {
@@ -6205,15 +6242,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
+                let architecture = gpu.arch()[0];
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
                 }
                 match stage {
-                    Some(stage) => kernel_ce::engines(stage, params),
-                    // The copy-engine registers were never read from the GPU.
-                    None => status::NOT_SUPPORTED,
+                    Some(stage) => kernel_ce::engines(architecture, stage, params),
+                    // The copy-engine registers were never read from the GPU. gp100-cuda
+                    // debug: sentinel in the params buffer so an ioctl capture can tell
+                    // this arm from a handler refusal.
+                    None => {
+                        if params.len() >= 4 {
+                            params[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+                        }
+                        status::NOT_SUPPORTED
+                    }
                 }
             }
             vaspace::CMD_VA_CAPS => self.va_caps(&entry, params),

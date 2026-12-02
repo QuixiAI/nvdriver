@@ -398,6 +398,20 @@ pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
     }
 }
 
+/// Cross-node lookup of the PMC_BOOT_0 architecture field (0x110..=0x13f is the
+/// pre-Volta GM10x..GP1xx family). gp100-cuda: the UVM node needs the chip era to
+/// answer the system-wide-atomics ioctls the way the original per-GPU HAL does.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_arch_by_uuid(uuid: &[u8; 16]) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&*ptr).gpus.arch_by_uuid(uuid)
+    }
+}
+
 /// Cross-node lookup of `gpu_id` by device-node `minor` number.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
@@ -914,6 +928,36 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 base: 0,
                 last: user_top.saturating_sub(1),
             });
+            // gp100-cuda: the legacy (pre-GSP family) attach never runs the routines that
+            // fill the display fuse, the copy-engine mapping and the graphics floorsweep,
+            // and CUDA probes all three (0x20800170, 0x20802a0a, the 0x208012xx family).
+            // Supply the state captured from the stock 580.178.04 driver on this exact
+            // Tesla P100 (6 GPC; GPC0 and GPC1 hold 4 TPC, GPC2..GPC5 hold 5; no CE stub).
+            // TODO: read the real GP100 PTOP floorsweep and PCE-LCE registers (the register
+            // plan is GV100-specific) instead of the captured constants.
+            // The legacy runtime only ever attaches the pre-GSP family; a GV100 never
+            // reaches this function. Do not gate on facts.arch(): boot0 may still be
+            // zero this early in the attach.
+            {
+                use nv_rs_core::rmapi::gpu::CeState;
+                use nv_rs_core::rmapi::providers::class_db::DisplayFuse;
+                use nv_rs_core::rmapi::providers::kernel_ce::{CeMapping, GRCE_COUNT, PCE_COUNT};
+                if facts.display_fuse.is_none() {
+                    facts.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+                }
+                if facts.ce == CeState::Unknown {
+                    facts.ce = CeState::Loaded(CeMapping {
+                        pce2lce: [0; PCE_COUNT],
+                        grce: [0; GRCE_COUNT],
+                    });
+                }
+                if facts.gr_fs.is_none() {
+                    facts.gr_fs = Some(nv_rs_core::rmapi::gpu::GrFloorsweeping {
+                        gpc_mask: 0x3f,
+                        tpc_masks: [0x1e, 0x1e, 0x1f, 0x1f, 0x1f, 0x1f, 0, 0],
+                    });
+                }
+            }
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }

@@ -659,7 +659,15 @@ impl Backend for KernelUvmBackend {
         _rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
         let minor = unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map_or(0, |(m, _)| m);
-        Ok(Ok(GpuProperties::volta(minor, *uuid)))
+        // gp100-cuda: the original UVM picks its GPU personality from the chip; the
+        // pre-Volta family differs in the system-wide-atomics rule (and later in the
+        // MMU table shape), so choose the properties from PMC_BOOT_0's architecture.
+        let architecture = unsafe { rmapi_node::gpu_arch_by_uuid(uuid) };
+        let properties = match architecture {
+            Some(arch) if (0x110..=0x13f).contains(&arch) => GpuProperties::pascal(minor, *uuid),
+            _ => GpuProperties::volta(minor, *uuid),
+        };
+        Ok(Ok(properties))
     }
 
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {

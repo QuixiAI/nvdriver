@@ -262,6 +262,15 @@ impl GpuTable {
                 && gpu.card.pci_info.slot == slot
         })
     }
+    /// Architecture field of PMC_BOOT_0 (`GpuFacts::arch()[0]`) for a UUID, when the
+    /// GPU is present and its facts are attached.
+    pub fn arch_by_uuid(&self, uuid: &[u8; 16]) -> Option<u32> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.facts.as_ref().is_some_and(|f| &f.uuid == uuid))
+            .map(|gpu| gpu.facts.as_ref().unwrap().arch()[0])
+    }
     /// Finds a GPU by its 16-byte UUID, returning `(minor_number, gpu_id)`.
     pub fn find_by_uuid(&self, uuid: &[u8; 16]) -> Option<(u32, u32)> {
         self.gpus

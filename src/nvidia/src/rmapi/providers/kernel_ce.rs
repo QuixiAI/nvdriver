@@ -163,12 +163,15 @@ pub static ENGINE_TABLE: [(u32, u32, bool, u32); 57] = [
 /// 0x20800170 `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`: the count, then one NV2080 engine type
 /// for each valid table entry whose engine descriptor still owns a class record. Words
 /// after the list are not written.
-pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
+pub fn engines(architecture: u32, stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
     // By reference: iterating the table by value copies it with a memcpy call, which the
     // kernel build of this crate does not link.
     for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::records(stage).any(|(_, engine)| engine == *descriptor) {
+        if !valid
+            || !class_db::records_for(architecture, stage)
+                .any(|(_, engine)| engine == *descriptor)
+        {
             continue;
         }
         let offset = 4 + 4 * count;
@@ -195,7 +198,7 @@ mod tests {
         assert_eq!(mapping.stubbed(), 0x100);
         let fuse = DisplayFuse { jtag: 0xa, fuse: 1 };
         let mut block = [0xa5u8; ENGINES_BYTES];
-        assert_eq!(engines(stage(fuse, &mapping), &mut block), status::OK);
+        assert_eq!(engines(0x140, stage(fuse, &mapping), &mut block), status::OK);
         let word =
             |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
         assert_eq!(word(0), 15);

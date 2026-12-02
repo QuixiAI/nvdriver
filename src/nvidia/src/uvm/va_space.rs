@@ -88,6 +88,10 @@ pub struct GpuProperties {
     pub plc_supported: bool,
     /// Page sizes of the MMU mode (`hal->page_sizes()`), as a mask.
     pub page_sizes: u64,
+    /// `parent->scoped_atomics_supported`: true from Volta on. The system-wide
+    /// atomics range ioctls answer NOT_SUPPORTED only when such a GPU is present
+    /// (the original rule of uvm_policy.c; golden GP100 capture: the call answers OK).
+    pub scoped_atomics_supported: bool,
 }
 
 impl GpuProperties {
@@ -103,6 +107,25 @@ impl GpuProperties {
             max_channel_va: 1 << 40,
             plc_supported: false,
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
+            scoped_atomics_supported: true,
+        }
+    }
+    /// A Maxwell/Pascal GPU: the same 49-bit VA book as the Volta constant, channel
+    /// VAs below 1 << 40, no post-L2 compression, 4K, 64K and 2M pages, and no
+    /// scoped-atomics support (uvm_policy.c then takes the OK branch; golden 580
+    /// capture on GP100 confirms it). gp100-cuda port; the VA geometry still follows
+    /// the Volta record, to be pinned against the golden 0x19 register answers.
+    pub const fn pascal(id: u8, uuid: [u8; 16]) -> Self {
+        Self {
+            id,
+            uuid,
+            numa_enabled: false,
+            numa_node_id: -1,
+            va_bits: 49,
+            max_channel_va: 1 << 40,
+            plc_supported: false,
+            page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
+            scoped_atomics_supported: false,
         }
     }
 }
@@ -2616,11 +2639,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {
-                // uvm_policy.c:963: Volta+ sets scoped_atomics_supported = true -> NOT_SUPPORTED.
+                // uvm_policy.c:963: a Volta+ GPU (scoped_atomics_supported) rejects the
+                // range call; a pre-Volta GPU takes the policy branch and answers OK
+                // (golden 580 capture on GP100: rmStatus OK).
                 if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
                     status::INVALID_DEVICE
-                } else {
+                } else if self
+                    .gpus
+                    .iter()
+                    .flatten()
+                    .any(|gpu| gpu.properties.scoped_atomics_supported)
+                {
                     status::NOT_SUPPORTED
+                } else {
+                    status::OK
                 }
             }
             ioctl::UVM_TOOLS_FLUSH_EVENTS
