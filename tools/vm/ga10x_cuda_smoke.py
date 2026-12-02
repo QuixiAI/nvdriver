@@ -13,6 +13,7 @@ active device's compute capability (e.g. sm_86 on GA107M / RTX 3050 Mobile):
   8. Two-process concurrent compute execution
 """
 import ctypes
+import math
 import multiprocessing as mp
 import struct
 import sys
@@ -264,7 +265,7 @@ def main():
     ck("elapsed", cuda.cuEventElapsedTime(ctypes.byref(ms), ev0, ev1))
     for i in (0, 1, 1234, n - 1):
         want = float(i % 97) + float((i * 3) % 89)
-        if abs(h_c[i] - want) > 1e-5:
+        if not math.isfinite(h_c[i]) or h_c[i] != want:
             raise RuntimeError(f"vec_add mismatch at {i}: got {h_c[i]} want {want}")
     print(f"VEC_ADD_D2D_EVENT: OK elapsed_ms={ms.value:.3f}", flush=True)
 
