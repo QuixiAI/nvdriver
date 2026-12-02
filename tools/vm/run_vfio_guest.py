@@ -29,12 +29,39 @@ LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
 
 KMODS_ORDER = [
-    ("netfs", "kernel/fs/netfs/netfs.ko"),
-    ("fscache", "kernel/fs/fscache/fscache.ko"),
-    ("9pnet", "kernel/net/9p/9pnet.ko"),
-    ("9pnet_virtio", "kernel/net/9p/9pnet_virtio.ko"),
-    ("9p", "kernel/fs/9p/9p.ko"),
+    ("netfs", "kernel/fs/netfs/netfs.ko", True),
+    ("fscache", "kernel/fs/fscache/fscache.ko", False),  # merged into netfs in Linux 6.8+
+    ("9pnet", "kernel/net/9p/9pnet.ko", True),
+    ("9pnet_virtio", "kernel/net/9p/9pnet_virtio.ko", True),
+    ("9p", "kernel/fs/9p/9p.ko", True),
 ]
+
+
+def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
+    """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
+    for suffix in ("", ".zst", ".xz", ".gz"):
+        cand = kbase / f"{rel}{suffix}"
+        if cand.exists():
+            return cand
+    return None
+
+
+def stage_kmod(src: Path, dst_dir: Path, mod_name: str) -> Path:
+    """Copy or decompress a host kernel module into dst_dir as <mod_name>.ko for busybox insmod."""
+    dst = dst_dir / f"{mod_name}.ko"
+    if src.suffix == ".ko":
+        shutil.copy2(src, dst)
+    elif src.suffix == ".zst":
+        subprocess.run(["zstd", "-d", "-q", "-f", str(src), "-o", str(dst)], check=True, timeout=30)
+    elif src.suffix == ".xz":
+        with dst.open("wb") as out_f:
+            subprocess.run(["xz", "-d", "-c", str(src)], stdout=out_f, check=True, timeout=30)
+    elif src.suffix == ".gz":
+        with dst.open("wb") as out_f:
+            subprocess.run(["gzip", "-d", "-c", str(src)], stdout=out_f, check=True, timeout=30)
+    else:
+        raise ValueError(f"Unsupported kernel module compression suffix: {src}")
+    return dst
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -74,11 +101,16 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     kver = os.uname().release
     kbase = Path(f"/lib/modules/{kver}")
-    for _, rel in KMODS_ORDER:
-        src = kbase / rel
-        if not src.exists():
-            raise FileNotFoundError(f"Missing host kernel module: {src}")
-        shutil.copy2(src, fs / "kmods" / src.name)
+    staged_kmods: list[str] = []
+    for mod_name, rel, required in KMODS_ORDER:
+        src = resolve_host_kmod(kbase, rel)
+        if src is None:
+            if required:
+                raise FileNotFoundError(f"Missing host kernel module: {kbase / rel} (tried .ko/.ko.zst/.ko.xz/.ko.gz)")
+            continue
+        stage_kmod(src, fs / "kmods", mod_name)
+        staged_kmods.append(f"{mod_name}.ko")
+    insmod_9p_lines = "\n".join(f"insmod /kmods/{ko}" for ko in staged_kmods)
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
@@ -164,11 +196,7 @@ mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs tmpfs /tmp
 
 echo "NV_RS_VFIO_BOOT_OK"
-insmod /kmods/netfs.ko
-insmod /kmods/fscache.ko
-insmod /kmods/9pnet.ko
-insmod /kmods/9pnet_virtio.ko
-insmod /kmods/9p.ko
+{insmod_9p_lines}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
