@@ -169,9 +169,28 @@ def check_no_active_gpu_clients(
     nodes = target_gpu_dev_nodes(bdf, dev_root=dev_root, proc_root=proc_root, sys_root=sys_root)
     if not nodes:
         return
+    is_root = os.geteuid() == 0
+    if is_root:
+        cmd = ["fuser", "-v", *nodes]
+        clean_rc = 1
+    else:
+        # Run fuser as root so other users' GPU processes cannot be hidden by /proc permissions.
+        # Map fuser's exit code 1 ("no processes found") to sentinel 42 so a sudo failure (which
+        # also exits 1) can never be mistaken for an idle GPU.
+        cmd = [
+            "sudo",
+            "-n",
+            "--",
+            "sh",
+            "-c",
+            'fuser -v "$@"; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; elif [ "$rc" -eq 1 ]; then exit 42; else exit "$rc"; fi',
+            "fuser-check",
+            *nodes,
+        ]
+        clean_rc = 42
     try:
         res = subprocess.run(
-            ["fuser", "-v", *nodes],
+            cmd,
             text=True,
             capture_output=True,
             timeout=15,
@@ -184,10 +203,11 @@ def check_no_active_gpu_clients(
         raise RuntimeError(
             f"refusing to unbind {bdf} from stock nvidia while processes hold GPU nodes:\n{detail}"
         )
-    if res.returncode != 1:
+    if res.returncode != clean_rc:
         detail = (res.stdout + res.stderr).strip()
         raise RuntimeError(
-            f"fuser returned unexpected exit code {res.returncode} while checking {bdf}: {detail}"
+            f"cannot guarantee complete GPU client visibility before unbinding {bdf} "
+            f"(exit code {res.returncode}): {detail}"
         )
 
 

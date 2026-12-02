@@ -133,6 +133,47 @@ class TestVfioGuestHelpers(unittest.TestCase):
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
 
+    def test_check_no_active_gpu_clients_requires_privileged_visibility_for_non_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dev = root / "dev"
+            proc = root / "proc"
+            sysfs = root / "sys"
+            dev.mkdir()
+            (dev / "nvidia0").write_bytes(b"")
+            g0 = proc / "driver/nvidia/gpus/0000:01:00.0"
+            g0.mkdir(parents=True)
+            (g0 / "information").write_text("Device Minor: 0\n")
+
+            with mock.patch.object(vfio.os, "geteuid", return_value=1000):
+                # sudo -n auth failure exits 1 -> must NOT be mistaken for idle GPU!
+                sudo_denied = subprocess.CompletedProcess(
+                    ["sudo"], 1, "", "sudo: a password is required"
+                )
+                with mock.patch.object(vfio.subprocess, "run", return_value=sudo_denied) as mrun:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        vfio.check_no_active_gpu_clients(
+                            "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                        )
+                    self.assertIn("complete GPU client visibility", str(ctx.exception))
+                    self.assertEqual(mrun.call_args.args[0][:2], ["sudo", "-n"])
+
+                # Privileged fuser finds active holder -> exit 0 -> RuntimeError.
+                sudo_busy = subprocess.CompletedProcess(["sudo"], 0, "1234", "nvidia0: 1234")
+                with mock.patch.object(vfio.subprocess, "run", return_value=sudo_busy):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        vfio.check_no_active_gpu_clients(
+                            "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                        )
+                    self.assertIn("refusing to unbind", str(ctx.exception))
+
+                # Privileged fuser confirms zero holders -> sentinel exit 42 -> allowed.
+                sudo_idle = subprocess.CompletedProcess(["sudo"], 42, "", "")
+                with mock.patch.object(vfio.subprocess, "run", return_value=sudo_idle):
+                    vfio.check_no_active_gpu_clients(
+                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
