@@ -153,3 +153,23 @@ PMU is likely to reject these entries or load a curve that cannot reach 1380.
 - `[T]` original INIT trace positions 17–19 and 0x14 sizes (notes 8.4).
 - `[A]` repo's existing REA notes and `pmu_volt.rs` constants.
 - `[E]` the 2026-12-02 12:06:59 log line (`load=0xd6d6d6d6 get=0x56 set=0xffff`).
+
+## Measurement prepared (2026-12-02)
+
+Commit `a570589` adds the pool diagnostic. `Transport::command_memory_state()`
+reports `(block_count, largest_free_bytes)` and `runtime_pmu_volt_init_and_scale`
+logs it once as `GV100 PMU CMDMEM present=… blocks=… largest_free=…` before the
+first VOLT group. Module sha256
+`d437a59aa035ccc47255276222780ce624622cdce9aaec3de5f5eb1eb2e80cab`;
+full gate 986/0, 31 PASS + 2 SKIP. Nothing was loaded; OSS120 stayed live.
+
+The next window reads that line before touching the voltage:
+
+| Log | Meaning | Next |
+|---|---|---|
+| `present=0` | `CommandMemory::new` rejected the INIT region (>128 blocks) | raise/parameterise the pool cap from INIT +0x22 |
+| `present=1`, `largest_free < 96` | pool is full/fragmented; no 3-4 block run | handle `Allocation::Pending` (poll) and/or move the groups to INIT |
+| `present=1`, `largest_free >= 96` | allocation should succeed | the failure is elsewhere; capture the post attempt |
+
+Do not retry `v100_p0_volt_uv=768750` before this line is read: the messages
+still never reach the PMU, so the target cannot be observed.

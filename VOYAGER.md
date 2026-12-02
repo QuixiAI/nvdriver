@@ -15,8 +15,8 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `5c4d57c` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `edde0f0229e8d223a8f4adf96a3afde88b5beaf5bd6ce9d73c93de93e4e5ca32` |
+| Commit | `a570589` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `d437a59aa035ccc47255276222780ce624622cdce9aaec3de5f5eb1eb2e80cab` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -98,10 +98,17 @@ Voyager deltas (this host, this fork):
   GPU1 is the only eligible card in this build.
 - `voyager_stock_turbo=1` cannot reach 184/1380 on this host: `0x20324 = 0x8f`
   locks the VID rail at the boot duty, so the driver refuses and stays at
-  172/1290. The VOLT overlay still returns `load=0xd6d6d6d6` (masked `0x56`),
-  `get=0x56`, `set=0xffff`; the corrected 184 target is **768,750 uV**, not the
-  old 910,000. Next: retry at the corrected target, then targeted REA of
-  `_nv060700rm` / `_nv060702rm` and the boardobj upload if it still fails.
+  172/1290. The VOLT overlay's `load=0xd6d6d6d6` is **not a PMU reply**: the
+  high bit is `0x80|0x56` from `execute_with_scratch`, and a PMU 0x56 would
+  have been `Ok(0x56)`, set `failed`, and made the next calls `0xc0`. All four
+  calls failed before posting, in the INIT command-memory allocator (missing
+  pool or no 3-4 block run). The `a570589` build logs `CMDMEM present/blocks/
+  largest_free` once before the upload; run that before any voltage retry.
+  REA (`616ba2c`, `analysis/closed-driver-580/volt-init-rea.md`) confirms the
+  RPC layout and shows the three groups are built in the INIT stage, with a
+  second `0xc10` RAIL/POLICY surface and VBIOS-derived entries — the current
+  post-INIT, synthetic, one-surface upload cannot work. The corrected 184
+  target remains **768,750 uV**.
 - The fan path is untouched. Upstream wires `FanCoolerState` only into NVML
   state, not into GV100 first-open; Phase 1 verifies the VBIOS curve and real
   temperatures before any fan patch is considered.
