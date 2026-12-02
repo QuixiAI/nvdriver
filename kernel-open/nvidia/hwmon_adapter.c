@@ -13,18 +13,23 @@
 #include <linux/device.h>
 #include <linux/hwmon.h>
 #include <linux/hwmon-sysfs.h>
+#include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/sysfs.h>
 #include "hwmon_adapter.h"
 
+extern void nv_rs_ga10x_hwmon_poll(u32 gpu_id);
+
 #define NV_RS_HWMON_MAX_GPUS 32
+#define NV_RS_HWMON_POLL_INTERVAL_NS 1000000000ULL
 
 struct nv_rs_hwmon_slot {
     bool in_use;
     u32 gpu_id;
     struct pci_dev *pdev;
     struct device *hwmon_dev;
+    atomic64_t last_poll_ns;
     atomic_t temp_mc;
     atomic_t temp_max_mc;
     atomic_t temp_crit_mc;
@@ -36,6 +41,22 @@ struct nv_rs_hwmon_slot {
     atomic_t gpu_util_pct;
     atomic_t mem_util_pct;
 };
+
+static void nv_rs_hwmon_maybe_poll(struct nv_rs_hwmon_slot *slot)
+{
+    u64 now;
+    s64 prev;
+
+    if (!slot || !READ_ONCE(slot->in_use))
+        return;
+    now = ktime_get_ns();
+    prev = atomic64_read(&slot->last_poll_ns);
+    if (prev != 0 && now >= (u64)prev && (now - (u64)prev) < NV_RS_HWMON_POLL_INTERVAL_NS)
+        return;
+    if (atomic64_cmpxchg(&slot->last_poll_ns, prev, (s64)now) != prev)
+        return;
+    nv_rs_ga10x_hwmon_poll(READ_ONCE(slot->gpu_id));
+}
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
 static struct nv_rs_hwmon_slot nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS];
@@ -82,6 +103,7 @@ static int nv_rs_hwmon_read(struct device *dev,
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     if (!slot || channel != 0)
         return -EINVAL;
+    nv_rs_hwmon_maybe_poll(slot);
     switch (type) {
     case hwmon_temp:
         if (attr == hwmon_temp_input) {
@@ -144,6 +166,7 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->gpc_mhz));
 }
 static DEVICE_ATTR_RO(gpc_clock_mhz);
@@ -154,6 +177,7 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->mem_mhz));
 }
 static DEVICE_ATTR_RO(mem_clock_mhz);
@@ -164,6 +188,7 @@ static ssize_t gpu_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->gpu_util_pct));
 }
 static DEVICE_ATTR_RO(gpu_util_pct);
@@ -174,6 +199,7 @@ static ssize_t mem_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->mem_util_pct));
 }
 static DEVICE_ATTR_RO(mem_util_pct);
@@ -212,6 +238,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
 
     slot->gpu_id = gpu_id;
     slot->pdev = pdev;
+    atomic64_set(&slot->last_poll_ns, 0);
     atomic_set(&slot->temp_mc, 35000);
     atomic_set(&slot->temp_max_mc, 83000);
     atomic_set(&slot->temp_crit_mc, 90000);
@@ -278,6 +305,7 @@ void nv_rs_hwmon_update(u32 gpu_id,
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            atomic64_set(&slot->last_poll_ns, (s64)ktime_get_ns());
             atomic_set(&slot->temp_mc, (int)(temp_c * 1000u));
             atomic64_set(&slot->power_uw, (s64)power_mw * 1000LL);
             atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
