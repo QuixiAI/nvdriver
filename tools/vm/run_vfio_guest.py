@@ -74,6 +74,7 @@ def check_clean_unload(out: str, driver: str) -> bool:
         "unload: falcon reset failed",
         "unload: GSP mailbox0",
         "unload: BAR0 reads all-ones",
+        "GSP-RM not confirmed stopped",
     ):
         if bad in out:
             return False

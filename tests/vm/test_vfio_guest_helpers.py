@@ -55,6 +55,12 @@ class TestVfioGuestHelpers(unittest.TestCase):
         self.assertFalse(
             vfio.check_clean_unload(gsp_ok + "ga10x: unload: falcon reset failed\n", "rust")
         )
+        self.assertFalse(
+            vfio.check_clean_unload(
+                gsp_ok + "ga10x: GSP-RM not confirmed stopped: its system memory is kept\n",
+                "rust",
+            )
+        )
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
 
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:
