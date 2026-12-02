@@ -437,7 +437,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
     } else {
-        WRITE_ONCE(owner->runtime_started, true);
+        smp_store_release(&owner->runtime_started, true);
     }
     mutex_unlock(&owner->runtime_lock);
     return err;
@@ -628,11 +628,17 @@ static int open_gpu(struct inode *inode, struct file *file)
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
 
-    /* If the background runtime worker already owns this GPU's live session
-     * (or is bringing it up), reuse it instead of re-entering first-open
-     * under misc_mtx (#57). */
-    if (READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task) != NULL)
+    /* If the background runtime worker already owns a live, ready session,
+     * reuse it instead of re-entering first-open under misc_mtx (#57).
+     * While bring-up or teardown is in flight, return -EBUSY instead of
+     * reporting false success before runtime_ready/runtime_error is known
+     * (and without sleeping for runtime_ready while holding misc_mtx). */
+    if (READ_ONCE(owner->runtime_stop_req))
+        return -EBUSY;
+    if (smp_load_acquire(&owner->runtime_started))
         return 0;
+    if (READ_ONCE(owner->runtime_task) != NULL)
+        return -EBUSY;
 
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
