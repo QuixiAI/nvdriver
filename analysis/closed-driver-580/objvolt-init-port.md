@@ -153,3 +153,54 @@ The Perf entries are much larger than the VOLT ones (`0x420`, `0x110`,
 entry writers, the four PMGR entry writers, and the INIT loop.
 
 Evidence: `perf-dump.txt`.
+
+## The INIT hook is now implemented (2026-12-02 night)
+
+`pmu_fbq::Io::init_done` now takes the transport explicitly:
+
+```rust
+fn init_done(&mut self, transport: &mut Transport) -> Result<(), NvStatus>;
+```
+
+`Transport::receive_init` calls `io.init_done(self)` after the bootstrap
+message is acknowledged and the command-memory pool exists. `PmuIo`'s
+implementation is the `_nv051824rm` hook: when `v100_p0_volt_uv != 0`,
+`runtime_engines=1`, and `volt_groups=1`, it calls the existing VOLT group
+post with that transport. The default `volt_groups=0` still logs
+`VOLT skipped … keeping 1290`.
+
+Why this placement: `_nv060700rm` posts VOLT only through `_nv053004rm`, the
+INIT command-list scheduler, and only when `obj+0x152` is set. `_nv060808rm`
+sets `+0x152` after five constructors (`_nv060704rm`, `_nv060971rm`,
+`_nv060941rm`, `_nv060945rm`, `_nv060977rm`). Posting after `wait_init` is the
+placement that halted the PMU at `PC 0x560`; the hook runs while the PMU is
+still in the bootstrap message, which is where `_nv051824rm` runs. The five
+constructors and the client list are not ported yet; the hook is the first
+half, and the group payloads are the existing `_nv060941rm` / `_nv060945rm`
+shapes.
+
+## Real board tables (88.00.48.00.02)
+
+The exact V100-PCIE-32GB image (`sha256 df2063e9...`, 334,336 bytes, "NVGIB",
+BIT at `0xbb2`) has:
+
+| table | PROM offset | header | entries | result |
+|---|---|---|---|---|
+| P[10] power devices | `0x32f9c` | `20 08 15 07` | 7 × 21 | 4 active (types 1,1,1,2; i2c 0,1,5,9) |
+| P[15] power channels | — | — | — | absent on this board |
+| P[20] VOLT devices | `0x33a40` | `10 0a 1c 04` | 4 × 28 | 2 active, step 5,000 µV |
+
+`VbiosTables::from_rom` locates them by the parsers' own header validation
+(`441345f`); the tests carry the exact bytes. The OEM's chain is
+`_nv000257rm` → `_nv013044rm` (P[20], header format `"6b"`, entries `"2b1d"`)
+and `_nv013045rm` (P[10]/P[15]). The next window should log the live PROM's
+tables through `from_rom` before any group post.
+
+## Next hardware window
+
+1. Full gate green, module hash recorded.
+2. `dmesg -w` from before the first open, ring buffer raised.
+3. Load on GPU1 only, `runtime_engines=1 v100_p0_volt_uv=768750
+   volt_groups=1` (the init hook posts inside INIT; `volt_early` stays 0).
+4. If `414300ff dead0007`: cold power off only.
+5. Success: `nvidia-smi` 1380 under load, ECC 0/0, no Xid; then restore.
