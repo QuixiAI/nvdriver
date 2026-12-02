@@ -390,3 +390,54 @@ upstream repo's own notes. The missing execution detail is the client callback
 `_nv060700rm` and its `+0x152` gate. Measure CMDSTEP/RXFAIL first; if the PMU is
 rejecting, reproduce the INIT client-object path (at minimum Perf/Pmgr before
 VOLT), not bare `VFE_LOAD`/`THERM_LOAD`.
+
+## Window 2026-12-02 20:04: the `0x56` is the PMU halt, not VOLT
+
+The RXFAIL build (`01d350c1...`) reached the VOLT path on GPU1 at
+`bringup=9` with `v100_p0_volt_uv=768750`:
+
+```
+GV100 PMU CMDMEM gpu=0x00000300 present=1 blocks=64 largest_free=2048
+bringup note 504d0063 00000200   <- NOTE_DUMP: halt marker
+bringup note 504d0064 00000011   <- EXCI = 0x11
+bringup note 504d0065 00000000   <- DBG = 0
+bringup note 504d0066 00000560   <- PMU PC = 0x560
+PMU CMDSTEP unit=0xe func=0x0 step=15 status=0x56
+... (the same block before all three group commands)
+PMU CMDSTEP unit=0xe func=0x3 step=15 status=0x56
+PMU CMDSTEP unit=0xe func=0x4 step=15 status=0x56
+GV100 PMU VOLT ... load=0xd6d6d6d6 get=0xd6 set=0xffff uv=718750->768750
+```
+
+- **No `PMU RXFAIL` line.** `Transport::receive` never refused a reply. The
+  `0x56` is `PmuIo::halted()` returning `SERVICE_HALT`; `wait_reply` propagates
+  it as step 15, and `runtime_pmu_volt_init_and_scale` packs the `Err` as
+  `0xd6`.
+- The halt is at PC `0x560`, EXCI `0x11`. It appears before the **first**
+  VOLT group command (`func=0`), so the PMU never evaluates the VOLT payload.
+  This is consistent with the OBJVOLT object/INIT-loop prerequisite: the group
+  is posted in a state the PMU does not accept.
+- The OEM halt handler `_nv052476rm` (Ghidra `0x6b8a1a0`) handles this path:
+  it reads `PMU+0xb08`, sets the halted flag, calls `_nv052233rm(0,0)` /
+  `_nv028526rm()`, and writes `0x10a100` (`_nv053912rm(0x10a100, 0, 2, 0)`)
+  before returning 1. Our `halted()` only dumps EXCI/DBG/PC and returns
+  `SERVICE_HALT`; it never clears the halt.
+
+Recovery: the teardown logged no `414300ff dead0007` (ACR regions clean).
+`nvidia_rs` was unloaded and GPU1 rebound to stock, but `rm_init_adapter`
+failed `0x23:0xffff:1587` and `nvidia-smi` saw only GPU0. A cold power off
+(rocker) restored both V100s: ECC 0/0, 877 MHz, stock 580.178.04.
+
+Next code step, in order:
+
+1. Reproduce `_nv052476rm`: clear the halt (`0x10a100` path) and return a
+   handled/typed halt status instead of flattening to `SERVICE_HALT`.
+2. Do not post the VOLT groups until the OBJVOLT object/INIT client-loop state
+   exists (`+0x152`), or reproduce the Perf/Pmgr groups before them.
+3. Re-run the same window; a real VOLT status or a clean load is then
+   observable. The RXFAIL path remains for the reply-matching branch, but it
+   is not this failure.
+
+Full evidence: `/home/master/.cache/driver-qa/window-20261202-halt.log`,
+`/home/master/.cache/driver-qa/dmesg-20261202-pmu-halt.log`,
+`/home/master/analysis/ghidra-gv100/halt-dump.txt`.
