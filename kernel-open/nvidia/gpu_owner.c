@@ -333,6 +333,14 @@ static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_power, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
+/* #136 follow-up: how many of the nine VBIOS-built groups to post. 1..9.
+ * Values below 9 stop before PWR_DEVICE/POLICY and skip the power copy-out;
+ * used to give the VOLT path the VFE/PMGR prerequisite on boards whose
+ * PWR_DEVICE layout the PMU rejects. */
+static unsigned int v100_pmu_groups = 9;
+module_param(v100_pmu_groups, uint, 0444);
+MODULE_PARM_DESC(v100_pmu_groups, "GV100: VBIOS-built Perf/PMGR groups to post (1..9; default 9; <9 skips PWR_DEVICE/POLICY and the power copy-out)");
+u32 nv_rs_v100_pmu_groups(void) { return v100_pmu_groups; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",

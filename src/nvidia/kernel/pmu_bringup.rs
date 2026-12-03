@@ -155,6 +155,7 @@ unsafe extern "C" {
         length: u32,
     );
     fn nv_rs_v100_pmu_power() -> bool;
+    fn nv_rs_v100_pmu_groups() -> u32;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
@@ -4268,6 +4269,7 @@ fn pmu_built_sequence(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
     vb: &gv100_pmu_tables::Vbios<'_>,
+    limit: usize,
 ) -> (u32, u32) {
     let log = |stage: u32, a: u32, b: u32, c: u32| unsafe {
         nv_rs_pmu_power_log(gpu_id, stage, a, b, c);
@@ -4277,10 +4279,12 @@ fn pmu_built_sequence(
         return (0, 0);
     };
     log(2, mask, u32::from(count), 0);
-    let sets = gv100_pmu_tables::GROUPS.len() as u32;
+    let all = gv100_pmu_tables::GROUPS.len() as u32;
+    let sets = all.min(limit as u32);
+    let total = if sets < all { sets } else { sets + 3 };
     let mut k = 0u32;
     let mut mw = 0u32;
-    while k < sets + 3 {
+    while k < total {
         let cmd = if k < sets {
             if let Err(e) = pmu_write_group(io, vb, k as usize) {
                 log(3, k + 1, e, 0);
@@ -4348,7 +4352,8 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
     };
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
-    let (done, mw) = pmu_built_sequence(io, gpu_id, &vb);
+    let limit = unsafe { nv_rs_v100_pmu_groups() }.clamp(1, 9) as usize;
+    let (done, mw) = pmu_built_sequence(io, gpu_id, &vb, limit);
     *field!(io, budget) = saved;
     unsafe { nv_rs_pmu_power_log(gpu_id, 7, done, mw, 0) };
 }
