@@ -4,6 +4,7 @@
  * Exports all 76 `nvUvmInterface*` symbols with exact 580.178.04 C prototypes
  * and Linux CONFIG_MODVERSIONS CRCs, forwarding every call into `nvidia_rs.ko`'s
  * Rust `nv_rs_uvm_iface_*` state machine. */
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -16,7 +17,8 @@
 
 #include "nv_uvm_abi.h"
 
-/* Imported from nvidia_rs.ko (all 76 Rust UVM interface handlers). */
+/* Imported from nvidia_rs.ko (PCI BAR0 detach drain hook + all 76 Rust UVM interface handlers). */
+extern void nv_rs_pci_set_bar0_unmap_cb(bool (*cb)(void __iomem *bar0));
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
@@ -306,6 +308,76 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 	}
 	if (atomic_read(&g_pbdma_poll_active))
 		schedule_delayed_work(&g_pbdma_work, 1);
+}
+
+/* Problem #14 / Finding #12: Invoked synchronously by nvidia_rs pci_adapter right
+ * before pci_iounmap(bar0). Waits (bounded) for stock nvidia-uvm to unregister any
+ * GV100 GPU using this BAR0 VA, clears the cached VA, and drains bridge_pbdma_poll_fn.
+ * Returns true if UVM unregistered cleanly (safe to unmap BAR0), false if a GV100 GPU
+ * remained registered in UVM past the wait window. */
+static bool bridge_on_bar0_unmap(void __iomem *bar0)
+{
+	u64 target = (u64)(uintptr_t)bar0;
+	bool matched = false;
+	bool still_registered = false;
+	bool any_left = false;
+	int k, wait_ms;
+
+	if (!target)
+		return true;
+
+	for (wait_ms = 0; wait_ms < 5000; wait_ms += 10) {
+		still_registered = false;
+		mutex_lock(&g_bridge_lock);
+		for (k = 0; k < MAX_BRIDGE_GPUS; k++) {
+			if (g_bridge_gpus[k].bar0_vaddr == target && g_bridge_gpus[k].registered) {
+				still_registered = true;
+				break;
+			}
+		}
+		mutex_unlock(&g_bridge_lock);
+		if (!still_registered)
+			break;
+		msleep(10);
+	}
+
+	mutex_lock(&g_bridge_lock);
+	for (k = 0; k < MAX_BRIDGE_GPUS; k++) {
+		if (g_bridge_gpus[k].bar0_vaddr == target) {
+			if (g_bridge_gpus[k].registered)
+				still_registered = true;
+			g_bridge_gpus[k].bar0_vaddr = 0;
+			matched = true;
+		}
+		if (g_bridge_gpus[k].registered && g_bridge_gpus[k].bar0_vaddr != 0)
+			any_left = true;
+	}
+	if (matched && !any_left)
+		atomic_set(&g_pbdma_poll_active, 0);
+	mutex_unlock(&g_bridge_lock);
+
+	if (matched) {
+		cancel_delayed_work_sync(&g_pbdma_work);
+		mutex_lock(&g_bridge_lock);
+		any_left = false;
+		for (k = 0; k < MAX_BRIDGE_GPUS; k++) {
+			if (g_bridge_gpus[k].registered && g_bridge_gpus[k].bar0_vaddr != 0) {
+				any_left = true;
+				break;
+			}
+		}
+		if (any_left) {
+			atomic_set(&g_pbdma_poll_active, 1);
+			schedule_delayed_work(&g_pbdma_work, 1);
+		}
+		mutex_unlock(&g_bridge_lock);
+	}
+
+	if (still_registered) {
+		pr_err("uvm_bridge: GV100 GPU still registered in UVM during BAR0 detach; refusing unmap\n");
+		return false;
+	}
+	return true;
 }
 
 static int bridge_mem_insert(u64 va_space, u64 gpu_va, void *cpu_ptr, size_t alloc_size, bool pages_exact)
@@ -1587,6 +1659,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 {
 	int i;
 
+	nv_rs_pci_set_bar0_unmap_cb(NULL);
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
 	mutex_lock(&g_bridge_lock);
@@ -1620,6 +1693,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 static int __init nv_rs_uvm_bridge_init(void)
 {
+	nv_rs_pci_set_bar0_unmap_cb(bridge_on_bar0_unmap);
 	return 0;
 }
 
@@ -1629,3 +1703,6 @@ module_exit(nv_rs_uvm_bridge_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("nvidia-driver-rs");
 MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");
+#ifdef NV_RS_GIT_SHA
+MODULE_INFO(git_sha, NV_RS_GIT_SHA);
+#endif

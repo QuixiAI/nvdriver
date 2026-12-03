@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
+#include <linux/delay.h>
 #include <linux/pm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -10,6 +11,7 @@
 #include "pci_driver.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
+#include "uvm_node.h"
 #include "hwmon_adapter.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
@@ -24,6 +26,7 @@ extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -64,6 +67,57 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
+static ssize_t hbm_ndiv_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    u32 gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+                 ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn);
+    u32 ndiv = 0, mhz = 0;
+    int rc = nv_rs_ga100_hbm_read_gpu(gpu_id, &ndiv, &mhz);
+    (void)attr;
+    if (rc)
+        return rc;
+    return sysfs_emit(buf, "%u (%u MHz)\n", ndiv, mhz);
+}
+
+static ssize_t hbm_ndiv_store(struct device *dev, struct device_attribute *attr,
+                              const char *buf, size_t count)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    u32 gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+                 ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn);
+    unsigned int target = 0;
+    unsigned int max_ndiv = nv_rs_ga100_hbm_ddll() ? 57u : 54u;
+    int rc = kstrtouint(buf, 10, &target);
+    (void)attr;
+    if (rc)
+        return rc;
+    if (target != 0 && (target < 36u || target > max_ndiv))
+        return -EINVAL;
+    rc = nv_rs_ga100_hbm_apply_gpu(gpu_id, target);
+    return rc ? rc : (ssize_t)count;
+}
+static DEVICE_ATTR_RW(hbm_ndiv);
+
+static ssize_t hbm_backoff_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    u32 gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+                 ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn);
+    struct nv_rs_hbm_backoff_status st;
+    int rc;
+    (void)attr;
+    memset(&st, 0, sizeof(st));
+    rc = nv_rs_ga100_hbm_backoff_status(gpu_id, &st);
+    if (rc)
+        return rc;
+    return sysfs_emit(buf,
+        "enabled=%u locked_out=%u requested=%u active=%u (%u MHz) floor=%u attempts=%u successes=%u failures=%u faults=%u last_xid=%u\n",
+        st.enabled, st.locked_out, st.requested_ndiv, st.active_ndiv, st.active_mhz,
+        st.floor_ndiv, st.attempts, st.successes, st.failures, st.faults, st.last_xid);
+}
+static DEVICE_ATTR_ADMIN_RO(hbm_backoff);
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -74,7 +128,17 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
-            pdev->subsystem_vendor, pdev->subsystem_device)) return -ENODEV;
+            pdev->subsystem_vendor, pdev->subsystem_device)) {
+        dev_info(&pdev->dev,
+                 "nvdriver: pci_admitted rejected class=0x%02x subclass=0x%02x vendor=0x%04x device=0x%04x subsys=0x%04x:0x%04x\n",
+                 (pdev->class >> 16) & 0xff, (pdev->class >> 8) & 0xff,
+                 pdev->vendor, pdev->device,
+                 pdev->subsystem_vendor, pdev->subsystem_device);
+        return -ENODEV;
+    }
+    error = nv_rs_pci_probe_prepare(pdev);
+    if (error)
+        return error;
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
@@ -97,7 +161,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     pci_set_drvdata(pdev, owner);
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
-    error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
+    error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0, info.boot42);
     if (error < 0)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
     else {
@@ -108,6 +172,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
+    if (device_create_file(&pdev->dev, &dev_attr_hbm_ndiv) < 0)
+        dev_warn(&pdev->dev, "failed to create per-GPU hbm_ndiv sysfs attribute\n");
+    if (device_create_file(&pdev->dev, &dev_attr_hbm_backoff) < 0)
+        dev_warn(&pdev->dev, "failed to create per-GPU hbm_backoff sysfs attribute\n");
     dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");
     return 0;
 fail_lease:
@@ -118,13 +186,20 @@ fail_lease:
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    u32 gpu_id;
     if (!owner) return;
+    gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+             ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn);
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
+    device_remove_file(&pdev->dev, &dev_attr_hbm_backoff);
+    device_remove_file(&pdev->dev, &dev_attr_hbm_ndiv);
+    nv_rs_ga100_hbm_cancel_backoff(gpu_id);
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
+    nv_rs_hbm_slot_release(gpu_id);
 }
 
 #ifdef CONFIG_PM
@@ -177,6 +252,10 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_pci_boot_dead_err(nv_rs_gpu_owner_pci(owner)) != 0) {
+        dev_err(dev, "refusing PM resume: GPU is latched boot_dead/needs_flr\n");
+        return -EIO;
+    }
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)
@@ -191,7 +270,6 @@ static int nv_rs_pm_do_resume(struct device *dev)
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
         return -EIO;
     }
-    pci_set_master(pdev);
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
@@ -291,6 +369,10 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_pci_boot_dead_err(nv_rs_gpu_owner_pci(owner)) != 0) {
+        dev_err(dev, "refusing runtime PM resume: GPU is latched boot_dead/needs_flr\n");
+        return -EIO;
+    }
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_runtime_resume(gpu, &flags);
     if (decision < 0)
@@ -301,7 +383,6 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         error = pci_enable_device_mem(pdev);
         if (error)
             return -EIO;
-        pci_set_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
@@ -324,16 +405,60 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
+/* Match stock nv-pci.c nv_pci_shutdown: record per-GPU shutdown so runtime_start
+ * and GSP RPCs refuse with -ENODEV, mark the device node not-live, notify modeset,
+ * and clear Bus Master Enable + wait 1 us without running an untimed GSP teardown.
+ * Before BME goes off, the driver's own GPU work stops too: the replayable fault polls
+ * and this GPU's background VRAM scrubber (in nv_rs_rmapi_node_gpu_shutdown); the CE
+ * doorbell, replayable fault registers and L2 flush refuse a shut-down GPU from
+ * nv_rs_gsp_mark_shutdown on. */
+static void nv_rs_shutdown(struct pci_dev *pdev)
+{
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    u32 gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+                 ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn);
+    if (owner)
+        nv_rs_gpu_owner_mark_shutdown(owner);
+    nv_rs_gsp_mark_shutdown(gpu_id);
+    nv_rs_ga100_hbm_cancel_backoff(gpu_id);
+    nv_rs_hbm_slot_drain(gpu_id);
+    nv_rs_uvm_fault_poll_shutdown();
+    nv_rs_gsp_fault_poll_shutdown();
+    nv_rs_rmapi_node_gpu_shutdown(pdev);
+    nv_rs_modeset_unregister_gpu(gpu_id);
+    pci_clear_master(pdev);
+    udelay(1);
+}
+
 static const struct pci_device_id nv_rs_ids[] = {
     { .vendor = 0x10de, .device = PCI_ANY_ID, .subvendor = PCI_ANY_ID,
       .subdevice = PCI_ANY_ID, .class = PCI_BASE_CLASS_DISPLAY << 16,
       .class_mask = 0xff0000 },
     {0}
 };
+static void nv_rs_pci_reset_done(struct pci_dev *pdev)
+{
+    struct nv_rs_gpu_owner *owner;
+    if (!pdev)
+        return;
+    owner = pci_get_drvdata(pdev);
+    if (!owner)
+        return;
+    /* N3: Log-only. Linux calls reset_done even after a failed reset attempt, so
+     * reset_done never clears needs_flr on any architecture. */
+    nv_rs_pci_log_reset_done(nv_rs_gpu_owner_pci(owner));
+}
+
+static const struct pci_error_handlers nv_rs_err_handler = {
+    .reset_done = nv_rs_pci_reset_done,
+};
+
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
+    .shutdown = nv_rs_shutdown,
+    .err_handler = &nv_rs_err_handler,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif
@@ -344,7 +469,10 @@ int nv_rs_pci_driver_register(void)
     error = nv_rs_gpu_owner_queue_init();
     if (error) return error;
     error = pci_register_driver(&nv_rs_driver);
-    if (error) nv_rs_gpu_owner_queue_destroy();
+    if (error) {
+        nv_rs_hbm_wq_destroy();
+        nv_rs_gpu_owner_queue_destroy();
+    }
     return error;
 }
 void nv_rs_pci_driver_unregister(void)

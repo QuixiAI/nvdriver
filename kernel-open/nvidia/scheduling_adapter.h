@@ -5,6 +5,8 @@
 u32 nv_rs_os_context(void);
 void nv_rs_os_busy_ms(u32 ms);
 void nv_rs_os_busy_us(u32 us);
+void nv_rs_os_sleep_us(u32 us);
+void nv_rs_os_sleep_range_us(u32 min_us, u32 max_us);
 void nv_rs_os_schedule_tick(void);
 void nv_rs_os_illegal_yield(void);
 #endif

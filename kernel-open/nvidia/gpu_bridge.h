@@ -17,6 +17,11 @@ bool nv_rs_hardware_inventory(void);
 u32 nv_rs_bringup_level(void);
 bool nv_rs_bringup_bar1(void);
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value);
+/* Rate-limited bringup note for paths that can repeat (IRQ handlers). */
+void nv_rs_bringup_note_ratelimited(struct nv_rs_pci *pci, u32 code, u32 value);
+void nv_rs_bringup_text(struct nv_rs_pci *pci, const u8 *text, u32 len);
+void nv_rs_bringup_qwords(struct nv_rs_pci *pci, u32 tag, u32 index, const u8 *data, u32 len);
+void nv_rs_bringup_dump(struct nv_rs_pci *pci, const char *tag, const u8 *data, u32 len);
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value);
 void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 records, u32 bytes);
 int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **data,
@@ -24,6 +29,8 @@ int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **d
 void nv_rs_firmware_release(void *handle);
 void nv_rs_rm_api_lock(void);
 void nv_rs_rm_api_unlock(void);
+void nv_rs_gsp_rpc_lock(void);
+void nv_rs_gsp_rpc_unlock(void);
 unsigned long nv_rs_gpu_registry_lock(void);
 void nv_rs_gpu_registry_unlock(unsigned long flags);
 size_t nv_rs_gpu_state_size(void);
@@ -44,4 +51,10 @@ int nv_rs_gpu_set_cleanup(void *storage, void *owner,
 void nv_rs_gpu_mark_removed(void *storage);
 void nv_rs_gpu_release_driver(void *storage);
 void nv_rs_gpu_retry_cleanup(void *storage);
+void nv_rs_rmapi_post_os_event(u64 owner_file, u32 h_object, u32 notify_index,
+                               u32 info32, u16 info16, bool data_valid);
+bool nv_rs_rmapi_pop_os_event(u64 owner_file, u32 *h_object, u32 *notify_index,
+                              u32 *info32, u16 *info16, bool *more_events);
+unsigned long nv_rs_rmapi_event_mirror_lock_irqsave(void);
+void nv_rs_rmapi_event_mirror_unlock_irqrestore(unsigned long flags);
 #endif

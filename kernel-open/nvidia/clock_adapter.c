@@ -9,6 +9,10 @@ u64 nv_rs_clock_monotonic_ns(void)
     jiffies_to_timespec64(jiffies, &now);
     return (u64)timespec64_to_ns(&now);
 }
+u64 nv_rs_clock_ktime_ns(void)
+{
+    return ktime_get_ns();
+}
 u64 nv_rs_clock_tick_resolution_ns(void)
 {
     return (u64)jiffies_to_usecs(1) * NSEC_PER_USEC;

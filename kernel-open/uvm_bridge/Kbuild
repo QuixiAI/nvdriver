@@ -2,5 +2,8 @@
 # Kept separate from nvidia_rs.ko so nvidia_rs.ko can load side-by-side with
 # stock nvidia.ko during Dual-GPU Parity runs without colliding on the global
 # EXPORT_SYMBOL(nvUvmInterface*) namespace.
+NV_RS_GIT_SHA := $(shell git -C $(src)/../.. rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+NV_RS_GIT_DIRTY := $(shell git -C $(src)/../.. diff --quiet HEAD -- ':(exclude)*.d' src kernel-open 2>/dev/null || echo -dirty)
+ccflags-y += -DNV_RS_GIT_SHA=\"$(NV_RS_GIT_SHA)$(NV_RS_GIT_DIRTY)\"
 obj-m += nvidia_rs_uvm_bridge.o
 nvidia_rs_uvm_bridge-y := uvm_bridge.o

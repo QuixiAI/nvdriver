@@ -9,6 +9,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/scatterlist.h>
@@ -44,35 +45,59 @@ static void nv_rs_dmabuf_detach(struct dma_buf *dmabuf,
     (void)attachment;
 }
 
+#define NV_RS_DMABUF_MAX_SEG_BYTES (2ULL << 30)
+
 static struct sg_table *nv_rs_dmabuf_map(struct dma_buf_attachment *attachment,
                                          enum dma_data_direction dir)
 {
     struct nv_rs_dmabuf_priv *priv = attachment->dmabuf->priv;
     struct sg_table *sgt;
-    dma_addr_t dma_addr;
+    struct scatterlist *sg;
+    u64 nents64, remaining, offset;
+    unsigned int nents, mapped = 0;
     int err;
+
+    nents64 = DIV_ROUND_UP_ULL(priv->size, NV_RS_DMABUF_MAX_SEG_BYTES);
+    if (nents64 == 0 || nents64 > (u64)UINT_MAX)
+        return ERR_PTR(-EINVAL);
+    nents = (unsigned int)nents64;
 
     sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
     if (!sgt)
         return ERR_PTR(-ENOMEM);
 
-    err = sg_alloc_table(sgt, 1, GFP_KERNEL);
+    err = sg_alloc_table(sgt, nents, GFP_KERNEL);
     if (err) {
         kfree(sgt);
         return ERR_PTR(err);
     }
 
-    dma_addr = dma_map_resource(attachment->dev, priv->bar1_phys,
-                                priv->size, dir, DMA_ATTR_SKIP_CPU_SYNC);
-    if (dma_mapping_error(attachment->dev, dma_addr)) {
-        sg_free_table(sgt);
-        kfree(sgt);
-        return ERR_PTR(-EIO);
+    remaining = priv->size;
+    offset = 0;
+    for (sg = sgt->sgl; sg && remaining > 0; sg = sg_next(sg)) {
+        u64 chunk = remaining > NV_RS_DMABUF_MAX_SEG_BYTES ? NV_RS_DMABUF_MAX_SEG_BYTES : remaining;
+        dma_addr_t dma_addr = dma_map_resource(attachment->dev,
+                                               priv->bar1_phys + (phys_addr_t)offset,
+                                               (size_t)chunk, dir, DMA_ATTR_SKIP_CPU_SYNC);
+        if (dma_mapping_error(attachment->dev, dma_addr)) {
+            struct scatterlist *unmap_sg;
+            unsigned int idx = 0;
+            for (unmap_sg = sgt->sgl; unmap_sg && idx < mapped; unmap_sg = sg_next(unmap_sg), idx++) {
+                dma_unmap_resource(attachment->dev, sg_dma_address(unmap_sg),
+                                   sg_dma_len(unmap_sg), dir, DMA_ATTR_SKIP_CPU_SYNC);
+            }
+            sg_free_table(sgt);
+            kfree(sgt);
+            return ERR_PTR(-EIO);
+        }
+        sg_dma_address(sg) = dma_addr;
+        sg_dma_len(sg) = (unsigned int)chunk;
+        offset += chunk;
+        remaining -= chunk;
+        mapped++;
     }
 
-    sg_dma_address(sgt->sgl) = dma_addr;
-    sg_dma_len(sgt->sgl) = (unsigned int)priv->size;
-    sgt->nents = 1;
+    sgt->nents = mapped;
     return sgt;
 }
 
@@ -80,10 +105,14 @@ static void nv_rs_dmabuf_unmap(struct dma_buf_attachment *attachment,
                                struct sg_table *sgt,
                                enum dma_data_direction dir)
 {
+    struct scatterlist *sg;
+    int i;
     if (!sgt)
         return;
-    dma_unmap_resource(attachment->dev, sg_dma_address(sgt->sgl),
-                       sg_dma_len(sgt->sgl), dir, DMA_ATTR_SKIP_CPU_SYNC);
+    for_each_sgtable_dma_sg(sgt, sg, i) {
+        dma_unmap_resource(attachment->dev, sg_dma_address(sg),
+                           sg_dma_len(sg), dir, DMA_ATTR_SKIP_CPU_SYNC);
+    }
     sg_free_table(sgt);
     kfree(sgt);
 }
@@ -105,6 +134,13 @@ static const struct dma_buf_ops nv_rs_dmabuf_ops = {
     .release = nv_rs_dmabuf_release,
 };
 
+/*
+ * Trusted kernel API. BAR1 runs in physical mode, so bar1_offset is a raw VRAM address:
+ * nothing here checks ownership, takes a reference on the backing allocation or applies the
+ * P2P policy. Never pass a userspace-chosen offset (the RM ioctl path is gated by
+ * dmabuf_export_raw_bar1 in rmapi_node.c). The same holds for nv_rs_p2p_get_pages, which
+ * is reachable only from kernel modules (nvidia_rs_peermem's nv_rs_peermem_acquire_bar1).
+ */
 struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
                                          u64 bar1_offset,
                                          u64 size)
@@ -121,8 +157,6 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
     bar1_len = pci_resource_len(pdev, 1);
     if (!bar1_start || bar1_offset >= (u64)bar1_len || size > (u64)bar1_len - bar1_offset)
         return ERR_PTR(-ERANGE);
-    if (size > (u64)U32_MAX)
-        return ERR_PTR(-E2BIG);
 
     priv = kzalloc(sizeof(*priv), GFP_KERNEL);
     if (!priv)

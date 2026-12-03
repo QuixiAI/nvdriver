@@ -37,8 +37,12 @@ mod bar1_bringup;
 mod fifo_bringup;
 #[path = "../../src/nvidia/kernel/gr_bringup.rs"]
 mod gr_bringup;
+#[path = "../../src/nvidia/kernel/ga100_platform_hooks.rs"]
+mod ga100_platform_hooks;
 #[path = "../../src/nvidia/kernel/gsp_bringup.rs"]
 mod gsp_bringup;
+#[path = "../../src/nvidia/kernel/kernel_vec.rs"]
+mod kernel_vec;
 #[path = "../../src/nvidia/kernel/nvdec_bringup.rs"]
 mod nvdec_bringup;
 #[path = "../../src/nvidia/kernel/pmu_bringup.rs"]
@@ -95,6 +99,51 @@ use nv_rs_core::{
 };
 use page_tables::UnpublishedRoot;
 type Root = UnpublishedRoot<8>;
+// VRAM scrub entry points the production rmapi_node.c calls, which this crate does not build
+// (rmapi_node.rs `nv_rs_fb_prescrub_*` are cfg(not(nv_rs_edu_guest)), and vram_scrub_bg.rs is
+// left out): the guest has no GSP session and no VRAM allocator, so no prescrub is ever
+// planned and the background work, never queued, would stop at its first pass. Only in the
+// guest build: elsewhere the production definitions are compiled.
+#[cfg(nv_rs_edu_guest)]
+#[no_mangle]
+pub extern "C" fn nv_rs_fb_prescrub_plan(
+    _node: *mut c_void,
+    _owner: u64,
+    _escape: u32,
+    _top: *const u8,
+    _top_length: usize,
+    _params: *const u8,
+    _params_length: usize,
+    _plan: *mut u64,
+) -> bool {
+    false
+}
+#[cfg(nv_rs_edu_guest)]
+#[no_mangle]
+pub extern "C" fn nv_rs_fb_prescrub_run(_plan: *mut u64) -> bool {
+    false
+}
+#[cfg(nv_rs_edu_guest)]
+#[no_mangle]
+pub extern "C" fn nv_rs_fb_prescrub_finish(_plan: *mut u64, _zeroed: bool) {}
+#[cfg(nv_rs_edu_guest)]
+#[no_mangle]
+pub extern "C" fn nv_rs_fb_bg_pass(_slot: u32) -> u32 {
+    0
+}
+#[cfg(nv_rs_edu_guest)]
+#[no_mangle]
+pub extern "C" fn nv_rs_fb_bg_shutdown() {}
+#[cfg(nv_rs_edu_guest)]
+#[no_mangle]
+pub extern "C" fn nv_rs_fb_bg_stop_gpu(_gpu_id: u32) -> i32 {
+    -1
+}
+#[cfg(nv_rs_edu_guest)]
+#[no_mangle]
+pub extern "C" fn nv_rs_ce_scrub_shutdown_gpu(_gpu_id: u32) -> u32 {
+    0
+}
 #[no_mangle]
 pub unsafe extern "C" fn vm_native_memory(lease: *const gpu::GpuLease, pci: *mut c_void) -> i32 {
     small_vm_test::run(&*lease, pci)

@@ -864,3 +864,70 @@ fn validate_bar0_timer(pci: &pci::LinuxPci, fifo: &fifo_ids::FifoNamespace, mode
     assert_eq!(state.time_state().error_count_2514, 1);
     assert_eq!(diagnostics, [timer::DeadlineDiagnostic::UnstableLow(513)]);
 }
+
+#[test]
+fn f15_c_p2p_topology_classifiers_pin_iommu_cpuid_and_acs() {
+    extern "C" {
+        fn nv_rs_p2p_classify_iommu_domain(has_domain: bool, domain_type: u32, identity_type: u32) -> u8;
+        fn nv_rs_p2p_classify_hypervisor(
+            cpu_has_hv: bool,
+            sigs: *const [u8; 12],
+            n_sigs: usize,
+            hv_type_out: *mut u8,
+            hv_present_out: *mut u8,
+        );
+        fn nv_rs_p2p_classify_acs_bits(
+            acs_ctrl: u16,
+            is_root_port: bool,
+            rr_bit: u16,
+            cr_bit: u16,
+            uf_bit: u16,
+        ) -> u8;
+    }
+    const IOMMU_DOMAIN_IDENTITY: u32 = 2;
+    const IOMMU_DOMAIN_DMA: u32 = 3;
+    const IOMMU_DOMAIN_DMA_FQ: u32 = 4;
+    const PCI_ACS_RR: u16 = 0x0004;
+    const PCI_ACS_CR: u16 = 0x0008;
+    const PCI_ACS_UF: u16 = 0x0010;
+
+    unsafe {
+        // IOMMU classifier (kills P02: DMA / DMA_FQ must NEVER map to passthrough!).
+        assert_eq!(nv_rs_p2p_classify_iommu_domain(false, 0, IOMMU_DOMAIN_IDENTITY), 0);
+        assert_eq!(nv_rs_p2p_classify_iommu_domain(true, IOMMU_DOMAIN_IDENTITY, IOMMU_DOMAIN_IDENTITY), 1);
+        assert_eq!(nv_rs_p2p_classify_iommu_domain(true, IOMMU_DOMAIN_DMA, IOMMU_DOMAIN_IDENTITY), 2);
+        assert_eq!(nv_rs_p2p_classify_iommu_domain(true, IOMMU_DOMAIN_DMA_FQ, IOMMU_DOMAIN_IDENTITY), 2);
+
+        // CPUID hypervisor classifier (pins N4: unknown signature with hv bit set -> (4, 1)).
+        let (mut ht, mut hp) = (0xffu8, 0xffu8);
+        nv_rs_p2p_classify_hypervisor(false, core::ptr::null(), 0, &mut ht, &mut hp);
+        assert_eq!((ht, hp), (4, 0));
+
+        let xen = [*b"XenVMMXenVMM"];
+        nv_rs_p2p_classify_hypervisor(true, xen.as_ptr(), xen.len(), &mut ht, &mut hp);
+        assert_eq!((ht, hp), (0, 1));
+
+        let vmw = [*b"VMwareVMware"];
+        nv_rs_p2p_classify_hypervisor(true, vmw.as_ptr(), vmw.len(), &mut ht, &mut hp);
+        assert_eq!((ht, hp), (1, 1));
+
+        let hv = [*b"Microsoft Hv"];
+        nv_rs_p2p_classify_hypervisor(true, hv.as_ptr(), hv.len(), &mut ht, &mut hp);
+        assert_eq!((ht, hp), (2, 1));
+
+        let kvm_second = [*b"UnknownSig00", *b"KVMKVMKVM\0\0\0"];
+        nv_rs_p2p_classify_hypervisor(true, kvm_second.as_ptr(), kvm_second.len(), &mut ht, &mut hp);
+        assert_eq!((ht, hp), (3, 1));
+
+        let unk = [*b"CustomHV1234"];
+        nv_rs_p2p_classify_hypervisor(true, unk.as_ptr(), unk.len(), &mut ht, &mut hp);
+        assert_eq!((ht, hp), (4, 1));
+
+        // ACS classifier: root port sets bit 0 only; non-root switch bridge sets bits 0|1 (3).
+        assert_eq!(nv_rs_p2p_classify_acs_bits(0, true, PCI_ACS_RR, PCI_ACS_CR, PCI_ACS_UF), 0);
+        assert_eq!(nv_rs_p2p_classify_acs_bits(0x0001, true, PCI_ACS_RR, PCI_ACS_CR, PCI_ACS_UF), 0);
+        assert_eq!(nv_rs_p2p_classify_acs_bits(PCI_ACS_RR, true, PCI_ACS_RR, PCI_ACS_CR, PCI_ACS_UF), 1);
+        assert_eq!(nv_rs_p2p_classify_acs_bits(PCI_ACS_CR, false, PCI_ACS_RR, PCI_ACS_CR, PCI_ACS_UF), 3);
+        assert_eq!(nv_rs_p2p_classify_acs_bits(PCI_ACS_UF, false, PCI_ACS_RR, PCI_ACS_CR, PCI_ACS_UF), 3);
+    }
+}

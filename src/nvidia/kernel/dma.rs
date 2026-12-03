@@ -81,6 +81,19 @@ extern "C" {
         offset: u64,
         bytes: u64,
     ) -> i32;
+    fn nv_rs_dma_cpu_ptr(
+        ctx: *mut c_void,
+        backing: *const RawBacking,
+        out_bytes: *mut u64,
+    ) -> *mut u8;
+    fn nv_rs_dma_radix3_alloc(
+        ctx: *mut c_void,
+        src: *const u8,
+        bytes: u64,
+        out_root_dma: *mut u64,
+        out_handle: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_dma_radix3_free(ctx: *mut c_void, handle: *mut c_void);
 }
 fn status(code: i32) -> Result<(), BackendError> {
     if code == 0 {
@@ -222,6 +235,13 @@ impl LinuxDma {
     pub fn flush_backing(&self, b: &Backing) -> Result<(), BackendError> {
         status(unsafe { nv_rs_dma_flush_sysmem(self.context()?, &backing(b)) })
     }
+    /// Host tests: a backend with no C context and so no device behind it. Every call that
+    /// needs the context fails with `-ENODEV` (`flush_backing` among them), and dropping it
+    /// reports nothing.
+    #[cfg(test)]
+    pub(crate) fn test_detached() -> Self {
+        Self { context: None }
+    }
     fn context(&self) -> Result<*mut c_void, BackendError> {
         self.context.map(NonNull::as_ptr).ok_or(BackendError(-19))
     }
@@ -254,7 +274,67 @@ impl LinuxDma {
             }),
         }
     }
+
+    /// Returns the direct kernel virtual pointer and byte length of a mapped coherent backing.
+    ///
+    /// # Safety
+    /// Returned pointer is valid only while `b` remains mapped and live in `self`.
+    pub unsafe fn cpu_ptr(&self, b: &Backing) -> Result<(*mut u8, usize), BackendError> {
+        let mut bytes = 0u64;
+        let ptr = nv_rs_dma_cpu_ptr(self.context()?, &backing(b), &mut bytes);
+        if ptr.is_null() {
+            return Err(BackendError(-22));
+        }
+        let len = usize::try_from(bytes).map_err(|_| BackendError(-22))?;
+        Ok((ptr, len))
+    }
+
+    /// Allocates and populates a 3-level Radix3 scatter-gather DMA container from `src`.
+    pub fn alloc_radix3(&mut self, src: &[u8]) -> Result<Radix3Buffer, BackendError> {
+        let mut root_dma = 0u64;
+        let mut handle: *mut c_void = core::ptr::null_mut();
+        status(unsafe {
+            nv_rs_dma_radix3_alloc(
+                self.context()?,
+                src.as_ptr(),
+                src.len() as u64,
+                &mut root_dma,
+                &mut handle,
+            )
+        })?;
+        let handle = NonNull::new(handle).ok_or(BackendError(-12))?;
+        Ok(Radix3Buffer {
+            handle,
+            root_dma,
+            data_bytes: src.len() as u64,
+        })
+    }
+
+    /// Releases a `Radix3Buffer` allocated from `self`.
+    pub fn free_radix3(&mut self, buf: Radix3Buffer) {
+        if let Ok(ctx) = self.context() {
+            unsafe { nv_rs_dma_radix3_free(ctx, buf.handle.as_ptr()) };
+        }
+    }
 }
+
+/// Owned 3-level Radix3 scatter-gather DMA buffer for large GSP firmware images.
+pub struct Radix3Buffer {
+    handle: NonNull<c_void>,
+    root_dma: u64,
+    data_bytes: u64,
+}
+
+impl Radix3Buffer {
+    pub const fn root_dma(&self) -> u64 {
+        self.root_dma
+    }
+
+    pub const fn data_bytes(&self) -> u64 {
+        self.data_bytes
+    }
+}
+
 impl Backend for LinuxDma {
     fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<Backing, BackendError> {
         let mut raw = RawBacking::default();

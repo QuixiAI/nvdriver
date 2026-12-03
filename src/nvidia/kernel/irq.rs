@@ -336,8 +336,9 @@ impl Drop for LinuxIrq {
     fn drop(&mut self) {
         if let Some(raw) = self.raw {
             // A failed hardware mask must not turn into freed callback state.
-            // C retains module/PCI leases. Callers should close explicitly and
-            // recover failures; a failed Drop leaks safely rather than freeing.
+            // C retains module and struct nv_rs_pci leases (not BAR mappings; detach
+            // unmaps BAR0 after synchronize_rcu so IRQ reads/writes return -ENODEV).
+            // Callers should close explicitly; a failed Drop leaks safely rather than freeing.
             if unsafe { nv_rs_irq_close(raw.as_ptr()) } == 0 {
                 self.raw = None;
             }

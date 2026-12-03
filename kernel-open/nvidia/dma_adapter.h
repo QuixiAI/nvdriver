@@ -57,4 +57,11 @@ int nv_rs_dma_write_word(struct nv_rs_dma_context *, const struct nv_rs_dma_back
                          const struct nv_rs_dma_mapping *, u64 offset, u32 value);
 /* Full system-memory publication fence; not a GPU cache/TLB invalidation. */
 int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *);
+/* Direct kernel virtual pointer to a coherent DMA allocation (valid until unmap/release). */
+void *nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *, u64 *out_bytes);
+/* 3-level Radix3 page-table DMA container for large GSP firmware images (up to 512 MiB). */
+struct nv_rs_dma_radix3;
+int nv_rs_dma_radix3_alloc(struct nv_rs_dma_context *ctx, const void *src, u64 bytes,
+                           u64 *out_root_dma, struct nv_rs_dma_radix3 **out_handle);
+void nv_rs_dma_radix3_free(struct nv_rs_dma_context *ctx, struct nv_rs_dma_radix3 *handle);
 #endif

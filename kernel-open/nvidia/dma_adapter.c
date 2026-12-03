@@ -11,10 +11,19 @@
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/highmem.h>
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
-#define NV_RS_DMA_SLOTS 64
+#define NV_RS_DMA_SLOTS 1024
+#ifdef NV_RS_DMA_HOST_FIXTURE
+#define nv_rs_dma_ctx_zalloc(sz) kzalloc((sz), GFP_KERNEL)
+#define nv_rs_dma_ctx_free(p)    kfree(p)
+#else
+#define nv_rs_dma_ctx_zalloc(sz) kvzalloc((sz), GFP_KERNEL)
+#define nv_rs_dma_ctx_free(p)    kvfree(p)
+#endif
 #define NV_RS_DMA_MAX_BYTES (16UL * 1024 * 1024)
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
@@ -63,7 +72,7 @@ int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
     mask = DMA_BIT_MASK(bits);
     if (mask > *dev->dma_mask || mask > dev->coherent_dma_mask)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ERANGE; }
-    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    ctx = nv_rs_dma_ctx_zalloc(sizeof(*ctx));
     if (!ctx)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ENOMEM; }
     ctx->device = dev;
@@ -83,7 +92,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     mutex_unlock(&ctx->lock);
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    nv_rs_dma_ctx_free(ctx);
     return 0;
 }
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
@@ -102,7 +111,7 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
     if (freed) *freed = count;
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    nv_rs_dma_ctx_free(ctx);
     return 0;
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
@@ -117,10 +126,14 @@ unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
 }
 void nv_rs_dma_context_leaked(struct nv_rs_dma_context *ctx)
 {
+    unsigned int live;
     if (!ctx) return;
+    live = nv_rs_dma_context_live(ctx);
+    if (live > 0)
+        nv_rs_pci_mark_needs_flr(ctx->pci, -EIO);
     dev_warn(ctx->device,
              "nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its PCI reference are kept\n",
-             nv_rs_dma_context_live(ctx));
+             live);
 }
 static struct nv_rs_dma_slot *lookup(struct nv_rs_dma_context *ctx,
                                      const struct nv_rs_dma_backing *backing)
@@ -308,6 +321,13 @@ int nv_rs_dma_write_word(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_b
 
 int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b)
 {
+#if !defined(CONFIG_ARM64) && !defined(NV_RS_DMA_HOST_FIXTURE)
+    if (!ctx || !b) return -EINVAL;
+    /* Exact580 SYSTEM_MEMORY kbusFlushSingle path on coherent x86_64: full CPU fence only.
+     * Avoids ctx->lock and the 1024-slot linear scan on every GSP RPC poll. */
+    mb();
+    return 0;
+#else
     struct nv_rs_dma_slot *s;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock); s = lookup(ctx, b);
@@ -319,4 +339,152 @@ int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *ctx, const struct nv_rs_dma
     dma_sync_single_for_device(ctx->device, s->dma, (size_t)s->bytes, DMA_BIDIRECTIONAL);
 #endif
     mutex_unlock(&ctx->lock); return 0;
+#endif
 }
+
+void *nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
+                        u64 *out_bytes)
+{
+    struct nv_rs_dma_slot *s;
+    void *ptr = NULL;
+    if (!ctx || !b) return NULL;
+    mutex_lock(&ctx->lock);
+    s = lookup(ctx, b);
+    if (s && s->mapped) {
+        ptr = s->cpu;
+        if (out_bytes) *out_bytes = s->bytes;
+    }
+    mutex_unlock(&ctx->lock);
+    return ptr;
+}
+
+#ifndef NV_RS_DMA_HOST_FIXTURE
+struct nv_rs_dma_radix3 {
+    u64 total_pages;
+    u64 data_bytes;
+    struct page **pages;
+    dma_addr_t *dmas;
+};
+
+int nv_rs_dma_radix3_alloc(struct nv_rs_dma_context *ctx, const void *src, u64 bytes,
+                           u64 *out_root_dma, struct nv_rs_dma_radix3 **out_handle)
+{
+    struct nv_rs_dma_radix3 *r3;
+    u64 data_pages, lvl2_pages, lvl1_pages, pt_pages, total_pages;
+    u64 i, lvl1_base, lvl2_base, data_base;
+    const u8 *src_bytes = (const u8 *)src;
+    int err = 0;
+
+    if (!ctx || !src || bytes == 0 || !out_root_dma || !out_handle)
+        return -EINVAL;
+    *out_root_dma = 0;
+    *out_handle = NULL;
+    if (nv_rs_pci_is_removed(ctx->pci))
+        return -ENODEV;
+
+    data_pages = (bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
+    if (data_pages == 0 || ((data_pages - 1) >> 27) != 0)
+        return -ERANGE;
+    lvl2_pages = ((data_pages - 1) >> 9) + 1;
+    lvl1_pages = ((data_pages - 1) >> 18) + 1;
+    pt_pages = 1 + lvl1_pages + lvl2_pages;
+    total_pages = pt_pages + data_pages;
+
+    r3 = kzalloc(sizeof(*r3), GFP_KERNEL);
+    if (!r3) return -ENOMEM;
+    r3->pages = kvcalloc((size_t)total_pages, sizeof(struct page *), GFP_KERNEL);
+    r3->dmas = kvcalloc((size_t)total_pages, sizeof(dma_addr_t), GFP_KERNEL);
+    if (!r3->pages || !r3->dmas) {
+        kvfree(r3->pages);
+        kvfree(r3->dmas);
+        kfree(r3);
+        return -ENOMEM;
+    }
+    r3->total_pages = total_pages;
+    r3->data_bytes = bytes;
+
+    for (i = 0; i < total_pages; ++i) {
+        struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        dma_addr_t dma;
+        if (!pg) { err = -ENOMEM; goto fail; }
+        dma = dma_map_page(ctx->device, pg, 0, PAGE_SIZE, DMA_TO_DEVICE);
+        if (dma_mapping_error(ctx->device, dma) || (dma & ~ctx->mask)) {
+            if (!dma_mapping_error(ctx->device, dma))
+                dma_unmap_page(ctx->device, dma, PAGE_SIZE, DMA_TO_DEVICE);
+            __free_page(pg);
+            err = -EIO;
+            goto fail;
+        }
+        r3->pages[i] = pg;
+        r3->dmas[i] = dma;
+    }
+
+    lvl1_base = 1;
+    lvl2_base = 1 + lvl1_pages;
+    data_base = pt_pages;
+
+    /* Copy firmware payload into data pages. */
+    for (i = 0; i < data_pages; ++i) {
+        u64 off = i << PAGE_SHIFT;
+        size_t chunk = (size_t)min_t(u64, PAGE_SIZE, bytes - off);
+        void *va = page_address(r3->pages[data_base + i]);
+        memcpy(va, src_bytes + off, chunk);
+    }
+
+    /* Populate lvl2 -> data page physical DMA addresses. */
+    for (i = 0; i < data_pages; ++i) {
+        __le64 *tbl = (__le64 *)page_address(r3->pages[lvl2_base + (i >> 9)]);
+        tbl[i & 511] = cpu_to_le64((u64)r3->dmas[data_base + i]);
+    }
+
+    /* Populate lvl1 -> lvl2 page physical DMA addresses. */
+    for (i = 0; i < lvl2_pages; ++i) {
+        __le64 *tbl = (__le64 *)page_address(r3->pages[lvl1_base + (i >> 9)]);
+        tbl[i & 511] = cpu_to_le64((u64)r3->dmas[lvl2_base + i]);
+    }
+
+    /* Populate lvl0 -> lvl1 page physical DMA addresses. */
+    {
+        __le64 *tbl = (__le64 *)page_address(r3->pages[0]);
+        for (i = 0; i < lvl1_pages; ++i)
+            tbl[i] = cpu_to_le64((u64)r3->dmas[lvl1_base + i]);
+    }
+
+    dma_wmb();
+    for (i = 0; i < total_pages; ++i)
+        dma_sync_single_for_device(ctx->device, r3->dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+
+    *out_root_dma = (u64)r3->dmas[0];
+    *out_handle = r3;
+    return 0;
+
+fail:
+    for (i = 0; i < total_pages; ++i) {
+        if (r3->pages[i]) {
+            dma_unmap_page(ctx->device, r3->dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+            __free_page(r3->pages[i]);
+        }
+    }
+    kvfree(r3->pages);
+    kvfree(r3->dmas);
+    kfree(r3);
+    return err;
+}
+
+void nv_rs_dma_radix3_free(struct nv_rs_dma_context *ctx, struct nv_rs_dma_radix3 *r3)
+{
+    u64 i;
+    if (!r3) return;
+    if (ctx && r3->pages && r3->dmas) {
+        for (i = 0; i < r3->total_pages; ++i) {
+            if (r3->pages[i]) {
+                dma_unmap_page(ctx->device, r3->dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+                __free_page(r3->pages[i]);
+            }
+        }
+    }
+    kvfree(r3->pages);
+    kvfree(r3->dmas);
+    kfree(r3);
+}
+#endif

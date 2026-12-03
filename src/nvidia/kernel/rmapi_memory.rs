@@ -13,11 +13,20 @@ use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
 extern "C" {
+    fn nv_rs_gsp_vmm_ipc() -> bool;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
         contiguous: bool,
         cache: u32,
+        token: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_alloc_pages_node(
+        count: u64,
+        page: u64,
+        contiguous: bool,
+        cache: u32,
+        node: i32,
         token: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_free_pages(token: u64);
@@ -45,6 +54,7 @@ extern "C" {
         caching: u32,
     ) -> u32;
     fn nv_rs_rmapi_os_map_register(
+        gpu_id: u32,
         offset: u64,
         length: u64,
         write_only: bool,
@@ -52,6 +62,7 @@ extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video(
+        gpu_id: u32,
         offset: u64,
         length: u64,
         descriptor: i32,
@@ -65,6 +76,33 @@ extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_current_tgid() -> u32;
+    fn nv_rs_current_euid() -> u32;
+    fn nv_rs_rmapi_revoke_bar1(gpu_id: u32, offset: u64, length: u64);
+}
+
+/// `osGetSecurityToken` of the current process: effective uid (initial user namespace)
+/// and thread-group id.
+pub(crate) fn current_identity() -> nv_rs_core::rmapi::server::CallerIdentity {
+    // SAFETY: both helpers only read `current`.
+    unsafe {
+        nv_rs_core::rmapi::server::CallerIdentity {
+            euid: nv_rs_current_euid(),
+            tgid: nv_rs_current_tgid(),
+        }
+    }
+}
+
+/// Revokes every user BAR1 mapping of the video memory `[offset, offset + bytes)` of `gpu`
+/// (offsets as [`OsMemory::map_video`] takes them). Call with the node mutex held, from
+/// process context (it may sleep).
+pub(crate) fn revoke_video_range(gpu: u32, offset: u64, bytes: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+    #[cfg(nv_rs_edu_guest)]
+    let bar1_offset = offset;
+    // SAFETY: the node mutex is held, which keeps the listed files alive.
+    unsafe { nv_rs_rmapi_revoke_bar1(gpu, bar1_offset, bytes) }
 }
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
@@ -81,11 +119,18 @@ impl OsMemory for KernelOs {
         page: u64,
         contiguous: bool,
         cache: u32,
-        _node: i32,
+        node: i32,
     ) -> Result<OsToken, NvStatus> {
         let mut token = 0u64;
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
-        match unsafe { nv_rs_rmapi_os_alloc_pages(count, page, contiguous, cache, &mut token) } {
+        // F6: honor NUMA node hint only when opt-in gsp_vmm_ipc is active so default-off
+        // keeps default sysmem pool reuse behavior.
+        let rc = if node >= 0 && unsafe { nv_rs_gsp_vmm_ipc() } {
+            unsafe { nv_rs_rmapi_os_alloc_pages_node(count, page, contiguous, cache, node, &mut token) }
+        } else {
+            unsafe { nv_rs_rmapi_os_alloc_pages(count, page, contiguous, cache, &mut token) }
+        };
+        match rc {
             0 => Ok(token),
             error => Err(NvStatus(error)),
         }
@@ -183,16 +228,25 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+    /// Counts the request and issues a stock-faithful GPU L2 dirty flush + sysmem invalidate
+    /// before GPU-cacheable system memory is returned to the OS (`kmemsysCacheOp`).
+    fn flush_gpu_cache(&mut self, gpu: u32, tag: u32) -> bool {
+        // SAFETY: node mutex held; `flush_gpu_l2_sysmem` validates live BAR0 and ignores gpu == 0.
+        unsafe {
+            nv_rs_rmapi_os_flush_gpu_cache();
+            super::flush_gpu_l2_sysmem(gpu, crate::gsp_bringup::evict_reason::RM_FREE, tag)
+        }
+    }
+    fn note_quarantined_pages(&mut self, gpu: u32, pages: u64) {
+        unsafe { super::record_l2_quarantined_pages(gpu, pages) };
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
         let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
         (owner != 0).then_some(owner)
+    }
+    fn caller_identity(&self) -> Option<nv_rs_core::rmapi::server::CallerIdentity> {
+        Some(current_identity())
     }
     /// BAR1 video-memory mapping (`0x40` video memory / USERD).
     fn map_video(
@@ -210,25 +264,30 @@ impl OsMemory for KernelOs {
             let _ = gpu;
             offset
         };
-        match unsafe { nv_rs_rmapi_os_map_video(bar1_offset, length, descriptor, &mut address) } {
+        // The C side refuses a descriptor of another GPU's node (nv-usermap.c:72).
+        match unsafe { nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address) } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn revoke_video(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        revoke_video_range(gpu, offset, bytes);
+    }
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(
         &mut self,
-        _gpu: u32,
+        gpu: u32,
         offset: u64,
         length: u64,
         write_only: bool,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
-        // SAFETY: out pointer is a live local; node mutex is held.
+        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // descriptor of another GPU's node (nv-usermap.c:72).
         match unsafe {
-            nv_rs_rmapi_os_map_register(offset, length, write_only, descriptor, &mut address)
+            nv_rs_rmapi_os_map_register(gpu, offset, length, write_only, descriptor, &mut address)
         } {
             0 => Ok(address),
             error => Err(NvStatus(error)),

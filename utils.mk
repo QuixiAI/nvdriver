@@ -1,8 +1,20 @@
 # Paths may be overridden for an explicit kernel/header tree and staging area.
 KERNEL_UNAME ?= $(shell uname -r)
-KERNEL_SOURCES ?= $(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
+KERNEL_SOURCES ?= $(or $(SYSSRC),$(KDIR),/lib/modules/$(KERNEL_UNAME)/build)
 KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
+ifeq ($(origin LLVM),undefined)
+ifneq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),)
+export LLVM := 1
+endif
+endif
+ifeq ($(LLVM),1)
+ifeq ($(origin LD),default)
+LD := $(or $(shell command -v ld.lld 2>/dev/null),ld)
+endif
+OBJCOPY ?= $(or $(shell command -v llvm-objcopy 2>/dev/null),objcopy)
+else
 OBJCOPY ?= objcopy
+endif
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
 # falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.
 RUSTC ?= $(or $(shell PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))

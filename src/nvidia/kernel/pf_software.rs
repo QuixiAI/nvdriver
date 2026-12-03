@@ -257,7 +257,9 @@ impl PfSoftware {
     ///
     /// # Safety
     /// The same owning PCI lease/operation guard supplied these actual mapping
-    /// facts and retains the mapping until this software GPU is quiesced/closed.
+    /// facts. The BAR0 mapping itself is valid only until PCI removal/detach
+    /// (a retained nv_rs_pci lease keeps the struct alive, not the mapping), so
+    /// this software GPU must be quiesced/closed before mark_removed runs.
     /// Normal PCI attachment is selected; SOC/intercepted maps need their route.
     pub unsafe fn attach_primary_mapping(
         &mut self,

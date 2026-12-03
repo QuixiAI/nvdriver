@@ -30,6 +30,7 @@ extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_runtime_park_unlocked(pci: *mut core::ffi::c_void) -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
@@ -1676,7 +1677,10 @@ fn boot_maxwell_pascal_pre_gsp(
     let fecs_ops =
         pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
     let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-    let main_ctx_size = if fecs_size >= 0x1000 && fecs_size != u32::MAX {
+    let main_ctx_size = if fecs_size >= 0x1000
+        && fecs_size != u32::MAX
+        && (fecs_size & 0xffff_0000) != 0xbadf_0000
+    {
         u64::from(fecs_size)
     } else {
         0x18_0000
@@ -1728,7 +1732,18 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 } else {
                     unsafe { nv_rs_bringup_level() }
                 };
-                return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
+                let res = crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
+                if res.is_ok() && runtime {
+                    let pci = lease.pci_token();
+                    if unsafe { nv_rs_runtime_park_unlocked(pci) } {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        unsafe {
+                            // The GSP first-open path takes no rm_api: none is held here.
+                            crate::rmapi_node::deactivate_runtime(pci, false);
+                        }
+                    }
+                }
+                return res;
             }
             if let Some(legacy_profile) =
                 nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
@@ -1890,7 +1905,40 @@ pub const fn verify_boot0_alive(expected_boot0: u32, observed_boot0: u32) -> Res
     }
 }
 
-/// Verify BAR0 `PMC_BOOT_0` is reachable and matches the probed chip across
+/// Validate `(PMC_BOOT_0, PMC_BOOT_42)` readback against probed identity.
+/// On Hopper/Blackwell where `PMC_BOOT_0` may read `0`, validates `PMC_BOOT_42` (`0xa00`).
+pub const fn verify_boot_alive(
+    expected_boot0: u32,
+    expected_boot42: u32,
+    observed_boot0: u32,
+    observed_boot42: u32,
+) -> Result<(), i32> {
+    if expected_boot0 != 0 {
+        if verify_boot0_alive(expected_boot0, observed_boot0).is_err() {
+            return Err(-19);
+        }
+        if expected_boot42 != 0
+            && (observed_boot42 == u32::MAX || observed_boot42 != expected_boot42)
+        {
+            return Err(-19);
+        }
+        Ok(())
+    } else if expected_boot42 != 0 && expected_boot42 != u32::MAX {
+        if observed_boot0 == u32::MAX
+            || observed_boot42 == u32::MAX
+            || observed_boot42 == 0
+            || observed_boot42 != expected_boot42
+        {
+            Err(-19)
+        } else {
+            Ok(())
+        }
+    } else {
+        Err(-19)
+    }
+}
+
+/// Verify BAR0 `PMC_BOOT_0`/`PMC_BOOT_42` is reachable and matches the probed chip across
 /// S3/S4 suspend/resume and RTD3 runtime resume.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
@@ -1900,25 +1948,34 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
         Ok(lease) => lease,
         Err(err) => return err,
     };
-    let expected = match lease.boot() {
-        Ok(boot) => boot.boot0,
+    let boot = match lease.boot() {
+        Ok(boot) => boot,
         Err(err) => return err,
     };
     let mut guard = match lease.lock_register_io() {
         Ok(guard) => guard,
         Err(err) => return err,
     };
-    let observed = match guard.read(0x0000_0000) {
+    let observed_boot0 = match guard.read(0x0000_0000) {
         Ok(val) => val,
         Err(err) => return err,
     };
-    match verify_boot0_alive(expected, observed) {
+    let observed_boot42 = match guard.read(0x0000_0a00) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let note_val = if boot.boot0 != 0 {
+        observed_boot0
+    } else {
+        observed_boot42
+    };
+    match verify_boot_alive(boot.boot0, boot.boot42, observed_boot0, observed_boot42) {
         Ok(()) => {
-            nv_rs_bringup_note(guard.pci_token(), NOTE_PM_ALIVE, observed);
+            nv_rs_bringup_note(guard.pci_token(), NOTE_PM_ALIVE, note_val);
             0
         }
         Err(err) => {
-            nv_rs_bringup_note(guard.pci_token(), NOTE_PM_LOST, observed);
+            nv_rs_bringup_note(guard.pci_token(), NOTE_PM_LOST, note_val);
             err
         }
     }
@@ -1926,7 +1983,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 
 #[cfg(test)]
 mod pm_verify_tests {
-    use super::verify_boot0_alive;
+    use super::{verify_boot0_alive, verify_boot_alive};
 
     #[test]
     fn boot0_alive_accepts_exact_match_and_rejects_lost_gpu() {
@@ -1935,5 +1992,19 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[test]
+    fn boot_alive_handles_gb202_boot0_zero_via_boot42() {
+        const GB202_BOOT42: u32 = 0x1b2a_1000;
+        assert_eq!(verify_boot_alive(0, GB202_BOOT42, 0, GB202_BOOT42), Ok(()));
+        assert_eq!(
+            verify_boot_alive(0, GB202_BOOT42, u32::MAX, GB202_BOOT42),
+            Err(-19)
+        );
+        assert_eq!(verify_boot_alive(0, GB202_BOOT42, 0, u32::MAX), Err(-19));
+        assert_eq!(verify_boot_alive(0, GB202_BOOT42, 0, 0), Err(-19));
+        assert_eq!(verify_boot_alive(0, GB202_BOOT42, 0, 0x1700_00a1), Err(-19));
+        assert_eq!(verify_boot_alive(0, 0, 0, 0), Err(-19));
     }
 }

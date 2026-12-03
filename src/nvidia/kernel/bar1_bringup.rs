@@ -753,7 +753,8 @@ pub(crate) fn run_runtime_hold(
                     }
                 }
             }
-            crate::rmapi_node::deactivate_runtime(pci);
+            // nv_rs_runtime_park_wait returned 0 with rm_api (first-open ApiGuard) retaken.
+            crate::rmapi_node::deactivate_runtime(pci, true);
         }
         mapped
     } else {

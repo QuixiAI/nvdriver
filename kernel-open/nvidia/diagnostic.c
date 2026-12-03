@@ -15,6 +15,7 @@
 #endif
 #include "ioctl_policy.h"
 #include "pci_driver.h"
+#include "gpu_owner.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -203,6 +204,10 @@ static void drain_software_manager(void)
 static int __init nvidia_rs_init(void)
 {
     int status;
+    if (nv_rs_fsp_probe_only() && nv_rs_runtime_engines()) {
+        pr_err("nvidia_rs: fsp_probe_only=1 cannot be combined with runtime_engines=1\n");
+        return -EINVAL;
+    }
     protocol_version = nv_rs_protocol_version();
     if (nv_rs_gpu_capabilities() != 0 || nv_rs_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_device_size() > 1048576 || nv_rs_file_size() > 65536)
@@ -229,7 +234,7 @@ static int __init nvidia_rs_init(void)
     if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
-    if (status) { nv_rs_pci_driver_unregister(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { nv_rs_pci_driver_unregister(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); nv_rs_hbm_wq_destroy(); goto fail_software_manager; }
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u; GPU/CUDA unsupported\n", protocol_version);
     return 0;
 fail_software_manager:
@@ -246,6 +251,7 @@ static void __exit nvidia_rs_exit(void)
     nv_rs_pci_driver_unregister();
     nv_rs_uvm_node_exit();
     nv_rs_rmapi_node_exit();
+    nv_rs_hbm_wq_destroy();
     nv_rs_event_workqueue_destroy();
     /* No retained delayed item can coexist with module exit: each owns a pin.
      * Join a last worker that has put its pin but has not returned yet. */
@@ -259,3 +265,6 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Isolated Rust control protocol; no GPU/CUDA support");
 MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
 MODULE_VERSION("0.2.0");
+#ifdef NV_RS_GIT_SHA
+MODULE_INFO(git_sha, NV_RS_GIT_SHA);
+#endif

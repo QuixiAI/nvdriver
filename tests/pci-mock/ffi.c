@@ -8,6 +8,7 @@ void *nv_rs_fixture_owner(void)
 {
  assert(allocations==0);
  owner=(struct pci_dev){.driver=&own_driver,.vendor=0x10de,.class=0x030200,.references=1,.start=0x100000,.length=sizeof mmio,.flags=IORESOURCE_MEM};
+ nv_rs_pci_clear_needs_flr_bdf(&owner);
  target=(struct pci_dev){.driver=&foreign_driver,.domain=INT_MAX,.bus=255,.slot=31,.function=7,.references=1};
  fail_at=0;lookup_calls=0;lookup_gets=0;lookup_puts=0;mmio_reads=0;mmio_writes=0;config_reads=0;config_read_error=0;memset(config_space,0,sizeof config_space);
  lookup_device=&target;current=&owner;(void)current;return &owner;

@@ -688,8 +688,11 @@ impl LinuxPci {
         })
     }
     /// # Safety
-    /// The IRQ owner retains this lease, masks/quiesces/synchronizes handlers
-    /// before removal, and serializes chip-specific RMW registers itself.
+    /// The IRQ owner retains this struct nv_rs_pci lease and serializes
+    /// chip-specific RMW registers itself; callers still close/synchronize IRQs
+    /// before removal. Detach unmaps BAR0 synchronously after synchronize_rcu()
+    /// while C runs the removed check and MMIO access inside rcu_read_lock(), so
+    /// accesses after remove fail with -ENODEV without touching an unmapped page.
     /// Unlike process-context read(), this path never takes a sleeping mutex.
     pub unsafe fn read_in_irq(&self, offset: u64) -> Result<u32, i32> {
         let mut value = 0;

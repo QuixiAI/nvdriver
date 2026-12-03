@@ -251,6 +251,13 @@ impl EngineArchMode {
     pub const fn is_pascal(self) -> bool {
         matches!(self, Self::Pascal(_))
     }
+
+    /// Whether this engine may program the GV100 PCIe P2P mailbox or NVLink HSHUB peers:
+    /// only a GV100 engine (`ArchFamily::has_reviewed_p2p_path`). A Maxwell, Pascal or
+    /// GSP-RM engine never reaches `0x139040..0x139300`.
+    pub const fn has_reviewed_p2p_path(self) -> bool {
+        matches!(self, Self::VoltaGv100)
+    }
 }
 
 /// Live hardware state of one initialized GPU behind the RM API node.
@@ -294,7 +301,7 @@ pub struct LiveEngine {
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
-    /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
+    /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer for GV100 (default on; pass `live_pci_irq=0` to disable; skipped on GSP-RM GPUs).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
     pub irq_handle: *mut c_void,
@@ -500,10 +507,16 @@ impl LiveEngine {
         res
     }
 
-    /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
+    /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts on GV100 (default on;
+    /// pass `live_pci_irq=0` to disable). Skipped on GPUs managed by a live GA100 GSP-RM
+    /// session so Volta `NV_PMC_INTR` (`0x140`/`0x180`) writes never touch a GSP GPU.
     #[inline(never)]
     pub fn arm_pgraph_irq(&mut self) {
-        if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
+        if !self.active
+            || self.pci.is_null()
+            || !unsafe { nv_rs_live_pci_irq() }
+            || crate::gsp_bringup::has_active_session(self.gpu_id)
+        {
             return;
         }
         self.disarm_pgraph_irq();
@@ -2858,6 +2871,27 @@ impl LiveEnginePool {
             .find(|e| e.active && e.gpu_id == gpu_id)
     }
 
+    /// Host tests: makes `slot` an active engine of `gpu_id` with `arch_mode` on `pci`, with
+    /// no peers and no NVLink links (none of the rest of activation), or retires it
+    /// (`gpu_id == 0`).
+    #[cfg(test)]
+    pub(crate) fn test_set_engine(
+        &mut self,
+        slot: usize,
+        gpu_id: u32,
+        pci: *mut c_void,
+        arch_mode: EngineArchMode,
+    ) -> &mut LiveEngine {
+        let e = &mut self.engines[slot];
+        e.active = gpu_id != 0;
+        e.gpu_id = gpu_id;
+        e.pci = pci;
+        e.arch_mode = arch_mode;
+        e.p2p_peers = [P2pPeerSlot::empty(); 8];
+        e.nvlink_links = [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo::default(); 6];
+        e
+    }
+
     pub fn any_fault_buffer_enabled(&self) -> bool {
         self.engines
             .iter()
@@ -2881,6 +2915,7 @@ impl LiveEnginePool {
         let mut any = false;
         for eng in self.engines.iter_mut() {
             if eng.active && eng.fault_ring.enabled {
+                mapper.begin_gpu(eng.gpu_id);
                 if let Some(s) = eng.service_replayable_faults(mapper) {
                     any = true;
                     total.raw_fetched = total.raw_fetched.saturating_add(s.raw_fetched);
@@ -3501,6 +3536,13 @@ impl LiveEnginePool {
         if idx_a == idx_b {
             return None;
         }
+        // The mailbox and HSHUB writes below are GV100's: refused for any other engine,
+        // regardless of the P2P module parameters.
+        if !self.engines[idx_a].arch_mode.has_reviewed_p2p_path()
+            || !self.engines[idx_b].arch_mode.has_reviewed_p2p_path()
+        {
+            return None;
+        }
         if let Some(peer_a) = self.engines[idx_a]
             .p2p_peers
             .iter()
@@ -3698,6 +3740,55 @@ impl LiveEnginePool {
                 }
             }
         }
+    }
+
+    /// Evicts cached sysmem lines from L2 on a live pre-GSP GPU (`gpu_id == 0` is a no-op).
+    /// Returns `true` if safe to free host pages, or `false` on timeout/hardware fault.
+    #[inline(never)]
+    pub fn flush_gpu_l2_sysmem(&mut self, gpu_id: u32) -> bool {
+        extern "C" {
+            fn nv_rs_l2_sysmem_evict_enabled() -> bool;
+            fn nv_rs_clock_ktime_ns() -> u64;
+        }
+        if gpu_id == 0 || !unsafe { nv_rs_l2_sysmem_evict_enabled() } {
+            return true;
+        }
+        let Some(eng) = self.by_gpu(gpu_id) else {
+            return true;
+        };
+        if !eng.active || eng.pci.is_null() {
+            return true;
+        }
+        struct LegacyPciIo(*mut c_void);
+        impl nv_rs_core::gpu::registers::RegisterIo for LegacyPciIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                let mut val = 0u32;
+                let rc = unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut val) };
+                if rc == 0 {
+                    Ok(val)
+                } else {
+                    Err(nv_rs_core::rmapi::status::INVALID_STATE)
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                let rc = unsafe { nv_rs_pci_write32(self.0, u64::from(offset), value) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(nv_rs_core::rmapi::status::INVALID_STATE)
+                }
+            }
+        }
+        let mut io = LegacyPciIo(eng.pci);
+        let st = nv_rs_core::gpu::chip_arch::uflush_l2_sysmem_evict_timed(
+            &mut io,
+            0, // pre-Turing: no NV_XAL_EP memop, so no probed NV_PMC_BOOT_42 is needed
+            false,
+            false,
+            nv_rs_core::gpu::chip_arch::L2_SYSMEM_EVICT_TIMEOUT_NS,
+            &mut || unsafe { nv_rs_clock_ktime_ns() },
+        );
+        !st.is_failure()
     }
 }
 

@@ -64,7 +64,14 @@ mod acr_bringup;
 mod bar1_bringup;
 mod fifo_bringup;
 mod gr_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+mod ce_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+mod chan_vram_pool;
+mod ga100_platform_hooks;
 mod gsp_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+mod gsp_fault;
 mod kernel_vec;
 mod nvdec_bringup;
 mod pmu_bringup;
@@ -380,4 +387,16 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
         })
         .and_then(|result| result)
         .map_or_else(|error| error, |()| 0)
+}
+
+/// Crate-wide serialization lock for host unit tests that mutate global kernel statics
+/// (`GSP_SESSIONS`, `GSP_ROUTES`, `GSP_GPU_META`, `TEST_*` toggles, `test_trace`).
+#[cfg(test)]
+pub(crate) mod test_lock {
+    extern crate std;
+    pub(crate) static KERNEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        KERNEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
