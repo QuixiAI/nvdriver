@@ -10,7 +10,10 @@ import shutil
 import subprocess
 import tempfile
 
-from p100_devinit_guest import HANDOFF_RESULT, MODES as P100_MODES, PCI as P100_PCI, RESULT as P100_RESULT
+from p100_devinit_guest import (
+    MODES as P100_MODES, PCI as P100_PCI, PRIVATE_MODES as P100_PRIVATE_MODES,
+    PRIVATE_RESULTS as P100_PRIVATE_RESULTS, RESULT as P100_RESULT,
+)
 from p104_devinit_guest import (
     BDF, FIRMWARE_ROOT, MODES, OWNER_MODES, PCI_IDS, RESERVATION_MODES, SIGNED_INPUTS, SIGNED_MODES,
     add_reservation_options, owner_result, parse_sha256, reservation_parameters, signed_input_valid,
@@ -46,9 +49,11 @@ def guarded_launcher(args, out, mode, *, card="p104", pci_path=None):
     if pci_path is None:
         pci_path = Path("/sys/bus/pci/devices") / (P100_HOST_BDF if card == "p100" else BDF)
     serial = shlex.quote(str(out / 'serial.log'))
-    stage_only = mode in OWNER_MODES
+    stage_only = card == "p104" and mode in OWNER_MODES
     prefix = P100_RESULT if card == "p100" else "P104_DEVINIT_RESULT"
-    result = HANDOFF_RESULT if card == "p100" and mode == "handoff-only" else f"{prefix} {mode} ok"
+    result = f"{prefix} {mode} ok"
+    if card == "p100":
+        result = P100_PRIVATE_RESULTS.get(mode, result)
     verdict = shlex.quote(owner_result(mode) if stage_only else result)
     result_filter = "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else f"grep '^{prefix} '"
     ids = tuple(P100_PCI[name] for name in PCI_FIELDS) if card == "p100" else PCI_IDS
@@ -86,13 +91,15 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
             signed_inputs=(), gp100_firmware=None):
     if mode not in (P100_MODES if card == "p100" else MODES):
         raise SystemExit(f"refused: unsupported {card.upper()} diagnostic mode {mode}")
-    signed = mode in SIGNED_MODES
-    if (card == "p100" and mode == "handoff-only") != (gp100_firmware is not None):
-        raise SystemExit("refused: GP100 handoff-only requires exactly one GP100 firmware pack")
+    signed = card == "p104" and mode in SIGNED_MODES
+    if (card == "p100" and mode in P100_PRIVATE_MODES) != (gp100_firmware is not None):
+        raise SystemExit("refused: GP100 private modes require exactly one GP100 firmware pack")
     if (signed and len(signed_inputs) != len(SIGNED_INPUTS)) or (not signed and signed_inputs):
         raise SystemExit("refused: both firmware inputs are required for signed ACR modes only")
-    if mode in RESERVATION_MODES and not reservation:
+    if card == "p104" and mode in RESERVATION_MODES and not reservation:
         raise SystemExit("refused: explicit scratch parameters are required for reservation modes")
+    if card == "p100" and reservation:
+        raise SystemExit("refused: GP100 uses its private handoff layout")
     if not qemu.is_file() or not os.access(qemu, os.X_OK):
         raise SystemExit("refused: QEMU path is not executable")
 
@@ -164,25 +171,29 @@ def main():
     parser.add_argument("--wpr-image", type=Path)
     args = parser.parse_args()
     supplied = (args.firmware_pack, args.wpr_image)
-    gp100_handoff = args.card == "p100" and args.mode == "handoff-only"
-    if gp100_handoff:
+    gp100_private = args.card == "p100" and args.mode in P100_PRIVATE_MODES
+    gp104_signed = args.card == "p104" and args.mode in SIGNED_MODES
+    if gp100_private:
         if args.firmware_pack is None or args.wpr_image is not None:
-            parser.error("GP100 handoff-only requires --firmware-pack without --wpr-image")
-    elif args.mode in SIGNED_MODES:
+            parser.error("GP100 private modes require --firmware-pack without --wpr-image")
+    elif gp104_signed:
         if None in supplied:
             parser.error("signed ACR requires --firmware-pack and --wpr-image")
     elif any(supplied):
-        parser.error("firmware inputs require a signed ACR or GP100 handoff-only mode")
-    reservation_parameters(parser, args)
+        parser.error("firmware inputs require a GP104 signed ACR or GP100 private mode")
+    if args.card == "p104":
+        reservation_parameters(parser, args)
+    elif any(value is not None for value in (args.scratch_mb, args.confirmed_fb_mb, args.vram_limit_mb)):
+        parser.error("GP100 uses its private handoff layout without GP104 scratch options")
     reservation = ()
-    if args.mode in RESERVATION_MODES:
+    if args.card == "p104" and args.mode in RESERVATION_MODES:
         reservation = (
             "--scratch-mb", str(args.scratch_mb), "--confirmed-fb-mb", str(args.confirmed_fb_mb),
             "--vram-limit-mb", str(args.vram_limit_mb),
         )
     prepare(args.mode, args.out.resolve(), args.qemu.absolute(), args.module, args.expected_sha256,
-            card=args.card, reservation=reservation, signed_inputs=supplied if args.mode in SIGNED_MODES else (),
-            gp100_firmware=args.firmware_pack if gp100_handoff else None)
+            card=args.card, reservation=reservation, signed_inputs=supplied if gp104_signed else (),
+            gp100_firmware=args.firmware_pack if gp100_private else None)
 
 
 if __name__ == "__main__":

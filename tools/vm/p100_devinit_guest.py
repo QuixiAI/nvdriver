@@ -18,8 +18,12 @@ PCI = {
 }
 DRIVER = "nvidia_rs_gp100_cold"
 RESULT = "P100_DEVINIT_RESULT"
-MODES = ("inspect", "run-once", "handoff-only")
-HANDOFF_RESULT = "P100_DEVINIT_RESULT handoff-only private-prepared"
+PRIVATE_MODES = ("handoff-only", "signed-only")
+MODES = ("inspect", "run-once", *PRIVATE_MODES)
+PRIVATE_RESULTS = {
+    "handoff-only": f"{RESULT} handoff-only private-prepared",
+    "signed-only": f"{RESULT} signed-only acr-verified",
+}
 HANDOFF_BYTES = 16 << 30
 PROVENANCE_TOKEN = "gp100-vfio-devinit-once-auth48023752"
 PCIR_CHAIN_BYTES = 0x1FC00
@@ -35,6 +39,8 @@ FIELDS = (
 AFTER = r"after: boot0=130000a1 post=([0-9a-f]{8}) mailbox=([0-9a-f]{8}) pfb=00000209"
 PRE_ACR = r"pre-ACR checkpoint: boot0=130000a1 post=([0-9a-f]{8}) cstatus=00000209 dma=absent runtime=blocked"
 FIRMWARE = r"firmware checkpoint: records=(10) image=(12288) metadata=(36) signatures=(3) runtime=blocked"
+SIGNED_ACR = ("signed ACR checkpoint: mailbox=00000000 post=00000002 cstatus=00000209 "
+              "wpr=03fcd002/03fcd603 dma=absent runtime=blocked")
 REFUSAL = r"refusal: action=(inspect|run) stage=([a-z-]+) errno=(-[1-9][0-9]*) consumed=0"
 PROBE_REFUSAL = re.compile(
     rf"(?:{DRIVER}|pci) {re.escape(BDF)}: cold DEVINIT probe refusal: stage=([a-z0-9-]+) errno=(-[1-9][0-9]*)"
@@ -64,7 +70,7 @@ def after_marker(log, marker):
     return messages[markers[0] + 1:]
 
 
-def evidence(log, marker, action, write_error, *, handoff=False):
+def evidence(log, marker, action, write_error, *, handoff=False, signed_acr=False):
     records = [
         line.removeprefix(PREFIX) for line in after_marker(log, marker)
         if line.startswith(PREFIX)
@@ -88,7 +94,8 @@ def evidence(log, marker, action, write_error, *, handoff=False):
     if len(provenance) != 1 or provenance[0] >= index:
         raise Refused(f"{action}: missing, duplicate or late authenticated PROM provenance")
     inactive = result["consumed"] == "0" and result["last_write"] == "000000"
-    success = write_error is None and (result["error"], result["io"]) == ("0", "0")
+    core_success = (result["error"], result["io"]) == ("0", "0")
+    success = write_error is None and core_success
     post = int(result["post"], 16)
     post_sane = result["post"] != "ffffffff" and not result["post"].startswith("bad")
     physical = (result["cstatus"], result["memory_ready"])
@@ -102,7 +109,8 @@ def evidence(log, marker, action, write_error, *, handoff=False):
         raise Refused(f"run refused before writes, phase={result['phase']}, syscall={write_error}")
     samples = [(i, re.fullmatch(AFTER, line)) for i, line in enumerate(records)
                if line.startswith("after: ")]
-    if not (success and (result["state"], result["phase"], result["consumed"]) == ("5", "9", "1")
+    if not (core_success and (success or signed_acr)
+            and (result["state"], result["phase"], result["consumed"]) == ("5", "9", "1")
             and result["last_write"] != "000000" and post_sane and post & 2 and physical == ("00000209", "0")
             and len(samples) == 1 and samples[0][0] > index and samples[0][1]):
         raise Unconfirmed(f"run did not confirm completed DEVINIT with the stock POST/CSTATUS checkpoint, phase={result['phase']}, syscall={write_error}")
@@ -129,7 +137,16 @@ def evidence(log, marker, action, write_error, *, handoff=False):
               "firmware_inventory=verified runtime=blocked",
               flush=True)
     elif handoff_records or pre_acr_records or firmware_records:
-        raise Unconfirmed("private handoff checkpoint observed outside handoff-only")
+        raise Unconfirmed("private handoff checkpoint observed outside a private mode")
+    signed_records = [(i, line) for i, line in enumerate(records)
+                      if line.startswith("signed ACR checkpoint: ")]
+    if signed_acr:
+        if (not handoff or not success or len(signed_records) != 1
+                or signed_records[0][0] <= handoff_records[0][0]
+                or signed_records[0][1] != SIGNED_ACR):
+            raise Unconfirmed(f"signed ACR did not confirm the same-owner WPR checkpoint, syscall={write_error}")
+    elif signed_records:
+        raise Unconfirmed("signed ACR checkpoint observed outside signed-only")
 
 
 def check_device(root, dev, *, bound):
@@ -183,7 +200,11 @@ def run_guest(mode, root, module, expected_sha, cmdline, load, mark, write, read
         except OSError as exc:
             error = exc
         try:
-            evidence(read_log(), marker, action, error, handoff=mode == "handoff-only" and action == "run")
+            evidence(
+                read_log(), marker, action, error,
+                handoff=mode in PRIVATE_MODES and action == "run",
+                signed_acr=mode == "signed-only" and action == "run",
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             if action == "run":
                 raise Unconfirmed(f"run issued but kernel log is unavailable: {exc}") from exc
@@ -202,8 +223,10 @@ def main():
     parser.add_argument("--expected-sha256", type=parse_sha256, required=True)
     args = parser.parse_args()
     params = [f"gp100_vfio_target={BDF}"]
-    if args.mode == "handoff-only":
+    if args.mode in PRIVATE_MODES:
         params.append("gp100_vfio_prepare_private=1")
+    if args.mode == "signed-only":
+        params.append("gp100_vfio_signed_acr=1")
     try:
         run_guest(
             args.mode, Path("/"), Path("/kmods/nvidia_rs.ko"), args.expected_sha256,
@@ -222,7 +245,7 @@ def main():
     except (Refused, OSError, subprocess.SubprocessError) as error:
         print(f"{RESULT} refused {error}", flush=True)
         return 1
-    print(HANDOFF_RESULT if args.mode == "handoff-only" else f"{RESULT} {args.mode} ok", flush=True)
+    print(PRIVATE_RESULTS.get(args.mode, f"{RESULT} {args.mode} ok"), flush=True)
     return 0
 
 

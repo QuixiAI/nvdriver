@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import p100_devinit_guest as guest
 import prepare_p104_devinit as prepare
@@ -222,6 +223,40 @@ class GuestTests(unittest.TestCase):
             "pre_acr=verified firmware_inventory=verified runtime=blocked",
             output.getvalue(),
         )
+
+    def test_signed_mode_requires_ordered_success_under_same_owner(self):
+        handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
+        signed = ("signed ACR checkpoint: mailbox=00000000 post=00000002 cstatus=00000209 "
+                  "wpr=03fcd002/03fcd603 dma=absent runtime=blocked")
+        records = (RUN, AFTER, PRE_ACR, FIRMWARE, handoff)
+        self.results["run-once"] = (*records, signed)
+        self.invoke("signed-only")
+
+        for terminal in ((), (signed, signed), (signed.replace("03fcd603", "03fcd602"),)):
+            marker = "isolated-signed-marker"
+            log = "\n".join((marker, guest.PREFIX + PROVENANCE,
+                             *(guest.PREFIX + line for line in (*records, *terminal))))
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(guest.Unconfirmed):
+                guest.evidence(log, marker, "run", None, handoff=True, signed_acr=True)
+
+    def test_p100_signed_cli_uses_only_gp100_firmware(self):
+        firmware = self.root / "gp100.fw"
+        args = [
+            "prepare_p104_devinit.py", "--card", "p100", "--mode", "signed-only",
+            "--module", str(self.module), "--expected-sha256", self.digest,
+            "--out", str(self.root / "guest"), "--qemu", "/usr/bin/qemu",
+            "--firmware-pack", str(firmware),
+        ]
+        with patch("sys.argv", args), patch.object(prepare, "prepare") as stage:
+            prepare.main()
+        self.assertEqual(stage.call_args.kwargs, {
+            "card": "p100", "reservation": (), "signed_inputs": (), "gp100_firmware": firmware,
+        })
+
+    def test_p100_signed_launcher_requires_p100_acr_result(self):
+        launcher = prepare.guarded_launcher(["qemu"], self.root, "signed-only", card="p100")
+        self.assertIn("P100_DEVINIT_RESULT signed-only acr-verified", launcher)
+        self.assertNotIn("P104_SAME_OWNER_RESULT", launcher)
 
     def test_p100_plan_attaches_only_host_p100_under_first_root_port(self):
         args = prepare.qemu_plan(self.root, Path("/usr/bin/qemu"), card="p100")
