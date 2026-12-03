@@ -237,3 +237,33 @@ The guest tooling added above does not change module sources.
 
 Physical POST, CUDA context creation and model inference with this
 nvdriver build remain to be tested on both Pascal cards.
+
+## Dedicated Pascal guest checks and GP104 ACR gate
+
+Source `f004e7c` preserves the tested tree at `9badad6`. The branch
+retains upstream base `6a8a0bc` and excludes PR #395.
+
+- The P100 guest inspector takes two read-only BAR0 snapshots and
+  validates the full live PROM against the board hash before accepting
+  the cold-state sample. A QEMU boot without passthrough refused the
+  missing device. A fixture cannot serve as live ROM evidence.
+- The P104 same-owner mode retains the PCI lease through DEVINIT.
+  Its guest verdict recognizes only a fresh POST-only completion
+  with CSTATUS 0x208 and Bus Master clear. It requires the runtime to
+  remain blocked. An actual KVM guest without passthrough refused
+  both the missing device and simultaneous DEVINIT modes.
+- The GP104 ACR acceptance tests replay the reported SEC2 completion
+  and protected interval. The replay stops at retirement while WPR
+  remains active. Scratch is released in the test transport only after
+  verified WPR disable, instance removal, detach and restoration.
+  The live probe still stops at POST.
+
+The native source at `416237c` passed 1,332 Rust tests, with 151 ignored.
+The PCI suite included 736 GP104 owner checks, and 25 P104 guest tests
+passed. The main module and UVM bridge built for 7.0.0-44-generic.
+The static module check passed and the bridge matched all 77 checked
+NVIDIA 580.178.04 symbol CRCs. The staged P104 module SHA-256 was
+`5fe327a322f1ddad3d66829600449c83c48a9b67a0ff29caedbfd314ef8f1738`.
+
+The new guest modes still need physical testing. CUDA and local model
+generation under nvdriver remain open on both Pascal cards.
