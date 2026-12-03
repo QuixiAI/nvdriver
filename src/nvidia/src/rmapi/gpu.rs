@@ -4772,6 +4772,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.resolve_space_page_dir(client, va_space_handle, device_handle, virt_or_dma_handle)
             .map_or(0, |d| d.address)
     }
+    /// Returns `true` if any live DMA mapping, memory-mapper mapping, or pending mapper
+    /// restore/cleanup still references page-directory root `pdb`.
+    pub fn has_pdb_references(&self, pdb: u64) -> bool {
+        if pdb == 0 {
+            return false;
+        }
+        self.dma_maps.iter().flatten().any(|r| r.space_pdb == pdb)
+            || self
+                .mapper_live_maps
+                .iter()
+                .flatten()
+                .any(|r| r.space_pdb == pdb)
+            || self
+                .pending_mapper_restores
+                .iter()
+                .flatten()
+                .any(|e| e.range.space_pdb == pdb)
+    }
+
     /// Records the page directory for any `0x90f1` space (including GSP-RM SplitVAS)
     /// and synchronizes any duplicated aliases sharing the same VA-space identity.
     pub fn set_split_vas_directory(
@@ -6869,7 +6888,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if !matches!(sem_mem.backing, Backing::System { .. }) {
+        if !matches!(sem_mem.backing, Backing::System { shared: false, .. }) {
             return status::INVALID_ARGUMENT;
         }
         let max_mem = if h_max_mem == 0 {
@@ -6880,7 +6899,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let Some(m) = self.classes.memory.find(object.client, h_max_mem) else {
                 return status::OBJECT_NOT_FOUND;
             };
-            if !matches!(m.backing, Backing::System { .. }) {
+            if !matches!(m.backing, Backing::System { shared: false, .. }) {
                 return status::INVALID_ARGUMENT;
             }
             if m.size < sem_mem.size {
@@ -7514,7 +7533,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::OBJECT_NOT_FOUND;
         };
         let Backing::System {
-            pages: notif_pages, ..
+            pages: notif_pages,
+            shared: false,
+            ..
         } = notif_mem.backing
         else {
             return status::INVALID_ARGUMENT;
@@ -8366,6 +8387,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Backing::System {
                 pages,
                 gpu_cacheable,
+                shared,
                 ..
             } => {
                 let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
@@ -8386,6 +8408,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     }
                     return status::INVALID_ARGUMENT;
                 };
+                let eff_ro = read_only || shared;
                 let st = self.engine.map_space_sysmem_with_flags(
                     mapper.gpu_id,
                     space_pdb,
@@ -8394,10 +8417,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     phys_off_aligned / 0x1000,
                     map_len.div_ceil(0x1000),
                     pte_kind,
-                    read_only,
+                    eff_ro,
                     volatile,
                 );
-                (st, pte_kind, read_only, volatile)
+                (st, pte_kind, eff_ro, volatile)
             }
             Backing::UserPages { pages, .. } => {
                 let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(

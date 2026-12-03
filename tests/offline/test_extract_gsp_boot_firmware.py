@@ -188,9 +188,13 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
             self.assertEqual(chip_id, 4)
             self.assertEqual(count, len(expected))
             self.assertEqual(pack[0x18:0x38], hashlib.sha256(blob).digest())
+            seen_kinds: set[int] = set()
             for i in range(count):
                 kind, off, size, _rsv = struct.unpack_from("<IIII", pack, 0x38 + i * 16)
+                self.assertNotIn(kind, seen_kinds)
+                seen_kinds.add(kind)
                 self.assertEqual(pack[off : off + size], expected[kind])
+            self.assertEqual(seen_kinds, set(expected.keys()))
 
     def test_explicit_rm_object_overrides_nv_rs_620_src_and_env_only_fallback_works(self) -> None:
         blob, expected = _make_bindata_pvt_elf64("ga102")
@@ -238,9 +242,13 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
                             rc2 = extractor.main()
             self.assertEqual(rc2, 0)
             self.assertEqual(out_env.read_bytes(), pack)
+            seen_kinds_env: set[int] = set()
             for i in range(len(expected)):
                 kind, off, size, _rsv = struct.unpack_from("<IIII", pack, 0x38 + i * 16)
+                self.assertNotIn(kind, seen_kinds_env)
+                seen_kinds_env.add(kind)
                 self.assertEqual(pack[off : off + size], expected[kind])
+            self.assertEqual(seen_kinds_env, set(expected.keys()))
 
 
 if __name__ == "__main__":

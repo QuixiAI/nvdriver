@@ -1482,6 +1482,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Backing::System {
                 pages,
                 gpu_cacheable,
+                shared,
                 ..
             } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
@@ -1501,7 +1502,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         mem_off_aligned / 0x1000,
                         map_len.div_ceil(0x1000),
                         pte_kind,
-                        read_only,
+                        read_only || shared,
                         volatile,
                     )
                 } else {

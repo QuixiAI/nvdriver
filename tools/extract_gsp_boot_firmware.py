@@ -228,7 +228,7 @@ def build_pack_from_620_src(src_root: Path, chip_key: str) -> tuple[bytes, bytes
 
 
 def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
-    if blob[:4] != b"\x7fELF" or blob[4] != 2 or blob[5] != 1:
+    if len(blob) < 64 or blob[:4] != b"\x7fELF" or blob[4] != 2 or blob[5] != 1:
         raise SystemExit("input is not a little-endian ELF64 object")
     (e_shoff,) = struct.unpack_from("<Q", blob, 40)
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", blob, 58)
@@ -331,8 +331,15 @@ def _decode_object_symbol(
     expected_len: int | None = None
     compressed: bool | None = None
     storage_sym = sym[:-5] + "_storage_pvt" if sym.endswith("_data") else None
-    if storage_sym and storage_sym in syms and len(syms[storage_sym]) >= 20:
-        actual_sz, comp_sz, _ptr, flags, _rel = struct.unpack_from("<IIQII", syms[storage_sym])
+    storage_fmt = "<IIQII"
+    storage_min = struct.calcsize(storage_fmt)
+    if storage_sym and storage_sym in syms:
+        if len(syms[storage_sym]) < storage_min:
+            raise SystemExit(
+                f"truncated bindata storage record for {storage_sym}: "
+                f"{len(syms[storage_sym])} < {storage_min}"
+            )
+        actual_sz, comp_sz, _ptr, flags, _rel = struct.unpack_from(storage_fmt, syms[storage_sym])
         expected_len = actual_sz
         compressed = bool(flags & 0x01)
         raw = raw[:comp_sz]

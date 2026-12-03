@@ -421,6 +421,14 @@ impl FreeBatch {
     }
 }
 
+const SPLITVAS_RESERVED_START: u64 = 0x1_0000_0000;
+const SPLITVAS_RESERVED_END: u64 = 0x1_2000_0000;
+
+#[inline]
+const fn overlaps_splitvas_reserved(va_base: u64, total_bytes: u64) -> bool {
+    va_base < SPLITVAS_RESERVED_END && va_base.saturating_add(total_bytes) > SPLITVAS_RESERVED_START
+}
+
 /// Pre-allocates intermediate PDE2/PDE1/PDE0 tables covering `[va_base, va_base + ceil_4k(size))`
 /// without modifying any leaf PTEs or forcing 4 KiB leaf tables.
 #[inline(never)]
@@ -438,6 +446,9 @@ pub fn prepare_v2_tables(
         Ok(b) => b,
         Err(st) => return st,
     };
+    if overlaps_splitvas_reserved(va_base, total_bytes) {
+        return status::INVALID_ARGUMENT;
+    }
     let mut off = 0u64;
     while off < total_bytes {
         let cur_va = va_base + off;
@@ -472,7 +483,10 @@ pub fn map_vram_range(
         Ok(b) => b,
         Err(st) => return st,
     };
-    if (vram_phys & (PAGE_4K - 1)) != 0 || vram_phys.checked_add(total_bytes).is_none() {
+    if (vram_phys & (PAGE_4K - 1)) != 0
+        || vram_phys.checked_add(total_bytes).is_none()
+        || overlaps_splitvas_reserved(va_base, total_bytes)
+    {
         return status::INVALID_ARGUMENT;
     }
 
@@ -753,7 +767,10 @@ pub fn map_sysmem_range(
     let Some(va_end) = va_base.checked_add(total_bytes) else {
         return status::INVALID_ARGUMENT;
     };
-    if va_end > VA_LIMIT || start_page.checked_add(page_count).is_none() {
+    if va_end > VA_LIMIT
+        || start_page.checked_add(page_count).is_none()
+        || overlaps_splitvas_reserved(va_base, total_bytes)
+    {
         return status::INVALID_ARGUMENT;
     }
     host.set_map_unconfirmed(false);
@@ -1312,20 +1329,25 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) {
                     for i0 in 0..256u64 {
                         if let Ok(big) = try_read64(host, pde0 + i0 * 16) {
                             if (big & 0x6) == 2 {
+                                let _ = try_write64(host, pde0 + i0 * 16, 0);
                                 host.free_vram(entry_phys(big), PAGE_4K);
                             }
                         }
                         if let Ok(small) = try_read64(host, pde0 + i0 * 16 + 8) {
                             if (small & 0x6) == 2 {
+                                let _ = try_write64(host, pde0 + i0 * 16 + 8, 0);
                                 host.free_vram(entry_phys(small), PAGE_4K);
                             }
                         }
                     }
                 }
+                let _ = try_write64(host, pde1 + i1 * 8, 0);
                 host.free_vram(pde0, 0x2000);
             }
+            let _ = try_write64(host, pde2 + i2 * 8, 0);
             host.free_vram(pde1, PAGE_4K);
         }
+        let _ = try_write64(host, pde3 + i3 * 8, 0);
         host.free_vram(pde2, PAGE_4K);
     }
     host.free_vram(pde3, PAGE_4K);

@@ -955,7 +955,7 @@ impl SysmemGspQueue {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
             if n_elements > avail && self.statq_avail_620(io)? < n_elements {
-                continue;
+                return Ok(None);
             }
             if n_elements > avail {
                 sync_read();
@@ -2314,7 +2314,15 @@ mod tests {
         );
         wr_u32_le(&mut shared, rec_off + 16, 32);
 
-        // First two reads see avail=1 < 2, third sees avail=2 -> succeeds without rx_broken.
+        // First call sees avail=1 < 2 -> reports not ready (Ok(None)) without poisoning rx_broken;
+        // next call sees avail=2 -> consumes the complete 2-page record cleanly.
+        let first = q
+            .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {})
+            .unwrap();
+        assert_eq!(first, None);
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 0);
+
         let got = q
             .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {})
             .unwrap();

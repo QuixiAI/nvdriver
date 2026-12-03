@@ -4321,6 +4321,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 }
             }
             if let Some(gsp_st) = gsp_mirror_free_status {
+                crate::gsp_bringup::drain_deferred_vas_reclaims(0, |pdb| {
+                    (&*node).classes.has_pdb_references(pdb)
+                });
                 if top.len() >= 16 {
                     let b = gsp_st.to_le_bytes();
                     top[12] = b[0];
@@ -4773,6 +4776,7 @@ fn close_owner_with_gsp<const C: usize, const R: usize, A: nv_rs_core::rmapi::sl
         });
     }
     let freed_rest = node.close_full(os, engine, owner);
+    crate::gsp_bringup::drain_deferred_vas_reclaims(0, |pdb| node.classes.has_pdb_references(pdb));
     freed_gsp + freed_rest
 }
 
@@ -5161,6 +5165,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
+            crate::gsp_bringup::drain_deferred_vas_reclaims(gpu_id, |pdb| {
+                (&*node).classes.has_pdb_references(pdb)
+            });
             // nvdriver's device trees of a GA10x GPU went: their GSP-RM mirrors go too.
             // (R620 gsp_bringup sessions stay alive across process closes until gpu_remove.)
             if freed > 0 {
@@ -5184,7 +5191,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> bool {
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            (&mut *node).drain_memory_mappers(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            let still_pending = (&mut *node)
+                .drain_memory_mappers(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
+            crate::gsp_bringup::drain_deferred_vas_reclaims(0, |pdb| {
+                (&*node).classes.has_pdb_references(pdb)
+            });
+            still_pending
         }
         #[cfg(nv_rs_edu_guest)]
         {
