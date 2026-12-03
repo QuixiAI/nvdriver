@@ -1013,3 +1013,33 @@ The serial log SHA-256 was
 `7b505e2aef012c02ce82c20ad48b9a66043d15b94b35aa47dc7c05bc9eb2f85f`.
 The module passed static verification. The host regression fixture
 passed ten admission checks and the guest harness passed 16 tests.
+
+### GP104 PMU state across the bind's local reset
+
+Physical P104 VFIO on `4c57162` passed stage 18 again. Each register
+sample had validity mask `0x3f`. Values are in hexadecimal.
+
+| Point | CPUCTL | SCTL | BOOTVEC | DMACTL | ENGINE_RESET | INSTANCE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| After same-owner ACR, before local reset | 50 | 7021 | 5e00 | 1 | 0 | 0 |
+| After reset and scrub | 10 | 3000 | 0 | 1 | 0 | 0 |
+| After stopped context bind | 10 | 3000 | 0 | 1 | 0 | 401fcaf1 |
+
+The private reset cleared the ACR-provided entry vector and changed
+the PMU security state. The subsequent bind did not restore either
+register. WPR, POST `0x2`, and CSTATUS `0x208` remained valid. This
+trace does not identify the contents of IMEM. It establishes why no
+PMU START was attempted with the post-reset state.
+
+The stock 580.178.04 INIT payload replay passed with command heap
+offset zero and size `0x800`. This was a fixture test. The physical
+guest did not launch PMU firmware or receive INIT. It exited normally
+and both GPUs returned to NVIDIA 580.178.04 without reboot.
+
+The tested module SHA-256 was
+`8331ef42d404607af7ad3b342eec3bfa17f7e98dd314a6c8ab3b75a77dd05a24`.
+The serial log SHA-256 was
+`c3b2d4bcd90fbcc4d1bca1072bb55e8a3013f62d84a3389fcd7676ee94cfbb55`.
+The module static check and UVM bridge passed on the integrated
+revision, including all 77 reference CRCs. The isolated observer
+source passed 59 focused and 1,391 total core library tests.
