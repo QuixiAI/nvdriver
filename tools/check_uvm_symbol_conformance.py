@@ -288,7 +288,14 @@ def evaluate_conformance(
     ]
     check_access_bits = expected_symbol_count >= 79 or len(missing_access_bits_handlers) < 3
     expected_backing_count = 76 + (len(R620_ACCESS_BITS_HANDLERS) if check_access_bits else 0)
-    unexpected_crc_mismatches = [m for m in crc_mismatches if m["symbol"] not in allowed_crc_differences]
+    allowed_crc_mismatches = []
+    unexpected_crc_mismatches = []
+    for mismatch in crc_mismatches:
+        if (mismatch["symbol"] in allowed_crc_differences
+                and mismatch["stock_crc"] is not None and mismatch["bridge_crc"] is not None):
+            allowed_crc_mismatches.append(mismatch)
+        else:
+            unexpected_crc_mismatches.append(mismatch)
     exact_checks = {
         "stock_uvm_required_symbol_count_matches_expectation": len(required_uvm_iface_syms) == expected_symbol_count,
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
@@ -318,7 +325,7 @@ def evaluate_conformance(
         "stock_nvidia_ko": str(stock_nv_ko),
         "expected_symbol_count": expected_symbol_count,
         "allowed_crc_differences": sorted(allowed_crc_differences),
-        "allowed_crc_mismatches": [m for m in crc_mismatches if m["symbol"] in allowed_crc_differences],
+        "allowed_crc_mismatches": allowed_crc_mismatches,
         "missing_access_bits_handlers": missing_access_bits_handlers,
         "unexpected_crc_mismatches": unexpected_crc_mismatches,
         "required_symbol_count": len(required_uvm_syms),

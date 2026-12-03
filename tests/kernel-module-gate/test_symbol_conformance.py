@@ -134,6 +134,34 @@ class TestSymbolConformance(unittest.TestCase):
         # stock modeset and bridge CRCs for nvidia_get_rm_ops are equal, so crc_mismatches stays empty.
         self.assertEqual(report["crc_mismatches"], [])
 
+    def test_explicit_crc_exception_requires_both_values(self) -> None:
+        cases = [
+            (uvm_check, self._uvm_base_inputs(), "stock_uvm_crcs", "nvUvmInterfaceSym00"),
+            (ms_check, self._modeset_base_inputs(), "stock_ms_crcs", "nvidia_get_rm_ops"),
+        ]
+        for checker, inputs, stock_crcs, symbol in cases:
+            with self.subTest(checker=checker.__name__):
+                inputs["allowed_crc_differences"] = frozenset({symbol})
+                inputs[stock_crcs][symbol] = "0x11111111"
+                result = checker.evaluate_conformance(**inputs)
+                self.assertTrue(result["passed"])
+                self.assertEqual(result["allowed_crc_mismatches"][0]["symbol"], symbol)
+                del inputs[stock_crcs][symbol]
+                result = checker.evaluate_conformance(**inputs)
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["allowed_crc_mismatches"], [])
+                self.assertEqual(result["unexpected_crc_mismatches"][0]["symbol"], symbol)
+
+    def test_modeset_rejects_missing_crcs_in_explicit_stock_cross_check(self) -> None:
+        inputs = self._modeset_base_inputs()
+        inputs["stock_drm_crcs"] = {}
+        inputs["stock_modeset_symvers"] = {}
+        result = ms_check.evaluate_conformance(**inputs)
+        self.assertTrue(result["stock_drm_modeset_nvkmskapi_checked"])
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["stock_drm_modeset_nvkmskapi_crc_mismatches"][0]["symbol"],
+                         "nvKmsKapiGetFunctionsTable")
+
     def test_parse_modversions_returns_none_when_versions_section_absent(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nvrs-modver-test-") as tmpdir:
             src = Path(tmpdir) / "empty.s"

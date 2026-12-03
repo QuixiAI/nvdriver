@@ -306,7 +306,14 @@ def evaluate_conformance(
 
     nv_rs_direct_collisions = sorted(s for s in nv_rs_symvers if s in required_from_nvidia)
 
-    unexpected_crc_mismatches = [m for m in crc_mismatches if m["symbol"] not in allowed_crc_differences]
+    allowed_crc_mismatches = []
+    unexpected_crc_mismatches = []
+    for mismatch in crc_mismatches:
+        if (mismatch["symbol"] in allowed_crc_differences
+                and mismatch["stock_crc"] is not None and mismatch["bridge_crc"] is not None):
+            allowed_crc_mismatches.append(mismatch)
+        else:
+            unexpected_crc_mismatches.append(mismatch)
     stock_pair_checked = stock_modeset_symvers is not None and stock_drm_crcs is not None
     stock_pair_crc_mismatches = []
     if stock_modeset_symvers is not None and stock_drm_crcs is not None:
@@ -318,7 +325,11 @@ def evaluate_conformance(
             }
             for symbol in drm_from_modeset
             if symbol.startswith("nvKmsKapi")
-            and stock_drm_crcs.get(symbol) != stock_modeset_symvers.get(symbol)
+            and (
+                symbol not in stock_drm_crcs
+                or symbol not in stock_modeset_symvers
+                or stock_drm_crcs[symbol] != stock_modeset_symvers[symbol]
+            )
         ]
     exact_checks = {
         "stock_required_nvidia_symbol_count_nonzero": len(required_from_nvidia) > 0,
@@ -350,7 +361,7 @@ def evaluate_conformance(
         "required_from_nvidia": required_from_nvidia,
         "drm_from_modeset": drm_from_modeset,
         "allowed_crc_differences": sorted(allowed_crc_differences),
-        "allowed_crc_mismatches": [m for m in crc_mismatches if m["symbol"] in allowed_crc_differences],
+        "allowed_crc_mismatches": allowed_crc_mismatches,
         "unexpected_crc_mismatches": unexpected_crc_mismatches,
         "stock_drm_modeset_nvkmskapi_checked": stock_pair_checked,
         "stock_drm_modeset_nvkmskapi_crc_mismatches": stock_pair_crc_mismatches,
