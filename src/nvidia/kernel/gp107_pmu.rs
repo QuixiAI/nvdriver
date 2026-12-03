@@ -1714,7 +1714,6 @@ impl ClockHardware<'_> {
     }
 
     #[inline(never)]
-    #[inline(never)]
     fn service_thermal_guard(
         &mut self,
         io: &mut ProbeIo<'_, '_>,
