@@ -117,10 +117,12 @@ struct nv_rs_drm_gem_object {
     u64 sem_context;
     u64 sem_index;
     u64 sem_value;
+    u64 sem_timed_out_value;
     u32 sem_rm_client;
     u32 sem_rm_surface;
     u64 sem_surface_size;
     bool sem_closing;
+    bool sem_has_timeout;
     struct list_head sem_fences;
     struct list_head sem_waits;
 };
@@ -284,6 +286,10 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
      */
     spin_lock_irqsave(&ctx->sem_lock, flags);
     if (sf->on_ctx_list) {
+        if (!ctx->sem_has_timeout || sf->wait_value > ctx->sem_timed_out_value) {
+            ctx->sem_timed_out_value = sf->wait_value;
+            ctx->sem_has_timeout = true;
+        }
         list_for_each_entry_safe(cur, tmp, &ctx->sem_fences, link) {
             if (cur->wait_value > sf->wait_value)
                 break;
@@ -379,6 +385,11 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
         return ERR_PTR(-ECANCELED);
     }
     if (ctx->sem_value >= wait_value) {
+        dma_fence_signal(&sf->base);
+        spin_unlock_irqrestore(&ctx->sem_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+    } else if (ctx->sem_has_timeout && wait_value <= ctx->sem_timed_out_value) {
+        dma_fence_set_error(&sf->base, -ETIMEDOUT);
         dma_fence_signal(&sf->base);
         spin_unlock_irqrestore(&ctx->sem_lock, flags);
         spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
@@ -1741,9 +1752,11 @@ static void __exit nv_rs_drm_exit(void)
 {
     unsigned int i;
 
-    for (i = 0; i < nv_rs_drm_slot_count; i++)
-        nv_rs_drm_cleanup_slot(&nv_rs_drm_slots[i]);
-    nv_rs_drm_slot_count = 0;
+    /*
+     * Tear down all pending semsurf waits, fence timers, and the workqueue
+     * BEFORE releasing DRM devices so every GEM context reference drops while
+     * its drm_device is still alive.
+     */
     {
         LIST_HEAD(aborted_waits);
         struct nv_rs_semsurf_wait *w, *tmp;
@@ -1829,6 +1842,10 @@ static void __exit nv_rs_drm_exit(void)
         nv_rs_drm_wq = NULL;
     }
     rcu_barrier();
+
+    for (i = 0; i < nv_rs_drm_slot_count; i++)
+        nv_rs_drm_cleanup_slot(&nv_rs_drm_slots[i]);
+    nv_rs_drm_slot_count = 0;
     pr_info("nvidia_rs_drm: unloaded\n");
 }
 
