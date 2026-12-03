@@ -529,3 +529,19 @@ the final function with simulated MMIO reads and writes. The final module
 build, static gate and UVM bridge passed, including 77/77 stock CRCs.
 The final module SHA-256 was 9a9b6cbbb5138bab0ea29681d1bf1fd9d6c5ea660bfdcd5aba508e07c72bb5f1.
 No physical GPU was switched for this verification.
+
+### GP104 prepared FBQ guest verifier
+
+The new pmu-prepare-fbq mode accepts stage 18 only with a fresh terminal
+record, the expected WPR range and FBQ instance, quiet PCI, and ordered
+snapshot, readback and stopped-binding notes. Invalid, stale or
+out-of-order evidence fails the checkpoint. The GP100 handoff launcher
+continues to work.
+
+Fifty P100 and P104 guest tests passed. Both images were prepared using
+the same upstream-synchronized module specified above. In QEMU without
+physical PCI passthrough, the guest identity checks rejected an emulated
+non-NVIDIA device on both card paths before a driver test. The P104
+identity check was reached using a test-only initramfs that permits a
+guest with no NVIDIA device. There is still no hardware result for PMU
+INIT, CUDA, or inference from this run.
