@@ -938,3 +938,27 @@ FBQ staging. The cold stock trace had also recorded `0x50`
 before its later PMU start. This is a comparison point for the
 next reset/stop proof. It does not establish that the current
 driver can safely start the PMU with those values.
+
+### GP104 retained PMU context and FBQ preparation
+
+On the isolated P104 VFIO run, driver commit `471a92f` reached
+`stage=18` with `P104_SAME_OWNER_RESULT pmu-prepare-fbq retained-fbq`.
+The new path accepts the observed idle, unbound `HALTED | ALIAS_EN`
+state only when the reset control is ready. It requires the reset
+assert and release readbacks, completed DMA scrub, and plain HALTED
+before flushing and setting the PMU instance. The run read back
+instance `0x401fcaf1`, with POST `0x2`, CSTATUS `0x208`, PCI
+quiescence and the authenticated WPR retained.
+
+The test deliberately ended before firmware start or CUDA. The logged
+`rc=-95` is the diagnostic stage-18 stop, corroborated by the
+`retained-fbq` result and guest exit 0. No CUDA context, transfer, or
+inference is reported. The host reopened both GPUs under NVIDIA
+580.178.04 without reboot.
+
+The tested module SHA-256 was
+`534ff55c233ce68e2c8fa89468dda6539d2bee2670eefc22eedfb4f45d7e1808`.
+The serial log SHA-256 was
+`bc49449acc530109bdaf96ace1eff9e9cabd88337ca59c56fe503adf3398bf61`.
+The module static check and UVM bridge checks passed, including all
+77 reference CRC matches against NVIDIA 580.178.04.
