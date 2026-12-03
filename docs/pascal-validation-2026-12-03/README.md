@@ -369,3 +369,31 @@ This module has not executed signed SEC2 on the physical P104.
 FECS, hardware retirement, CUDA and model inference remain unverified
 for this revision. The firmware and captured WPR input are local
 diagnostic artifacts.
+
+## Combined GP100 DEVINIT and GP104 signed diagnostic module
+
+The GP100 kernel bridge uses caller-owned parser storage, separates the
+DEVINIT and PRE_OS call frames, and avoids implicit memory primitives that
+generated GOT relocations in the earlier module. The unchanged static
+gate passed with a largest conservative frame of 1016 bytes (limit
+1024) and no GOT relocations. GP100 and the two GP104 opt-in profiles are
+mutually exclusive.
+
+The P100 guest verifies the POST bit and an independent readback of the
+stock CSTATUS checkpoint 0x209. Early failures report the PCI probe or
+pre-consumption stage and errno when the guest has matching fresh
+evidence. The checkpoint does not verify usable VRAM or CUDA context
+creation. The archived pinned PROM was used for 16 GP100 owner and
+13 PIO tests. The standard Rust suite passed 1337 tests (152 ignored),
+52 Pascal guest tests passed, the UVM bridge matched 77/77 stock CRCs,
+and the signed GP104 archive replay separately passed.
+
+The P100 run-once and P104 signed-only VFIO images were staged with the
+same module (SHA-256
+3b4479133ead76b992e83b4b8054232db7a51a8740c77973f2983b84a177aa5c).
+Without passing through any physical GPU, QEMU verified the P100 guest
+rejects an emulated device at the expected BDF before module load. It
+also verified that all three combinations of conflicting module modes
+return EINVAL and leave the module unloaded. Both new images still
+require physical verification. The firmware and captured WPR input
+remain local diagnostic artifacts.
