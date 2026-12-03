@@ -1093,3 +1093,31 @@ The serial log SHA-256 was
 `437b7c721b90c1ac73679d498905350a388e87bd29e3064bf11c857bf6c7077c`.
 The integrated module static check and all 77 stock UVM CRC
 matches passed. The two guest suites passed 38 P104 and 19 P100 tests.
+
+### Physical P104 FECS method 0x21 A/B on the alternate GR path
+
+This warm-host comparison uses the older PR #358-derived test branch.
+Stock NVIDIA 580.178.04 created a
+CUDA context and verified a 4096-byte copy on the P104 before each
+switch. The two test modules differ only in the argument passed to
+FECS method `0x21` on this P104. The common observation patch is
+based on `fd34204a` and the candidate patch follows the control.
+
+| Variant | Tested source | Method 0x21 input | Replies to 0x10 / 0x16 / 0x25 / 0x1a | First GR_ACTIVITY after GO_IDLE | CUDA |
+| --- | --- | ---: | --- | ---: | --- |
+| Control | `831f3038` | `0x7fffffff` | `0xd5800 / 0xa0800 / 0x3500 / 0xcf600` | `0x03200021` | `cuInit=100` |
+| Candidate | `ad443631` | `0x3fffffff` | `0xd5800 / 0xa0800 / 0x3500 / 0xcf600` | `0x03200021` | `cuInit=100` |
+
+Both variants timed out at the first GO_IDLE in both kernel attempts.
+The stock argument alone did not change the FECS responses or this
+failure. The earlier stock trace on the same board returned
+`0x6c100 / 0xa0800 / 0x3600 / 0xcf600` and read zero activity after
+GO_IDLE. In each variant both direct binds passed the corresponding
+teardown checks. Stock ownership was restored without reboot.
+
+Module static checks passed on both test binaries. Module SHA-256:
+control `0abfc9a2f9e7e6e63e8c7f8cc01b48c1bc187f6d1ebf9b00f008bcb62c3c5020`,
+candidate `fde5c60cf0f911c3ba017497f02d8d97c25fb3c0699a6107e87451f17df1f86d`.
+Kernel log SHA-256:
+control `c37691f6c8a573fe826f7270fb57815daff96a325c2d24ad2ec03a97ef9919f6`,
+candidate `87863be883a76bdc4d19caa7ee7e55d99b8cfb47d4c08041a44cad220c03bb73`.
