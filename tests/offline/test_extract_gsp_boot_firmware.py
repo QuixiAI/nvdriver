@@ -48,9 +48,9 @@ def _make_bindata_pvt_elf64(chip_key: str) -> tuple[bytes, dict[int, bytes]]:
 
     bl_desc = struct.pack("<6I", 0xfd, 0, 0, 0x200, 0x200, 0x100)
     bl_img = bytes(range(128))
-    payloads.append(
-        (30, "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data", bl_desc, bl_desc, 0)
-    )
+    # Keep compressed kind 31 on a direct-symbol relocation and put uncompressed
+    # kind 30 (with non-8-byte size padded in .rodata) last so STT_SECTION + addend
+    # relocation loss causes a metadata/length mismatch instead of silent fallback.
     payloads.append(
         (
             31,
@@ -58,6 +58,16 @@ def _make_bindata_pvt_elf64(chip_key: str) -> tuple[bytes, dict[int, bytes]]:
             bl_img,
             _raw_deflate(bl_img),
             0x01 | 0x08,
+        )
+    )
+    bl_desc_unaligned = bl_desc + b"\xaa\xbb\xcc"
+    payloads.append(
+        (
+            30,
+            "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data",
+            bl_desc_unaligned,
+            bl_desc_unaligned,
+            0,
         )
     )
 
@@ -195,6 +205,19 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
                 seen_kinds.add(kind)
                 self.assertEqual(pack[off : off + size], expected[kind])
             self.assertEqual(seen_kinds, set(expected.keys()))
+            parsed_syms = extractor._parse_elf_symbols(blob)
+            self.assertIn(
+                "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_storage_pvt",
+                parsed_syms,
+            )
+
+    def test_truncated_elf64_section_table_exits_cleanly(self) -> None:
+        blob, _ = _make_bindata_pvt_elf64("ga102")
+        # Truncate partway through the section header table after a valid 64-byte ELF header.
+        truncated = blob[:-16]
+        with self.assertRaises(SystemExit) as ctx:
+            extractor._parse_elf_symbols(truncated)
+        self.assertIn("section header table", str(ctx.exception))
 
     def test_explicit_rm_object_overrides_nv_rs_620_src_and_env_only_fallback_works(self) -> None:
         blob, expected = _make_bindata_pvt_elf64("ga102")

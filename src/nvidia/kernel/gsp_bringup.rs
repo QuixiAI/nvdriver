@@ -1949,11 +1949,6 @@ fn sysmem_rpc_call_tracked<H: GspCallHost>(
             nv_rs_gsp_queue_sync_page(q_handle, off);
         }
     };
-    let sync_w_580 = || unsafe {
-        if !q_handle.is_null() {
-            nv_rs_gsp_queue_sync_write(q_handle);
-        }
-    };
 
     for _ in 0..polls {
         let shared_mem = shared.as_mut_slice();
@@ -2047,7 +2042,7 @@ fn sysmem_rpc_call_tracked<H: GspCallHost>(
             }
             GspAbiVersion::R580 => {
                 let recv = queue
-                    .recv_one_580(shared_mem, scratch, sync_r, sync_w_580)
+                    .recv_one_580(shared_mem, scratch, sync_r, sync_w_page)
                     .map_err(|e| (e, true))?;
                 match recv {
                     Some((_seq, rpc, plen)) => {
@@ -9932,7 +9927,7 @@ fn wait_gsp_init_done_live(
                 shared.as_mut_slice(),
                 scratch,
                 || unsafe { nv_rs_gsp_queue_sync_read(q_handle) },
-                || unsafe { nv_rs_gsp_queue_sync_write(q_handle) },
+                |off| unsafe { nv_rs_gsp_queue_sync_page(q_handle, off) },
             )
             .map_err(status_errno)?;
         match recv {

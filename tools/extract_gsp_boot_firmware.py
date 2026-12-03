@@ -232,11 +232,22 @@ def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
         raise SystemExit("input is not a little-endian ELF64 object")
     (e_shoff,) = struct.unpack_from("<Q", blob, 40)
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", blob, 58)
+    shdr_min_size = struct.calcsize("<IIQQQQIIQQ")
+    if (
+        e_shentsize < shdr_min_size
+        or e_shnum == 0
+        or e_shstrndx >= e_shnum
+        or e_shoff + e_shnum * e_shentsize > len(blob)
+    ):
+        raise SystemExit("truncated or invalid ELF64 section header table")
 
     def sh(idx: int) -> tuple[int, ...]:
         return struct.unpack_from("<IIQQQQIIQQ", blob, e_shoff + idx * e_shentsize)
 
-    shstr_off = sh(e_shstrndx)[4]
+    shstr_hdr = sh(e_shstrndx)
+    shstr_off, shstr_sz = shstr_hdr[4], shstr_hdr[5]
+    if shstr_off > len(blob) or shstr_sz > len(blob) - shstr_off:
+        raise SystemExit("truncated ELF64 section string table")
     # (name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_entsize)
     secs: dict[int, tuple[str, int, int, int, int, int, int, int]] = {}
     for idx in range(e_shnum):

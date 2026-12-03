@@ -372,19 +372,15 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 	return 0;
 }
 
-void nv_rs_gsp_queue_sync_write(void *handle)
+static void gsp_queue_sync_range_for_device(struct nv_rs_gsp_queue *q,
+					    size_t off, size_t len)
 {
-	struct nv_rs_gsp_queue *q = handle;
-	size_t off, end;
+	size_t end;
 
-	if (!q)
+	if (!q || len == 0 || off >= q->total_bytes)
 		return;
-	dma_wmb();
-	/* Only sync the host-written cmdq byte range [4 KiB, 4 KiB + cmdq_bytes);
-	 * syncing exact sub-ranges avoids clobbering adjacent statq 4 KiB slots
-	 * that share a 16 KiB or 64 KiB host page on non-4K kernels. */
-	off = NV_GSP_PAGE_SIZE;
-	end = min_t(size_t, q->total_bytes, NV_GSP_PAGE_SIZE + q->cmdq_bytes);
+	end = min_t(size_t, q->total_bytes,
+		    len > q->total_bytes - off ? q->total_bytes : off + len);
 	while (off < end) {
 		size_t hp = off >> PAGE_SHIFT;
 		size_t page_off = off & (PAGE_SIZE - 1);
@@ -396,21 +392,35 @@ void nv_rs_gsp_queue_sync_write(void *handle)
 	}
 }
 
-void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off)
+void nv_rs_gsp_queue_sync_write(void *handle)
 {
 	struct nv_rs_gsp_queue *q = handle;
-	size_t gsp_off, hp, page_off;
 
 	if (!q)
 		return;
-	gsp_off = byte_off & ~(NV_GSP_PAGE_SIZE - 1);
-	if (gsp_off >= q->total_bytes)
-		return;
-	hp = gsp_off >> PAGE_SHIFT;
-	page_off = gsp_off & (PAGE_SIZE - 1);
 	dma_wmb();
-	dma_sync_single_for_device(q->dev, q->dmas[hp] + page_off,
-				   NV_GSP_PAGE_SIZE, DMA_BIDIRECTIONAL);
+	/* Sync only host-written cmdq regions: the 32-byte TX header (including
+	 * tx_write_ptr at +0x10) and the entry slots [cmdq_off + 4 KiB, cmdq_off + cmdq_bytes).
+	 * Keep cmdq_off + 0x20 (MSGQ_RX_HDR_OFF) out of this sync so non-SWAP_RX
+	 * firmware-written cmdq read pointers are never overwritten under bounced DMA;
+	 * host RX read pointer acks sync explicitly via nv_rs_gsp_queue_sync_page. */
+	gsp_queue_sync_range_for_device(q, NV_GSP_PAGE_SIZE, 0x20);
+	if (q->cmdq_bytes > NV_GSP_PAGE_SIZE) {
+		gsp_queue_sync_range_for_device(q, NV_GSP_PAGE_SIZE * 2,
+						q->cmdq_bytes - NV_GSP_PAGE_SIZE);
+	}
+}
+
+void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off)
+{
+	struct nv_rs_gsp_queue *q = handle;
+
+	if (!q || byte_off >= q->total_bytes)
+		return;
+	dma_wmb();
+	/* Sync the exact 4-byte word (marker or RX read pointer), splitting across
+	 * host/GSP page boundaries if needed without clobbering adjacent fields. */
+	gsp_queue_sync_range_for_device(q, byte_off, 4);
 }
 
 void nv_rs_gsp_queue_sync_read(void *handle)
@@ -557,26 +567,8 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 				}
 			}
 		}
-		if (err || !is_vbios_rom_sig(sig16)) {
-			/* Fallback to PCI Expansion ROM BAR if PROM is inaccessible. */
-			struct pci_dev *pdev = nv_rs_pci_pdev(pci);
-			size_t rom_sz = 0;
-			void __iomem *rom;
-
-			if (!pdev)
-				return -ENOENT;
-			rom = pci_map_rom(pdev, &rom_sz);
-			if (!rom || rom_sz < 512) {
-				if (rom)
-					pci_unmap_rom(pdev, rom);
-				return -ENOENT;
-			}
-			total = min(rom_sz, max_bytes);
-			memcpy_fromio(dst, rom, total);
-			pci_unmap_rom(pdev, rom);
-			*out_bytes = total;
-			return 0;
-		}
+		if (err || !is_vbios_rom_sig(sig16))
+			goto fallback_rom;
 	}
 
 	/* Walk PCI Expansion ROM images from `bios_start` honoring NPDE overrides. */
@@ -645,7 +637,7 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 		u32 val = 0;
 		err = nv_rs_pci_read32(pci, 0x300000ULL + bios_start + off, &val);
 		if (err)
-			return err;
+			goto fallback_rom;
 		dst[off + 0] = (u8)(val & 0xff);
 		dst[off + 1] = (u8)((val >> 8) & 0xff);
 		dst[off + 2] = (u8)((val >> 16) & 0xff);
@@ -653,6 +645,28 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 	}
 	*out_bytes = off;
 	return 0;
+
+fallback_rom: {
+	/* Fallback to PCI Expansion ROM BAR if PROM is inaccessible or fails mid-read. */
+	struct pci_dev *pdev = nv_rs_pci_pdev(pci);
+	size_t rom_sz = 0;
+	void __iomem *rom;
+
+	*out_bytes = 0;
+	if (!pdev)
+		return err ? err : -ENOENT;
+	rom = pci_map_rom(pdev, &rom_sz);
+	if (!rom || rom_sz < 512) {
+		if (rom)
+			pci_unmap_rom(pdev, rom);
+		return err ? err : -ENOENT;
+	}
+	total = min(rom_sz, max_bytes);
+	memcpy_fromio(dst, rom, total);
+	pci_unmap_rom(pdev, rom);
+	*out_bytes = total;
+	return 0;
+}
 }
 
 void nv_rs_gsp_log(struct nv_rs_pci *pci, u32 stage, u32 a, u32 b)

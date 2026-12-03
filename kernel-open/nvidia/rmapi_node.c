@@ -3653,19 +3653,34 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
-                                 gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count);
     {
-        bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
-                             nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
-        schedule_mapper = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
-        mutex_unlock(&nv_rs_rmapi_lock);
-        nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
-    }
-    if (schedule_mapper && !atomic_read(&nv_rs_mapper_stopping)) {
-        atomic_set(&nv_rs_mapper_delay_jiffies, 1);
-        mod_delayed_work(system_wq, &nv_rs_mapper_work, 0);
+        bool had_pending_mappers = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
+        bool mapper_activity = request.command == 0x29;
+        if (request.command == 0x2a && request.size >= 12) {
+            u32 ctrl_cls = (*(const u32 *)(top + 8)) >> 16;
+            if (ctrl_cls == 0x00feu || ctrl_cls == 0x00dau)
+                mapper_activity = true;
+        }
+        result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                     gpu_access, request.command, top, request.size, params, length,
+                                     nested, nested_len, writes, &write_count);
+        {
+            bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
+                                 nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+            schedule_mapper = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
+            mutex_unlock(&nv_rs_rmapi_lock);
+            nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
+        }
+        if (schedule_mapper && !atomic_read(&nv_rs_mapper_stopping)) {
+            if (!had_pending_mappers || mapper_activity) {
+                atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+                mod_delayed_work(system_wq, &nv_rs_mapper_work, 0);
+            } else {
+                unsigned long cur = (unsigned long)atomic_read(&nv_rs_mapper_delay_jiffies);
+                unsigned long max_delay = max(1UL, (unsigned long)(HZ / 10));
+                schedule_delayed_work(&nv_rs_mapper_work, clamp(cur, 1UL, max_delay));
+            }
+        }
     }
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",

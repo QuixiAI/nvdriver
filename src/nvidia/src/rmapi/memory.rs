@@ -309,6 +309,7 @@ fn resources_for_arch(
     params: &mut Params,
     space: Space,
     turing_plus: bool,
+    backing_is_system: bool,
 ) -> Result<(u64, u64), NvStatus> {
     // On pre-Turing (GV100), a depth surface (type 1) needs a depth format which a plain
     // request has not; on Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16)
@@ -354,25 +355,27 @@ fn resources_for_arch(
         let cacheable = if space == Space::System { 2 } else { 1 };
         params.attr2 |= cacheable << 2;
     }
-    // System memory cannot be compressed at all: REQUIRED (1) is refused.
+    // System memory (including FLAG_PROTECTED sysmem normalized via Space::Framebuffer)
+    // cannot be compressed: REQUIRED (1) is refused.
     let compr_req = (params.attr >> 12) & 3;
-    if space == Space::System && compr_req == 1 {
+    if (space == Space::System || backing_is_system) && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
     // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
     // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
-    let effective_compr = if turing_plus && space != Space::System && compr_req != 0 {
-        if page == PAGE_4K {
-            if compr_req == 1 {
-                return Err(status::NOT_SUPPORTED);
+    let effective_compr =
+        if turing_plus && !backing_is_system && space != Space::System && compr_req != 0 {
+            if page == PAGE_4K {
+                if compr_req == 1 {
+                    return Err(status::NOT_SUPPORTED);
+                }
+                0
+            } else {
+                compr_req
             }
-            0
         } else {
-            compr_req
-        }
-    } else {
-        0
-    };
+            0
+        };
     // GV100 uses PITCH (0) or GENERIC_16BX2 (0xfe) with BLOCK_LINEAR (attr bit 17).
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
@@ -1198,7 +1201,7 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus)?;
+        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, false)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -1280,7 +1283,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus)?;
+    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -1410,7 +1413,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }

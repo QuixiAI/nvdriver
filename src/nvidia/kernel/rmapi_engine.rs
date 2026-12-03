@@ -526,6 +526,9 @@ pub struct LiveEngine {
     pub last_map_unconfirmed: bool,
     /// Reclaimed 4 KiB page-table pages from `unmap_in_pdb` ready for reuse by `walk_or_alloc_v2_pte4k`.
     pub free_pt_4k: KernelVec<u64>,
+    /// All 4 KiB page-table pages allocated by this engine's `alloc_vram_pt(0x1000)` so
+    /// `unmap_in_pdb` only reclaims engine-owned leaf tables (never externally owned UVM tables).
+    pub owned_pt_4k: KernelVec<u64>,
 }
 
 impl LiveEngine {
@@ -600,6 +603,7 @@ impl LiveEngine {
             last_throttle: ThermalThrottleLevel::Nominal,
             last_map_unconfirmed: false,
             free_pt_4k: KernelVec::new(),
+            owned_pt_4k: KernelVec::new(),
         }
     }
 
@@ -631,6 +635,7 @@ impl LiveEngine {
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
+        self.owned_pt_4k.clear_and_free();
         for rl in self.uvm_rl_entries.iter_mut() {
             rl.clear_and_free();
         }
@@ -1246,6 +1251,12 @@ impl LiveEngine {
             if let Some(reused) = self.free_pt_4k.pop() {
                 return Some(reused);
             }
+            if !self
+                .owned_pt_4k
+                .reserve_total(self.owned_pt_4k.len().saturating_add(1))
+            {
+                return None;
+            }
         }
         // Keep up to 16 MiB headroom above `vram_floor` so explicit-PDB page tables
         // cannot starve channel instance blocks, runlists, or GR context buffers.
@@ -1255,23 +1266,30 @@ impl LiveEngine {
             return None;
         }
         self.vram_cursor = next;
+        if bytes == 0x1000 {
+            let _ = self.owned_pt_4k.push(next);
+        }
         Some(next)
     }
 
     /// Walks (allocating intermediate tables in VRAM as needed) the 5-level GV100 MMU v2
     /// page table from `pde3` to the 4 KiB PTE table covering `va`.
     #[inline(never)]
-    fn walk_or_alloc_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
-        let mut read_or_alloc = |entry_addr: u64, bytes: u64| -> Option<u64> {
+    fn walk_or_alloc_v2_pte4k(&mut self, pde3: u64, va: u64) -> Result<u64, NvStatus> {
+        let mut read_or_alloc = |entry_addr: u64, bytes: u64| -> Result<u64, NvStatus> {
             let existing = u64::from(self.pramin_read32(entry_addr))
                 | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
-            if (existing & 0x3) == 2 {
-                Some((existing >> 8) << 12)
-            } else {
-                let page = self.alloc_vram_pt(bytes)?;
-                self.pramin_zero(page, bytes);
-                self.pramin_write64(entry_addr, ((page >> 12) << 8) | 2);
-                Some(page)
+            // MMU v2 PDE bits 2:1 = aperture (0 invalid, 1 vidmem, 2/3 sysmem), bit 0 = IS_PTE.
+            match existing & 0x7 {
+                0x2 => Ok((existing >> 8) << 12),
+                0x0 => {
+                    let page = self.alloc_vram_pt(bytes).ok_or(status::NO_MEMORY)?;
+                    self.pramin_zero(page, bytes);
+                    self.pramin_write64(entry_addr, ((page >> 12) << 8) | 2);
+                    Ok(page)
+                }
+                // Refuse to overwrite system-aperture PDEs or large-page PTEs that PRAMIN cannot walk.
+                _ => Err(status::NOT_SUPPORTED),
             }
         };
         let i3 = (va >> 47) & 0x3;
@@ -1299,41 +1317,52 @@ impl LiveEngine {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
-    ) -> Option<()> {
+    ) -> NvStatus {
         self.last_map_unconfirmed = false;
-        if !self.active || self.pci.is_null() || pde3 == 0 || !self.uses_mmu_v2() {
-            return None;
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
         }
         if page_count == 0 {
-            return Some(());
+            return status::OK;
         }
         if (va_base & 0xfff) != 0 {
-            return None;
+            return status::INVALID_ARGUMENT;
         }
         // `va_base` comes from the caller's dmaOffset: refuse a range that wraps or crosses
         // the 49-bit MMU v2 VA limit before any table or PTE is touched.
-        let span = page_count.checked_mul(0x1000)?;
-        let va_end = va_base.checked_add(span)?;
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
-            return None;
+            return status::INVALID_ARGUMENT;
         }
-        start_page.checked_add(page_count)?;
-        let pages_usize = usize::try_from(page_count).ok()?;
+        if start_page.checked_add(page_count).is_none() {
+            return status::INVALID_ARGUMENT;
+        }
+        let Ok(pages_usize) = usize::try_from(page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
         // Resolve and retain all OS DMA page addresses during preflight so Pass 2 never
         // repeats `nv_rs_rmapi_os_page_dma` after writing a partial PTE prefix.
         let mut dma_addrs = AutoKernelVec::<u64>::new();
         if !dma_addrs.0.reserve_total(pages_usize) {
-            return None;
+            return status::NO_MEMORY;
         }
         for k in 0..page_count {
             let mut phys = 0u64;
             if unsafe { nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + k, &mut phys) }
                 != 0
             {
-                return None;
+                return status::INVALID_ADDRESS;
             }
             if dma_addrs.0.push(phys).is_none() {
-                return None;
+                return status::NO_MEMORY;
             }
         }
         // Pass 1: allocate all intermediate page tables before modifying any leaf PTEs so an
@@ -1341,7 +1370,9 @@ impl LiveEngine {
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            self.walk_or_alloc_v2_pte4k(pde3, va)?;
+            if let Err(st) = self.walk_or_alloc_v2_pte4k(pde3, va) {
+                return st;
+            }
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             idx += chunk;
@@ -1349,7 +1380,7 @@ impl LiveEngine {
         // Pre-allocate rollback storage for previous PTE values before touching any leaf PTEs.
         let mut old_ptes = AutoKernelVec::<(u64, u64)>::new();
         if !old_ptes.0.reserve_total(pages_usize) {
-            return None;
+            return status::NO_MEMORY;
         }
         // Pass 2: write leaf PTEs.
         let mut idx = 0u64;
@@ -1364,7 +1395,7 @@ impl LiveEngine {
                         self.last_map_unconfirmed = true;
                     }
                 }
-                return None;
+                return status::INVALID_STATE;
             };
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
@@ -1385,16 +1416,21 @@ impl LiveEngine {
             }
             idx += chunk;
         }
-        if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
+        let flush_st = if !self.flush_bus_checked() {
+            status::TIMEOUT
+        } else {
+            self.flush_tlb_checked(pde3)
+        };
+        if flush_st != status::OK {
             while let Some((addr, prev)) = old_ptes.0.pop() {
                 self.pramin_write64(addr, prev);
             }
             if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
                 self.last_map_unconfirmed = true;
             }
-            return None;
+            return flush_st;
         }
-        Some(())
+        status::OK
     }
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in `pde3`
@@ -1407,7 +1443,7 @@ impl LiveEngine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
-    ) -> Option<()> {
+    ) -> NvStatus {
         self.map_sysmem_in_pdb_full(
             pde3, va_base, os_token, start_page, page_count, 0, false, true,
         )
@@ -1422,8 +1458,10 @@ impl LiveEngine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
-    ) -> Option<()> {
-        let pde3 = self.ensure_rm_default_pdb()?;
+    ) -> NvStatus {
+        let Some(pde3) = self.ensure_rm_default_pdb() else {
+            return status::NO_MEMORY;
+        };
         self.map_sysmem_in_pdb(pde3, va_base, os_token, start_page, page_count)
     }
 
@@ -1440,7 +1478,7 @@ impl LiveEngine {
         let read_next = |entry_addr: u64| -> Option<u64> {
             let existing = u64::from(self.pramin_read32(entry_addr))
                 | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
-            if (existing & 0x3) == 2 {
+            if (existing & 0x7) == 0x2 {
                 Some((existing >> 8) << 12)
             } else {
                 None
@@ -1504,7 +1542,8 @@ impl LiveEngine {
                 for i in 0..chunk {
                     self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
                 }
-                if (chunk == 512 || self.pte4k_all_zero(pte4k))
+                if self.owned_pt_4k.as_slice().contains(&pte4k)
+                    && (chunk == 512 || self.pte4k_all_zero(pte4k))
                     && !empty_tables.0.as_slice().iter().any(|&(_, t)| t == pte4k)
                 {
                     let _ = empty_tables.0.push((pde0_slot, pte4k));
@@ -1570,8 +1609,8 @@ impl LiveEngine {
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            if self.walk_or_alloc_v2_pte4k(pde3, va).is_none() {
-                return status::NO_MEMORY;
+            if let Err(st) = self.walk_or_alloc_v2_pte4k(pde3, va) {
+                return st;
             }
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
@@ -1604,39 +1643,52 @@ impl LiveEngine {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
-    ) -> Option<()> {
+    ) -> NvStatus {
         self.last_map_unconfirmed = false;
-        if !self.active || self.pci.is_null() || pde3 == 0 || !self.uses_mmu_v2() {
-            return None;
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
         }
         let page_count = size.div_ceil(0x1000);
         if page_count == 0 {
-            return Some(());
+            return status::OK;
         }
         if (va_base & 0xfff) != 0 || (vram_phys & 0xfff) != 0 {
-            return None;
+            return status::INVALID_ARGUMENT;
         }
         // `va_base` comes from the caller's dmaOffset: refuse a range that wraps or crosses
         // the 49-bit MMU v2 VA limit before any table or PTE is touched.
-        let span = page_count.checked_mul(0x1000)?;
-        let va_end = va_base.checked_add(span)?;
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
-            return None;
+            return status::INVALID_ARGUMENT;
         }
-        vram_phys.checked_add(span - 1)?;
-        let pages_usize = usize::try_from(page_count).ok()?;
+        if vram_phys.checked_add(span - 1).is_none() {
+            return status::INVALID_ARGUMENT;
+        }
+        let Ok(pages_usize) = usize::try_from(page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
         // Pass 1: allocate all intermediate page tables before modifying any leaf PTEs.
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            self.walk_or_alloc_v2_pte4k(pde3, va)?;
+            if let Err(st) = self.walk_or_alloc_v2_pte4k(pde3, va) {
+                return st;
+            }
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             idx += chunk;
         }
         let mut old_ptes = AutoKernelVec::<(u64, u64)>::new();
         if !old_ptes.0.reserve_total(pages_usize) {
-            return None;
+            return status::NO_MEMORY;
         }
         // Pass 2: write leaf PTEs.
         let mut idx = 0u64;
@@ -1651,7 +1703,7 @@ impl LiveEngine {
                         self.last_map_unconfirmed = true;
                     }
                 }
-                return None;
+                return status::INVALID_STATE;
             };
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
@@ -1672,16 +1724,21 @@ impl LiveEngine {
             }
             idx += chunk;
         }
-        if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
+        let flush_st = if !self.flush_bus_checked() {
+            status::TIMEOUT
+        } else {
+            self.flush_tlb_checked(pde3)
+        };
+        if flush_st != status::OK {
             while let Some((addr, prev)) = old_ptes.0.pop() {
                 self.pramin_write64(addr, prev);
             }
             if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
                 self.last_map_unconfirmed = true;
             }
-            return None;
+            return flush_st;
         }
-        Some(())
+        status::OK
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in `pde3`
@@ -1695,7 +1752,7 @@ impl LiveEngine {
         vram_phys: u64,
         size: u64,
         pte_kind: u8,
-    ) -> Option<()> {
+    ) -> NvStatus {
         self.map_vram_in_pdb_full(pde3, va_base, vram_phys, size, pte_kind, false, false)
     }
 
@@ -1709,8 +1766,10 @@ impl LiveEngine {
         vram_phys: u64,
         size: u64,
         pte_kind: u8,
-    ) -> Option<()> {
-        let pde3 = self.ensure_rm_default_pdb()?;
+    ) -> NvStatus {
+        let Some(pde3) = self.ensure_rm_default_pdb() else {
+            return status::NO_MEMORY;
+        };
         self.map_vram_in_pdb(pde3, va_base, vram_phys, size, pte_kind)
     }
 
@@ -4382,14 +4441,7 @@ impl Engine for LiveEngine {
         start_page: u64,
         page_count: u64,
     ) -> NvStatus {
-        if self
-            .map_rm_default_sysmem(va, os_token, start_page, page_count)
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_rm_default_sysmem(va, os_token, start_page, page_count)
     }
 
     fn map_default_vram(
@@ -4400,14 +4452,7 @@ impl Engine for LiveEngine {
         size: u64,
         pte_kind: u8,
     ) -> NvStatus {
-        if self
-            .map_rm_default_vram(va, vram_phys, size, pte_kind)
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_rm_default_vram(va, vram_phys, size, pte_kind)
     }
 
     fn unmap_default_vram(&mut self, _gpu: u32, va: u64, size: u64) {
@@ -4449,14 +4494,7 @@ impl Engine for LiveEngine {
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
-        if self
-            .map_sysmem_in_pdb(pdb_phys, va, os_token, start_page, page_count)
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_sysmem_in_pdb(pdb_phys, va, os_token, start_page, page_count)
     }
 
     fn map_space_sysmem_with_flags(
@@ -4482,16 +4520,9 @@ impl Engine for LiveEngine {
             };
             pdb
         };
-        if self
-            .map_sysmem_in_pdb_full(
-                target_pdb, va, os_token, start_page, page_count, pte_kind, read_only, volatile,
-            )
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_sysmem_in_pdb_full(
+            target_pdb, va, os_token, start_page, page_count, pte_kind, read_only, volatile,
+        )
     }
 
     fn map_space_vram(
@@ -4506,14 +4537,7 @@ impl Engine for LiveEngine {
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
-        if self
-            .map_vram_in_pdb(pdb_phys, va, vram_phys, size, pte_kind)
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_vram_in_pdb(pdb_phys, va, vram_phys, size, pte_kind)
     }
 
     fn map_space_vram_with_flags(
@@ -4538,16 +4562,9 @@ impl Engine for LiveEngine {
             };
             pdb
         };
-        if self
-            .map_vram_in_pdb_full(
-                target_pdb, va, vram_phys, size, pte_kind, read_only, volatile,
-            )
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_vram_in_pdb_full(
+            target_pdb, va, vram_phys, size, pte_kind, read_only, volatile,
+        )
     }
 
     fn unmap_space(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
@@ -5137,7 +5154,7 @@ impl Engine for LiveEngine {
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
-            if let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) {
+            if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) {
                 let pte_idx = (va >> 12) & 0x1ff;
                 self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
                 self.flush_bus();

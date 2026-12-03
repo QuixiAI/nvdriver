@@ -516,6 +516,7 @@ impl SysmemGspQueue {
             || (size as usize) > GSP_STATQ_BYTES_620
             || (size as usize) < MSG_PAGE_BYTES
             || entry_off < 32
+            || (entry_off & 3) != 0
             || entry_off > (size as usize) - MSG_PAGE_BYTES
             || msg_count != ((size as usize - entry_off) / MSG_PAGE_BYTES) as u32
         {
@@ -1256,7 +1257,7 @@ impl SysmemGspQueue {
         shared_mem: &mut [u8],
         scratch: &mut [u8],
         mut sync_read: impl FnMut(),
-        mut sync_write: impl FnMut(),
+        mut sync_write_at: impl FnMut(usize),
     ) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
         if !self.statq_linked || self.statq_count == 0 {
             return Ok(None);
@@ -1320,7 +1321,7 @@ impl SysmemGspQueue {
             self.statq_off + self.statq_rx_hdr_off
         };
         wr_u32_le(shared_mem, read_ptr_off, new_read);
-        sync_write();
+        sync_write_at(read_ptr_off);
         self.rx_read_ptr = new_read;
         self.rx_seq = seq.wrapping_add(1);
         Ok(Some((seq, rpc, payload_len)))

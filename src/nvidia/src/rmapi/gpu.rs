@@ -9336,11 +9336,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .is_some_and(|f| f.is_gsp_rm());
-                let base = if is_gsp || object.class != memory::CLASS_USERMODE {
-                    0xbb_0000
-                } else {
-                    0x81_0000
-                };
+                let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
                 // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
                 let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
                 self.register_window(object, base, 0x1_0000, true, bar1)
