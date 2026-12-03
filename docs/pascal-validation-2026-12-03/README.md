@@ -781,3 +781,27 @@ The module static check and UVM bridge checks passed, with 77/77 exact
 stock CRC matches. Staged both VFIO guest plans with module SHA-256
 `ee2fca8732ea2f5708c38d69a1efc147bcacf207a0cdaac99dd93f311c4f3eb8`.
 No physical boots were performed with this module.
+
+## P104 isolated retest with upstream PR 432
+
+One P104-100 was passed through to Q35/KVM. The guest used NVIDIA
+580.178.04 userspace and module SHA-256
+`27ffb80bd6b4d695856db67d945347e6776a764b625f8bc048cd35609329302d`,
+built from our `cf5d8c9` plus upstream PR #432 at `4d2d406`.
+All five tests selected by the `gp102` filter, the module static check,
+and the UVM bridge check (77/77 stock CRCs) passed.
+
+- Early CSTATUS (`4c470078`) and late CSTATUS (`4c47007c`) both
+  read zero. Capacity validation rejected the observed value
+  (`4c470077=2`).
+- At channel allocation, the runtime reported a missing BAR1 USERD
+  binding (`4c470079=1`). RM returned `0xc06f=0x56`. CUDA reached
+  `cuDeviceGet` and returned `801` at `cuDevicePrimaryCtxRetain`.
+- The guest did not reach `0xc0b5`, the CUDA copy or model inference.
+  A prior stock P104 trace contains 16 successful `0xc0b5` allocations
+  and a verified 4096-byte CUDA copy. This is a separate baseline.
+- QEMU powered off cleanly with exit 0. The host rebooted and both
+  GPUs were visible again under NVIDIA 580.178.04.
+
+The PR's class exposure will be testable on P104 once the channel
+allocation succeeds. This run used the PR as an isolated trial.
