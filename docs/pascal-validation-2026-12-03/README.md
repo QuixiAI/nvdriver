@@ -857,3 +857,23 @@ and a mailbox predicate. Its exact correspondence with the stock
 early PMU stage must be established before changing the normal
 runtime path. Captured payload bytes and live addresses are not
 included in this report.
+
+## Physical GP104 board-ROM DEVINIT under the same owner
+
+The P104-only Q35/KVM guest used `stage-only` on `1c7e77c`, with
+module SHA-256
+`ee2fca8732ea2f5708c38d69a1efc147bcacf207a0cdaac99dd93f311c4f3eb8`.
+The physical card began at `POST=0`, `CSTATUS=0`. The board-ROM
+PIO path completed all 17 phases. The stage-5 sample returned
+`POST=2`, `CSTATUS=0x208`, mailbox `0x40007007` and private
+generation 1, with the PCI quiet check satisfied. The guest verifier
+reported `P104_SAME_OWNER_RESULT stage-only private-owner` and
+the guest shut down with exit 0.
+
+The confirmed board-ROM PIO path reaches the same observed POST and
+capacity values as the earlier stock sequence, despite the different
+early PMU loading method. This checkpoint ends before scratch
+reservation, signed ACR, BAR1 USERD and CUDA. The P104 was restored
+to stock NVIDIA in place and the host boot ID did not change.
+The next `pmu-prepare-fbq` image was staged only, using the
+observed 8 GiB capacity and the pinned GP10x and WPR inputs.
