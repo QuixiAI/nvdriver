@@ -97,7 +97,8 @@ impl BoardOutputs {
     /// - Rejects out-of-bounds offsets with [`NV_ERR_INVALID_OFFSET`].
     /// - Rejects invalid DCB versions, signatures (`!= 0x4edcbdcb`), or non-8-byte
     ///   device entries with [`NV_ERR_INVALID_DATA`].
-    /// - Terminates cleanly on `Dcb4xDeviceEntry::is_eol()` (`dev_type == 0xf`) or
+    /// - Skips `Dcb4xDeviceEntry::is_skip()` (`dev_type == 0xf`) entries and
+    ///   terminates cleanly on `Dcb4xDeviceEntry::is_eol()` (`dev_type == 0xe`) or
     ///   an all-zero path word (`raw_path == 0`).
     /// - Optionally decodes the DCB connector table when present and pairs each
     ///   output's `connector_index` with its [`DcbConnectorEntry`].
@@ -150,6 +151,9 @@ impl BoardOutputs {
             let entry = Dcb4xDeviceEntry::decode(raw_path, raw_caps);
             if entry.is_eol() {
                 break;
+            }
+            if entry.is_skip() {
+                continue;
             }
             if out.count >= MAX_BOARD_OUTPUTS {
                 return Err(NV_ERR_BUFFER_TOO_SMALL);
@@ -276,25 +280,25 @@ mod tests {
             (dcb_path(6, 1, 0xf, 1, 0x2), 0x10), // DP on conn 1
             (dcb_path(6, 2, 0xf, 2, 0x4), 0x10), // DP on conn 2
             (dcb_path(2, 3, 0xf, 3, 0x8), 0x10), // HDMI/TMDS on conn 3
-            (0x0000_000f, 0),                    // EOL
+            (0x0000_000e, 0),                    // EOL
         ];
-        // Connector types: 0x46 = DP, 0x61 = HDMI-A
-        let conns = [0x0010_0046, 0x0020_0146, 0x0040_0246, 0x0080_0361];
+        // Connector types: 0x46 = DP (loc 3, Hotplug C = bit 16), 0x61 = HDMI-A (loc 0, Hotplug A = bit 12)
+        let conns = [0x0001_0346, 0x0000_1146, 0x0000_2246, 0x0000_1061];
         let img = make_dcb41_image(&entries, &conns);
         let board = BoardOutputs::enumerate(&img, 64).expect("valid consumer DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 4);
         assert_eq!(board.connector_count(), 4);
+        let conn0 = board.get(0).unwrap().connector.unwrap();
         assert!(board.get(0).unwrap().is_dp());
-        assert_eq!(
-            board.get(0).unwrap().connector.unwrap().connector_type,
-            0x46
-        );
+        assert_eq!(conn0.connector_type, 0x46);
+        assert_eq!(conn0.location, 3);
+        assert_eq!(conn0.hotplug_mask, 0x04);
+        let conn3 = board.get(3).unwrap().connector.unwrap();
         assert!(board.get(3).unwrap().is_tmds());
-        assert_eq!(
-            board.get(3).unwrap().connector.unwrap().connector_type,
-            0x61
-        );
+        assert_eq!(conn3.connector_type, 0x61);
+        assert_eq!(conn3.location, 0);
+        assert_eq!(conn3.hotplug_mask, 0x01);
         assert_eq!(
             board.validate_heads(&DisplayProfile::for_family(ArchFamily::Ampere)),
             Ok(())
@@ -302,8 +306,24 @@ mod tests {
     }
 
     #[test]
+    fn skips_type_f_and_stops_on_type_e() {
+        let entries = [
+            (dcb_path(6, 0, 0x1, 0, 0x1), 0x10), // DP
+            (0x0000_000f, 0),                    // Skip (0xf)
+            (dcb_path(2, 1, 0x2, 1, 0x2), 0x10), // TMDS
+            (0x0000_000e, 0),                    // EOL (0xe)
+            (dcb_path(6, 2, 0x4, 2, 0x4), 0x10), // After EOL — must not be read
+        ];
+        let img = make_dcb41_image(&entries, &[]);
+        let board = BoardOutputs::enumerate(&img, 64).expect("valid DCB");
+        assert_eq!(board.output_count(), 2);
+        assert!(board.get(0).unwrap().is_dp());
+        assert!(board.get(1).unwrap().is_tmds());
+    }
+
+    #[test]
     fn enumerates_headless_datacenter_sku() {
-        let entries = [(0x0000_000f, 0)];
+        let entries = [(0x0000_000e, 0)];
         let img = make_dcb41_image(&entries, &[]);
         let board = BoardOutputs::enumerate(&img, 64).expect("valid headless DCB");
         assert!(board.is_headless());
@@ -344,7 +364,7 @@ mod tests {
 
     #[test]
     fn ignores_disabled_connector_table_version_zero() {
-        let entries = [(dcb_path(6, 0, 0x1, 0, 0x1), 0x10), (0x0000_000f, 0)];
+        let entries = [(dcb_path(6, 0, 0x1, 0, 0x1), 0x10), (0x0000_000e, 0)];
         let conns = [0x0010_0046];
         let mut img = make_dcb41_image(&entries, &conns);
         // DCB 4.x spec: connector table version 0 disables the table.
