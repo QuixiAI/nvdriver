@@ -642,10 +642,16 @@ mod tests {
         let rom_path = std::env::var_os("NV_RS_P104_BOARD_ROM").expect("set the captured ROM path");
         let raw = std::fs::read(rom_path).expect("read the captured board ROM");
         let program = vbios_devinit::parse_gp104_board_devinit(&raw).expect("parse board DEVINIT");
-        assert!(!program.boot.is_empty() && !program.code.is_empty() && !program.data.is_empty());
-        // Upper bounds of the 16-bit PIO ports. Actual HWCFG is a live requirement.
+        // Board ROM PIO and the early stock host-DMA bootstrap are different paths.
+        assert_eq!((program.boot_dest, program.code_dest, program.entry), (0, 0x100, 0));
+        assert_eq!((program.data_dest, program.args), (0, 0x58));
+        assert_eq!(
+            (program.boot.len(), program.code.len(), program.data.len()),
+            (0x100, 0x3c30, 0x500),
+        );
         let mut io = Mock {
-            hwcfg: 0x20100,
+            // Physical stock capture, BAR0 0x10a108 immediately before the early IMEM copy.
+            hwcfg: 0x400e0100,
             ..Mock::default()
         };
         inspect_p104_cold_devinit(&mut io, &raw).expect("board layout fits the PIO ports");
