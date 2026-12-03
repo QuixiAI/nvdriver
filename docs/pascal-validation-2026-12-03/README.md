@@ -346,3 +346,26 @@ staged with module SHA-256
 
 This revision was not run on physical hardware. The separate signed
 SEC2 transport and ordinary runtime activation are still pending.
+
+## GP104 signed SEC2 and retained WPR checkpoint
+
+The signed-only VFIO diagnostic uses the same private GP104 PCI owner and
+scratch reservation from the previous checkpoint. The guest binds firmware
+lookup to its own initramfs directory and checks the exact firmware pack
+and WPR input before loading the module. It requires fresh scratch and
+WPR bounds before stage 11. The expected protected interval is
+[0x1fcd00000, 0x1fcde0000), and PCI quiescence is rechecked after the
+signed bootstrap. Stage 11 leaves the GPU private and the runtime blocked.
+
+On Linux 7.0.0-44, 1337 Rust tests passed (152 ignored) and the signed
+SEC2/WPR archive replay passed separately. All 31 P104 guest tests,
+module static checks and UVM bridge checks passed, with 77/77 stock
+CRC matches. A QEMU guest with no PCI passthrough verified the kernel
+firmware lookup path and both pinned input digests.
+
+The stage 11 guest was prepared with module SHA-256
+9a7ca882e1d3030a980907d1f8e8ea998c6922e2bde88b70737b8aa2f69efd46.
+This module has not executed signed SEC2 on the physical P104.
+FECS, hardware retirement, CUDA and model inference remain unverified
+for this revision. The firmware and captured WPR input are local
+diagnostic artifacts.
