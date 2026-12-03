@@ -185,7 +185,7 @@ fn complete_holds_and_matches_measured_stock_cstatus() {
     assert!(c.post_confirmed);
     assert_eq!(c.expected_cstatus, 0x209);
     assert!(c.cstatus_matches_stock_checkpoint);
-    assert!(c.memory_ready);
+    assert!(!c.memory_ready);
     assert_eq!(a.state(), State::CompleteHeld);
     assert!(a.into_clean_transport().is_err())
 }
@@ -231,7 +231,7 @@ fn inspected_can_repeat_full_preflight_then_consume_once() {
     let mut a = Attempt::new(f);
     a.inspect(&mut s).unwrap();
     let c = a.run_once(OPT_IN_TOKEN, &mut s).unwrap();
-    assert!(c.memory_ready);
+    assert!(!c.memory_ready);
     assert_eq!(a.state(), State::CompleteHeld);
     assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1001);
 }

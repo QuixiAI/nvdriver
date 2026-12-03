@@ -307,7 +307,9 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             post_confirmed: true,
             expected_cstatus: 0x209,
             cstatus_matches_stock_checkpoint: cstatus_matches,
-            memory_ready: cstatus_matches,
+            // CSTATUS remains a checkpoint only. Memory admission belongs to
+            // the separate two-snapshot FBPA handoff.
+            memory_ready: false,
         })
     }
 }

@@ -2368,12 +2368,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         );
     }
     let mut cstatus = None;
-    let probed_vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
-        let value = guard.read(reg).ok();
-        if reg == 0x0010_0ce0 {
-            cstatus = value;
-        }
-        value
+    let transferred_vram = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        lease.gp100_handoff_vram()
+    } else {
+        None
+    };
+    let probed_vram_bytes = transferred_vram.or_else(|| {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
+            let value = guard.read(reg).ok();
+            if reg == 0x0010_0ce0 {
+                cstatus = value;
+            }
+            value
+        })
     });
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(

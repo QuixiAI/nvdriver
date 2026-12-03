@@ -76,6 +76,9 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Capacity correlated by the cold-owner handoff from two identical FBPA
+    // snapshots and CSTATUS. Zero means no handoff; it is not engine readiness.
+    gp100_handoff_vram: AtomicU64,
     #[cfg(not(nv_rs_edu_guest))]
     gp104_scratch_preflight: AtomicU64,
 }
@@ -438,6 +441,14 @@ impl GpuLease {
         } else {
             Some(nv_rs_core::gpu::hbm_clock::HbmCoeff(raw))
         }
+    }
+    pub(crate) fn gp100_handoff_vram(&self) -> Option<u64> {
+        let bytes = unsafe {
+            (*self.raw.as_ptr())
+                .gp100_handoff_vram
+                .load(Ordering::Acquire)
+        };
+        (bytes != 0).then_some(bytes)
     }
     /// Reserves a module-lifetime baseline retention slot BEFORE any GP100 HBMPLL write.
     /// Returns `false` if the retention table is full (caller must leave the GPU at stock).
@@ -896,6 +907,7 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp100_handoff_vram: AtomicU64::new(0),
                 #[cfg(not(nv_rs_edu_guest))]
                 gp104_scratch_preflight: AtomicU64::new(0),
             })
@@ -919,7 +931,9 @@ impl KernelGpu {
         if pending_hbm != 0 {
             let dsn = unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) };
             let retained = match self.pci_identity {
-                Some(id) => retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm),
+                Some(id) => {
+                    retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm)
+                }
                 None => false,
             };
             if !retained {
@@ -1159,6 +1173,93 @@ unsafe fn prepare_owned(
         }
     }
 }
+
+static GP100_HANDOFF_OWNER: AtomicU64 = AtomicU64::new(0);
+
+/// Prepare the normal managed owner from the already-retained GP100 cold
+/// owner. This creates CPU/DMA bookkeeping but performs no MMIO reset. The
+/// caller must pass the same owner and PCI tokens encoded in both snapshots.
+/// A successful return consumes the caller's uninitialized `storage` exactly
+/// like `nv_rs_gpu_prepare_owned`; ACR/FECS/PFIFO remain uninitialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_prepare_owned_gp100_handoff(
+    pci: *mut c_void,
+    info: *const ProbeInfo,
+    storage: *mut KernelGpu,
+    owner: *mut c_void,
+    destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    retry: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    first: *const nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
+    second: *const nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
+    admitted_bytes: *mut u64,
+) -> i32 {
+    unsafe {
+        if !valid(info)
+            || !valid(storage)
+            || !valid(first)
+            || !valid(second)
+            || !valid(admitted_bytes)
+            || owner.is_null()
+            || pci.is_null()
+        {
+            return -22;
+        }
+        let (Some(destroy), Some(retry)) = (destroy, retry) else {
+            return -22;
+        };
+        let operation = match (lock, unlock) {
+            (Some(lock), Some(unlock)) => Some(Operation { lock, unlock }),
+            (None, None) => None,
+            _ => return -22,
+        };
+        let probe = ptr::read(info);
+        if probe.vendor != 0x10de
+            || probe.device != 0x15f8
+            || probe.subvendor != 0x10de
+            || probe.subdevice != 0x118f
+            || probe.boot0 != nv_rs_core::gpu::gp100_runtime_handoff::GP100_BOOT0
+        {
+            return -19;
+        }
+        let evidence =
+            match nv_rs_core::gpu::gp100_runtime_handoff::validate_pair(&*first, &*second) {
+                Ok(evidence) => evidence,
+                Err(_) => return -5,
+            };
+        if evidence.owner_cookie != owner as usize as u64
+            || evidence.pci_cookie != pci as usize as u64
+        {
+            return -18;
+        }
+        // Consume this module-lifetime transfer before constructing managed
+        // state.  A failed construction remains consumed: retrying against an
+        // owner whose exact teardown state is unknown would not be fail-closed.
+        if GP100_HANDOFF_OWNER
+            .compare_exchange(0, evidence.owner_cookie, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return -16;
+        }
+        match KernelGpu::prepare(pci, probe) {
+            Ok(mut gpu) => {
+                gpu.cleanup = Some(Cleanup {
+                    owner,
+                    destroy,
+                    retry,
+                    operation,
+                });
+                gpu.gp100_handoff_vram
+                    .store(evidence.bytes, Ordering::Release);
+                ptr::write(admitted_bytes, evidence.bytes);
+                gpu.write_into(storage);
+                0
+            }
+            Err(error) => error,
+        }
+    }
+}
 /// # Safety
 /// Storage is live through a base reference or lease; caller serializes legacy
 /// base close with first lookup. Managed owner storage always returns Busy and
@@ -1320,7 +1421,12 @@ fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
     false
 }
 
-fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) -> bool {
+fn retain_gp100_baseline_for_identity(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+    baseline: u32,
+) -> bool {
     if baseline == 0 {
         return true;
     }
@@ -1329,9 +1435,9 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
         if slot.bdf_key.load(Ordering::Acquire) == key {
             slot.dsn.store(dsn, Ordering::Release);
             slot.boot0.store(boot0, Ordering::Release);
-            let _ = slot
-                .baseline
-                .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
+            let _ =
+                slot.baseline
+                    .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
             return true;
         }
     }
@@ -1422,12 +1528,8 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
         } else {
             if let Some(id) = (*storage).pci_identity {
                 let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
-                let _ = retain_gp100_baseline_for_identity(
-                    id,
-                    dsn,
-                    (*storage).boot.boot0,
-                    baseline,
-                );
+                let _ =
+                    retain_gp100_baseline_for_identity(id, dsn, (*storage).boot.boot0, baseline);
             }
             -5
         }

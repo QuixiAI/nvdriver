@@ -87,6 +87,7 @@ pub mod gp100_vbios_devinit;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
 pub mod gp100_vfio_devinit;
+pub mod gp100_runtime_handoff;
 pub mod gr_fecs_start;
 pub mod gr_golden;
 pub mod gr_images;
