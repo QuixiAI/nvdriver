@@ -152,7 +152,7 @@ mod tests {
         let length = write_header(&PERF_PMGR_SEQUENCE[7], &mut buf);
         assert_eq!(length, 0x30);
         assert_eq!(buf[0], 0x01); // RM_PMU_BOARDOBJGRP_TYPE_E32
-        assert_eq!(buf[1], 32); // slot capacity
+        assert_eq!(buf[1], 0xff); // stock group-header byte 1
         assert_eq!(buf[2], pmu_pmgr::CLASS_PWR_DEVICE);
         for byte in &buf[12..length] {
             assert_eq!(*byte, 0);
