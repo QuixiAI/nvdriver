@@ -239,6 +239,24 @@ class GuestTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(guest.Unconfirmed):
                 guest.evidence(log, marker, "run", None, handoff=True, signed_acr=True)
 
+    def test_signature_probe_requires_stable_consistent_readbacks(self):
+        handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
+        proof = ("signature selector proof: selector=00100000 debug=1 pmc=40000000 "
+                 "cpuctl=00000020 dmactl=00000080 samples=2 stable=1 firmware_writes=0 runtime=blocked")
+        records = (RUN, AFTER, PRE_ACR, FIRMWARE, handoff)
+        self.results["run-once"] = (*records, proof)
+        self.invoke("signature-only")
+        invalid = (
+            proof.replace("debug=1", "debug=0"), proof.replace("stable=1", "stable=0"),
+            proof.replace("00100000", "badf0000"), proof.replace("firmware_writes=0", "firmware_writes=1"),
+        )
+        for terminal in invalid:
+            marker = "isolated-selector-marker"
+            log = "\n".join((marker, guest.PREFIX + PROVENANCE,
+                             *(guest.PREFIX + line for line in (*records, terminal))))
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(guest.Unconfirmed):
+                guest.evidence(log, marker, "run", None, handoff=True, signature_proof=True)
+
     def test_p100_signed_cli_uses_only_gp100_firmware(self):
         firmware = self.root / "gp100.fw"
         args = [

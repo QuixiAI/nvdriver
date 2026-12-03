@@ -18,10 +18,11 @@ PCI = {
 }
 DRIVER = "nvidia_rs_gp100_cold"
 RESULT = "P100_DEVINIT_RESULT"
-PRIVATE_MODES = ("handoff-only", "signed-only")
+PRIVATE_MODES = ("handoff-only", "signature-only", "signed-only")
 MODES = ("inspect", "run-once", *PRIVATE_MODES)
 PRIVATE_RESULTS = {
     "handoff-only": f"{RESULT} handoff-only private-prepared",
+    "signature-only": f"{RESULT} signature-only selector-verified",
     "signed-only": f"{RESULT} signed-only acr-verified",
 }
 HANDOFF_BYTES = 16 << 30
@@ -41,6 +42,10 @@ PRE_ACR = r"pre-ACR checkpoint: boot0=130000a1 post=([0-9a-f]{8}) cstatus=000002
 FIRMWARE = r"firmware checkpoint: records=(10) image=(12288) metadata=(36) signatures=(3) runtime=blocked"
 SIGNED_ACR = ("signed ACR checkpoint: mailbox=00000000 post=00000002 cstatus=00000209 "
               "wpr=03fcd002/03fcd603 dma=absent runtime=blocked")
+SIGNATURE_PROOF = re.compile(
+    r"signature selector proof: selector=([0-9a-f]{8}) debug=([01]) pmc=([0-9a-f]{8}) "
+    r"cpuctl=([0-9a-f]{8}) dmactl=([0-9a-f]{8}) samples=2 stable=1 firmware_writes=0 runtime=blocked"
+)
 REFUSAL = r"refusal: action=(inspect|run) stage=([a-z-]+) errno=(-[1-9][0-9]*) consumed=0"
 PROBE_REFUSAL = re.compile(
     rf"(?:{DRIVER}|pci) {re.escape(BDF)}: cold DEVINIT probe refusal: stage=([a-z0-9-]+) errno=(-[1-9][0-9]*)"
@@ -70,7 +75,7 @@ def after_marker(log, marker):
     return messages[markers[0] + 1:]
 
 
-def evidence(log, marker, action, write_error, *, handoff=False, signed_acr=False):
+def evidence(log, marker, action, write_error, *, handoff=False, signed_acr=False, signature_proof=False):
     records = [
         line.removeprefix(PREFIX) for line in after_marker(log, marker)
         if line.startswith(PREFIX)
@@ -109,7 +114,7 @@ def evidence(log, marker, action, write_error, *, handoff=False, signed_acr=Fals
         raise Refused(f"run refused before writes, phase={result['phase']}, syscall={write_error}")
     samples = [(i, re.fullmatch(AFTER, line)) for i, line in enumerate(records)
                if line.startswith("after: ")]
-    if not (core_success and (success or signed_acr)
+    if not (core_success and (success or signed_acr or signature_proof)
             and (result["state"], result["phase"], result["consumed"]) == ("5", "9", "1")
             and result["last_write"] != "000000" and post_sane and post & 2 and physical == ("00000209", "0")
             and len(samples) == 1 and samples[0][0] > index and samples[0][1]):
@@ -147,6 +152,18 @@ def evidence(log, marker, action, write_error, *, handoff=False, signed_acr=Fals
             raise Unconfirmed(f"signed ACR did not confirm the same-owner WPR checkpoint, syscall={write_error}")
     elif signed_records:
         raise Unconfirmed("signed ACR checkpoint observed outside signed-only")
+    proof_records = [(i, SIGNATURE_PROOF.fullmatch(line)) for i, line in enumerate(records)
+                     if line.startswith("signature selector proof: ")]
+    if signature_proof:
+        if (not handoff or not success or len(proof_records) != 1
+                or proof_records[0][0] <= handoff_records[0][0] or not proof_records[0][1]):
+            raise Unconfirmed(f"signature selector did not confirm two stable read-only samples, syscall={write_error}")
+        selector, debug, *registers = proof_records[0][1].groups()
+        if (any(value == "ffffffff" or value.startswith("bad") for value in (selector, *registers))
+                or bool(int(selector, 16) & (1 << 20)) != (debug == "1")):
+            raise Unconfirmed("signature selector proof disagrees with the sampled hardware mode")
+    elif proof_records:
+        raise Unconfirmed("signature selector proof observed outside signature-only")
 
 
 def check_device(root, dev, *, bound):
@@ -204,6 +221,7 @@ def run_guest(mode, root, module, expected_sha, cmdline, load, mark, write, read
                 read_log(), marker, action, error,
                 handoff=mode in PRIVATE_MODES and action == "run",
                 signed_acr=mode == "signed-only" and action == "run",
+                signature_proof=mode == "signature-only" and action == "run",
             )
         except (OSError, subprocess.SubprocessError) as exc:
             if action == "run":
@@ -225,7 +243,9 @@ def main():
     params = [f"gp100_vfio_target={BDF}"]
     if args.mode in PRIVATE_MODES:
         params.append("gp100_vfio_prepare_private=1")
-    if args.mode == "signed-only":
+    if args.mode == "signature-only":
+        params.append("gp100_vfio_signature_probe=1")
+    elif args.mode == "signed-only":
         params.append("gp100_vfio_signed_acr=1")
     try:
         run_guest(

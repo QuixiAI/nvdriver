@@ -161,7 +161,7 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--card", choices=("p100", "p104"), default="p104")
-    parser.add_argument("--mode", required=True, choices=(*MODES, "handoff-only"))
+    parser.add_argument("--mode", required=True, choices=tuple(dict.fromkeys((*MODES, *P100_MODES))))
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--qemu", required=True, type=Path)
     parser.add_argument("--module", type=Path, default=ROOT / "kernel-open/nvidia_rs.ko")
