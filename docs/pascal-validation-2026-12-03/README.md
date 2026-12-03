@@ -545,3 +545,20 @@ non-NVIDIA device on both card paths before a driver test. The P104
 identity check was reached using a test-only initramfs that permits a
 guest with no NVIDIA device. There is still no hardware result for PMU
 INIT, CUDA, or inference from this run.
+
+## GP100 pre-ACR and retained handoff cleanup
+
+The guest now requires a fresh pre-ACR record between the POST readback
+and the 16 GiB handoff result. The driver checks stable BOOT0, POST and
+CSTATUS while keeping the private owner, with DMA absent and runtime
+blocked. If cleanup fails after a refused checkpoint, it retains both
+resource pointers. A subsequent explicit run request may retry cleanup
+under the device lock without replaying the consumed DEVINIT.
+
+Linux 7.0.0-44: 1366 Rust tests and 52 guest tests passed before the
+C-only retry routing change. Five modeled cleanup cases exercised the
+final C branches, and the final module and UVM bridge passed static
+checks and 77/77 stock CRCs. Both guest images were prepared with
+module SHA-256 43328207f7289a2ca2e1d81e14de882bdaa037cfa9f2474daedaa7742e2b6e12.
+No physical card was passed through in this verification. ACR, CUDA
+context creation and model inference remain separate milestones.
