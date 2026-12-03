@@ -444,8 +444,8 @@ impl Transport {
         if self.gp104 {
             let at = u32::from(message.memory_offset);
             let len = u32::from(message.memory_bytes);
+            // Stock GP104 advertises a DMEM command heap starting at zero.
             if bytes[1] as usize != INIT_MESSAGE_BYTES
-                || at == 0
                 || at % 4 != 0
                 || len < 0x2c
                 || len % 4 != 0

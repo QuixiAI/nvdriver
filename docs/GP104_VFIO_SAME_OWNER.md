@@ -593,58 +593,46 @@ retained binding (3). The final result is still `-EOPNOTSUPP`.
 
 ## Stock evidence for the next GP104 PMU start stage
 
-The physical P104 VFIO comparison establishes cold POST/CSTATUS
-`0/0` and post-CUDA `2/0x208`, but its sampler reads only BOOT0,
-POST, and CSTATUS. The physical stock PMU bind snapshot establishes
-`CPUCTL=0x40`, `HWCFG=0x400e0100` and matching status/request/instance
-`0x401fee7f` after initialization. The queue watch samples cursor
-movement. Those captures contain no host PMU DMEM writes or second
-surface mapping. The recorded 48-byte DMEM write in
-`gv100-acr-bootstrap-analysis.json` came from a V100.
+The physical P104 VFIO retained-FBQ run on `471a92f` reached stage 18
+with instance `0x401fcaf1`, PCI quiet, POST `2`, CSTATUS `0x208`, and
+WPR held. The reported `retained-fbq` result leaves runtime blocked.
 
-The pinned GP104 WPR archive and original-instruction GP104 WPR
-composition agree on Falcon 0's boot descriptor at blob offset
-`0x8e500`. Its `argc=1` and `argv=0xffd0` identify the destination,
-and its LSB describes a bootloader IMEM offset of `0x5e00`. These
-are archive/constructor data. They do not establish which writes
-fill DMEM, the argument payload, or a live BOOTVEC write.
+The cold 580.178.04 stock guest trace is
+`p104-stock-pmu-b96f4d5c-final/kvm-stock-capture/mmiotrace.txt.gz`
+(SHA-256 `e9282fb5c70cd77609d235b6cc4bccdb246873f0c52a081360636ad3c21ee379`).
+Line numbers below count uncompressed lines from one.
 
-The stock `_nv052623rm` policy may skip the `PMU+0xe88` object.
-When enabled, its separate branch describes `0x1f5b0` bytes via
-`_nv052618rm` and `_nv052625rm` maps that descriptor. In the inline
-branch `_nv052634rm` forms a pointer `super_cpu_base + 0x1e79b0`
-and `_nv052625rm` flushes `0x1f5b0` bytes from that offset in the
-super-surface. A selector-`0x1f` replay reproduced both with
-injected policy bits, descriptors and mapping callbacks. It did
-not determine the branch selected by a live P104. Keep the primary
-FBQ preparation separate from this second-surface operation.
+| Lines | Observation |
+| --- | --- |
+| 594001–600990 | Between signed SEC2 start and PMU alias start there are no host writes to PMU IMEMC/IMEMD/IMEMT. Both observed writes to PMU engine reset (595596, 595624) write zero. |
+| 600951–600955 | PMU transfer-selector writes at `0x10ae00..0x10ae10` are `4, 0, 4, 5, 6`. |
+| 600973–600985 | DMEMC `0x0100ffd0` followed by twelve words at DMEMD. This establishes the destination and length. Captured address-bearing arguments are specific to the stock allocations. |
+| 600986–600991 | BOOTVEC `0x5e00`, CPUCTL `0x50` read and `0x52` write, CPUCTL_ALIAS zero read and `2` write, OS `0x02498436` write. |
+| 601002–601015 | PMU IRQ status `0x40`, message tail zero, eight overlapping BAR3 reads covering exactly 60 bytes at FBQ offset `0x10200`, then message tail written to one. The first captured read of message head `1` is later (605653). |
 
-For a future P104 stock capture, record one complete guest trace from
-before the stock driver's first mapping through the first successful
-CUDA context and PMU INIT acknowledgement. Use the same exact P104
-`10de:1b87` / subsystem `10de:1237` and 580.178.04. Preserve PCI
-BAR mapping records, ordered R/W with width, value and call site,
-the trace markers for load and first CUDA open, and loss markers.
-Enable mmiotrace inside the guest before stock BARs are mapped.
-A gap in the capture window leaves the corresponding field unverified.
-Confirm POST/CSTATUS `0/0` before the workload. Save these fields:
+The 60-byte INIT replay uses the observed bytes and retains the private
+transport's fresh head/tail check. Stock advertises unit `0x0f`, a
+command-memory offset of `0`, length `0x0800`, Falcon value `0x1c24`,
+and status zero. Offset zero is a valid allocation base for this GP104
+transport.
 
-- PMU BAR0 `0x10a1c0`/`0x10a1c4` writes in order, and any alternate
-  DMEM port used by the same writer. Include `0x10a108`, `0x10a268`,
-  `0x10a040`/`0x10a044`, `0x10a080`, `0x10a100`/`0x10a104`/
-  `0x10a130`, `0x10ae00` through `0x10ae10`, `0x10a050`/
-  `0x10a054`/`0x10a480` and the first `0x10a4c8`/`0x10a4cc`
-  transition. Retain the SEC2 start/halt ordering if no host PMU
-  DMEM stream appears.
-- Observe `_nv052623rm`, `_nv052634rm` and `_nv052625rm` with the
-  actual selected function addresses for that loaded stock build.
-  Record `GPU+0x4de2`, `PMU+0x8fb` and the `e88+0x59/+0x68/+0x78`
-  policy at the relevant calls. Record whether `e88+0x80` holds a
-  separate descriptor. For a separate surface return the allocation
-  size, aperture/address and PMU VA. For an inline surface return
-  the offset and length in the primary mapping. Preserve whether
-  the call happened before or after PMU CPU start.
-- Save the raw argument bytes and INIT element where the first writer
-  or reader exposes them. If mmiotrace reports an undecoded copy,
-  observe its source bytes at the driver's copy callback. Report
-  missing bytes as a capture gap, without filling from GV100/GP107.
+The pinned GP104 WPR archive gives Falcon 0's boot descriptor at blob
+offset `0x8e500`, arguments `argc=1` and `argv=0xffd0`, and LSB BOOTVEC
+`0x5e00`. This agrees with the late stock DMEM destination and BOOTVEC.
+The private bind branch admitted by `471a92f` asserts and deasserts PMU
+engine reset after signed ACR for CPUCTL `0x50`, waits for scrub, and
+requires plain HALTED `0x10`. Before adding START, establish that the
+authenticated PMU image is resident in this reset epoch, or demonstrate
+a same-owner path that preserves the authenticated image while proving
+quiescence and completing FBQ bind. Retained WPR and RAMIN alone do
+not establish PMU IMEM residency.
+
+The separate `PMU+0xe88` object remains an open policy question. In the
+static path `_nv052623rm` can skip it. The separate branch describes
+`0x1f5b0` bytes via `_nv052618rm` and maps it via `_nv052625rm`; the
+inline branch derives `super_cpu_base + 0x1e79b0`. The selector-`0x1f`
+oracle reproduced both with injected policy. The guest MMIO trace
+does not identify the selected host allocation branch or the bytes
+behind DMA addresses. A stock callback observation at
+`_nv052623rm` / `_nv052634rm` / `_nv052625rm` can resolve the selected
+descriptor, aperture, size, PMU VA, and timing relative to START.

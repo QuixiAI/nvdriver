@@ -720,6 +720,64 @@ fn gp104_model() -> Model {
     model
 }
 
+// Exact 60 bytes reconstructed from stock 580.178.04 P104 BAR3 reads.
+const GP104_STOCK_INIT: &str = concat!(
+    "0f3c0000000f00000000380000003bd1",
+    "0053596a000000000000000000000000",
+    "00000008241c00000102000000000000",
+    "000000000000000000000000",
+);
+
+#[test]
+fn gp104_stock_init_accepts_zero_based_command_heap() {
+    let mut model = gp104_model();
+    let message = unhex(GP104_STOCK_INIT);
+    model.surface[MSGQ_OFFSET as usize..MSGQ_OFFSET as usize + INIT_MESSAGE_BYTES]
+        .copy_from_slice(&message);
+    let mut transport = Transport::for_gp104();
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    assert!(transport.is_ready());
+    assert_eq!(transport.falcon_value(), 0x1c24);
+    let memory = transport.memory.as_mut().unwrap();
+    assert_eq!(memory.largest_free_bytes(), 0x800);
+    assert_eq!(memory.allocate(32), Allocation::Allocated { offset: 0 });
+    assert!(memory.contains_command(0, 32));
+    assert_eq!(memory.release(0), Ok(()));
+    assert_eq!(model.registers[&MSGQ_TAIL], 1);
+    assert_eq!(
+        model.trace.iter().filter(|entry| entry.starts_with("w:")).count(),
+        1
+    );
+    assert!(model.gp104_commands.is_empty());
+}
+
+#[test]
+fn gp104_stock_init_rejects_bad_heap_or_stale_queue_without_ack() {
+    for (offset, value, head, tail) in [
+        (1, 0x40, 1, 0),    // Wrong element size.
+        (0x20, 1, 1, 0),   // Unaligned heap base.
+        (0x22, 1, 1, 0),   // Unaligned heap length.
+        (0x23, 0, 1, 0),   // Empty heap.
+        (0x23, 0x20, 1, 0), // Larger than the command allocator supports.
+        (0x26, 1, 1, 0),   // Firmware error.
+        (1, 0x3c, 0, 0),   // No fresh reply.
+        (1, 0x3c, 1, 1),   // Reply already consumed.
+    ] {
+        let mut model = gp104_model();
+        let mut message = unhex(GP104_STOCK_INIT);
+        message[offset] = value;
+        model.surface[MSGQ_OFFSET as usize..MSGQ_OFFSET as usize + INIT_MESSAGE_BYTES]
+            .copy_from_slice(&message);
+        model.registers.extend([(MSGQ_HEAD, head), (MSGQ_TAIL, tail)]);
+        let mut transport = Transport::for_gp104();
+        let result = transport.receive_init(&mut model);
+        assert!(matches!(result, Ok(INVALID_STATE) | Err(INVALID_STATE)));
+        assert!(!transport.is_ready());
+        assert_eq!(model.registers[&MSGQ_TAIL], tail);
+        assert!(!model.trace.iter().any(|entry| entry.starts_with("w:")));
+    }
+}
+
 fn gp104_archive() -> Vec<u8> {
     let mut bytes = vec![0u8; 811008];
     fn put(bytes: &mut [u8], at: usize, words: &[u32]) {
