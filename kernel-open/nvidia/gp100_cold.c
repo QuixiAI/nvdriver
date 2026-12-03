@@ -367,6 +367,7 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
     struct pci_dev *pdev = to_pci_dev(dev);
     struct gp100_cold_outcome outcome = {};
     struct gp100_cold ctx = { .pdev = pdev };
+    const char *stage = "device-lock";
     ssize_t result;
     u8 *rom, *scratch;
 
@@ -388,15 +389,18 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
         goto out_put;
     }
 
+    stage = "owner";
     ctx.bar0 = pci_get_drvdata(pdev);
     if (!ctx.bar0 || atomic_read(&epoch_consumed)) {
         result = -EBUSY;
         goto out_unlock;
     }
+    stage = "pci-snapshot";
     result = pci_snapshot(pdev);
     if (result)
         goto out_unlock;
 
+    stage = "read-buffers";
     rom = kvmalloc(GP100_ROM_SIZE, GFP_KERNEL);
     if (!rom) {
         result = -ENOMEM;
@@ -408,10 +412,12 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
         goto out_free;
     }
 
+    stage = "board-prom";
     result = read_board_rom(&ctx, rom, scratch);
     if (result)
         goto out_scratch;
 
+    stage = NULL;
     nv_rs_gp100_cold_execute(&ctx, rom, scratch, GP100_ROM_SIZE, ctx.run, &outcome);
     dev_info(dev,
              "cold DEVINIT %s: error=%u state=%u io=%d consumed=%u phase=%u last_read=%06x:%08x last_write=%06x post=%08x cstatus=%08x memory_ready=%u\n",
@@ -441,6 +447,9 @@ out_free:
 out_unlock:
     device_unlock(dev);
 out_put:
+    if (stage)
+        dev_info(dev, "cold DEVINIT refusal: action=%s stage=%s errno=%zd consumed=0\n",
+                 ctx.run ? "run" : "inspect", stage, result);
     module_put(THIS_MODULE);
     return result;
 }
@@ -448,24 +457,34 @@ static DEVICE_ATTR_WO(gp100_cold_devinit);
 
 static int gp100_cold_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+    const char *stage = "identity";
     void __iomem *bar0;
     int error;
 
-    if (!target_matches(pdev) || atomic_read(&epoch_consumed))
-        return -ENODEV;
+    if (!target_matches(pdev) || atomic_read(&epoch_consumed)) {
+        error = -ENODEV;
+        goto refuse;
+    }
+    stage = "bar0-resource";
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
-        pci_resource_len(pdev, 0) < GP100_PROM + GP100_ROM_SIZE)
-        return -ENXIO;
+        pci_resource_len(pdev, 0) < GP100_PROM + GP100_ROM_SIZE) {
+        error = -ENXIO;
+        goto refuse;
+    }
 
+    stage = "enable-memory";
     error = pci_enable_device_mem(pdev);
     if (error)
-        return error;
+        goto refuse;
+    stage = "pci-snapshot";
     error = pci_snapshot(pdev);
     if (error)
         goto disable;
+    stage = "bar0-claim";
     error = pci_request_selected_regions_exclusive(pdev, BIT(0), GP100_DRIVER);
     if (error)
         goto disable;
+    stage = "bar0-map";
     bar0 = pci_iomap_range(pdev, 0, 0, GP100_PROM + GP100_ROM_SIZE);
     if (!bar0) {
         error = -ENOMEM;
@@ -474,6 +493,7 @@ static int gp100_cold_probe(struct pci_dev *pdev, const struct pci_device_id *id
 
     pm_runtime_get_noresume(&pdev->dev);
     pci_set_drvdata(pdev, bar0);
+    stage = "sysfs";
     error = device_create_file(&pdev->dev, &dev_attr_gp100_cold_devinit);
     if (!error)
         return 0;
@@ -485,6 +505,8 @@ release:
     pci_release_selected_regions(pdev, BIT(0));
 disable:
     pci_disable_device(pdev);
+refuse:
+    dev_info(&pdev->dev, "cold DEVINIT probe refusal: stage=%s errno=%d\n", stage, error);
     return error;
 }
 

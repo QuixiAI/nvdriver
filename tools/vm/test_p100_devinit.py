@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import hashlib
 import io
 from pathlib import Path
@@ -112,6 +113,34 @@ class GuestTests(unittest.TestCase):
             self.invoke()
         self.assertEqual(self.actions.count(("write", "run-once")), 1)
 
+
+    def test_post_bit_allows_unrelated_stable_register_bits(self):
+        self.results = {
+            "inspect": (INSPECT.replace("post=00000000", "post=00000001"),),
+            "run-once": (RUN.replace("post=00000002", "post=00000003"),
+                         AFTER.replace("post=00000002", "post=00000003")),
+        }
+        self.invoke()
+
+    def test_sysfs_refusal_retains_stage_only_when_errno_agrees(self):
+        marker = "fresh-run-marker"
+        refusal = guest.PREFIX + "refusal: action=run stage=board-prom errno=-5 consumed=0"
+        log = marker + "\n" + refusal
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(guest.Refused, "stage=board-prom, errno=-5"):
+                guest.evidence(log, marker, "run", OSError(errno.EIO, "I/O"))
+            with self.assertRaises(guest.Unconfirmed):
+                guest.evidence(log, marker, "run", OSError(errno.EBUSY, "busy"))
+
+    def test_pci_probe_error_keeps_stage_and_does_not_issue_writes(self):
+        def load(module):
+            self.logs.append(guest.PREFIX + "probe refusal: stage=pci-snapshot errno=-5")
+            raise OSError(errno.ENODEV, "device unavailable")
+
+        self.load = load
+        with self.assertRaisesRegex(guest.Refused, "stage=pci-snapshot, errno=-5"):
+            self.invoke()
+        self.assertEqual(self.actions, [])
 
     def test_p100_plan_attaches_only_host_p100_under_first_root_port(self):
         args = prepare.qemu_plan(self.root, Path("/usr/bin/qemu"), card="p100")

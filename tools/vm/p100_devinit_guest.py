@@ -26,7 +26,11 @@ FIELDS = (
     r"post=(?P<post>[0-9a-f]{8}) cstatus=(?P<cstatus>[0-9a-f]{8}) "
     r"memory_ready=(?P<memory_ready>[01])"
 )
-AFTER = r"after: boot0=130000a1 post=00000002 mailbox=([0-9a-f]{8}) pfb=00000209"
+AFTER = r"after: boot0=130000a1 post=([0-9a-f]{8}) mailbox=([0-9a-f]{8}) pfb=00000209"
+REFUSAL = r"refusal: action=(inspect|run) stage=([a-z-]+) errno=(-[1-9][0-9]*) consumed=0"
+PROBE_REFUSAL = re.compile(
+    rf"(?:{DRIVER}|pci) {re.escape(BDF)}: cold DEVINIT probe refusal: stage=([a-z0-9-]+) errno=(-[1-9][0-9]*)"
+)
 
 
 class Refused(Exception):
@@ -37,13 +41,17 @@ class Unconfirmed(Exception):
     pass
 
 
-def evidence(log, marker, action, write_error):
+def after_marker(log, marker):
     messages = [re.sub(r"^\[\s*\d+\.\d+\]\s+", "", line) for line in log.splitlines()]
     markers = [i for i, line in enumerate(messages) if line == marker]
     if len(markers) != 1:
-        raise Unconfirmed(f"{action}: kernel marker missing or ambiguous")
+        raise Unconfirmed("kernel marker missing or ambiguous")
+    return messages[markers[0] + 1:]
+
+
+def evidence(log, marker, action, write_error):
     records = [
-        line.removeprefix(PREFIX) for line in messages[markers[0] + 1:]
+        line.removeprefix(PREFIX) for line in after_marker(log, marker)
         if line.startswith(PREFIX)
     ]
     for record in records:
@@ -51,15 +59,24 @@ def evidence(log, marker, action, write_error):
 
     terminal = [(i, match.groupdict()) for i, line in enumerate(records)
                 if (match := re.fullmatch(FIELDS, line))]
+    refusals = [match.groups() for line in records if (match := re.fullmatch(REFUSAL, line))]
+    if refusals:
+        if (not terminal and len(refusals) == 1 and refusals[0][0] == action
+                and write_error and write_error.errno == -int(refusals[0][2])):
+            _, stage, errno = refusals[0]
+            raise Refused(f"{action} refused before writes, stage={stage}, errno={errno}")
+        raise Unconfirmed(f"{action}: contradictory kernel refusal, syscall={write_error}")
     if len(terminal) != 1 or terminal[0][1]["action"] != action:
         raise Unconfirmed(f"{action}: expected exactly one matching terminal, syscall={write_error}")
     index, result = terminal[0]
     inactive = result["consumed"] == "0" and result["last_write"] == "000000"
     success = write_error is None and (result["error"], result["io"]) == ("0", "0")
-    physical = (result["post"], result["cstatus"], result["memory_ready"])
+    post = int(result["post"], 16)
+    post_sane = result["post"] != "ffffffff" and not result["post"].startswith("bad")
+    physical = (result["cstatus"], result["memory_ready"])
     if action == "inspect":
         if not (success and inactive and result["state"] == "1"
-                and physical == ("00000000", "00000000", "0")):
+                and post_sane and not post & 2 and physical == ("00000000", "0")):
             raise Refused("inspect did not verify cold state without writes")
         return
 
@@ -68,12 +85,12 @@ def evidence(log, marker, action, write_error):
     samples = [(i, re.fullmatch(AFTER, line)) for i, line in enumerate(records)
                if line.startswith("after: ")]
     if not (success and (result["state"], result["phase"], result["consumed"]) == ("5", "9", "1")
-            and result["last_write"] != "000000" and physical == ("00000002", "00000209", "1")
+            and result["last_write"] != "000000" and post_sane and post & 2 and physical == ("00000209", "1")
             and len(samples) == 1 and samples[0][0] > index and samples[0][1]):
-        raise Unconfirmed(f"run did not confirm POST and VRAM checkpoint, phase={result['phase']}, syscall={write_error}")
-    mailbox = samples[0][1].group(1)
-    if mailbox == "ffffffff" or mailbox.startswith("badf"):
-        raise Unconfirmed("run read an unavailable POST mailbox")
+        raise Unconfirmed(f"run did not confirm POST and the stock CSTATUS checkpoint, phase={result['phase']}, syscall={write_error}")
+    readback, mailbox = samples[0][1].groups()
+    if readback != result["post"] or mailbox == "ffffffff" or mailbox.startswith("bad"):
+        raise Unconfirmed("run read an inconsistent POST value or unavailable mailbox")
 
 
 def check_device(root, dev, *, bound):
@@ -100,7 +117,20 @@ def run_guest(mode, root, module, expected_sha, cmdline, load, mark, write, read
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha:
             raise Refused("wrong nvidia_rs.ko SHA-256")
     check_device(root, dev, bound=False)
-    load(module)
+    probe_marker = f"p100-devinit-probe-{uuid.uuid4().hex}"
+    mark(probe_marker)
+    try:
+        load(module)
+    except (OSError, subprocess.SubprocessError) as error:
+        try:
+            records = after_marker(read_log(), probe_marker)
+        except (OSError, subprocess.SubprocessError) as log_error:
+            raise Unconfirmed(f"could not read kernel log after module load failure: {log_error}") from error
+        refusals = [match.groups() for line in records if (match := PROBE_REFUSAL.fullmatch(line))]
+        if len(refusals) == 1:
+            stage, errno = refusals[0]
+            raise Refused(f"probe refused, stage={stage}, errno={errno}") from error
+        raise Unconfirmed(f"could not confirm why the module failed to load: {error}") from error
     attr = dev / "gp100_cold_devinit"
     if not attr.is_file():
         raise Refused("DEVINIT attribute is absent")
