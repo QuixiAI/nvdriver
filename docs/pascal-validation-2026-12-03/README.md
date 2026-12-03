@@ -1275,9 +1275,9 @@ when the same validation proves the fresh phase-5 state, the
 matching pending instance and request, the context IRQ, and
 that no context is yet attached or complete.
 
-On the same physical P104, `pmu-prepare-fbq` passed the
-prior pre-ACK refusal, completed the bind, and reached retained
-FBQ (stage 18, phase 17). The guest reported `retained-fbq` and
+On the same physical P104, `pmu-prepare-fbq` completed the
+reset-based bind and reached retained FBQ (stage 18, phase 17).
+This mode exercises the reset path, not the phase-5 preserve path. The guest reported `retained-fbq` and
 exited zero. The retained-stop path left WPR held, with POST
 `0x2`, CSTATUS `0x208`, and mailbox `0x40007007`. PMU
 initialization remained unconfirmed and the driver reported
@@ -1288,3 +1288,30 @@ Module SHA-256:
 `c389406e7610a3096712a75e183d083d46f3979c96edf39716ef943ffdef155d`.
 Serial SHA-256:
 `77b002522658c49fb593239e8e4bd1e923e9807702a7bee0a3502180f603df16`.
+
+### Physical P104 reset-free bind on upstream 76ca4ab
+
+Merge `1414d734` includes upstream `76ca4ab` and the phase-5 fix.
+The matching `pmu-preserve-acr` mode passed on the physical P104:
+the guest reported `retained-stopped-fbq` and exited zero.
+The passive checkpoint reports point 3 (no local reset) and
+the final stopped bind at point 4. CPUCTL, SCTL, BOOTVEC, and
+DMACTL stayed at `0x50 / 0x7021 / 0x5e00 / 1`. INSTANCE
+changed from zero to `0x401fcaf1`. The driver reached stage 20,
+phase 17 with WPR held, POST `0x2`, CSTATUS `0x208`, and
+mailbox `0x40007007`. Success of this mode proves the stopped
+bind on this sample. It does not show whether the successful
+pre-ACK read had IDLESTATE `0x81`; the receipt only records
+a refusal. PMU INIT, CUDA, and inference remain unverified.
+
+The first integrated build invocation lacked the pinned Rust
+toolchain in PATH. Only the subsequent explicit Rust 1.100.0
+build is counted: 1,447 workspace tests passed with 156 ignored,
+the module static check passed, and the UVM bridge matched
+all 77 reference CRCs. Both GPUs returned to NVIDIA 580.178.04
+without a host reboot.
+
+Module SHA-256:
+`1eaccc891b5a7d9b9e76f8b16e4db3968184351dfa1381917f4952f27219a6de`.
+Serial SHA-256:
+`2c984c83d18dd6ff6360b9a1c84545b94b73826249b28560b2b3e0ae222c3556`.
