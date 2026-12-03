@@ -380,3 +380,22 @@ therefore needs the ASIC tables/object graph (`_nv000275rm`,
 `_nv000276rm`, `_nv018024rm`, `_nv060874rm`), not just a flag. The
 direct group posts in `runtime_pmu_volt_init_and_scale` bypass that
 state, which is why the PMU halts instead of evaluating the payload.
+
+## 2026-12-03 constructor data dependencies (ctor-dump.txt)
+
+- `_nv060971rm` is the **VBIOS table selector**: it reads the VBIOS
+  object at `RSI+0x158`, checks `byte[0x2a0] == 3` or the ASIC entries
+  at `+0x24`/`+0x26`, sets `+0x14f`, calls `_nv017883rm`/`_nv017897rm`
+  (the command bitmap) and `_nv052999rm(obj+0x2c0, ...)`. It does not
+  post a group.
+- `_nv017931rm` builds the group descriptor at `obj+0xa8`: byte 0 = 0,
+  `+2` = max(entry, minimum), `+4` = an argument word, `+8` = fb size,
+  and `obj+0xa2` = a byte argument. The E32 header our
+  `write_boardobjgrp_e32_header` emits is the next layer, not this
+  helper.
+- The five constructors therefore need the VBIOS object/ASIC tables
+  (`_nv000275rm`, `_nv000276rm`, `_nv018024rm`) and the RM object graph.
+  A direct flag or a richer entry struct cannot substitute for them.
+
+The gated direct post remains fail-closed (`volt_groups=0`); the opt-in
+halt clear is the only new runtime path in this build.
