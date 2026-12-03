@@ -258,6 +258,505 @@ impl OwnershipTable {
     }
 }
 
+/// Maximum simultaneously registered NVKMS surfaces in `SurfaceRegistry`.
+pub const MAX_SURFACES: usize = 64;
+/// Maximum simultaneous fd-bound surface grants.
+pub const MAX_SURFACE_GRANTS: usize = 64;
+/// Maximum simultaneous acquired client surface handles.
+pub const MAX_SURFACE_ACQUIRES: usize = 128;
+/// Maximum NVKMS surface width/height in pixels.
+pub const MAX_SURFACE_DIM_PX: u32 = 32768;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SurfaceEntry {
+    in_use: bool,
+    orphaned: bool,
+    surface_id: u32,
+    owner_file_id: u64,
+    owner_device_handle: u32,
+    rm_device_id: u32,
+    owner_surface_handle: u32,
+    acquire_count: u16,
+    grant_count: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SurfaceGrantEntry {
+    in_use: bool,
+    grant_file_id: u64,
+    surface_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SurfaceAcquireEntry {
+    in_use: bool,
+    acquirer_file_id: u64,
+    acquirer_device_handle: u32,
+    acquirer_surface_handle: u32,
+    surface_id: u32,
+}
+
+/// `#![no_std]` NVKMS surface lifecycle registry implementing stock 580.178.04
+/// `REGISTER_SURFACE` / `UNREGISTER_SURFACE` / `GRANT_SURFACE` /
+/// `ACQUIRE_SURFACE` / `RELEASE_SURFACE` semantics, including orphaned-surface
+/// lifetime preservation (`nvkms-api.h:2680-2708`).
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceRegistry {
+    next_id: u32,
+    next_handle: u32,
+    surfaces: [SurfaceEntry; MAX_SURFACES],
+    grants: [SurfaceGrantEntry; MAX_SURFACE_GRANTS],
+    acquires: [SurfaceAcquireEntry; MAX_SURFACE_ACQUIRES],
+}
+
+impl Default for SurfaceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SurfaceRegistry {
+    pub const fn new() -> Self {
+        Self {
+            next_id: 1,
+            next_handle: 1,
+            surfaces: [SurfaceEntry {
+                in_use: false,
+                orphaned: false,
+                surface_id: 0,
+                owner_file_id: 0,
+                owner_device_handle: 0,
+                rm_device_id: 0,
+                owner_surface_handle: 0,
+                acquire_count: 0,
+                grant_count: 0,
+            }; MAX_SURFACES],
+            grants: [SurfaceGrantEntry {
+                in_use: false,
+                grant_file_id: 0,
+                surface_id: 0,
+            }; MAX_SURFACE_GRANTS],
+            acquires: [SurfaceAcquireEntry {
+                in_use: false,
+                acquirer_file_id: 0,
+                acquirer_device_handle: 0,
+                acquirer_surface_handle: 0,
+                surface_id: 0,
+            }; MAX_SURFACE_ACQUIRES],
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let mut id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if id == 0 {
+            id = 1;
+            self.next_id = 2;
+        }
+        id
+    }
+
+    fn alloc_handle(&mut self) -> u32 {
+        let mut h = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1);
+        if h == 0 {
+            h = 1;
+            self.next_handle = 2;
+        }
+        h
+    }
+
+    fn reap_if_unused(&mut self, idx: usize) {
+        let s = &mut self.surfaces[idx];
+        if s.in_use && s.orphaned && s.acquire_count == 0 && s.grant_count == 0 {
+            *s = SurfaceEntry::default();
+        }
+    }
+
+    /// Registers a surface for `(file_id, device_handle)` on `rm_device_id`.
+    /// Enforces stock 580.178.04 userspace `useFd == TRUE`, 1 KiB plane offset
+    /// alignment, 256 B pitch alignment for pitch layout, and non-zero bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &mut self,
+        file_id: u64,
+        device_handle: u32,
+        rm_device_id: u32,
+        use_fd: bool,
+        plane0_fd: i32,
+        plane0_offset: u64,
+        plane0_pitch: u32,
+        plane0_size: u64,
+        width: u32,
+        height: u32,
+        layout: u32,
+    ) -> Result<u32, i32> {
+        if file_id == 0 || device_handle == 0 || rm_device_id >= MAX_RM_DEVICES {
+            return Err(EINVAL);
+        }
+        if !use_fd || plane0_fd < 0 {
+            return Err(EINVAL);
+        }
+        if width == 0 || width > MAX_SURFACE_DIM_PX || height == 0 || height > MAX_SURFACE_DIM_PX {
+            return Err(EINVAL);
+        }
+        if layout > 1 {
+            return Err(EINVAL);
+        }
+        if plane0_size == 0 || (plane0_offset & 1023) != 0 || plane0_offset >= plane0_size {
+            return Err(EINVAL);
+        }
+        if plane0_pitch == 0 || (layout == 1 && (plane0_pitch & 255) != 0) {
+            return Err(EINVAL);
+        }
+        let mut free_idx = None;
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            if !self.surfaces[i].in_use {
+                free_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let idx = match free_idx {
+            Some(v) => v,
+            None => return Err(ENOSPC),
+        };
+        let id = self.alloc_id();
+        let handle = self.alloc_handle();
+        self.surfaces[idx] = SurfaceEntry {
+            in_use: true,
+            orphaned: false,
+            surface_id: id,
+            owner_file_id: file_id,
+            owner_device_handle: device_handle,
+            rm_device_id,
+            owner_surface_handle: handle,
+            acquire_count: 0,
+            grant_count: 0,
+        };
+        Ok(handle)
+    }
+
+    /// Unregisters a surface owned by `(file_id, device_handle, surface_handle)`.
+    /// If acquiring clients or grant fds still reference it, marks it orphaned
+    /// until all references are released (matching `nvkms-api.h:2680-2708`).
+    pub fn unregister(
+        &mut self,
+        file_id: u64,
+        device_handle: u32,
+        surface_handle: u32,
+    ) -> Result<(), i32> {
+        if file_id == 0 || device_handle == 0 || surface_handle == 0 {
+            return Err(EINVAL);
+        }
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            let s = &mut self.surfaces[i];
+            if s.in_use
+                && !s.orphaned
+                && s.owner_file_id == file_id
+                && s.owner_device_handle == device_handle
+                && s.owner_surface_handle == surface_handle
+            {
+                s.orphaned = true;
+                s.owner_file_id = 0;
+                s.owner_device_handle = 0;
+                s.owner_surface_handle = 0;
+                self.reap_if_unused(i);
+                return Ok(());
+            }
+            i += 1;
+        }
+        Err(EINVAL)
+    }
+
+    /// Associates a fresh `/dev/nvidia-modeset` fd (`grant_file_id`) with an
+    /// active registered surface (`NVKMS_IOCTL_GRANT_SURFACE`).
+    pub fn grant(
+        &mut self,
+        owner_file_id: u64,
+        device_handle: u32,
+        surface_handle: u32,
+        grant_file_id: u64,
+    ) -> Result<(), i32> {
+        if owner_file_id == 0
+            || device_handle == 0
+            || surface_handle == 0
+            || grant_file_id == 0
+            || grant_file_id == owner_file_id
+        {
+            return Err(EINVAL);
+        }
+        // Reject duplicate grant on the same fd.
+        let mut g = 0;
+        while g < MAX_SURFACE_GRANTS {
+            if self.grants[g].in_use && self.grants[g].grant_file_id == grant_file_id {
+                return Err(EINVAL);
+            }
+            g += 1;
+        }
+        let mut surf_idx = None;
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            let s = &self.surfaces[i];
+            if s.in_use
+                && !s.orphaned
+                && s.owner_file_id == owner_file_id
+                && s.owner_device_handle == device_handle
+                && s.owner_surface_handle == surface_handle
+            {
+                surf_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let sidx = match surf_idx {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        let mut free_g = None;
+        g = 0;
+        while g < MAX_SURFACE_GRANTS {
+            if !self.grants[g].in_use {
+                free_g = Some(g);
+                break;
+            }
+            g += 1;
+        }
+        let gidx = match free_g {
+            Some(v) => v,
+            None => return Err(ENOSPC),
+        };
+        let sid = self.surfaces[sidx].surface_id;
+        self.surfaces[sidx].grant_count = self.surfaces[sidx].grant_count.saturating_add(1);
+        self.grants[gidx] = SurfaceGrantEntry {
+            in_use: true,
+            grant_file_id,
+            surface_id: sid,
+        };
+        Ok(())
+    }
+
+    /// Returns the `rm_device_id` of the non-orphaned surface bound to `grant_file_id`.
+    pub fn grant_target_rm_device_id(&self, grant_file_id: u64) -> Option<u32> {
+        let mut g = 0;
+        while g < MAX_SURFACE_GRANTS {
+            if self.grants[g].in_use && self.grants[g].grant_file_id == grant_file_id {
+                let sid = self.grants[g].surface_id;
+                let mut i = 0;
+                while i < MAX_SURFACES {
+                    let s = &self.surfaces[i];
+                    if s.in_use && !s.orphaned && s.surface_id == sid {
+                        return Some(s.rm_device_id);
+                    }
+                    i += 1;
+                }
+                return None;
+            }
+            g += 1;
+        }
+        None
+    }
+
+    /// Acquires a granted surface into `(acquirer_file_id, acquirer_device_handle)`'s
+    /// handle namespace (`NVKMS_IOCTL_ACQUIRE_SURFACE`).
+    pub fn acquire(
+        &mut self,
+        acquirer_file_id: u64,
+        acquirer_device_handle: u32,
+        acquirer_rm_device_id: u32,
+        grant_file_id: u64,
+    ) -> Result<u32, i32> {
+        if acquirer_file_id == 0 || acquirer_device_handle == 0 || grant_file_id == 0 {
+            return Err(EINVAL);
+        }
+        let mut sid = 0u32;
+        let mut g = 0;
+        while g < MAX_SURFACE_GRANTS {
+            if self.grants[g].in_use && self.grants[g].grant_file_id == grant_file_id {
+                sid = self.grants[g].surface_id;
+                break;
+            }
+            g += 1;
+        }
+        if sid == 0 {
+            return Err(EINVAL);
+        }
+        let mut surf_idx = None;
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            let s = &self.surfaces[i];
+            if s.in_use
+                && !s.orphaned
+                && s.surface_id == sid
+                && s.rm_device_id == acquirer_rm_device_id
+            {
+                surf_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let sidx = match surf_idx {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        let mut free_a = None;
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            if !self.acquires[a].in_use {
+                free_a = Some(a);
+                break;
+            }
+            a += 1;
+        }
+        let aidx = match free_a {
+            Some(v) => v,
+            None => return Err(ENOSPC),
+        };
+        let handle = self.alloc_handle();
+        self.surfaces[sidx].acquire_count = self.surfaces[sidx].acquire_count.saturating_add(1);
+        self.acquires[aidx] = SurfaceAcquireEntry {
+            in_use: true,
+            acquirer_file_id,
+            acquirer_device_handle,
+            acquirer_surface_handle: handle,
+            surface_id: sid,
+        };
+        Ok(handle)
+    }
+
+    /// Releases an acquired surface handle (`NVKMS_IOCTL_RELEASE_SURFACE`).
+    pub fn release(
+        &mut self,
+        acquirer_file_id: u64,
+        device_handle: u32,
+        surface_handle: u32,
+    ) -> Result<(), i32> {
+        if acquirer_file_id == 0 || device_handle == 0 || surface_handle == 0 {
+            return Err(EINVAL);
+        }
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            if self.acquires[a].in_use
+                && self.acquires[a].acquirer_file_id == acquirer_file_id
+                && self.acquires[a].acquirer_device_handle == device_handle
+                && self.acquires[a].acquirer_surface_handle == surface_handle
+            {
+                let sid = self.acquires[a].surface_id;
+                self.acquires[a] = SurfaceAcquireEntry::default();
+                let mut i = 0;
+                while i < MAX_SURFACES {
+                    if self.surfaces[i].in_use && self.surfaces[i].surface_id == sid {
+                        self.surfaces[i].acquire_count =
+                            self.surfaces[i].acquire_count.saturating_sub(1);
+                        self.reap_if_unused(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                return Ok(());
+            }
+            a += 1;
+        }
+        Err(EINVAL)
+    }
+
+    /// Cleans up all surfaces owned by or acquired under `(file_id, device_handle)`.
+    pub fn release_device(&mut self, file_id: u64, device_handle: u32) {
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            if self.acquires[a].in_use
+                && self.acquires[a].acquirer_file_id == file_id
+                && self.acquires[a].acquirer_device_handle == device_handle
+            {
+                let sid = self.acquires[a].surface_id;
+                self.acquires[a] = SurfaceAcquireEntry::default();
+                let mut i = 0;
+                while i < MAX_SURFACES {
+                    if self.surfaces[i].in_use && self.surfaces[i].surface_id == sid {
+                        self.surfaces[i].acquire_count =
+                            self.surfaces[i].acquire_count.saturating_sub(1);
+                        self.reap_if_unused(i);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            a += 1;
+        }
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            if self.surfaces[i].in_use
+                && !self.surfaces[i].orphaned
+                && self.surfaces[i].owner_file_id == file_id
+                && self.surfaces[i].owner_device_handle == device_handle
+            {
+                self.surfaces[i].orphaned = true;
+                self.surfaces[i].owner_file_id = 0;
+                self.surfaces[i].owner_device_handle = 0;
+                self.surfaces[i].owner_surface_handle = 0;
+                self.reap_if_unused(i);
+            }
+            i += 1;
+        }
+    }
+
+    /// Cleans up all registrations, acquisitions, and grants associated with `file_id`.
+    pub fn release_file(&mut self, file_id: u64) {
+        let mut g = 0;
+        while g < MAX_SURFACE_GRANTS {
+            if self.grants[g].in_use && self.grants[g].grant_file_id == file_id {
+                let sid = self.grants[g].surface_id;
+                self.grants[g] = SurfaceGrantEntry::default();
+                let mut i = 0;
+                while i < MAX_SURFACES {
+                    if self.surfaces[i].in_use && self.surfaces[i].surface_id == sid {
+                        self.surfaces[i].grant_count =
+                            self.surfaces[i].grant_count.saturating_sub(1);
+                        self.reap_if_unused(i);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            g += 1;
+        }
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            if self.acquires[a].in_use && self.acquires[a].acquirer_file_id == file_id {
+                let sid = self.acquires[a].surface_id;
+                self.acquires[a] = SurfaceAcquireEntry::default();
+                let mut i = 0;
+                while i < MAX_SURFACES {
+                    if self.surfaces[i].in_use && self.surfaces[i].surface_id == sid {
+                        self.surfaces[i].acquire_count =
+                            self.surfaces[i].acquire_count.saturating_sub(1);
+                        self.reap_if_unused(i);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            a += 1;
+        }
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            if self.surfaces[i].in_use
+                && !self.surfaces[i].orphaned
+                && self.surfaces[i].owner_file_id == file_id
+            {
+                self.surfaces[i].orphaned = true;
+                self.surfaces[i].owner_file_id = 0;
+                self.surfaces[i].owner_device_handle = 0;
+                self.surfaces[i].owner_surface_handle = 0;
+                self.reap_if_unused(i);
+            }
+            i += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +888,89 @@ mod tests {
         assert_eq!(tbl.grab(0, 2, 9), Ok(()));
         tbl.release_all_for_file(2);
         assert!(!tbl.is_owner(0, 2, 9));
+    }
+
+    #[test]
+    fn test_register_surface() {
+        let mut reg = SurfaceRegistry::new();
+        // Reject use_fd == false, bad alignment, bad pitch, zero dims
+        assert_eq!(
+            reg.register(1, 10, 0, false, 3, 0, 256, 4096, 64, 64, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            reg.register(1, 10, 0, true, 3, 512, 256, 4096, 64, 64, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            reg.register(1, 10, 0, true, 3, 0, 128, 4096, 64, 64, 1),
+            Err(EINVAL)
+        );
+        // Valid pitch and block-linear registrations
+        let h1 = reg
+            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .expect("valid pitch surface");
+        let h2 = reg
+            .register(1, 10, 0, true, 4, 1024, 4, 8192, 256, 256, 0)
+            .expect("valid block-linear surface");
+        assert_ne!(h1, 0);
+        assert_ne!(h2, h1);
+    }
+
+    #[test]
+    fn test_unregister_surface() {
+        let mut reg = SurfaceRegistry::new();
+        let h = reg
+            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .unwrap();
+        assert_eq!(reg.unregister(2, 10, h), Err(EINVAL));
+        assert_eq!(reg.unregister(1, 10, h), Ok(()));
+        assert_eq!(reg.unregister(1, 10, h), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_grant_surface() {
+        let mut reg = SurfaceRegistry::new();
+        let h = reg
+            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .unwrap();
+        // Cannot grant to self or twice on same fd
+        assert_eq!(reg.grant(1, 10, h, 1), Err(EINVAL));
+        assert_eq!(reg.grant(1, 10, h, 99), Ok(()));
+        assert_eq!(reg.grant(1, 10, h, 99), Err(EINVAL));
+        assert_eq!(reg.grant_target_rm_device_id(99), Some(0));
+    }
+
+    #[test]
+    fn test_acquire_surface() {
+        let mut reg = SurfaceRegistry::new();
+        let h = reg
+            .register(1, 10, 2, true, 3, 0, 256, 4096, 64, 64, 1)
+            .unwrap();
+        reg.grant(1, 10, h, 99).unwrap();
+        // Wrong rm_device_id fails
+        assert_eq!(reg.acquire(2, 20, 0, 99), Err(EINVAL));
+        // Matching rm_device_id succeeds
+        let ah = reg.acquire(2, 20, 2, 99).expect("valid acquire");
+        assert_ne!(ah, 0);
+        // After owner unregisters, new acquires fail on the orphaned surface
+        reg.unregister(1, 10, h).unwrap();
+        assert_eq!(reg.acquire(3, 30, 2, 99), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_release_surface() {
+        let mut reg = SurfaceRegistry::new();
+        let h = reg
+            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .unwrap();
+        reg.grant(1, 10, h, 99).unwrap();
+        let ah = reg.acquire(2, 20, 0, 99).unwrap();
+        // Owner unregisters -> orphaned while acquirer holds reference
+        reg.unregister(1, 10, h).unwrap();
+        assert_eq!(reg.release(3, 20, ah), Err(EINVAL));
+        assert_eq!(reg.release(2, 20, ah), Ok(()));
+        assert_eq!(reg.release(2, 20, ah), Err(EINVAL));
+        reg.release_file(99);
     }
 }
