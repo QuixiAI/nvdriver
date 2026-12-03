@@ -17,7 +17,8 @@ Cool3reeze replied at 20:11Z (issue #136, comment `7390853459`):
 
 We posted a correction (`7391823144`) with the section-relative reloc
 evidence and three asks: #259-261 `+0x1c` values, #257/#258 fields, and
-the unit `0x0e/0x0d/0x14` commands between #39 and #259.
+the unit `0x0e/0x0d/0x14` commands between #39 and #259. A follow-up
+(`7394694772`) asks for the #23/#258 unit bytes.
 
 ## Corrections
 
@@ -49,6 +50,10 @@ the unit `0x0e/0x0d/0x14` commands between #39 and #259.
 - `pmu_therm_clk`: THERM unit `0x14` funcs 6/0xa/4/0xb/2/5 and CLK unit
   `0x0d` func 0xa, with byte-exact tests. The two CLK domain bytes 5/6
   match the trace's #35/#36 (`8d67bf40`).
+- `pmu_volt`: the ramp uses the stock **18,750 uV** step (3 x 6,250),
+  so 718,750 -> 737,500 -> 756,250 -> 768,750 is three SETs, exactly
+  #259-#261; the func-5 sanity carries the first step (`56ebb562`,
+  `f941aa61`).
 - `gv100_pmu_tables`: class map for all 105 registrations
   (`04afcb2f`, `group-class-map.txt`); unit `0x14` = THERM classes
   `0x22..0x25`, unit `0x0d` = CLK classes 1-6.
@@ -70,3 +75,5 @@ Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
 3. If 16 AERs, the THERM/CLK prefix is implicated; wait for
    Cool3reeze's #39-258 fields and build the THERM group entries.
 4. Copy-out stays off until a four-device stock span exists.
+5. CLK class 5 is resolved to `0x20220` (`_nv020035rm` is dead); CLK
+   func 3 is `_nv012608rm` (unit `0x0d`, len `0x24`).

@@ -84,6 +84,11 @@ Done today:
 - The trace's #23 unit is ambiguous (0x14 vs 0x0d); ask Cool3reeze.
 - `_nv053243rm` func 0xb is unit 0x03, not CLK.
 
+## 23:10 UTC — follow-up posted
+
+- #136 comment `7394694772` asks for the #23/#258 unit bytes and the
+  #259-#261 `+0x1c` values.
+
 ## Next
 
 1. Confirm the #23/#258 units with the trace; then pin the builder.
