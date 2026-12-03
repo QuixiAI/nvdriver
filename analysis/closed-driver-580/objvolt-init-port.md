@@ -458,3 +458,26 @@ is a distinct buffer that no current code writes. The `+0x152` gate is
 the object/vtable state, and the post is `_nv053004rm` invoking those
 callbacks. The next code is the secondary rail/policy writers plus the
 client callback path, not a change to the primaries.
+
+## 2026-12-03 VF-init entry: the missing step is the client loop
+
+`_nv016598rm` (Ghidra `0x6b46b10`) is the OEM VF init and it is short:
+
+    _nv060700rm(gpu, obj)      # the +0x152 gate: post the client groups
+    _nv060702rm(gpu, obj)      # VOLT_LOAD
+    _nv053004rm(...)           # the INIT client loop
+
+The driver already does the first two (the three VOLT groups + `VOLT_LOAD`);
+it never runs `_nv053004rm`. That is the missing executor.
+
+`_nv052999rm` (`0x6756d70`) builds the command list the loop consumes: a node
+whose `+0x18` is the VBIOS table, `+8` the count, `+0xc` the index, with the
+bitmap helpers `_nv017887rm`/`_nv017889rm` and the AND at `_nv017882rm`
+(0x40 bits); `_nv042699rm`/`_nv042710rm`/`_nv042693rm` walk the chunks and
+the indirect callback executes each command. The VFE/THERM/CLK tables ride
+this command list, not standalone group posts.
+
+So the next port is `_nv053004rm` + `_nv052999rm` + the client list
+(`_nv051824rm`, vtable +0x68 at `PMU+0x18d8`), then the five constructors and
+the secondary `0xc10` surfaces. The VFE parser (`VfeLayout`), `BitPerfTables`
+pointers and the 768,750 uV target are already in place.
