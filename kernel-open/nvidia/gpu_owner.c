@@ -20,6 +20,7 @@
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 struct nv_rs_gpu_owner {
+    bool private_owner;
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
@@ -658,6 +659,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
+    if (owner && owner->private_owner)
+        return -EOPNOTSUPP;
     if (!owner || !runtime_engines)
         return 0;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
@@ -911,8 +914,8 @@ void nv_rs_gpu_owner_queue_destroy(void)
         cleanup_queue = NULL;
     }
 }
-int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
-        struct nv_rs_gpu_owner **result)
+static int create_owner(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
+        struct nv_rs_gpu_owner **result, bool private_owner)
 {
     struct nv_rs_gpu_owner *owner;
     struct device *device;
@@ -924,13 +927,19 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
+    owner->private_owner = private_owner;
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
-    error = nv_rs_gpu_prepare_owned(pci, info, owner->gpu, owner, destroy_owner, schedule_retry, lock_operation, unlock_operation);
+    if (private_owner)
+        error = nv_rs_gpu_prepare_private_owned(pci, info, owner->gpu, owner,
+                destroy_owner, schedule_retry, lock_operation, unlock_operation);
+    else
+        error = nv_rs_gpu_prepare_owned(pci, info, owner->gpu, owner,
+                destroy_owner, schedule_retry, lock_operation, unlock_operation);
     if (error) { kfree(owner->gpu); kfree(owner); return error; }
     atomic_inc(&pending_owners);
     device=nv_rs_pci_device(pci);
@@ -940,7 +949,9 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
         error=nv_rs_gpu_set_probe_identity(owner->gpu,(u32)pci_domain_nr(pdev->bus),
                 pdev->bus->number,PCI_SLOT(pdev->devfn),PCI_FUNC(pdev->devfn),pdev->is_virtfn?1:0);
     }
-    if (!error) error=nv_rs_gpu_registry_publish(owner->gpu,pci,&owner->key);
+    if (!error)
+        error = private_owner ? nv_rs_gpu_registry_reserve_private(owner->gpu, pci, &owner->key)
+                              : nv_rs_gpu_registry_publish(owner->gpu, pci, &owner->key);
     if (error) {
         /* No registry publication on failure. Retain partial cleanup as usual,
          * while leaving the incoming PCI reference owned by the caller. */
@@ -951,10 +962,38 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     *result = owner;
     return 0;
 }
-void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner ? owner->gpu : NULL; }
+int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
+        struct nv_rs_gpu_owner **result)
+{
+    return create_owner(pci, info, result, false);
+}
+
+int nv_rs_gpu_owner_create_private(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
+        struct nv_rs_gpu_owner **result)
+{
+    return create_owner(pci, info, result, true);
+}
+
+int nv_rs_gpu_owner_check_private(struct nv_rs_gpu_owner *owner,
+        struct nv_rs_pci *pci, u64 *generation)
+{
+    int error;
+
+    if (!owner || !owner->private_owner || !generation)
+        return -EINVAL;
+    error = nv_rs_gpu_registry_check_private(pci, &owner->key);
+    if (!error)
+        *generation = owner->key.generation;
+    return error;
+}
+
+void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner)
+{
+    return owner && !owner->private_owner ? owner->gpu : NULL;
+}
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 {
-    if (!owner || !owner->pci)
+    if (!owner || !owner->pci || owner->private_owner)
         return NULL;
     return nv_rs_pci_get(owner->pci) ? owner->pci : NULL;
 }
@@ -1005,6 +1044,8 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
 
     if (!owner || !owner->pci)
         return -EINVAL;
+    if (owner->private_owner)
+        return -EOPNOTSUPP;
     device = nv_rs_pci_device(owner->pci);
     if (!device)
         return -ENODEV;
@@ -1051,7 +1092,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
-    {
+    if (!owner->private_owner) {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",

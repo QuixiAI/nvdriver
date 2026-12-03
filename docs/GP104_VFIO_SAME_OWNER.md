@@ -305,15 +305,56 @@ same payloads were staged on the real owner, that all scratch
 issuers remain excluded for the full runtime, and that the GP104
 bootstrap path is connected and verified.
 
-The actual same-owner PCI probe still deliberately stops after
-POST with stage 5, rc=-EOPNOTSUPP and acr=scratch-unregistered.
-At this point it holds an exclusive PCI BAR0 lease, before a Rust
-GPU generation or an RM inventory row exists. gp104_preflight
-registers only on a GpuLease after acquiring the RM node and
-checking clean RM/UVM/PMA state. Creating ordinary public RM/UVM
-nodes just to satisfy that API would invalidate the isolation
-contract. The next live adapter must establish a private
-registered reservation under that owner while keeping issuance
-and activation closed. It also needs the archive's verified
-GP104 scratch table build, flush and bind transport. Neither the
-offline archive nor the PCI token substitutes for those proofs.
+## Private owner after POST
+
+The same-owner probe rechecks the exact PCI identity, memory decode,
+disabled bus mastering and clear Transactions Pending after POST. It
+creates a managed GPU using an additional reference to the same
+exclusive BAR0 mapping. This owner has no LinuxDma context. The existing
+exclusive PCI open configures a DMA mask, which allows addressing but
+does not enable PCI bus mastering. The normal legacy hardware path
+enables bus mastering in adapter_start.rs, before taking its register
+operation guard. That path is unreachable from this checkpoint.
+
+A successful checkpoint logs stage 5, rc=-EOPNOTSUPP,
+private_generation=<nonzero>, acr=scratch-unregistered and
+runtime=blocked. Stage 7 reports the actual errno if private preparation
+or lookup fails after verified POST. The same-owner mode retains the
+original PCI lease under its existing quarantine policy. The dedicated
+inspect/run-once path uses its original driver.
+
+The registry assigns a generation under the normal registry lock.
+Only private lookup with that generation and the exact PCI pointer can
+acquire a GpuLease. Ordinary acquisition, enumeration, key lookup and
+PMA reservation lookup skip private slots. A private instance cannot
+enter the public registry or start the C runtime. Remove invalidates
+the mapping for new acquisitions, revokes the private generation,
+drains the operation mutex and releases the private base. Outstanding
+leases defer private GPU destruction. The original PCI reference is
+retained independently. Surprise PCI loss blocks private lookup even
+before normal remove retires the generation.
+
+## Remaining scratch admission
+
+gp104_preflight::with_clean_owner currently requires an initialized
+RMAPI_NODE_PTR and a GPU facts row, then checks the engine/RM, UVM VM
+and PMA state under their normal locks. At the private checkpoint there
+is intentionally no RM node or GPU row. Therefore the preflight cannot
+mint a scratch reservation, and all SEC2/FECS writes and activation
+remain gated. The next step is to carry one reservation from a private
+admission transaction to the actual LiveEngine, RM VideoRegion and UVM
+PMA issuers. All three must enforce the same excluded interval for this
+generation before any handoff. A CPU owner, a measured VRAM byte count
+or an empty public slot alone cannot authorize VRAM writes. The GP104
+SEC2 table build, flush and bind transport is a separate dependency.
+
+The archived firmware replay also requires SEC2 bootloader bundle
+0x011401d8 tags 0x23 and 0x12. The installed 10-record 580.178.04
+gp10x.fw contains HS signed image bundle 0x01143150 and PMU bootloader
+bundle 0x01143308, but omits those SEC2 entries. With the same WPR
+fixture it fails at prepare(Layout). The 26-record archival input
+(SHA256 5834596ad86bf41e225f802f914e43a17e2fcd7823ebb50b0d998441994f872c)
+and the minimal 12-record input from the independent extractor change
+b0fb67a (SHA256 41fcdb551194ee3dfd65232737da81176fc77aa3962a4509d52b6e9b80806739)
+both pass the offline replay. These inputs are independent of the
+private-owner checkpoint.

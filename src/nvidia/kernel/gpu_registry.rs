@@ -1,5 +1,5 @@
 //! Driver-owned prepared-GPU lookup, not CUDA inventory or hardware readiness.
-//! The driver base keeps storage alive while published. Retirement unpublishes
+//! The driver base keeps storage alive while registered. Retirement removes
 //! before that base may be released; lookups acquire a real GPU/module lease
 //! while still holding the IRQ-saving registry lock.
 use crate::gpu::{self, GpuLease, KernelGpu};
@@ -42,12 +42,14 @@ struct Slot {
     gpu: *mut KernelGpu,
     pci: *mut c_void,
     generation: u64,
+    published: bool,
 }
 impl Slot {
     const EMPTY: Self = Self {
         gpu: ptr::null_mut(),
         pci: ptr::null_mut(),
         generation: 0,
+        published: false,
     };
 }
 struct State {
@@ -65,6 +67,7 @@ static REGISTRY: Global = Global(UnsafeCell::new(State {
 unsafe extern "C" {
     fn nv_rs_gpu_registry_lock() -> usize;
     fn nv_rs_gpu_registry_unlock(flags: usize);
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
 }
 struct Locked {
     flags: usize,
@@ -91,7 +94,7 @@ pub fn keys() -> [Option<Key>; MAX_GPUS] {
     let mut lock = Locked::acquire();
     let mut out = [None; MAX_GPUS];
     for (index, slot) in lock.state().slots.iter().enumerate() {
-        if !slot.gpu.is_null() {
+        if slot.published {
             out[index] = Some(Key {
                 index: index as u32,
                 reserved: 0,
@@ -108,7 +111,7 @@ pub fn key_for(lease: &GpuLease) -> Result<Key, i32> {
         .slots
         .iter()
         .enumerate()
-        .find(|(_, s)| !s.gpu.is_null() && lease.matches_storage(s.gpu))
+        .find(|(_, s)| s.published && lease.matches_storage(s.gpu))
         .map(|(index, s)| Key {
             index: index as u32,
             reserved: 0,
@@ -123,7 +126,7 @@ pub(crate) fn live_gp104_reservation(
 ) -> Option<nv_rs_core::uvm::interface_dispatch::PmaScratchReservation> {
     let mut lock = Locked::acquire();
     let slot = lock.state().slots.get(owner.slot as usize)?;
-    if slot.generation != owner.generation {
+    if !slot.published || slot.generation != owner.generation {
         return None;
     }
     let range = unsafe { slot.gpu.as_ref()? }.live_gp104_reservation()?;
@@ -143,12 +146,52 @@ pub unsafe fn acquire(key: Key) -> Result<GpuLease, i32> {
         }
         let mut lock = Locked::acquire();
         let slot = &lock.state().slots[key.index as usize];
-        if slot.gpu.is_null() || slot.generation != key.generation {
+        if !slot.published || slot.generation != key.generation {
             return Err(-19);
         }
         GpuLease::acquire_pinned(slot.gpu)
     }
 }
+/// # Safety
+/// Same context requirements as acquire. The caller holds the originating
+/// PCI lease. This capability grants a private CPU owner, with no DMA context
+/// or scratch allocation proof.
+pub(crate) unsafe fn acquire_private(key: Key, pci: *mut c_void) -> Result<GpuLease, i32> {
+    if !key.valid() || pci.is_null() {
+        return Err(-22);
+    }
+    let mut lock = Locked::acquire();
+    let slot = &lock.state().slots[key.index as usize];
+    if slot.gpu.is_null() || slot.published || slot.generation != key.generation {
+        return Err(-19);
+    }
+    if slot.pci != pci {
+        return Err(-18);
+    }
+    unsafe {
+        if nv_rs_pci_is_removed(pci) {
+            return Err(-19);
+        }
+        GpuLease::acquire_pinned(slot.gpu)
+    }
+}
+
+/// # Safety
+/// key is readable kernel storage, with a retained PCI lease as in acquire_private.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_registry_check_private(
+    pci: *mut c_void,
+    key: *const Key,
+) -> i32 {
+    if key.is_null() || !key.is_aligned() {
+        return -22;
+    }
+    match unsafe { acquire_private(ptr::read(key), pci) } {
+        Ok(_) => 0,
+        Err(error) => error,
+    }
+}
+
 /// # Safety
 /// Exclusive probe owns the managed GPU's driver base and its same PCI lease.
 /// Keep the base until retirement has returned. Pointers are trusted kernel
@@ -161,6 +204,22 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
     pci: *mut c_void,
     out: *mut Key,
 ) -> i32 {
+    unsafe { register(gpu, pci, out, true) }
+}
+
+/// # Safety
+/// Same ownership/storage contract as publish. The private key is never
+/// returned by ordinary lookup and belongs only to the same PCI owner.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_registry_reserve_private(
+    gpu: *mut KernelGpu,
+    pci: *mut c_void,
+    out: *mut Key,
+) -> i32 {
+    unsafe { register(gpu, pci, out, false) }
+}
+
+unsafe fn register(gpu: *mut KernelGpu, pci: *mut c_void, out: *mut Key, published: bool) -> i32 {
     unsafe {
         if gpu.is_null()
             || pci.is_null()
@@ -176,7 +235,13 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
         if !lease.matches_pci(pci) {
             return -18;
         }
+        if lease.is_private() == published {
+            return -95;
+        }
         let mut lock = Locked::acquire();
+        if !published && nv_rs_pci_is_removed(pci) {
+            return -19;
+        }
         if let Err(e) = lease.identity() {
             return e;
         }
@@ -200,6 +265,7 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
             gpu,
             pci,
             generation,
+            published,
         };
         ptr::write(
             out,
@@ -235,11 +301,13 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *co
             return -19;
         }
         gpu::nv_rs_gpu_mark_removed(gpu);
+        #[cfg(not(nv_rs_edu_guest))]
+        let published = slot.published;
         *slot = Slot::EMPTY;
         drop(lock);
         // Never nest the registry spinlock inside a blocking UVM retirement.
         #[cfg(not(nv_rs_edu_guest))]
-        if (*gpu).has_gp104_preflight() {
+        if published && (*gpu).has_gp104_preflight() {
             crate::uvm_interface_ffi::retire_gp104_scratch(
                 nv_rs_core::uvm::interface_dispatch::PmaOwner {
                     slot: key.index,

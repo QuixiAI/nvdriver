@@ -5,6 +5,20 @@ mod dma;
 mod gpu;
 #[path = "../../src/nvidia/kernel/gpu_registry.rs"]
 mod registry;
+// This fixture has no allocator or UVM. An unexpected call from a
+// private slot into either backend is a test failure.
+mod gp104_preflight {
+    pub fn registered_range(_: u64) -> Option<nv_rs_core::mmu::vram::Range> {
+        panic!("registry fixture has no GP104 allocator")
+    }
+}
+
+mod uvm_interface_ffi {
+    pub fn retire_gp104_scratch(_: nv_rs_core::uvm::interface_dispatch::PmaOwner) {
+        panic!("registry fixture has no UVM descriptor")
+    }
+}
+
 use core::{ffi::c_void, mem::MaybeUninit, ptr};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -15,6 +29,8 @@ unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_module_pins() -> u32;
+    fn fixture_pci_remove(pci: *mut c_void);
+    fn fixture_dma_users(pci: *mut c_void) -> u32;
 }
 struct Cleanup {
     gpu: *mut MaybeUninit<gpu::KernelGpu>,
@@ -32,6 +48,12 @@ unsafe extern "C" fn destroy(raw: *mut c_void) {
 unsafe extern "C" fn retry(_: *mut c_void) {
     panic!("unexpected cleanup retry");
 }
+unsafe extern "C" fn lock_operation(_: *mut c_void) -> i32 {
+    0
+}
+
+unsafe extern "C" fn unlock_operation(_: *mut c_void) {}
+
 struct Prepared {
     raw: *mut gpu::KernelGpu,
     pci: *mut c_void,
@@ -41,6 +63,10 @@ struct Prepared {
 }
 impl Prepared {
     fn new() -> Self {
+        Self::new_kind(false)
+    }
+
+    fn new_kind(private: bool) -> Self {
         unsafe {
             let pci = fixture_pci_create();
             assert!(!pci.is_null());
@@ -53,23 +79,28 @@ impl Prepared {
             }));
             let info = gpu::ProbeInfo {
                 vendor: 0x10de,
-                device: 0x1db5,
+                device: if private { 0x1b87 } else { 0x1db5 },
                 subvendor: 0x10de,
-                subdevice: 0,
-                boot0: 0x140000a1,
+                subdevice: if private { 0x1237 } else { 0 },
+                boot0: if private { 0x1340_00a1 } else { 0x1400_00a1 },
                 boot1: 0,
-                boot42: 0x14000000,
+                boot42: if private { 0x1340_0000 } else { 0x1400_0000 },
+            };
+            let prepare = if private {
+                gpu::nv_rs_gpu_prepare_private_owned
+            } else {
+                gpu::nv_rs_gpu_prepare_owned
             };
             assert_eq!(
-                gpu::nv_rs_gpu_prepare_owned(
+                prepare(
                     pci,
                     &info,
                     raw.cast(),
                     cleanup.cast(),
                     Some(destroy),
                     Some(retry),
-                    None,
-                    None
+                    private.then_some(lock_operation),
+                    private.then_some(unlock_operation)
                 ),
                 0
             );
@@ -93,6 +124,9 @@ impl Prepared {
             assert_eq!(self.key, registry::Key::invalid());
         }
         code
+    }
+    fn reserve_private(&mut self) -> i32 {
+        unsafe { registry::nv_rs_gpu_registry_reserve_private(self.raw, self.pci, &mut self.key) }
     }
     fn remove(&mut self) {
         if !self.released {
@@ -269,5 +303,159 @@ fn acquired_worker_lease_outlives_unpublication_and_base_release() {
     release.wait();
     worker.join().unwrap();
     assert_eq!(p.destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(unsafe { fixture_module_pins() }, 0);
+}
+
+#[test]
+fn private_prepare_requires_the_exact_board_and_operation_lock() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut storage = MaybeUninit::<gpu::KernelGpu>::uninit();
+    let mut info = gpu::ProbeInfo {
+        vendor: 0x10de,
+        device: 0x1b87,
+        subvendor: 0x10de,
+        subdevice: 0x1237,
+        boot0: 0x1340_00a1,
+        boot1: 0,
+        boot42: 0x1340_0000,
+    };
+    unsafe {
+        let pci = fixture_pci_create();
+        let owner = ptr::dangling_mut::<u8>().cast();
+        assert_eq!(
+            gpu::nv_rs_gpu_prepare_private_owned(
+                pci,
+                &info,
+                storage.as_mut_ptr(),
+                owner,
+                Some(destroy),
+                Some(retry),
+                None,
+                None,
+            ),
+            -22,
+        );
+        info.subdevice ^= 1;
+        assert_eq!(
+            gpu::nv_rs_gpu_prepare_private_owned(
+                pci,
+                &info,
+                storage.as_mut_ptr(),
+                owner,
+                Some(destroy),
+                Some(retry),
+                Some(lock_operation),
+                Some(unlock_operation),
+            ),
+            -19,
+        );
+        assert_eq!(fixture_dma_users(pci), 0);
+        assert_eq!(fixture_pci_close(pci), 0);
+    }
+}
+
+#[test]
+fn private_generation_is_invisible_and_requires_the_same_pci_lease() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut private = Prepared::new_kind(true);
+    let mut public = Prepared::new();
+    assert_eq!(unsafe { fixture_dma_users(private.pci) }, 0);
+    assert_eq!(unsafe { fixture_dma_users(public.pci) }, 1);
+    assert_eq!(private.publish(), -95);
+    assert_eq!(public.reserve_private(), -95);
+    assert_eq!(private.reserve_private(), 0);
+    let key = private.key;
+    assert_eq!(private.reserve_private(), -17);
+    assert_eq!(private.key, key);
+    assert_eq!(public.publish(), 0);
+    assert_eq!(
+        registry::keys().into_iter().flatten().collect::<Vec<_>>(),
+        [public.key]
+    );
+
+    unsafe {
+        let lease = registry::acquire_private(key, private.pci).unwrap();
+        assert!(lease.is_private());
+        let guard = lease.lock_register_io().unwrap();
+        assert!(guard.matches_gpu(&lease));
+        assert_eq!(guard.pci_token(), private.pci);
+        drop(guard);
+        assert_eq!(registry::key_for(&lease), Err(-19));
+        assert!(
+            registry::live_gp104_reservation(nv_rs_core::uvm::interface_dispatch::PmaOwner {
+                slot: key.index(),
+                generation: key.generation(),
+            })
+            .is_none()
+        );
+        assert_eq!(registry::acquire(key).err(), Some(-19));
+        assert_eq!(
+            registry::acquire_private(public.key, public.pci).err(),
+            Some(-19)
+        );
+        assert_eq!(registry::acquire_private(key, public.pci).err(), Some(-18));
+        assert_eq!(
+            registry::nv_rs_gpu_registry_check_private(private.pci, &key),
+            0
+        );
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(lease.gp104_scratch_preflight().load(Ordering::Acquire), 0);
+        fixture_pci_remove(private.pci);
+        assert_eq!(
+            registry::nv_rs_gpu_registry_check_private(private.pci, &key),
+            -19
+        );
+        private.remove();
+        assert_eq!(private.destroyed.load(Ordering::SeqCst), 0);
+        assert_eq!(lease.identity(), Err(-19));
+        drop(lease);
+    }
+    assert_eq!(private.destroyed.load(Ordering::SeqCst), 1);
+
+    let mut replacement = Prepared::new_kind(true);
+    assert_eq!(replacement.reserve_private(), 0);
+    assert_eq!(replacement.key.index(), key.index());
+    assert_ne!(replacement.key.generation(), key.generation());
+    assert_eq!(
+        unsafe { registry::acquire_private(key, replacement.pci) }.err(),
+        Some(-19)
+    );
+    assert_eq!(
+        unsafe { registry::nv_rs_gpu_registry_retire(replacement.raw, &key) },
+        -19
+    );
+    replacement.remove();
+    public.remove();
+    assert_eq!(unsafe { fixture_module_pins() }, 0);
+}
+
+#[test]
+fn private_retirement_rejects_new_leases_and_drains_an_in_flight_lease() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut private = Prepared::new_kind(true);
+    assert_eq!(private.reserve_private(), 0);
+    let key = private.key;
+    let pci = private.pci as usize;
+    let acquired = Arc::new(Barrier::new(2));
+    let retired = Arc::new(Barrier::new(2));
+    let (a, r) = (acquired.clone(), retired.clone());
+    let worker = std::thread::spawn(move || {
+        let pci = pci as *mut c_void;
+        let lease = unsafe { registry::acquire_private(key, pci) }.unwrap();
+        a.wait();
+        r.wait();
+        assert_eq!(lease.identity(), Err(-19));
+        assert_eq!(
+            unsafe { registry::acquire_private(key, pci) }.err(),
+            Some(-19)
+        );
+    });
+    acquired.wait();
+    private.remove();
+    assert_eq!(private.destroyed.load(Ordering::SeqCst), 0);
+    assert_eq!(unsafe { fixture_module_pins() }, 1);
+    retired.wait();
+    worker.join().unwrap();
+    assert_eq!(private.destroyed.load(Ordering::SeqCst), 1);
     assert_eq!(unsafe { fixture_module_pins() }, 0);
 }

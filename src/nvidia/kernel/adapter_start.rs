@@ -1907,6 +1907,9 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    if lease.is_private() {
+        return Err(-95);
+    }
     #[cfg(not(nv_rs_edu_guest))]
     if profile.id == ChipId::Gp104 {
         if let Some(result) = crate::gp104_preflight::maybe_run(lease) {

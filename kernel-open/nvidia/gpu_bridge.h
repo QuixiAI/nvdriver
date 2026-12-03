@@ -11,6 +11,8 @@ struct nv_rs_gpu_key { u32 index,reserved; u64 generation; };
 /* Internal prepared-instance key; neither a CUDA GPU_ID nor readiness. Driver
  * base remains owned until retire has unpublished it before final release. */
 int nv_rs_gpu_registry_publish(void *storage,struct nv_rs_pci *,struct nv_rs_gpu_key *);
+int nv_rs_gpu_registry_reserve_private(void *storage,struct nv_rs_pci *,struct nv_rs_gpu_key *);
+int nv_rs_gpu_registry_check_private(struct nv_rs_pci *,const struct nv_rs_gpu_key *);
 int nv_rs_gpu_registry_retire(void *storage,const struct nv_rs_gpu_key *);
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *);
 bool nv_rs_hardware_inventory(void);
@@ -32,6 +34,9 @@ int nv_rs_gpu_prepare(struct nv_rs_pci *, const struct nv_rs_probe_info *, void 
 /* Lock/unlock must both be provided or both NULL. NULL makes locked register
  * acquisition unsupported. Callback/context lifetime covers every GPU lease. */
 int nv_rs_gpu_prepare_owned(struct nv_rs_pci *, const struct nv_rs_probe_info *,
+        void *storage, void *owner, void (*destroy)(void *), void (*retry)(void *),
+        int (*lock)(void *), void (*unlock)(void *));
+int nv_rs_gpu_prepare_private_owned(struct nv_rs_pci *, const struct nv_rs_probe_info *,
         void *storage, void *owner, void (*destroy)(void *), void (*retry)(void *),
         int (*lock)(void *), void (*unlock)(void *));
 int nv_rs_gpu_close(void *storage);

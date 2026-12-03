@@ -509,11 +509,15 @@ int nv_rs_pci_gp104_probe_register(void)
         goto put;
     }
 
+    error = nv_rs_gpu_owner_queue_init();
+    if (error)
+        goto put;
+
     WRITE_ONCE(gp104_probe_candidate, pdev);
     error = pci_register_driver(&nv_rs_gp104_probe_driver);
     WRITE_ONCE(gp104_probe_candidate, NULL);
     if (error)
-        goto put;
+        goto destroy_queue;
 
     /* A retained attempt pins the module even if AER or removal raced
      * probe completion. Never unwind module init after taking that pin.
@@ -522,6 +526,10 @@ int nv_rs_pci_gp104_probe_register(void)
         pci_unregister_driver(&nv_rs_gp104_probe_driver);
         error = -ENODEV;
     }
+    if (!error)
+        goto put;
+destroy_queue:
+    nv_rs_gpu_owner_queue_destroy();
 put:
     pci_dev_put(pdev);
     return error;
@@ -530,6 +538,7 @@ put:
 void nv_rs_pci_gp104_probe_unregister(void)
 {
     pci_unregister_driver(&nv_rs_gp104_probe_driver);
+    nv_rs_gpu_owner_queue_destroy();
 }
 
 int nv_rs_pci_driver_register(void)

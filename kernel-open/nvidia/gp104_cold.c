@@ -17,6 +17,7 @@
 #endif
 #include "gp104_cold.h"
 #include "gp104_probe_owner.h"
+#include "gpu_owner.h"
 
 #define GP104_DRIVER "nvidia_rs_gp104_cold"
 #define GP104_VFIO_BDF "0000:03:00.0"
@@ -319,10 +320,13 @@ enum gp104_probe_checkpoint {
     GP104_POST_READBACK = 4,
     GP104_SCRATCH_UNREGISTERED = 5,
     GP104_PCI_LOST = 6,
+    GP104_PRIVATE_OWNER = 7,
 };
 
 struct gp104_same_owner {
     struct nv_rs_gp104_probe_owner owner;
+    struct nv_rs_gpu_owner *private_gpu;
+    u64 generation;
     struct gp104_cold io;
     struct gp104_cold_outcome outcome;
     struct nv_rs_gp104_post_evidence last_post;
@@ -440,6 +444,39 @@ static const struct nv_rs_gp104_probe_ops same_owner_ops = {
     .observe_post = same_owner_observe_post,
 };
 
+static int same_owner_prepare_gpu(struct gp104_same_owner *s,
+        struct pci_dev *pdev, struct nv_rs_pci *pci)
+{
+    struct nv_rs_probe_info info = {
+        .vendor = pdev->vendor, .device = pdev->device,
+        .subvendor = pdev->subsystem_vendor, .subdevice = pdev->subsystem_device,
+    };
+    int error;
+
+    error = pci_snapshot(pdev, true);
+    if (!error)
+        error = nv_rs_pci_read32(pci, 0, &info.boot0);
+    if (!error)
+        error = nv_rs_pci_read32(pci, 4, &info.boot1);
+    if (!error)
+        error = nv_rs_pci_read32(pci, 0xa00, &info.boot42);
+    if (error)
+        return error;
+    if (info.boot0 != GP104_BOOT0 || info.boot1 == U32_MAX || info.boot42 == U32_MAX ||
+        (info.boot1 >> 16) == 0xbadf || (info.boot42 >> 16) == 0xbadf)
+        return -EIO;
+    /* The private GPU owns its own reference to the same mapping. The
+     * post-attempt PCI quarantine keeps the original reference independently. */
+    if (!nv_rs_pci_get(pci))
+        return -ENODEV;
+    error = nv_rs_gpu_owner_create_private(pci, &info, &s->private_gpu);
+    if (error) {
+        nv_rs_pci_put(pci);
+        return error;
+    }
+    return nv_rs_gpu_owner_check_private(s->private_gpu, pci, &s->generation);
+}
+
 int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
 {
     struct gp104_same_owner *s = &same_owner;
@@ -482,22 +519,25 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
     if (!error) {
         error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
         if (!error) {
-            /* This probe owns PCI BAR0 only. GP104 scratch registration
-             * requires a GPU generation and a clean RM/UVM owner. Do not
-             * substitute the mere presence of this PCI lease for either.
-             */
-            s->checkpoint = GP104_SCRATCH_UNREGISTERED;
-            error = -EOPNOTSUPP;
+            s->checkpoint = GP104_PRIVATE_OWNER;
+            error = same_owner_prepare_gpu(s, pdev, pci);
+            if (!error) {
+                /* A generation is insufficient to exclude scratch from all
+                 * three issuers. Leave the allocator and runtime gates closed. */
+                s->checkpoint = GP104_SCRATCH_UNREGISTERED;
+                error = -EOPNOTSUPP;
+            }
         }
     }
     dev_info(&pdev->dev,
              "same-owner DEVINIT stage=%u rc=%d owner=%u phase=%u consumed=%u "
              "core_error=%u io=%d last_write=%06x fb=%08x "
-             "sample=%u pci_quiet=%u post=%08x cstatus=%08x mailbox=%08x acr=%s runtime=blocked\n",
+             "sample=%u pci_quiet=%u post=%08x cstatus=%08x mailbox=%08x private_generation=%llu acr=%s runtime=blocked\n",
              s->checkpoint, error, s->owner.phase, s->io.phase, s->io.consumed,
              s->outcome.error, s->io.transport_error, s->io.last_write_reg,
              s->outcome.fb_raw, s->post_sampled, s->last_post.pci_quiet,
              s->last_post.post, s->last_post.cstatus, s->last_post.mailbox,
+             (unsigned long long)s->generation,
              s->checkpoint == GP104_SCRATCH_UNREGISTERED ?
              "scratch-unregistered" : "not-attempted");
     kvfree(s->rom);
@@ -533,8 +573,14 @@ void nv_rs_gp104_same_owner_pci_lost(struct pci_dev *pdev)
 
 void nv_rs_gp104_same_owner_remove(struct pci_dev *pdev)
 {
+    struct gp104_same_owner *s = pci_get_drvdata(pdev);
+
     nv_rs_gp104_same_owner_pci_lost(pdev);
     pci_set_drvdata(pdev, NULL);
+    if (s && s->private_gpu) {
+        nv_rs_gpu_owner_remove(s->private_gpu);
+        s->private_gpu = NULL;
+    }
 }
 
 static ssize_t gp104_cold_devinit_store(struct device *dev,

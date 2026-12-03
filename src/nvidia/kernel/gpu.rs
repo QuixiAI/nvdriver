@@ -64,6 +64,7 @@ pub struct KernelGpu {
     cleanup: Option<Cleanup>,
     pci: NonNull<c_void>,
     dma: Option<LinuxDma>,
+    private_owner: bool,
     boot: BootRegisters,
     device: u16,
     architecture: u32,
@@ -551,6 +552,10 @@ impl GpuLease {
                 && (*p).hardware_ready()
         }
     }
+    pub(crate) fn is_private(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).private_owner }
+    }
+
     pub fn matches_pci(&self, pci: *mut c_void) -> bool {
         self.pci_token() == pci
     }
@@ -828,6 +833,17 @@ impl KernelGpu {
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
+        unsafe { Self::prepare_inner(pci, info, false) }
+    }
+
+    unsafe fn prepare_inner(pci: *mut c_void, info: ProbeInfo, private_owner: bool) -> Result<Self, i32> {
+        if private_owner
+            && (info.vendor, info.device, info.subvendor, info.subdevice, info.boot0)
+                != (0x10de, 0x1b87, 0x10de, 0x1237, 0x1340_00a1)
+        {
+            return Err(-19);
+        }
+
         unsafe {
             if pci.is_null()
                 || info.vendor != 0x10de
@@ -857,13 +873,18 @@ impl KernelGpu {
             }
             // Original PCI probe begins with a conservative 32-bit DMA mask. A
             // verified chip/platform capability must widen it before wider use.
-            let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
+            let dma = if private_owner {
+                None
+            } else {
+                Some(LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?)
+            };
             Ok(Self {
                 lifetime: AtomicU32::new(1),
                 pm: PmState::new(),
                 cleanup: None,
                 pci: NonNull::new_unchecked(pci),
-                dma: Some(dma),
+                dma,
+                private_owner,
                 boot: BootRegisters {
                     boot0: info.boot0,
                     boot1: info.boot1,
@@ -949,6 +970,7 @@ impl KernelGpu {
             ptr::write(ptr::addr_of_mut!((*storage).cleanup), self.cleanup);
             ptr::write(ptr::addr_of_mut!((*storage).pci), self.pci);
             ptr::write(ptr::addr_of_mut!((*storage).dma), self.dma);
+            ptr::write(ptr::addr_of_mut!((*storage).private_owner), self.private_owner);
             ptr::write(ptr::addr_of_mut!((*storage).boot), self.boot);
             ptr::write(ptr::addr_of_mut!((*storage).device), self.device);
             ptr::write(
@@ -967,6 +989,11 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            #[cfg(not(nv_rs_edu_guest))]
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_scratch_preflight),
+                self.gp104_scratch_preflight,
             );
         }
     }
@@ -1071,6 +1098,37 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
     lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     unlock: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> i32 {
+    unsafe { prepare_owned(pci, info, storage, owner, destroy, retry, lock, unlock, false) }
+}
+
+/// # Safety
+/// Same ownership contract as nv_rs_gpu_prepare_owned. Caller holds the exact
+/// exclusive GP104 PCI lease, has proved POST and keeps bus mastering disabled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_prepare_private_owned(
+    pci: *mut c_void,
+    info: *const ProbeInfo,
+    storage: *mut KernelGpu,
+    owner: *mut c_void,
+    destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    retry: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> i32 {
+    unsafe { prepare_owned(pci, info, storage, owner, destroy, retry, lock, unlock, true) }
+}
+
+unsafe fn prepare_owned(
+    pci: *mut c_void,
+    info: *const ProbeInfo,
+    storage: *mut KernelGpu,
+    owner: *mut c_void,
+    destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    retry: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    private_owner: bool,
+) -> i32 {
     unsafe {
         if !valid(info) || !valid(storage) || owner.is_null() {
             return -22;
@@ -1083,7 +1141,10 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
             (None, None) => None,
             _ => return -22,
         };
-        match KernelGpu::prepare(pci, ptr::read(info)) {
+        if private_owner && operation.is_none() {
+            return -22;
+        }
+        match KernelGpu::prepare_inner(pci, ptr::read(info), private_owner) {
             Ok(mut gpu) => {
                 gpu.cleanup = Some(Cleanup {
                     owner,
