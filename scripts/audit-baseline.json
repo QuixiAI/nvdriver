@@ -1,8 +1,9 @@
 {
  "version": 1,
  "production": true,
- "upstream_commit": "d3c2897b6d0a5f367123043dda5603a73f926018",
+ "upstream_commit": "e2923fa90f814237c47a6c45ef9fc8a4fbaa08aa",
  "hits": [
+  ["B", "src/nvidia/src/gpu/display_outputs.rs", ".map_err(|_| NV_ERR_INVALID_OFFSET)?;", 1],
   ["B", "src/nvidia/src/gpu/ga10x_gsp.rs", ".map_err(|_| Error::BadLayout)?;", 2],
   ["B", "src/nvidia/src/gpu/gddr5x_timings.rs", "let _ = func;", 1],
   ["B", "src/nvidia/src/gpu/gmcapi.rs", "let payload_bytes = u32::try_from(payload_bytes).map_err(|_| Error::BadLayout)?;", 1],
@@ -57,6 +58,7 @@
   ["B", "src/nvidia/src/rmapi/node.rs", "let _ = self.classes.memory.remove(obj.client, obj.handle);", 2],
   ["B", "src/nvidia/src/rmapi/node.rs", "let _ = self.classes.remove_entry(device.client, device.handle);", 1],
   ["B", "src/nvidia/src/rmapi/node.rs", "let _ = self.server.free(&caller, client, object, &mut bound);", 1],
+  ["B", "src/nvidia/src/rmapi/node.rs", "let address = match in_bar1.or_else(|_| {", 1],
   ["C", "src/nvidia/src/gpu/pmu_pmgr.rs", "#[allow(clippy::too_many_arguments)]", 1],
   ["C", "src/nvidia/src/gpu_nice.rs", "#[allow(clippy::too_many_arguments)]", 4],
   ["C", "src/nvidia/src/rmapi/channel.rs", "#[allow(clippy::too_many_arguments)]", 3],

@@ -137,8 +137,8 @@ source location. The committed wiring inventories record an earlier scan.
 
 The original audit cleared the strict findings in its starting tree. The
 production check with `--baseline --strict` fails when the branch adds any
-strict finding. The combined branch carries 93 findings also present in
-upstream `d3c2897`. The baseline records the upstream commit and matches
+strict finding. The combined branch carries 95 findings also present in
+upstream `e2923fa`. The baseline records the upstream commit and matches
 findings by source line and occurrence count. Remove a finding from the
 baseline when its source is corrected.
 
