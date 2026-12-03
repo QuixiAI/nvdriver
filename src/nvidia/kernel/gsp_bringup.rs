@@ -162,6 +162,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_bar1_zero_wc(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -2375,6 +2376,7 @@ struct LiveGspSession {
     bar1_pde3: u64,
     bar1_scratch_va: u64,
     bar1_scratch_pde0_entry: u64,
+    bar1_scratch_slots: u64,
     fault_mthdbuf_size: u32,
     va_spaces: [GspVaSpace; MAX_GSP_VA_SPACES],
     device_default_vas: [GspVaSpace; MAX_GSP_VA_SPACES],
@@ -2450,6 +2452,7 @@ impl LiveGspSession {
             bar1_pde3: 0,
             bar1_scratch_va: 0,
             bar1_scratch_pde0_entry: 0,
+            bar1_scratch_slots: 0,
             fault_mthdbuf_size: 0,
             va_spaces: [GspVaSpace::empty(); MAX_GSP_VA_SPACES],
             device_default_vas: [GspVaSpace::empty(); MAX_GSP_VA_SPACES],
@@ -2734,12 +2737,7 @@ impl LiveGspSession {
         let pci = self.pci;
         let gpu_id = self.gpu_id;
         if !pci.is_null() {
-            let mut adapter = SessionV2Host {
-                session: self,
-                host: GspPciHost::new(pci),
-                gpu_id,
-                os_token: 0,
-            };
+            let mut adapter = SessionV2Host::new(self, pci, gpu_id, 0);
             nv_rs_core::mmu::v2_map::reclaim_v2_tables(&mut adapter, retired.pde3);
         } else {
             if retired.pde3 != 0 {
@@ -3494,6 +3492,7 @@ impl LiveGspSession {
         self.bar1_pde3 = core::hint::black_box(0);
         self.bar1_scratch_va = core::hint::black_box(0);
         self.bar1_scratch_pde0_entry = core::hint::black_box(0);
+        self.bar1_scratch_slots = core::hint::black_box(0);
         self.fault_mthdbuf_size = core::hint::black_box(0);
         idx = 0;
         while idx < self.va_spaces.len() {
@@ -3753,31 +3752,100 @@ struct SessionV2Host<'a> {
     host: GspPciHost,
     gpu_id: u32,
     os_token: u64,
+    saved_pramin: Option<u32>,
+    cur_pramin: u32,
+}
+
+impl<'a> SessionV2Host<'a> {
+    fn new(session: &'a mut LiveGspSession, pci: *mut c_void, gpu_id: u32, os_token: u64) -> Self {
+        Self {
+            session,
+            host: GspPciHost::new(pci),
+            gpu_id,
+            os_token,
+            saved_pramin: None,
+            cur_pramin: u32::MAX,
+        }
+    }
+
+    fn ensure_pramin_win(&mut self, phys: u64) -> Result<(), NvStatus> {
+        let win = (phys >> 16) as u32;
+        if self.saved_pramin.is_none() {
+            let saved = self.host.read32(PRAMIN_WIN_REG)?;
+            self.saved_pramin = Some(saved);
+            self.cur_pramin = saved;
+        }
+        if self.cur_pramin != win {
+            self.host.write32(PRAMIN_WIN_REG, win)?;
+            self.cur_pramin = win;
+        }
+        Ok(())
+    }
+
+    fn restore_pramin(&mut self) {
+        if let Some(saved) = self.saved_pramin.take() {
+            if self.cur_pramin != saved {
+                let _ = self.host.write32(PRAMIN_WIN_REG, saved);
+            }
+            self.cur_pramin = u32::MAX;
+        }
+    }
+}
+
+impl Drop for SessionV2Host<'_> {
+    fn drop(&mut self) {
+        self.restore_pramin();
+    }
 }
 
 impl nv_rs_core::mmu::v2_map::V2TableHost for SessionV2Host<'_> {
     fn read32(&mut self, phys: u64) -> u32 {
-        host_pramin_read32(&mut self.host, phys)
+        self.try_read32(phys).unwrap_or(0)
     }
 
     fn try_read32(&mut self, phys: u64) -> Result<u32, NvStatus> {
-        try_host_pramin_read32(&mut self.host, phys)
+        self.ensure_pramin_win(phys)?;
+        self.host.read32(PRAMIN_BASE + (phys as u32 & 0xffff))
     }
 
     fn write32(&mut self, phys: u64, val: u32) {
-        host_pramin_write32(&mut self.host, phys, val);
+        let _ = self.try_write32(phys, val);
     }
 
     fn try_write32(&mut self, phys: u64, val: u32) -> Result<(), NvStatus> {
-        try_host_pramin_write32(&mut self.host, phys, val)
+        self.ensure_pramin_win(phys)?;
+        self.host
+            .write32(PRAMIN_BASE + (phys as u32 & 0xffff), val)
     }
 
     fn zero(&mut self, phys: u64, bytes: u64) {
-        host_pramin_zero(&mut self.host, phys, bytes);
+        let _ = self.try_zero(phys, bytes);
     }
 
     fn try_zero(&mut self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
-        try_host_pramin_zero(&mut self.host, phys, bytes)
+        let mut off = 0u64;
+        while off < bytes {
+            let addr = phys + off;
+            self.ensure_pramin_win(addr)?;
+            let in_win = (addr & 0xffff) as u32;
+            let step = (bytes - off).min(u64::from(0x1_0000 - in_win));
+            let dwords = (step / 4) as u32;
+            if dwords != 0 {
+                let rc = unsafe {
+                    nv_rs_pci_bar0_fill32(
+                        self.host.pci,
+                        u64::from(PRAMIN_BASE + in_win),
+                        0,
+                        dwords,
+                    )
+                };
+                if rc != 0 {
+                    return Err(NvStatus(0x65));
+                }
+            }
+            off += step;
+        }
+        Ok(())
     }
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
@@ -3802,6 +3870,7 @@ impl nv_rs_core::mmu::v2_map::V2TableHost for SessionV2Host<'_> {
     }
 
     fn flush_and_invalidate(&mut self, pde3: u64) -> NvStatus {
+        self.restore_pramin();
         if let Err(st) = try_host_flush_bus(&mut self.host) {
             return st;
         }
@@ -3981,12 +4050,7 @@ pub(crate) fn prepare_map_in_pdb(gpu_id: u32, pde3: u64, va_base: u64, size: u64
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
     let pci = session.pci;
-    let mut adapter = SessionV2Host {
-        session,
-        host: GspPciHost::new(pci),
-        gpu_id,
-        os_token: 0,
-    };
+    let mut adapter = SessionV2Host::new(session, pci, gpu_id, 0);
     nv_rs_core::mmu::v2_map::prepare_v2_tables(&mut adapter, pde3, va_base, size)
 }
 
@@ -4172,15 +4236,20 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
     if end_va <= id_base {
         return;
     }
-    // Keep one unexposed 2 MiB BAR1 scratch VA slot for fast WC scrubbing beyond
-    // `id_end` on small-BAR1 (non-ReBAR) systems without displacing user BAR1 mappings.
-    let (id_end, scratch_va) = if end_va.saturating_add(0x20_0000) <= aperture {
-        (end_va, end_va)
+    // Keep an unexposed BAR1 scratch VA window (up to 16 x 2 MiB = 32 MiB inside one PDE0)
+    // for fast WC scrubbing beyond `id_end` (non-ReBAR) and CBC-clearing scrubs (`0x09`) of
+    // Turing+ compressible surfaces without displacing user BAR1 mappings.
+    let (id_end, scratch_va, scratch_slots) = if end_va.saturating_add(0x20_0000) <= aperture {
+        let slots = ((aperture - end_va) >> 21)
+            .min(256 - ((end_va >> 21) & 0xff))
+            .min(16)
+            .max(1);
+        (end_va, end_va, slots)
     } else if end_va.saturating_sub(id_base) >= 0x40_0000 {
         end_va -= 0x20_0000;
-        (end_va, end_va)
+        (end_va, end_va, 1u64)
     } else {
-        (end_va, 0)
+        (end_va, 0, 0u64)
     };
 
     let mut pending_rollback_page: Option<(u64, u64)> = None;
@@ -4213,7 +4282,7 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
     };
     let mut complete = true;
     let map_end = if scratch_va != 0 {
-        scratch_va.saturating_add(0x20_0000)
+        scratch_va.saturating_add(scratch_slots.saturating_mul(0x20_0000))
     } else {
         id_end
     };
@@ -4259,8 +4328,16 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
                 continue;
             }
             if va >= id_end {
-                if scratch_va != 0 && va == scratch_va {
-                    scratch_pde0_entry = pde0 + slot * 16;
+                if scratch_va != 0 && va >= scratch_va && va < map_end {
+                    if va == scratch_va {
+                        scratch_pde0_entry = pde0 + slot * 16;
+                    }
+                    if try_host_pramin_write64(&mut host, pde0 + slot * 16, 0).is_err()
+                        || try_host_pramin_write64(&mut host, pde0 + slot * 16 + 8, 0).is_err()
+                    {
+                        complete = false;
+                        break;
+                    }
                 }
                 if va >= map_end {
                     break;
@@ -4295,6 +4372,9 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
         tlb_ok,
         pending_rollback_page,
     );
+    if session.bar1_scratch_va != 0 {
+        session.bar1_scratch_slots = scratch_slots;
+    }
     unsafe {
         nv_rs_gsp_log(
             session.pci,
@@ -4305,8 +4385,19 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
     };
 }
 
+#[allow(dead_code)]
 #[inline(never)]
 pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStatus {
+    scrub_video_memory_for_kind(gpu_id, offset, bytes, false)
+}
+
+#[inline(never)]
+pub(crate) fn scrub_video_memory_for_kind(
+    gpu_id: u32,
+    offset: u64,
+    bytes: u64,
+    clear_cbc: bool,
+) -> NvStatus {
     if bytes == 0 {
         return NvStatus::OK;
     }
@@ -4326,8 +4417,12 @@ pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStat
     let id_len = session.bar1_identity_end.saturating_sub(id_base);
     let scratch_va = session.bar1_scratch_va;
     let scratch_pde0 = session.bar1_scratch_pde0_entry;
+    let scratch_slots = session.bar1_scratch_slots.max(1);
     let bar1_pde3 = session.bar1_pde3;
-    let bar1_kind = if session.family.uses_gsp_rm() {
+    let use_cbc_scrub = clear_cbc && session.family.uses_gsp_rm();
+    let bar1_kind = if use_cbc_scrub {
+        nv_rs_core::mmu::v2_map::KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
+    } else if session.family.uses_gsp_rm() {
         nv_rs_core::mmu::v2_map::KIND_GENERIC_MEMORY
     } else {
         nv_rs_core::mmu::v2_map::KIND_PITCH
@@ -4335,8 +4430,11 @@ pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStat
     let mut host = GspPciHost::new(pci);
 
     let mut pos = 0u64;
-    // Fast WC zero for the portion covered by the 1:1 BAR1 identity window.
-    if id_base != 0 && offset < id_len {
+    // Fast WC zero for uncompressed allocations covered by the 1:1 BAR1 identity window.
+    // Compressible Turing+ allocations skip this path and scrub via `bar1_scratch_va`
+    // with `KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (0x09) so both VRAM and CBC
+    // compression metadata are cleared (`memmgrGetPteKindForScrubber_TU102`).
+    if !use_cbc_scrub && id_base != 0 && offset < id_len {
         let fast_len = bytes.min(id_len - offset);
         let Some(bar1_off) = id_base.checked_add(offset) else {
             return NvStatus::INVALID_ARGUMENT;
@@ -4357,11 +4455,11 @@ pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStat
         }
     }
 
-    // Remainder outside BAR1 identity window (e.g. non-ReBAR 256 MiB BAR1 or unit mode).
+    // Remainder outside BAR1 identity window or CBC-clearing scrub via `bar1_scratch_va`.
     if pos < bytes {
         let rem = bytes - pos;
         let cur = offset + pos;
-        if rem <= 0x1_0000 {
+        if !use_cbc_scrub && rem <= 0x1_0000 {
             if try_host_pramin_zero(&mut host, cur, rem).is_err()
                 || try_host_flush_bus(&mut host).is_err()
             {
@@ -4370,19 +4468,38 @@ pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStat
             return NvStatus::OK;
         }
         if scratch_va != 0 && scratch_pde0 != 0 && bar1_pde3 != 0 {
+            let max_window = scratch_slots * 0x20_0000;
             while pos < bytes {
                 let phys = offset + pos;
                 let page_base = phys & !0x1f_ffff;
                 let intra = phys & 0x1f_ffff;
-                let chunk = (bytes - pos).min(0x20_0000 - intra);
-                let pte_lo =
-                    nv_rs_core::mmu::v2_map::encode_v2_pte(page_base, 0, bar1_kind, false, false);
-                if try_host_pramin_write64(&mut host, scratch_pde0, pte_lo).is_err()
-                    || try_host_pramin_write64(&mut host, scratch_pde0 + 8, 0).is_err()
+                let chunk = (bytes - pos).min(max_window - intra);
+                let n_slots = (intra + chunk).div_ceil(0x20_0000).min(scratch_slots);
+                let mut map_ok = true;
+                let mut installed = 0u64;
+                while installed < n_slots {
+                    let slot_phys = page_base + installed * 0x20_0000;
+                    let pte_lo = nv_rs_core::mmu::v2_map::encode_v2_pte(
+                        slot_phys, 0, bar1_kind, false, false,
+                    );
+                    let entry = scratch_pde0 + installed * 16;
+                    if try_host_pramin_write64(&mut host, entry, pte_lo).is_err()
+                        || try_host_pramin_write64(&mut host, entry + 8, 0).is_err()
+                    {
+                        map_ok = false;
+                        break;
+                    }
+                    installed += 1;
+                }
+                if !map_ok
                     || try_host_flush_bus(&mut host).is_err()
                     || host_flush_tlb_ga102(&mut host, bar1_pde3) != NvStatus::OK
                 {
-                    let _ = try_host_pramin_write64(&mut host, scratch_pde0, 0);
+                    let mut k = 0u64;
+                    while k < n_slots {
+                        let _ = try_host_pramin_write64(&mut host, scratch_pde0 + k * 16, 0);
+                        k += 1;
+                    }
                     let _ = try_host_flush_bus(&mut host);
                     let _ = host_flush_tlb_ga102(&mut host, bar1_pde3);
                     return NvStatus(0x65);
@@ -4390,7 +4507,15 @@ pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStat
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     let rc = unsafe { nv_rs_pci_bar1_zero_wc(pci, scratch_va + intra, chunk) };
-                    let clear_ok = try_host_pramin_write64(&mut host, scratch_pde0, 0).is_ok()
+                    let mut clear_ok = true;
+                    let mut k = 0u64;
+                    while k < n_slots {
+                        if try_host_pramin_write64(&mut host, scratch_pde0 + k * 16, 0).is_err() {
+                            clear_ok = false;
+                        }
+                        k += 1;
+                    }
+                    clear_ok = clear_ok
                         && try_host_flush_bus(&mut host).is_ok()
                         && host_flush_tlb_ga102(&mut host, bar1_pde3) == NvStatus::OK;
                     if rc != 0 || !clear_ok {
@@ -4399,7 +4524,11 @@ pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStat
                 }
                 #[cfg(nv_rs_edu_guest)]
                 {
-                    let _ = try_host_pramin_write64(&mut host, scratch_pde0, 0);
+                    let mut k = 0u64;
+                    while k < n_slots {
+                        let _ = try_host_pramin_write64(&mut host, scratch_pde0 + k * 16, 0);
+                        k += 1;
+                    }
                     let _ = try_host_flush_bus(&mut host);
                     let _ = host_flush_tlb_ga102(&mut host, bar1_pde3);
                     return nv_rs_core::rmapi::status::NOT_SUPPORTED;
@@ -4451,12 +4580,7 @@ pub(crate) fn map_vram_in_pdb_full(
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
     let pci = session.pci;
-    let mut adapter = SessionV2Host {
-        session,
-        host: GspPciHost::new(pci),
-        gpu_id,
-        os_token: 0,
-    };
+    let mut adapter = SessionV2Host::new(session, pci, gpu_id, 0);
     let st = nv_rs_core::mmu::v2_map::map_vram_range(
         &mut adapter,
         pde3,
@@ -4541,12 +4665,7 @@ pub(crate) fn map_sysmem_in_pdb_full(
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
     let pci = session.pci;
-    let mut adapter = SessionV2Host {
-        session,
-        host: GspPciHost::new(pci),
-        gpu_id,
-        os_token,
-    };
+    let mut adapter = SessionV2Host::new(session, pci, gpu_id, os_token);
     let st = nv_rs_core::mmu::v2_map::map_sysmem_range(
         &mut adapter,
         pde3,
@@ -4584,12 +4703,7 @@ pub(crate) fn unmap_in_pdb(gpu_id: u32, pde3: u64, va_base: u64, size: u64) -> N
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
     let pci = session.pci;
-    let mut adapter = SessionV2Host {
-        session,
-        host: GspPciHost::new(pci),
-        gpu_id,
-        os_token: 0,
-    };
+    let mut adapter = SessionV2Host::new(session, pci, gpu_id, 0);
     nv_rs_core::mmu::v2_map::unmap_range(&mut adapter, pde3, va_base, size)
 }
 

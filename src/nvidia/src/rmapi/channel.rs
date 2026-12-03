@@ -589,6 +589,20 @@ pub trait Engine {
         status::OK
     }
 
+    /// Kind-aware variant of [`Self::scrub_video_memory`]: on Turing+/Ampere, compressible
+    /// surfaces (`0x08..=0x0e`) scrub through `GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (`0x09`)
+    /// so both VRAM and hardware CBC compression metadata are cleared (`memmgrGetPteKindForScrubber_TU102`).
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        _pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        self.scrub_video_memory(gpu, offset, bytes, runlists)
+    }
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.

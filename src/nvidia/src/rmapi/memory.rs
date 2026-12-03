@@ -354,26 +354,51 @@ fn resources_for_arch(
         let cacheable = if space == Space::System { 2 } else { 1 };
         params.attr2 |= cacheable << 2;
     }
-    // No compression is set up for a plain request: COMPR (attr 13:12) comes back NONE.
     // System memory cannot be compressed at all: REQUIRED (1) is refused.
-    if space == Space::System && params.attr >> 12 & 3 == 1 {
+    let compr_req = (params.attr >> 12) & 3;
+    if space == Space::System && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
-    params.attr &= !(3 << 12);
-    // ZBC: no preference for zero-bandwidth clears, unless the request keeps the surface
-    // out of the ZBC reference count (attr2 bit 17).
-    if params.attr2 & 0x2_0000 == 0 {
-        params.attr2 = params.attr2 & !3 | 1;
-    }
+    // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
+    // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
+    let effective_compr = if turing_plus && space != Space::System && compr_req != 0 {
+        if page == PAGE_4K {
+            if compr_req == 1 {
+                return Err(status::NOT_SUPPORTED);
+            }
+            0
+        } else {
+            compr_req
+        }
+    } else {
+        0
+    };
     // GV100 uses PITCH (0) or GENERIC_16BX2 (0xfe) with BLOCK_LINEAR (attr bit 17).
-    // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102`) uses dedicated
-    // uncompressed Z/S kinds for DEPTH (1) / STENCIL (16) and `GENERIC_MEMORY` (0x06)
-    // for all other uncompressed surfaces.
+    // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
+    // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
+    // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
     params.format = if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
         let zformat = (params.attr >> 18) & 1;
         let zspacking = (params.attr >> 19) & 7;
-        if zspacking == 0 && depth == 1 {
+        if effective_compr != 0 {
+            if zspacking == 0 && depth == 1 {
+                0x0a // NV_MMU_PTE_KIND_S8_COMPRESSIBLE_DISABLE_PLC
+            } else if zformat == 0 {
+                match zspacking {
+                    7 => 0x0b,     // NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC
+                    1 | 4 => 0x0c, // NV_MMU_PTE_KIND_S8Z24_COMPRESSIBLE_DISABLE_PLC
+                    0 | 3 => 0x0e, // NV_MMU_PTE_KIND_Z24S8_COMPRESSIBLE_DISABLE_PLC
+                    _ => return Err(status::INVALID_ARGUMENT),
+                }
+            } else {
+                match zspacking {
+                    2 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC (Z32F)
+                    5 => 0x0d, // NV_MMU_PTE_KIND_ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC
+                    _ => return Err(status::INVALID_ARGUMENT),
+                }
+            }
+        } else if zspacking == 0 && depth == 1 {
             0x02 // NV_MMU_PTE_KIND_S8
         } else if zformat == 0 {
             match zspacking {
@@ -390,12 +415,33 @@ fn resources_for_arch(
             }
         }
     } else if turing_plus {
-        0x06
+        match effective_compr {
+            0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
+            3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
+            _ => 0x08, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE
+        }
     } else if params.attr & 0x2_0000 != 0 {
         0xfe
     } else {
         0
     };
+    if effective_compr != 0 && space == Space::Framebuffer {
+        // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
+        params.attr = (params.attr & !(3 << 12)) | (1 << 12);
+    } else if effective_compr == 0 {
+        params.attr &= !(3 << 12);
+    }
+    // ZBC (`memmgrAllocHal_GM107`): compressible framebuffer surfaces prefer ZBC (2),
+    // all other surfaces prefer no ZBC (1), unless ZBC_SKIP_ZBCREFCOUNT (attr2 bit 17) is set.
+    if params.attr2 & 0x2_0000 == 0 {
+        let zbc = if space == Space::Framebuffer && is_turing_compressible_kind(params.format as u8)
+        {
+            2 // NVOS32_ATTR2_ZBC_PREFER_ZBC
+        } else {
+            1 // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
+        };
+        params.attr2 = (params.attr2 & !3) | zbc;
+    }
     params.zcull = 0;
     let align = if params.flags & FLAG_HOST_PAGE != 0 && space == Space::Framebuffer {
         align.max(PAGE_4K)
@@ -1031,90 +1077,122 @@ fn video_request<A: RmAlloc>(
         if align > frame_page {
             return Err(status::INVALID_ARGUMENT);
         }
-        let avail = if first > last {
-            0
-        } else if let Some(sorted) = sorted_used {
-            let mut total = 0u64;
-            free_blocks_sorted(first, last, sorted, false, |low, high| -> Option<()> {
-                if let Some((_, span)) = aligned_free_span(low, high, frame_page) {
-                    total = total.saturating_add(span);
+        // Prefer a single contiguous span for NONCONTIGUOUS(1) when one fits (matching
+        // PMA's contiguous fast-path and allowing 1:1 BAR1 `RM_MAP_MEMORY` without dynamic
+        // scatter remapping). Fall back to multi-segment scatter only if fragmented.
+        let single_span = if !want_contig && first <= last {
+            if let Some(sorted) = sorted_used {
+                free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+                    let (start_min, span) = aligned_free_span(low, high, frame_page)?;
+                    if span < bytes {
+                        return None;
+                    }
+                    Some(if reverse {
+                        start_min + (span - bytes)
+                    } else {
+                        start_min
+                    })
+                })
+            } else if let Some(used_fn) = used {
+                if reverse {
+                    last_fit(first, last, bytes, frame_page, used_fn)
+                } else {
+                    first_fit(first, last, bytes, frame_page, used_fn)
                 }
+            } else {
                 None
-            });
-            total
-        } else if let Some(used_fn) = used {
-            free_pages(first, last, frame_page, used_fn)
+            }
         } else {
-            0
+            None
         };
-        if avail < bytes {
-            return Err(status::NO_MEMORY);
-        }
-        let (Some(sorted), Some(scatters_ref)) = (sorted_used, scatters.as_deref_mut()) else {
-            return Err(status::NOT_SUPPORTED);
-        };
-        let mut remaining = bytes;
-        let mut logical_off = 0u64;
-        let mut first_base = 0u64;
-        let mut head_id = 0u32;
-        let mut tail_idx: Option<usize> = None;
-        let mut next_slot_hint = 0usize;
-        let mut alloc_err: Option<NvStatus> = None;
-        free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
-            let (start_min, span) = aligned_free_span(low, high, frame_page)?;
-            let take = span.min(remaining);
-            let seg_base = if reverse {
-                start_min + (span - take)
+        if let Some(offset) = single_span {
+            (offset, 0u32, 1u32)
+        } else {
+            let avail = if first > last {
+                0
+            } else if let Some(sorted) = sorted_used {
+                let mut total = 0u64;
+                free_blocks_sorted(first, last, sorted, false, |low, high| -> Option<()> {
+                    if let Some((_, span)) = aligned_free_span(low, high, frame_page) {
+                        total = total.saturating_add(span);
+                    }
+                    None
+                });
+                total
+            } else if let Some(used_fn) = used {
+                free_pages(first, last, frame_page, used_fn)
             } else {
-                start_min
+                0
             };
-            let seg_ext = Extent {
-                base: seg_base,
-                last: seg_base + (take - 1),
+            if avail < bytes {
+                return Err(status::NO_MEMORY);
+            }
+            let (Some(sorted), Some(scatters_ref)) = (sorted_used, scatters.as_deref_mut()) else {
+                return Err(status::NOT_SUPPORTED);
             };
-            if logical_off == 0 {
-                first_base = seg_base;
-                if take == remaining {
-                    // Single contiguous segment satisfies NONCONTIGUOUS(1): no scatter chain needed.
-                    remaining = 0;
+            let mut remaining = bytes;
+            let mut logical_off = 0u64;
+            let mut first_base = 0u64;
+            let mut head_id = 0u32;
+            let mut tail_idx: Option<usize> = None;
+            let mut next_slot_hint = 0usize;
+            let mut alloc_err: Option<NvStatus> = None;
+            free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
+                let (start_min, span) = aligned_free_span(low, high, frame_page)?;
+                let take = span.min(remaining);
+                let seg_base = if reverse {
+                    start_min + (span - take)
+                } else {
+                    start_min
+                };
+                let seg_ext = Extent {
+                    base: seg_base,
+                    last: seg_base + (take - 1),
+                };
+                if logical_off == 0 {
+                    first_base = seg_base;
+                    if take == remaining {
+                        // Single contiguous segment satisfies NONCONTIGUOUS(1): no scatter chain needed.
+                        remaining = 0;
+                        return Some(());
+                    }
+                }
+                let Some(slot_idx) = scatters_ref.alloc_slot_from(next_slot_hint) else {
+                    alloc_err = Some(status::INSUFFICIENT_RESOURCES);
                     return Some(());
+                };
+                next_slot_hint = slot_idx + 1;
+                let Some(slot_id) = u32::try_from(slot_idx + 1).ok() else {
+                    alloc_err = Some(status::INSUFFICIENT_RESOURCES);
+                    return Some(());
+                };
+                scatters_ref[slot_idx] = Some(ScatterSegment {
+                    logical_offset: logical_off,
+                    extent: seg_ext,
+                    next: 0,
+                });
+                if let Some(prev) = tail_idx {
+                    if let Some(prev_seg) = scatters_ref[prev].as_mut() {
+                        prev_seg.next = slot_id;
+                    }
+                } else {
+                    head_id = slot_id;
                 }
-            }
-            let Some(slot_idx) = scatters_ref.alloc_slot_from(next_slot_hint) else {
-                alloc_err = Some(status::INSUFFICIENT_RESOURCES);
-                return Some(());
-            };
-            next_slot_hint = slot_idx + 1;
-            let Some(slot_id) = u32::try_from(slot_idx + 1).ok() else {
-                alloc_err = Some(status::INSUFFICIENT_RESOURCES);
-                return Some(());
-            };
-            scatters_ref[slot_idx] = Some(ScatterSegment {
-                logical_offset: logical_off,
-                extent: seg_ext,
-                next: 0,
+                tail_idx = Some(slot_idx);
+                logical_off += take;
+                remaining -= take;
+                (remaining == 0).then_some(())
             });
-            if let Some(prev) = tail_idx {
-                if let Some(prev_seg) = scatters_ref[prev].as_mut() {
-                    prev_seg.next = slot_id;
-                }
-            } else {
-                head_id = slot_id;
+            if let Some(err) = alloc_err {
+                free_scatter_chain(scatters_ref, head_id);
+                return Err(err);
             }
-            tail_idx = Some(slot_idx);
-            logical_off += take;
-            remaining -= take;
-            (remaining == 0).then_some(())
-        });
-        if let Some(err) = alloc_err {
-            free_scatter_chain(scatters_ref, head_id);
-            return Err(err);
+            if remaining != 0 {
+                free_scatter_chain(scatters_ref, head_id);
+                return Err(status::NO_MEMORY);
+            }
+            (first_base, head_id, 1u32)
         }
-        if remaining != 0 {
-            free_scatter_chain(scatters_ref, head_id);
-            return Err(status::NO_MEMORY);
-        }
-        (first_base, head_id, 1u32)
     };
 
     params.set_physicality(granted_physicality);
@@ -2772,6 +2850,25 @@ pub fn map_protection(flags: u32) -> u32 {
     }
 }
 
+/// Returns whether `kind` is a Turing+ compressible PTE kind (`0x08..=0x0e`).
+pub const fn is_turing_compressible_kind(kind: u8) -> bool {
+    matches!(kind, 0x08..=0x0e)
+}
+
+/// Returns the Turing+ uncompressed equivalent for a compressible PTE kind
+/// (`memmgrGetUncompressedKind_TU102`).
+pub const fn turing_uncompressed_kind(kind: u8) -> u8 {
+    match kind {
+        0x08 | 0x09 => 0x06,
+        0x0a => 0x02,
+        0x0b => 0x01,
+        0x0c => 0x03,
+        0x0d => 0x04,
+        0x0e => 0x05,
+        other => other,
+    }
+}
+
 /// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
 /// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
 /// (`virt_mem_allocator_gm107.c:1323-1342`).
@@ -2812,17 +2909,16 @@ pub fn resolve_mapping_pte_attrs(
         backing_kind
     };
     let pte_kind = if turing_plus {
-        // Uncompressed physical backing has no comptags (`virtual_mem.c:1264-1299`,
-        // `memmgrGetUncompressedKind_TU102`): downgrade compressible kinds to their
-        // uncompressed equivalents instead of emitting unbacked comptag PTEs.
-        match raw_kind {
-            0x08 | 0x09 => 0x06,
-            0x0a => 0x02,
-            0x0b => 0x01,
-            0x0c => 0x03,
-            0x0d => 0x04,
-            0x0e => 0x05,
-            other => other,
+        // `virtual_mem.c:1264-1299`: downgrade compressible kinds to uncompressed when the
+        // target is sysmem (no sysmem compression) or when the physical backing itself was
+        // allocated uncompressed (`!memmgrIsKindCompressible(backing_kind)`). Otherwise keep
+        // the compressible PTE kind so Turing+ 1:1 CBC compression stays active.
+        if is_turing_compressible_kind(raw_kind)
+            && (is_sysmem || !is_turing_compressible_kind(backing_kind))
+        {
+            turing_uncompressed_kind(raw_kind)
+        } else {
+            raw_kind
         }
     } else {
         raw_kind
@@ -3642,5 +3738,68 @@ mod tests {
             resolve_mapping_pte_attrs(false, 0x8_0000, 0x106, false, true, 0, 0),
             Err(status::INVALID_ARGUMENT)
         );
+
+        // Turing+ compression: compressible VRAM backing preserves compressible PTE kinds,
+        // while uncompressed VRAM or sysmem backings downgrade to uncompressed kinds.
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0, 0, false, true, 0x08, 0),
+            Ok((0x08, false, false))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0, 0, false, true, 0x0c, 0),
+            Ok((0x0c, false, false))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0x08, 0, false, true, 0x06, 0x08),
+            Ok((0x06, false, false))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0x8_0000, 0x0c, false, true, 0x06, 0),
+            Ok((0x03, false, false))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0x8_0000, 0x08, true, false, 0x08, 0),
+            Ok((0x06, false, true))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0x08, 0, false, true, 0x08, 0x0c),
+            Ok((0x0c, false, false))
+        );
+    }
+
+    #[test]
+    fn explicit_noncontiguous_prefers_single_contiguous_span_before_scattering() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x03ff_ffff, // 64 MiB
+        };
+        let mut table: Table = Table::new();
+        // Blocker at [4 MiB, 8 MiB) leaves a small 4 MiB hole at [0, 4 MiB) and a
+        // large 56 MiB contiguous free region at [8 MiB, 64 MiB).
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 3,
+                size: 0x0040_0000,
+                backing: Backing::Video {
+                    offset: 0x0040_0000,
+                    bytes: 0x0040_0000,
+                    page: PAGE_2M,
+                    pte_kind: 0x06,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        // A 20 MiB explicit NONCONTIGUOUS(1) request must prefer the contiguous 56 MiB span
+        // at 8 MiB (scatter_id = 0) instead of splitting across [0, 4 MiB) + [8 MiB, 24 MiB).
+        let mut req = make_video_block(0x0140_0000, 1, 0, 0);
+        let granted = table.video_alloc(3, &mut req, &region).unwrap();
+        assert_eq!(granted.offset, 0x0080_0000);
+        assert_eq!(granted.scatter_id, 0);
+        assert_eq!(Params::read(&req).physicality(), 1);
+        assert_eq!(table.scatter_segment_count(), 0);
     }
 }

@@ -14,6 +14,7 @@ pub const APERTURE_VIDMEM: u64 = 0;
 pub const APERTURE_SYSMEM_COHERENT: u64 = 2;
 pub const KIND_PITCH: u8 = 0x00;
 pub const KIND_GENERIC_MEMORY: u8 = 0x06;
+pub const KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC: u8 = 0x09;
 pub const KIND_SMSKED_MESSAGE: u8 = 0x0f;
 
 /// Backing access abstraction for 5-level MMU v2 page-table operations (PRAMIN in
@@ -483,17 +484,28 @@ pub fn map_vram_range(
     let mut dirty_demote = false;
     let mut pass2_writes = 0usize;
     let mut off = 0u64;
+    let mut p1_pde0_key: u64 = u64::MAX;
+    let mut p1_pde0_val: u64 = 0;
     while off < total_bytes {
         let cur_va = va_base + off;
         let cur_phys = vram_phys + off;
         let rem = total_bytes - off;
-        let pde0 = match walk_or_alloc_pde0(host, pde3, cur_va) {
-            Ok(p) => p,
-            Err(st) => {
-                if dirty_demote {
-                    let _ = host.flush_and_invalidate(pde3);
+        let pde0_key = cur_va >> 29;
+        let pde0 = if p1_pde0_key == pde0_key {
+            p1_pde0_val
+        } else {
+            match walk_or_alloc_pde0(host, pde3, cur_va) {
+                Ok(p) => {
+                    p1_pde0_key = pde0_key;
+                    p1_pde0_val = p;
+                    p
                 }
-                return st;
+                Err(st) => {
+                    if dirty_demote {
+                        let _ = host.flush_and_invalidate(pde3);
+                    }
+                    return st;
+                }
             }
         };
         let i0 = (cur_va >> 21) & 0xff;
@@ -602,19 +614,30 @@ pub fn map_vram_range(
 
     // Pass 2: all required page tables are allocated; write leaf PTEs atomically.
     let mut off = 0u64;
+    let mut p2_pde0_key: u64 = u64::MAX;
+    let mut p2_pde0_val: u64 = 0;
     while off < total_bytes {
         let cur_va = va_base + off;
         let cur_phys = vram_phys + off;
         let rem = total_bytes - off;
-        let pde0 = match walk_pde0_existing(host, pde3, cur_va) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                let _ = rollback_journaled_ptes(host, pde3);
-                return status::INVALID_STATE;
-            }
-            Err(st) => {
-                let _ = rollback_journaled_ptes(host, pde3);
-                return st;
+        let pde0_key = cur_va >> 29;
+        let pde0 = if p2_pde0_key == pde0_key {
+            p2_pde0_val
+        } else {
+            match walk_pde0_existing(host, pde3, cur_va) {
+                Ok(Some(p)) => {
+                    p2_pde0_key = pde0_key;
+                    p2_pde0_val = p;
+                    p
+                }
+                Ok(None) => {
+                    let _ = rollback_journaled_ptes(host, pde3);
+                    return status::INVALID_STATE;
+                }
+                Err(st) => {
+                    let _ = rollback_journaled_ptes(host, pde3);
+                    return st;
+                }
             }
         };
         let i0 = (cur_va >> 21) & 0xff;
@@ -749,16 +772,27 @@ pub fn map_sysmem_range(
     // Pass 1: prepare all PDE0 / PTE4K tables before writing any sysmem leaf PTE.
     let mut dirty_demote = false;
     let mut idx = 0u64;
+    let mut s1_pde0_key: u64 = u64::MAX;
+    let mut s1_pde0_val: u64 = 0;
     while idx < page_count {
         let va = va_base + idx * PAGE_4K;
-        let pde0 = match walk_or_alloc_pde0(host, pde3, va) {
-            Ok(p) => p,
-            Err(st) => {
-                if dirty_demote {
-                    let _ = host.flush_and_invalidate(pde3);
+        let pde0_key = va >> 29;
+        let pde0 = if s1_pde0_key == pde0_key {
+            s1_pde0_val
+        } else {
+            match walk_or_alloc_pde0(host, pde3, va) {
+                Ok(p) => {
+                    s1_pde0_key = pde0_key;
+                    s1_pde0_val = p;
+                    p
                 }
-                host.journal_clear();
-                return st;
+                Err(st) => {
+                    if dirty_demote {
+                        let _ = host.flush_and_invalidate(pde3);
+                    }
+                    host.journal_clear();
+                    return st;
+                }
             }
         };
         let i0 = (va >> 21) & 0xff;
@@ -823,17 +857,28 @@ pub fn map_sysmem_range(
 
     // Pass 2: write leaf PTEs.
     let mut idx = 0u64;
+    let mut s2_pde0_key: u64 = u64::MAX;
+    let mut s2_pde0_val: u64 = 0;
     while idx < page_count {
         let va = va_base + idx * PAGE_4K;
-        let pde0 = match walk_pde0_existing(host, pde3, va) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                let _ = rollback_journaled_ptes(host, pde3);
-                return status::INVALID_STATE;
-            }
-            Err(st) => {
-                let _ = rollback_journaled_ptes(host, pde3);
-                return st;
+        let pde0_key = va >> 29;
+        let pde0 = if s2_pde0_key == pde0_key {
+            s2_pde0_val
+        } else {
+            match walk_pde0_existing(host, pde3, va) {
+                Ok(Some(p)) => {
+                    s2_pde0_key = pde0_key;
+                    s2_pde0_val = p;
+                    p
+                }
+                Ok(None) => {
+                    let _ = rollback_journaled_ptes(host, pde3);
+                    return status::INVALID_STATE;
+                }
+                Err(st) => {
+                    let _ = rollback_journaled_ptes(host, pde3);
+                    return st;
+                }
             }
         };
         let i0 = (va >> 21) & 0xff;
@@ -903,29 +948,49 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
     // Full 2M / 64K unmaps require no demotion allocation.
     let mut dirty_demote = false;
     let mut off = 0u64;
+    let mut p1_pde0_key: u64 = u64::MAX;
+    let mut p1_pde0_val: Option<u64> = None;
     while off < total_bytes {
         let cur_va = va_base + off;
         let rem = total_bytes - off;
+        let pde0_key = cur_va >> 29;
         // Skip the SplitVAS server-reserved PDE0 slot (`0x1_0000_0000..0x1_2000_0000`),
         // whose leaf entries and descendant tables are owned by GSP-RM.
-        if (cur_va >> 29) == 8 {
+        if pde0_key == 8 {
             let skip = ((1u64 << 29) - (cur_va & ((1u64 << 29) - 1))).min(rem);
             off += skip;
             continue;
         }
         let i0 = (cur_va >> 21) & 0xff;
-        let pde0 = match walk_pde0_existing(host, pde3, cur_va) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                let skip = (PAGE_2M - (cur_va & (PAGE_2M - 1))).min(rem);
-                off += skip;
-                continue;
-            }
-            Err(st) => {
-                if dirty_demote {
-                    let _ = host.flush_and_invalidate(pde3);
+        let pde0 = if p1_pde0_key == pde0_key {
+            match p1_pde0_val {
+                Some(p) => p,
+                None => {
+                    let skip = (PAGE_2M - (cur_va & (PAGE_2M - 1))).min(rem);
+                    off += skip;
+                    continue;
                 }
-                return st;
+            }
+        } else {
+            match walk_pde0_existing(host, pde3, cur_va) {
+                Ok(opt) => {
+                    p1_pde0_key = pde0_key;
+                    p1_pde0_val = opt;
+                    match opt {
+                        Some(p) => p,
+                        None => {
+                            let skip = (PAGE_2M - (cur_va & (PAGE_2M - 1))).min(rem);
+                            off += skip;
+                            continue;
+                        }
+                    }
+                }
+                Err(st) => {
+                    if dirty_demote {
+                        let _ = host.flush_and_invalidate(pde3);
+                    }
+                    return st;
+                }
             }
         };
         let slot_addr = pde0 + i0 * 16;
@@ -950,16 +1015,13 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                 return st;
             }
             dirty_demote = true;
+            // After demotion big_entry is 0 and small_entry holds the new PTE4K table;
+            // advance past the 4 KiB chunk without re-reading big_entry.
+            let pte_start = (cur_va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(rem / PAGE_4K);
+            off += chunk * PAGE_4K;
+            continue;
         }
-        let big_entry = match try_read64(host, slot_addr) {
-            Ok(b) => b,
-            Err(st) => {
-                if dirty_demote {
-                    let _ = host.flush_and_invalidate(pde3);
-                }
-                return st;
-            }
-        };
         let has_pt_big = (big_entry & 0x6) == 2;
         if has_pt_big {
             let pt_big = entry_phys(big_entry);
@@ -1009,23 +1071,75 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
         st
     }
     let mut off = 0u64;
+    let mut pending_pde0: Option<(u64, u64)> = None; // (cur_va_in_pde0, pde0_phys)
+    fn try_reclaim_pde0<H: V2TableHost>(
+        pending: &mut Option<(u64, u64)>,
+        batch: &mut FreeBatch,
+        host: &mut H,
+        pde3: u64,
+    ) -> Result<(), NvStatus> {
+        let Some((p_va, p_phys)) = pending.take() else {
+            return Ok(());
+        };
+        if (p_va >> 29) == 8 {
+            return Ok(());
+        }
+        let pde0_zeroed = is_zero_region(host, p_phys, 512)?;
+        if pde0_zeroed && batch.prepare_detach(host) {
+            let i3 = (p_va >> 47) & 0x3;
+            let i2 = (p_va >> 38) & 0x1ff;
+            let i1 = (p_va >> 29) & 0x1ff;
+            let pde2 = entry_phys(try_read64(host, pde3 + i3 * 8)?);
+            let pde1 = entry_phys(try_read64(host, pde2 + i2 * 8)?);
+            try_write64(host, pde1 + i1 * 8, 0)?;
+            batch.push(host, pde3, p_phys, 0x2000);
+        }
+        Ok(())
+    }
+    let mut cached_pde0_key: u64 = u64::MAX;
+    let mut cached_pde0_val: Option<u64> = None;
     while off < total_bytes {
         let cur_va = va_base + off;
         let rem = total_bytes - off;
-        if (cur_va >> 29) == 8 {
+        let pde0_key = cur_va >> 29;
+        if let Some((p_va, _)) = pending_pde0 {
+            if (p_va >> 29) != pde0_key {
+                if let Err(st) = try_reclaim_pde0(&mut pending_pde0, &mut batch, host, pde3) {
+                    return defer_batch(&mut batch, host, pde3, st);
+                }
+            }
+        }
+        if pde0_key == 8 {
             let skip = ((1u64 << 29) - (cur_va & ((1u64 << 29) - 1))).min(rem);
             off += skip;
             continue;
         }
         let i0 = (cur_va >> 21) & 0xff;
-        let pde0 = match walk_pde0_existing(host, pde3, cur_va) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                let skip = (PAGE_2M - (cur_va & (PAGE_2M - 1))).min(rem);
-                off += skip;
-                continue;
+        let pde0 = if cached_pde0_key == pde0_key {
+            match cached_pde0_val {
+                Some(p) => p,
+                None => {
+                    let skip = (PAGE_2M - (cur_va & (PAGE_2M - 1))).min(rem);
+                    off += skip;
+                    continue;
+                }
             }
-            Err(st) => return defer_batch(&mut batch, host, pde3, st),
+        } else {
+            match walk_pde0_existing(host, pde3, cur_va) {
+                Ok(opt) => {
+                    cached_pde0_key = pde0_key;
+                    cached_pde0_val = opt;
+                    match opt {
+                        Some(p) => p,
+                        None => {
+                            let skip = (PAGE_2M - (cur_va & (PAGE_2M - 1))).min(rem);
+                            off += skip;
+                            continue;
+                        }
+                    }
+                }
+                Err(st) => return defer_batch(&mut batch, host, pde3, st),
+            }
         };
         let slot_addr = pde0 + i0 * 16;
         let big_entry = match try_read64(host, slot_addr) {
@@ -1050,7 +1164,7 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                         return defer_batch(&mut batch, host, pde3, st);
                     }
                 }
-                let small_entry = match try_read64(host, slot_addr + 8) {
+                let mut small_entry = match try_read64(host, slot_addr + 8) {
                     Ok(s) => s,
                     Err(st) => return defer_batch(&mut batch, host, pde3, st),
                 };
@@ -1061,32 +1175,39 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                             return defer_batch(&mut batch, host, pde3, st);
                         }
                     }
-                    let zeroed = match is_zero_region(host, pte4k, 512) {
-                        Ok(z) => z,
-                        Err(st) => return defer_batch(&mut batch, host, pde3, st),
+                    let zeroed = if big_idx == 0 && count == 32 {
+                        true
+                    } else {
+                        match is_zero_region(host, pte4k, 512) {
+                            Ok(z) => z,
+                            Err(st) => return defer_batch(&mut batch, host, pde3, st),
+                        }
                     };
                     if zeroed && batch.prepare_detach(host) {
                         if let Err(st) = try_write64(host, slot_addr + 8, 0) {
                             return defer_batch(&mut batch, host, pde3, st);
                         }
+                        small_entry = 0;
                         batch.push(host, pde3, pte4k, PAGE_4K);
                     }
                 }
-                let big_zeroed = match is_zero_region(host, pt_big, 32) {
-                    Ok(z) => z,
-                    Err(st) => return defer_batch(&mut batch, host, pde3, st),
+                let big_zeroed = if big_idx == 0 && count == 32 {
+                    true
+                } else {
+                    match is_zero_region(host, pt_big, 32) {
+                        Ok(z) => z,
+                        Err(st) => return defer_batch(&mut batch, host, pde3, st),
+                    }
                 };
+                let mut big_cleared = false;
                 if big_zeroed && batch.prepare_detach(host) {
                     if let Err(st) = try_write64(host, slot_addr, 0) {
                         return defer_batch(&mut batch, host, pde3, st);
                     }
+                    big_cleared = true;
                     batch.push(host, pde3, pt_big, PAGE_4K);
                 }
-                slot_emptied = match (try_read64(host, slot_addr), try_read64(host, slot_addr + 8))
-                {
-                    (Ok(b), Ok(s)) => b == 0 && s == 0,
-                    (Err(st), _) | (_, Err(st)) => return defer_batch(&mut batch, host, pde3, st),
-                };
+                slot_emptied = big_cleared && small_entry == 0;
                 off += count * PAGE_64K;
             } else {
                 let pte_start = (cur_va >> 12) & 0x1ff;
@@ -1094,7 +1215,7 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                 if has_pt_big {
                     chunk = chunk.min(16 - (pte_start & 15));
                 }
-                let small_entry = match try_read64(host, slot_addr + 8) {
+                let mut small_entry = match try_read64(host, slot_addr + 8) {
                     Ok(s) => s,
                     Err(st) => return defer_batch(&mut batch, host, pde3, st),
                 };
@@ -1105,17 +1226,23 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                             return defer_batch(&mut batch, host, pde3, st);
                         }
                     }
-                    let zeroed = match is_zero_region(host, pte4k, 512) {
-                        Ok(z) => z,
-                        Err(st) => return defer_batch(&mut batch, host, pde3, st),
+                    let zeroed = if pte_start == 0 && chunk == 512 {
+                        true
+                    } else {
+                        match is_zero_region(host, pte4k, 512) {
+                            Ok(z) => z,
+                            Err(st) => return defer_batch(&mut batch, host, pde3, st),
+                        }
                     };
                     if zeroed && batch.prepare_detach(host) {
                         if let Err(st) = try_write64(host, slot_addr + 8, 0) {
                             return defer_batch(&mut batch, host, pde3, st);
                         }
+                        small_entry = 0;
                         batch.push(host, pde3, pte4k, PAGE_4K);
                     }
                 }
+                let mut cur_big = big_entry;
                 if has_pt_big {
                     let pt_big = entry_phys(big_entry);
                     let big_zeroed = match is_zero_region(host, pt_big, 32) {
@@ -1126,41 +1253,22 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                         if let Err(st) = try_write64(host, slot_addr, 0) {
                             return defer_batch(&mut batch, host, pde3, st);
                         }
+                        cur_big = 0;
                         batch.push(host, pde3, pt_big, PAGE_4K);
                     }
                 }
-                slot_emptied = match (try_read64(host, slot_addr), try_read64(host, slot_addr + 8))
-                {
-                    (Ok(b), Ok(s)) => b == 0 && s == 0,
-                    (Err(st), _) | (_, Err(st)) => return defer_batch(&mut batch, host, pde3, st),
-                };
+                slot_emptied = cur_big == 0 && small_entry == 0;
                 off += chunk * PAGE_4K;
             }
         }
-        // Reclaim empty non-server-reserved PDE0s (`0x1_0000_0000..0x1_2000_0000` is owned by SplitVAS).
+        // Defer checking whether this PDE0 became completely empty until we leave its 512 MiB
+        // span (or finish the loop), avoiding O(N) 512-entry PRAMIN scans per 2 MiB slot.
         if slot_emptied && (cur_va >> 29) != 8 {
-            let pde0_zeroed = match is_zero_region(host, pde0, 512) {
-                Ok(z) => z,
-                Err(st) => return defer_batch(&mut batch, host, pde3, st),
-            };
-            if pde0_zeroed && batch.prepare_detach(host) {
-                let i3 = (cur_va >> 47) & 0x3;
-                let i2 = (cur_va >> 38) & 0x1ff;
-                let i1 = (cur_va >> 29) & 0x1ff;
-                let pde2 = match try_read64(host, pde3 + i3 * 8) {
-                    Ok(e) => entry_phys(e),
-                    Err(st) => return defer_batch(&mut batch, host, pde3, st),
-                };
-                let pde1 = match try_read64(host, pde2 + i2 * 8) {
-                    Ok(e) => entry_phys(e),
-                    Err(st) => return defer_batch(&mut batch, host, pde3, st),
-                };
-                if let Err(st) = try_write64(host, pde1 + i1 * 8, 0) {
-                    return defer_batch(&mut batch, host, pde3, st);
-                }
-                batch.push(host, pde3, pde0, 0x2000);
-            }
+            pending_pde0 = Some((cur_va, pde0));
         }
+    }
+    if let Err(st) = try_reclaim_pde0(&mut pending_pde0, &mut batch, host, pde3) {
+        return defer_batch(&mut batch, host, pde3, st);
     }
     batch.flush_and_free(host, pde3)
 }

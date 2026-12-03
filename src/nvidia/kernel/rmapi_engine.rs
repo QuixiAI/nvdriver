@@ -6607,10 +6607,26 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        self.scrub_video_memory_for_kind(gpu, offset, bytes, 0, runlists)
+    }
+
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
             None if crate::gsp_bringup::has_active_session(gpu) => {
-                crate::gsp_bringup::scrub_video_memory(gpu, offset, bytes)
+                crate::gsp_bringup::scrub_video_memory_for_kind(
+                    gpu,
+                    offset,
+                    bytes,
+                    nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind),
+                )
             }
             None => status::OK,
         }

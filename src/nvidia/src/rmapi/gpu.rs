@@ -6007,7 +6007,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             granted.scatter_id,
             |ext| {
                 let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                let st = engine.scrub_video_memory(device.gpu_id, ext.base, len, channels);
+                let st = engine.scrub_video_memory_for_kind(
+                    device.gpu_id,
+                    ext.base,
+                    len,
+                    granted.pte_kind,
+                    channels,
+                );
                 if st == status::OK {
                     Ok(())
                 } else {

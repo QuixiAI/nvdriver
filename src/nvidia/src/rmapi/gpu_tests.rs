@@ -11418,7 +11418,9 @@ fn ga106_live_opengl_vulkan_parity_fixes() {
     );
     assert_ne!(word(&kr, 40), status::OK.0);
 
-    // 2. Turing+ NVOS32_TYPE_DEPTH (1) with X8Z24 (attr=0x0022_2004) chooses S8Z24 (0x03).
+    // 2. Turing+ NVOS32_TYPE_DEPTH (1) with X8Z24 + COMPR_ANY (attr=0x0022_2004) chooses
+    //    S8Z24_COMPRESSIBLE_DISABLE_PLC (0x0c) and sets COMPR_REQUIRED + PREFER_ZBC,
+    //    while COMPR_NONE (attr=0x0022_0004) chooses uncompressed S8Z24 (0x03).
     let mut depth_vid = [0u8; memory::PARAMS];
     depth_vid[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
     depth_vid[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -11447,8 +11449,39 @@ fn ga106_live_opengl_vulkan_parity_fixes() {
                 memory::Backing::Video { pte_kind, .. } => pte_kind,
                 _ => 0,
             }),
+        Some(0x0c)
+    );
+    assert_eq!((word(&dp2, 24) >> 12) & 3, 1); // COMPR_REQUIRED granted
+    assert_eq!(word(&dp2, 28) & 3, 2); // ZBC_PREFER_ZBC
+    assert_eq!(word(&dp2, 32), 0x0c);
+
+    // Uncompressed X8Z24 (COMPR_NONE) selects uncompressed S8Z24 (0x03).
+    depth_vid[24..28].copy_from_slice(&0x0022_0004u32.to_le_bytes());
+    vreq[8..12].copy_from_slice(&0x5000_0089u32.to_le_bytes());
+    let mut dp3 = depth_vid.to_vec();
+    let (_, dr3) = escape_call(
+        &mut node,
+        &Call {
+            caller: c,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &vreq,
+        &mut dp3,
+    );
+    assert_eq!(word(&dr3, 40), status::OK.0);
+    assert_eq!(
+        node.classes
+            .memory
+            .find(cl, 0x5000_0089)
+            .map(|m| match m.backing {
+                memory::Backing::Video { pte_kind, .. } => pte_kind,
+                _ => 0,
+            }),
         Some(0x03)
     );
+    assert_eq!((word(&dp3, 24) >> 12) & 3, 0);
+    assert_eq!(word(&dp3, 28) & 3, 1); // ZBC_PREFER_NO_ZBC
 
     // 3. GSP channel hierarchy placeholder mirroring allows BIND_CHANNEL (0x00da_0002).
     assert_eq!(

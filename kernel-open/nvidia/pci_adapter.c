@@ -646,27 +646,49 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
         offset > pci_resource_len(p->pdev, 1) - bytes)
         return -ENXIO;
     while (pos < bytes) {
-        u64 chunk = min_t(u64, bytes - pos, 2ULL << 20);
+        u64 want = min_t(u64, bytes - pos, 64ULL << 20);
         resource_size_t phys = pci_resource_start(p->pdev, 1) + offset + pos;
         void __iomem *map;
         u64 off = 0;
 
         if (nv_rs_pci_is_removed(p))
             return -ENODEV;
-        map = ioremap_wc(phys, (unsigned long)chunk);
+        map = ioremap_wc(phys, (unsigned long)want);
+        if (!map && want > (2ULL << 20)) {
+            want = min_t(u64, bytes - pos, 2ULL << 20);
+            map = ioremap_wc(phys, (unsigned long)want);
+        }
         if (!map)
             return -ENOMEM;
-        while (off + 8 <= chunk) {
-            writeq(0, (char __iomem *)map + off);
-            off += 8;
-        }
-        while (off + 4 <= chunk) {
-            writel(0, (char __iomem *)map + off);
-            off += 4;
+        while (off < want) {
+            u64 sub_end = min_t(u64, want, off + (2ULL << 20));
+            char __iomem *dst = (char __iomem *)map;
+
+            if (nv_rs_pci_is_removed(p)) {
+                iounmap(map);
+                return -ENODEV;
+            }
+            while (off + 32 <= sub_end) {
+                writeq(0, dst + off);
+                writeq(0, dst + off + 8);
+                writeq(0, dst + off + 16);
+                writeq(0, dst + off + 24);
+                off += 32;
+            }
+            while (off + 8 <= sub_end) {
+                writeq(0, dst + off);
+                off += 8;
+            }
+            while (off + 4 <= sub_end) {
+                writel(0, dst + off);
+                off += 4;
+            }
+            if (off < want)
+                cond_resched();
         }
         nv_rs_pci_context_wc_flush();
         iounmap(map);
-        pos += chunk;
+        pos += want;
         if (pos < bytes)
             cond_resched();
     }

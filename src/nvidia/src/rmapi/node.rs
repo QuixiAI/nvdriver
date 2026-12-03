@@ -1374,8 +1374,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             else {
                 return status::INVALID_ARGUMENT;
             };
+            let dma_align =
+                if est_aligned >= memory::PAGE_2M && matches!(backing, Backing::Video { .. }) {
+                    memory::PAGE_2M
+                } else {
+                    0x1_0000
+                };
             self.classes
-                .alloc_dma_va(gpu, space_pdb, est_aligned.max(0x1000), 0x1_0000)
+                .alloc_dma_va(gpu, space_pdb, est_aligned.max(0x1000), dma_align)
         };
         let va_aligned = va_raw & !0xfff;
         let req_map = if let Some(range) = virt_range {
