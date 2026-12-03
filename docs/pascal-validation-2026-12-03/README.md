@@ -562,3 +562,21 @@ checks and 77/77 stock CRCs. Both guest images were prepared with
 module SHA-256 43328207f7289a2ca2e1d81e14de882bdaa037cfa9f2474daedaa7742e2b6e12.
 No physical card was passed through in this verification. ACR, CUDA
 context creation and model inference remain separate milestones.
+
+## Pascal USERD map reply flags
+
+Paired ioctl records on NVIDIA 580.178.04 yielded sixteen successful
+full-slot mappings each on P100 and P104. A Subdevice handle mapped a
+0xc06f channel at offset zero, length 0x200, with flags 0 in and
+0x03000000 out. The earlier physical P100 run on 5808555e mapped the
+same range successfully but returned 0x01010000. The independent
+[GP102 trace](https://github.com/QuixiAI/nvdriver/issues/424) shows the
+same stock flags on 580.196.07, but a mapping failure on its nvdriver run.
+
+For the matching driver-owned Pascal request, the reply now preserves
+the normalized default flags. The GPU-file BAR1 mapping still uses its
+existing write-combined policy. The targeted test covers GP100 and
+GP104, including the Subdevice request and the existing owner and revocation
+checks. All 1366 Rust tests passed. The kernel module static checks and
+UVM bridge passed with 77/77 stock CRCs. Module SHA-256 3068d99b4f958f7d47c98271edd32cf22b5d53a277e97f3ae960e1682e80043c.
+A new hardware run is required to evaluate channel creation and CUDA.
