@@ -110,7 +110,7 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
         if card == "p100":
             guest_files[f"bin/{guest_script}"] = Path(__file__).with_name(guest_script)
         build_initramfs(
-            guest_cmd, "", "gp104-devinit", out, out / "initramfs.cpio.gz",
+            guest_cmd, "", f"g{card}-devinit", out, out / "initramfs.cpio.gz",
             guest_files=guest_files,
             kernel_image=out / "vmlinuz",
         )

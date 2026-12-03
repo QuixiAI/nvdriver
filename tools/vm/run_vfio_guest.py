@@ -528,7 +528,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     repo_mount = "mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo"
-    if driver in ("gp104-devinit", "pascal-runtime-smoke"):
+    if driver in ("gp100-devinit", "gp104-devinit", "pascal-runtime-smoke"):
         load_block = ""
         unload_block = ""
         repo_mount = ""
@@ -653,7 +653,7 @@ for p in /sys/bus/pci/devices/*; do
     fi
 done
 
-if [ "$GPU_COUNT" -eq 0 ] && [ "{driver}" != "pascal-runtime-smoke" ]; then
+if [ "$GPU_COUNT" -eq 0 ] && [ "{driver}" != "pascal-runtime-smoke" ] && [ "{driver}" != "gp100-devinit" ]; then
     echo "NV_RS_VFIO_ERROR no_nvidia_gpu_found"
     poweroff -f
 fi
