@@ -4505,7 +4505,6 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
     };
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(test)))]
 const SCRUB_CE_CLIENT: u32 = 0x7e00_0001;
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 const SCRUB_CE_DEVICE: u32 = 0x7e00_0002;
@@ -4600,6 +4599,53 @@ fn abort_scrub_ce_setup(
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GspCeScrubOutcome {
+    Done,
+    Fallback,
+    RetirePending,
+}
+
+/// Stops and frees the internal GSP CE scrubber client so no delayed CE clear can race
+/// with a subsequent CPU fallback or VRAM allocation. Returns `true` only once GSP-RM
+/// confirms the scrubber client/channel is retired (`OK` or `OBJECT_NOT_FOUND`).
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[inline(never)]
+fn stop_and_retire_scrub_ce(
+    session: &mut LiveGspSession,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+) -> bool {
+    session.scrub_ce.active = false;
+    let sc_client = session.scrub_ce.client;
+    if sc_client == 0 {
+        session.scrub_ce.retire_pending = false;
+        return true;
+    }
+    let fst = send_gsp_free(session, host, ws, sc_client, sc_client, sc_client);
+    let retired = fst == NvStatus::OK || fst == NvStatus(0x57);
+    if retired {
+        session.purge_client_tracking(sc_client);
+        session.drain_deferred_vas_reclaims_with(|_| false);
+        for c in &mut session.registered_clients {
+            if *c == sc_client {
+                *c = 0;
+            }
+        }
+        if let (Some(buf), Some(dma)) = (session.scrub_ce.ctrl_dma.take(), session.dma.as_mut()) {
+            buf.release(dma);
+        }
+        session.scrub_ce.client = 0;
+        session.scrub_ce.vas_pde3 = 0;
+        session.scrub_ce.retire_pending = false;
+        true
+    } else {
+        session.scrub_ce.retire_pending = true;
+        false
+    }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
 #[inline(never)]
 fn gsp_ce_scrub_submit(
     session: &mut LiveGspSession,
@@ -4608,15 +4654,15 @@ fn gsp_ce_scrub_submit(
     dwords: usize,
     seq: u32,
     timeout_us: u32,
-) -> Result<(), NvStatus> {
+) -> GspCeScrubOutcome {
     if dwords == 0 || dwords * 4 > SCRUB_PB_SLOT_BYTES as usize || dwords * 4 > ws.page_tmp.len() {
-        return Err(NvStatus::INVALID_ARGUMENT);
+        return GspCeScrubOutcome::Fallback;
     }
     let Some(dma) = session.dma.as_mut() else {
-        return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        return GspCeScrubOutcome::Fallback;
     };
     let Some(ctrl) = session.scrub_ce.ctrl_dma.as_ref() else {
-        return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        return GspCeScrubOutcome::Fallback;
     };
     let gp_put = session.scrub_ce.gp_put % SCRUB_GPFIFO_ENTRIES;
     let slot = u64::from(gp_put % SCRUB_PB_SLOTS);
@@ -4626,73 +4672,73 @@ fn gsp_ce_scrub_submit(
         wr_u32_le(&mut ws.page_tmp, i * 4, ws.scrub_pb[i]);
     }
     if unsafe { dma.write_backing(&ctrl.backing, pb_off, &ws.page_tmp[..dwords * 4]) }.is_err() {
-        return Err(NvStatus(0x65));
+        return GspCeScrubOutcome::Fallback;
     }
     let gp = nv_rs_core::gpu::gv100_ce_scrub::encode_gpfifo_entry_user(pb_va, dwords as u32);
     let mut gp_bytes = [0u8; 8];
     wr_u32_le(&mut gp_bytes, 0, gp[0]);
     wr_u32_le(&mut gp_bytes, 4, gp[1]);
     let gp_off = SCRUB_GPFIFO_OFF + u64::from(gp_put) * 8;
-    if unsafe { dma.write_backing(&ctrl.backing, gp_off, &gp_bytes) }.is_err() {
-        return Err(NvStatus(0x65));
-    }
-    if dma.flush_backing(&ctrl.backing).is_err() {
-        return Err(NvStatus(0x65));
-    }
-    let next_put = (gp_put + 1) % SCRUB_GPFIFO_ENTRIES;
-    if unsafe {
-        dma.write_shared_word(&ctrl.backing, &ctrl.mapping, SCRUB_USERD_GP_PUT_OFF, next_put)
-    }
-    .is_err()
+    if unsafe { dma.write_backing(&ctrl.backing, gp_off, &gp_bytes) }.is_err()
         || dma.flush_backing(&ctrl.backing).is_err()
     {
-        return Err(NvStatus(0x65));
+        return GspCeScrubOutcome::Fallback;
     }
-    if host
-        .write32(session.scrub_ce.doorbell_bar0, session.scrub_ce.work_submit_token)
-        .is_err()
-    {
-        session.scrub_ce.active = false;
-        session.scrub_ce.retire_pending = true;
-        return Err(NvStatus(0x65));
+    let next_put = (gp_put + 1) % SCRUB_GPFIFO_ENTRIES;
+    let gp_put_ok = unsafe {
+        dma.write_shared_word(&ctrl.backing, &ctrl.mapping, SCRUB_USERD_GP_PUT_OFF, next_put)
     }
-
-    // Fast spin for small/medium scrubs (~2 us - 4 ms on 360 GB/s GDDR6).
-    for _ in 0..64u32 {
-        if ctrl.read_u32(dma, SCRUB_SEM_OFF) == seq {
-            session.scrub_ce.gp_put = next_put;
-            session.scrub_ce.seq = seq;
-            return Ok(());
+    .is_ok()
+        && dma.flush_backing(&ctrl.backing).is_ok();
+    let doorbell_ok = gp_put_ok
+        && host
+            .write32(
+                session.scrub_ce.doorbell_bar0,
+                session.scrub_ce.work_submit_token,
+            )
+            .is_ok();
+    if doorbell_ok {
+        // Fast spin for small/medium scrubs (~2 us - 4 ms on 360 GB/s GDDR6).
+        for _ in 0..64u32 {
+            if ctrl.read_u32(dma, SCRUB_SEM_OFF) == seq {
+                session.scrub_ce.gp_put = next_put;
+                session.scrub_ce.seq = seq;
+                return GspCeScrubOutcome::Done;
+            }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
-    }
-    let fast_us = timeout_us.min(4_000);
-    for _ in 0..fast_us {
-        unsafe { nv_rs_os_busy_us(1) };
-        if ctrl.read_u32(dma, SCRUB_SEM_OFF) == seq {
-            session.scrub_ce.gp_put = next_put;
-            session.scrub_ce.seq = seq;
-            return Ok(());
+        let fast_us = timeout_us.min(4_000);
+        for _ in 0..fast_us {
+            unsafe { nv_rs_os_busy_us(1) };
+            if ctrl.read_u32(dma, SCRUB_SEM_OFF) == seq {
+                session.scrub_ce.gp_put = next_put;
+                session.scrub_ce.seq = seq;
+                return GspCeScrubOutcome::Done;
+            }
+        }
+        let start_ns = read_ptimer_ns(host);
+        let timeout_ns = u64::from(timeout_us).saturating_mul(1_000);
+        let safety_ticks = timeout_us.div_ceil(1_000).max(10).saturating_mul(2);
+        for _ in 0..safety_ticks {
+            unsafe { nv_rs_os_schedule_tick() };
+            if ctrl.read_u32(dma, SCRUB_SEM_OFF) == seq {
+                session.scrub_ce.gp_put = next_put;
+                session.scrub_ce.seq = seq;
+                return GspCeScrubOutcome::Done;
+            }
+            if read_ptimer_ns(host).wrapping_sub(start_ns) >= timeout_ns {
+                break;
+            }
         }
     }
-    let start_ns = read_ptimer_ns(host);
-    let timeout_ns = u64::from(timeout_us).saturating_mul(1_000);
-    let safety_ticks = timeout_us.div_ceil(1_000).max(10).saturating_mul(2);
-    for _ in 0..safety_ticks {
-        unsafe { nv_rs_os_schedule_tick() };
-        if ctrl.read_u32(dma, SCRUB_SEM_OFF) == seq {
-            session.scrub_ce.gp_put = next_put;
-            session.scrub_ce.seq = seq;
-            return Ok(());
-        }
-        if read_ptimer_ns(host).wrapping_sub(start_ns) >= timeout_ns {
-            break;
-        }
-    }
-    session.scrub_ce.active = false;
-    session.scrub_ce.retire_pending = true;
+    // Fail-closed: stop and retire the scrubber channel before allowing CPU fallback or reuse
+    // so a delayed GPU clear cannot erase subsequently granted VRAM.
     unsafe { nv_rs_gsp_log(session.pci, 89, 0xdead_0001, seq) };
-    Err(NvStatus(0x65))
+    if stop_and_retire_scrub_ce(session, host, ws) {
+        GspCeScrubOutcome::Fallback
+    } else {
+        GspCeScrubOutcome::RetirePending
+    }
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
@@ -4765,6 +4811,10 @@ fn setup_gsp_ce_scrubber(
         return;
     }
 
+    if session.has_client(SCRUB_CE_CLIENT) {
+        abort_scrub_ce_setup(session, &mut host, ws, Some(ctrl_dma), 0, 2, 0x19);
+        return;
+    }
     if let Err(st) = session.ensure_client_registered(SCRUB_CE_CLIENT, &mut host, ws) {
         abort_scrub_ce_setup(session, &mut host, ws, Some(ctrl_dma), 0, 2, st.0);
         return;
@@ -5054,9 +5104,9 @@ fn setup_gsp_ce_scrubber(
         abort_scrub_ce_setup(session, &mut host, ws, dma_buf, 0, 20, 0);
         return;
     };
-    if gsp_ce_scrub_submit(session, &mut host, ws, init_dwords, 1, 250_000).is_err() {
-        let dma_buf = session.scrub_ce.ctrl_dma.take();
-        abort_scrub_ce_setup(session, &mut host, ws, dma_buf, 0, 21, 0x65);
+    if gsp_ce_scrub_submit(session, &mut host, ws, init_dwords, 1, 250_000)
+        != GspCeScrubOutcome::Done
+    {
         return;
     }
     session.scrub_ce.active = true;
@@ -5065,19 +5115,32 @@ fn setup_gsp_ce_scrubber(
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 #[inline(never)]
-fn scrub_ce_memset_zero_gsp(session: &mut LiveGspSession, offset: u64, bytes: u64) -> NvStatus {
-    if !session.scrub_ce.active
-        || session.scrub_ce.retire_pending
-        || session.workspace.is_null()
-        || bytes == 0
-    {
-        return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+fn scrub_ce_memset_zero_gsp(
+    session: &mut LiveGspSession,
+    offset: u64,
+    bytes: u64,
+) -> GspCeScrubOutcome {
+    if session.scrub_ce.retire_pending {
+        if session.workspace.is_null() {
+            return GspCeScrubOutcome::RetirePending;
+        }
+        let pci = session.pci;
+        let ws = unsafe { &mut *session.workspace };
+        let mut host = GspPciHost::with_ws(pci, ws);
+        return if stop_and_retire_scrub_ce(session, &mut host, ws) {
+            GspCeScrubOutcome::Fallback
+        } else {
+            GspCeScrubOutcome::RetirePending
+        };
+    }
+    if !session.scrub_ce.active || session.workspace.is_null() || bytes == 0 {
+        return GspCeScrubOutcome::Fallback;
     }
     let Some(end) = offset.checked_add(bytes) else {
-        return NvStatus::INVALID_ARGUMENT;
+        return GspCeScrubOutcome::Fallback;
     };
     if end > session.scrub_ce.vram_limit {
-        return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+        return GspCeScrubOutcome::Fallback;
     }
     let pci = session.pci;
     let ws = unsafe { &mut *session.workspace };
@@ -5094,18 +5157,19 @@ fn scrub_ce_memset_zero_gsp(session: &mut LiveGspSession, offset: u64, bytes: u6
             true,
             &mut ws.scrub_pb,
         ) else {
-            return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+            return GspCeScrubOutcome::Fallback;
         };
         if dwords == 0 || covered == 0 {
             break;
         }
-        if let Err(st) = gsp_ce_scrub_submit(session, &mut host, ws, dwords, seq, 2_000_000) {
-            return st;
+        match gsp_ce_scrub_submit(session, &mut host, ws, dwords, seq, 2_000_000) {
+            GspCeScrubOutcome::Done => {}
+            other => return other,
         }
         cur = cur.wrapping_add(covered);
         rem -= covered;
     }
-    NvStatus::OK
+    GspCeScrubOutcome::Done
 }
 
 #[allow(dead_code)]
@@ -5136,8 +5200,10 @@ pub(crate) fn scrub_video_memory_for_kind(
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-    if scrub_ce_memset_zero_gsp(session, offset, bytes) == NvStatus::OK {
-        return NvStatus::OK;
+    match scrub_ce_memset_zero_gsp(session, offset, bytes) {
+        GspCeScrubOutcome::Done => return NvStatus::OK,
+        GspCeScrubOutcome::RetirePending => return NvStatus(0x65),
+        GspCeScrubOutcome::Fallback => {}
     }
     let pci = session.pci;
     let id_base = session.bar1_identity_base;
@@ -8657,6 +8723,9 @@ fn forward_alloc_escape(
     let parent = rd_u32_le(top, 4);
     let mut object = rd_u32_le(top, 8);
     let class = rd_u32_le(top, 12);
+    if client == SCRUB_CE_CLIENT || object == SCRUB_CE_CLIENT {
+        return NvStatus::INVALID_ARGUMENT;
+    }
     if class == 0x0000 || class == 0x0041 {
         if client == 0 {
             client = if object != 0 {
@@ -8874,6 +8943,9 @@ pub fn forward_escape_with_gpu(
     // ROUTE_TO_PHYSICAL controls FINN does not serialize (DEFERRED_API, DEFERRED_API_INTERNAL,
     // MIGRATE_ENGINE_CTX_DATA) still go flat, as they do in stock.
     if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
+        return None;
+    }
+    if top.len() >= 4 && rd_u32_le(top, 0) == SCRUB_CE_CLIENT {
         return None;
     }
     let _guard = GspSessionsGuard::acquire();
@@ -11146,7 +11218,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                         video_end - 1,
                         limit_mb,
                     ) else {
-                        session.active = false;
+                        session.active = true;
+                        session.workspace = ws.into_raw();
                         session.teardown();
                         return Err(-28);
                     };
@@ -11191,7 +11264,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                             session.rusd_dma_addr = r_dma;
                         } else if r_rc != 0 {
                             unsafe { nv_rs_gsp_log(pci, 93, 0x00de_0000, r_rc) };
-                            session.active = false;
+                            session.active = true;
+                            session.workspace = ws.into_raw();
                             session.teardown();
                             return Err(status_errno(NvStatus(r_rc)));
                         }
