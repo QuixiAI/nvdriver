@@ -78,3 +78,11 @@ A framed trace from a failed capture is recoverable, with nonzero exit
 status and the failure in capture.json. A malformed, truncated or
 digest-mismatched frame is rejected. Keep the original serial file even
 when no artifact was emitted.
+
+## Validation on 2026-12-03
+
+All six `test_p104_stock_pmu.py` tests passed. Two Q35/TCG serial runs
+returned `passed=false`: missing PCI device (`p104_bdf_absent`) and wrong
+PCI identity (`wrong PCI or subsystem identity`). Neither run entered a
+capture stage or emitted a trace frame. These runs verified the guest
+identity gates. A cold P104 capture and its CUDA result are still pending.
