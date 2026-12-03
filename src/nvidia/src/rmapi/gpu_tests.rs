@@ -1717,7 +1717,10 @@ fn ecc_status_reply(boot0: u32, device_id: u16, set: impl FnOnce(&mut GpuFacts))
 ///
 /// 580.178.04 `_nv031075rm` returns `NV_ERR_NOT_SUPPORTED` (0x56) when OBJVBIOS+0x2c2 is set
 /// and bit 0 of OBJVBIOS+0x53c is clear (GPU+0x90e / GPU+0x4de2 clear on silicon), whatever
-/// the unit records hold [D]. Stock GP102 (GTX 1080 Ti) answers 0x56 [O] (#371, 580.196.07).
+/// the unit records hold [D]. Stock GP102 (GTX 1080 Ti) answers 0x56 [O] (#371, 580.196.07);
+/// on that board the earlier no-unit-enabled path of `_nv031075rm` (InfoROM object 0xf, not
+/// loaded when the gate is clear) would also end in 0x56, so the recording alone does not say
+/// which branch stock took.
 /// The GP102 case below sets `ecc_enabled` as master derived it on that board, so the reply
 /// must not depend on it.
 #[test]
@@ -1728,12 +1731,14 @@ fn ecc_status_not_supported_when_vbios_ecc_gate_is_clear() {
         (0x1360_00a1, 0x1c03),
         (0x1240_00a1, 0x13c2),
     ] {
-        let (st, reply) = ecc_status_reply(boot0, device_id, |f| {
-            f.ecc_enabled = true;
-            f.vbios_ecc_capable = Some(false);
-        });
-        assert_eq!(st, 0x56, "boot0 {boot0:#x}");
-        assert!(reply.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
+        for ecc_enabled in [true, false] {
+            let (st, reply) = ecc_status_reply(boot0, device_id, |f| {
+                f.ecc_enabled = ecc_enabled;
+                f.vbios_ecc_capable = Some(false);
+            });
+            assert_eq!(st, 0x56, "boot0 {boot0:#x} ecc_enabled {ecc_enabled}");
+            assert!(reply.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
+        }
     }
 }
 
@@ -1755,7 +1760,8 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     });
     assert_eq!(st, 0);
     assert_eq!(word(&reply, 0), 0x0001_0101);
-    // A virtual GP102 is not answered from the gate.
+    // A virtual GP102 is not answered from the gate: a VF's handler (`_nv057873rm`) never
+    // reads it [D]; the reply is this model's prior one.
     let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |f| {
         f.ecc_enabled = true;
         f.vbios_ecc_capable = Some(false);
@@ -1763,10 +1769,18 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     });
     assert_eq!(st, 0);
     assert_eq!(word(&reply, 0), 0x0001_0101);
-    // ECC off and no gate: status 0, all zero, as before.
-    let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |_| {});
-    assert_eq!(st, 0);
-    assert!(reply.iter().all(|&b| b == 0));
+    // GPU+0x90e (`simulation[3]`) or GPU+0x4de2 (`simulation[4]`) set: stock leaves the
+    // gate at `_nv031075rm+0x89a` (`jne +0x7ac`) [D], so the gate must not answer; the
+    // reply then is this model's prior one.
+    for idx in [3usize, 4] {
+        let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |f| {
+            f.ecc_enabled = true;
+            f.vbios_ecc_capable = Some(false);
+            f.props.simulation[idx] = true;
+        });
+        assert_eq!(st, 0, "simulation[{idx}]");
+        assert_eq!(word(&reply, 0), 0x0001_0101, "simulation[{idx}]");
+    }
 }
 
 #[test]

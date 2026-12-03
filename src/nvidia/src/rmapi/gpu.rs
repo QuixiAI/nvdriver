@@ -6484,11 +6484,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_ECC_STATUS => {
                 clear(params);
                 // 580.178.04 `_nv031075rm` (Subdevice+0x2a8 -> `_nv057872rm` on a
-                // monolithic pre-GSP RM): with the VBIOS ECC gate set and its bit 0 clear
-                // (OBJVBIOS+0x2c2 && !(OBJVBIOS+0x53c & 1)) and GPU+0x90e / GPU+0x4de2
-                // (simulation) clear, the reply is NV_ERR_NOT_SUPPORTED whatever the unit
-                // records say. A VF installs another handler, so only physical GPUs.
-                if !gpu.props.is_virtual && gpu.vbios_ecc_capable == Some(false) {
+                // monolithic pre-GSP RM, RM variant index 2), physical GPUs only: for a VF
+                // (index 0) `_nv006046rm` installs `_nv057873rm` in that slot instead, which
+                // answers from a cached copy and never reads the VBIOS gate [D]:
+                // - at +0x79a, with OBJVBIOS+0x2c2 set and bit 0 of OBJVBIOS+0x53c clear, it
+                //   tests GPU+0x90e, then GPU+0x4de2 (+0x89a); with both clear it returns
+                //   NV_ERR_NOT_SUPPORTED (+0x8b6), with either set it leaves the gate
+                //   (`jne +0x7ac`) [D];
+                // - before that (+0x767), when no unit record is enabled it returns
+                //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 is null or the InfoROM object 0xf
+                //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
+                //   with ECC off and no gate still gets the all-zero OK reply below.
+                if !gpu.props.is_virtual
+                    && gpu.vbios_ecc_capable == Some(false)
+                    && !gpu.props.simulation[3]
+                    && !gpu.props.simulation[4]
+                {
                     return status::NOT_SUPPORTED;
                 }
                 if gpu.ecc_enabled && params.len() >= 0xf4 {
