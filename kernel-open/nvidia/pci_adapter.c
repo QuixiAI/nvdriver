@@ -165,7 +165,8 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     WRITE_ONCE(p->removed, true);
     mutex_unlock(&p->access);
 }
-int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+static int nv_rs_pci_open_impl(struct pci_dev *pdev, struct nv_rs_pci **out,
+                               bool exclusive)
 {
     struct nv_rs_pci *p;
     int error;
@@ -190,7 +191,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
      * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
      * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary
      * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
-    if (enable_resizable_bar) {
+    if (!exclusive && enable_resizable_bar) {
         const int bar1 = 1;
         const int bar3 = 3;
         resource_size_t bar1_len = pci_resource_len(pdev, bar1);
@@ -267,7 +268,10 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     p->pdev = pci_dev_get(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
-    error = pci_request_region(pdev, 0, "nvidia_rs");
+    if (exclusive)
+        error = pci_request_selected_regions_exclusive(pdev, 1, "nvidia_rs");
+    else
+        error = pci_request_region(pdev, 0, "nvidia_rs");
     if (error) goto fail_enable;
     p->length = pci_resource_len(pdev, 0);
     p->bar0 = pci_iomap(pdev, 0, 0);
@@ -296,6 +300,15 @@ fail_reference:
     pci_dev_put(p->pdev);
     kfree(p);
     return error;
+}
+int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    return nv_rs_pci_open_impl(pdev, out, false);
+}
+
+int nv_rs_pci_open_gp104_probe(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    return nv_rs_pci_open_impl(pdev, out, true);
 }
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *p, unsigned int bits)
 {

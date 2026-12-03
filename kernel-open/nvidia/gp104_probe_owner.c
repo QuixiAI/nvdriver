@@ -13,12 +13,12 @@
 
 int nv_rs_gp104_probe_hold(struct nv_rs_gp104_probe_owner *owner,
                          struct nv_rs_pci *pci,
-                         const struct nv_rs_gp104_probe_ops *ops, void *context)
+                         const struct nv_rs_gp104_probe_ops *ops, void *context,
+                         bool retain_unverified)
 {
     if (owner->phase != NV_RS_GP104_PROBE_EMPTY)
         return -EBUSY;
-    if (!ops || !ops->observe_cold || !ops->execute || !ops->observe_post ||
-        !ops->publish || !ops->withdraw || !ops->observe_runtime || !ops->activate)
+    if (!ops || !ops->observe_cold || !ops->execute || !ops->observe_post)
         return -EINVAL;
     if (nv_rs_pci_is_removed(pci))
         return -ENODEV;
@@ -26,6 +26,7 @@ int nv_rs_gp104_probe_hold(struct nv_rs_gp104_probe_owner *owner,
     owner->pci = pci;
     owner->ops = ops;
     owner->context = context;
+    owner->retain_unverified = retain_unverified;
     owner->phase = NV_RS_GP104_PROBE_HELD;
     return 0;
 }
@@ -96,6 +97,8 @@ int nv_rs_gp104_probe_devinit(struct nv_rs_gp104_probe_owner *owner)
     if (!error && nv_rs_pci_is_removed(owner->pci))
         error = -ENODEV;
     if (error) {
+        if (owner->retain_unverified)
+            return quarantine(owner, error);
         nv_rs_gp104_probe_abort_clean(owner);
         return error;
     }
@@ -112,8 +115,8 @@ int nv_rs_gp104_probe_devinit(struct nv_rs_gp104_probe_owner *owner)
     return 0;
 }
 
-int nv_rs_gp104_probe_publish(struct nv_rs_gp104_probe_owner *owner,
-                            struct nv_rs_pci *pci)
+int nv_rs_gp104_probe_confirm_post(struct nv_rs_gp104_probe_owner *owner,
+                                  struct nv_rs_pci *pci)
 {
     int error;
 
@@ -121,10 +124,19 @@ int nv_rs_gp104_probe_publish(struct nv_rs_gp104_probe_owner *owner,
         return -EBUSY;
     if (owner->pci != pci)
         return -EXDEV;
-    /* A second independent sample must still match before visibility. */
     error = verify_post(owner, true);
+    return error ? quarantine(owner, error) : 0;
+}
+
+int nv_rs_gp104_probe_publish(struct nv_rs_gp104_probe_owner *owner,
+                            struct nv_rs_pci *pci)
+{
+    int error = nv_rs_gp104_probe_confirm_post(owner, pci);
+
     if (error)
-        return quarantine(owner, error);
+        return error;
+    if (!owner->ops->publish || !owner->ops->withdraw)
+        return -EOPNOTSUPP;
 
     owner->phase = NV_RS_GP104_PROBE_PUBLISHING;
     error = owner->ops->publish(owner->context, owner->pci);
@@ -146,6 +158,8 @@ int nv_rs_gp104_probe_activate(struct nv_rs_gp104_probe_owner *owner,
         return -EBUSY;
     if (owner->pci != pci)
         return -EXDEV;
+    if (!owner->ops->observe_runtime || !owner->ops->activate)
+        return -EOPNOTSUPP;
 
     if (nv_rs_pci_is_removed(owner->pci))
         return quarantine(owner, -ENODEV);

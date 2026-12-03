@@ -16,6 +16,7 @@
 #include <asm/cpufeature.h>
 #endif
 #include "gp104_cold.h"
+#include "gp104_probe_owner.h"
 
 #define GP104_DRIVER "nvidia_rs_gp104_cold"
 #define GP104_VFIO_BDF "0000:03:00.0"
@@ -32,6 +33,10 @@
 static char *gp104_vfio_target = "";
 module_param(gp104_vfio_target, charp, 0400);
 MODULE_PARM_DESC(gp104_vfio_target, "P104 VFIO DEVINIT diagnostic (guest 0000:03:00.0 only)");
+
+static char *gp104_same_owner_target = "";
+module_param(gp104_same_owner_target, charp, 0400);
+MODULE_PARM_DESC(gp104_same_owner_target, "P104 DEVINIT under nvidia_rs PCI ownership, stop before WPR (guest 0000:03:00.0 only)");
 
 static const u8 board_digest[SHA256_DIGEST_SIZE] = {
     0xd7, 0x12, 0x9f, 0x46, 0xb2, 0x1c, 0x6c, 0x1b,
@@ -55,6 +60,7 @@ struct gp104_cold {
     bool rom_verified;
     bool run;
     bool consumed;
+    struct nv_rs_pci *lease;
 };
 
 struct gp104_cold_outcome {
@@ -87,12 +93,18 @@ static bool link_usable(struct pci_dev *pdev)
            pdev->current_state == PCI_D0;
 }
 
+static bool gp104_cold_accessible(const struct gp104_cold *ctx)
+{
+    return link_usable(ctx->pdev) &&
+           (!ctx->lease || !nv_rs_pci_is_removed(ctx->lease));
+}
+
 static bool sane_mmio(u32 word)
 {
     return word != U32_MAX && (word >> 20) != 0xbad;
 }
 
-static int pci_snapshot(struct pci_dev *pdev)
+static int pci_snapshot(struct pci_dev *pdev, bool require_memory_decode)
 {
     u32 id, subsystem;
     u16 command, device_status;
@@ -104,7 +116,7 @@ static int pci_snapshot(struct pci_dev *pdev)
         id != 0x1b8710de || subsystem != 0x123710de)
         return -ENODEV;
 
-    if (command == U16_MAX || !(command & PCI_COMMAND_MEMORY) ||
+    if (command == U16_MAX || (require_memory_decode && !(command & PCI_COMMAND_MEMORY)) ||
         (command & PCI_COMMAND_MASTER) || !pci_is_pcie(pdev) ||
         pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &device_status) ||
         device_status == U16_MAX || (device_status & PCI_EXP_DEVSTA_TRPND))
@@ -142,7 +154,7 @@ int nv_rs_gp104_cold_read(struct gp104_cold *ctx, u32 offset, u32 *out)
         return note_transport(ctx, -EINVAL);
     }
 
-    if (!link_usable(ctx->pdev))
+    if (!gp104_cold_accessible(ctx))
         return note_transport(ctx, -ENODEV);
 
     *out = readl(ctx->bar0 + offset);
@@ -174,7 +186,7 @@ int nv_rs_gp104_cold_write(struct gp104_cold *ctx, u32 offset, u32 value)
 
     if (!ctx->run || !ctx->consumed)
         return note_transport(ctx, -EPERM);
-    if (!link_usable(ctx->pdev))
+    if (!gp104_cold_accessible(ctx))
         return note_transport(ctx, -ENODEV);
     if (ktime_get() >= ctx->deadline)
         return note_transport(ctx, -ETIMEDOUT);
@@ -187,8 +199,11 @@ int nv_rs_gp104_cold_write(struct gp104_cold *ctx, u32 offset, u32 value)
 int nv_rs_gp104_cold_verify(struct gp104_cold *ctx)
 {
     u32 boot0, post, fb, cfg, cpu, interface, reset, mailbox, ctx050, ctx054, ctx480, dmactl;
-    int error = pci_snapshot(ctx->pdev);
+    int error;
 
+    if (!gp104_cold_accessible(ctx))
+        return note_transport(ctx, -ENODEV);
+    error = pci_snapshot(ctx->pdev, true);
     if (error)
         return note_transport(ctx, error);
     if (!ctx->rom_verified || atomic_read(&epoch_consumed))
@@ -222,8 +237,11 @@ int nv_rs_gp104_cold_verify(struct gp104_cold *ctx)
 
 int nv_rs_gp104_cold_consume(struct gp104_cold *ctx)
 {
-    int error = pci_snapshot(ctx->pdev);
+    int error;
 
+    if (!gp104_cold_accessible(ctx))
+        return note_transport(ctx, -ENODEV);
+    error = pci_snapshot(ctx->pdev, true);
     if (error)
         return note_transport(ctx, error);
     if (!ctx->run || !ctx->rom_verified)
@@ -236,7 +254,8 @@ int nv_rs_gp104_cold_consume(struct gp104_cold *ctx)
     /* The sysfs callback already holds a transient module reference.
      * Hold another through guest shutdown, including on partial writes.
      */
-    __module_get(THIS_MODULE);
+    if (!ctx->lease)
+        __module_get(THIS_MODULE);
     ctx->consumed = true;
     ctx->deadline = ktime_add_ms(ktime_get(), 5000);
     return 0;
@@ -249,7 +268,7 @@ int nv_rs_gp104_cold_finish(struct gp104_cold *ctx)
      * enforce that the PCI function still cannot initiate host DMA.
      * The external session must monitor the board and arrange recovery.
      */
-    return pci_snapshot(ctx->pdev);
+    return pci_snapshot(ctx->pdev, true);
 }
 
 int nv_rs_gp104_cold_delay(struct gp104_cold *ctx, u32 us)
@@ -270,14 +289,16 @@ static int read_board_rom(struct gp104_cold *ctx, u8 *rom)
     u8 digest[SHA256_DIGEST_SIZE];
     unsigned int offset;
 
-    if (readl(ctx->bar0) != GP104_BOOT0)
+    if ((ctx->lease && !gp104_cold_accessible(ctx)) ||
+        readl(ctx->bar0) != GP104_BOOT0)
         return -ENODEV;
 
     for (offset = 0; offset < GP104_ROM_SIZE; offset += sizeof(u32)) {
-        u32 value = readl(ctx->bar0 + GP104_PROM + offset);
         __le32 *words = (__le32 *)rom;
 
-        words[offset / sizeof(u32)] = cpu_to_le32(value);
+        if (ctx->lease && !(offset & 0xfff) && !gp104_cold_accessible(ctx))
+            return -ENODEV;
+        words[offset / sizeof(u32)] = cpu_to_le32(readl(ctx->bar0 + GP104_PROM + offset));
     }
 
     sha256(rom, GP104_ROM_SIZE, digest);
@@ -288,6 +309,229 @@ static int read_board_rom(struct gp104_cold *ctx, u8 *rom)
     }
     ctx->rom_verified = true;
     return 0;
+}
+
+/* Bound to the ordinary PCI driver, with no RM or runtime publication. */
+enum gp104_probe_checkpoint {
+    GP104_PRE_LEASE = 1,
+    GP104_INSPECT = 2,
+    GP104_EXECUTE = 3,
+    GP104_POST_READBACK = 4,
+    GP104_WPR_UNPROVEN = 5,
+    GP104_PCI_LOST = 6,
+};
+
+struct gp104_same_owner {
+    struct nv_rs_gp104_probe_owner owner;
+    struct gp104_cold io;
+    struct gp104_cold_outcome outcome;
+    struct nv_rs_gp104_post_evidence last_post;
+    bool post_sampled;
+    enum gp104_probe_checkpoint checkpoint;
+    u8 *rom;
+};
+
+/* Exactly one target per module. The retained lease and module reference
+ * survive driver removal, including after a partially executed attempt.
+ */
+static struct gp104_same_owner same_owner;
+
+bool nv_rs_gp104_same_owner_enabled(void)
+{
+    return gp104_same_owner_target[0] != '\0';
+}
+
+int nv_rs_gp104_same_owner_target(struct pci_dev *pdev)
+{
+#ifdef CONFIG_X86
+    if (!boot_cpu_has(X86_FEATURE_HYPERVISOR))
+        return -EOPNOTSUPP;
+#else
+    return -EOPNOTSUPP;
+#endif
+    if (strcmp(gp104_same_owner_target, GP104_VFIO_BDF))
+        return -EINVAL;
+    return target_matches(pdev) ? 0 : -ENODEV;
+}
+
+static int same_owner_run(struct gp104_same_owner *s, bool run)
+{
+    s->io.run = run;
+    s->io.transport_error = 0;
+    nv_rs_gp104_cold_execute(&s->io, s->rom, GP104_ROM_SIZE, run, &s->outcome);
+    if (s->io.transport_error)
+        return s->io.transport_error;
+    if (s->outcome.error == 6)
+        return -ETIMEDOUT;
+    if (s->outcome.error || (run && s->outcome.fb_raw != GP104_POSTED_FB))
+        return -EIO;
+    return 0;
+}
+
+static int same_owner_observe_cold(void *opaque, struct nv_rs_pci *pci,
+                                   struct nv_rs_gp104_cold_evidence *sample)
+{
+    struct gp104_same_owner *s = opaque;
+    struct gp104_cold *io = &s->io;
+    u64 bar0, physical, length;
+    int error;
+
+    s->checkpoint = GP104_INSPECT;
+    error = nv_rs_pci_bar0_info(pci, &bar0, &physical, &length);
+    if (error)
+        return error;
+    if (length < GP104_PROM + GP104_ROM_SIZE)
+        return -ENXIO;
+    io->bar0 = (void __iomem *)(unsigned long)bar0;
+    error = pci_snapshot(io->pdev, true);
+    if (error)
+        return error;
+    error = read_board_rom(io, s->rom);
+    if (error)
+        return error;
+    error = same_owner_run(s, false);
+    if (error)
+        return error;
+
+    sample->boot0 = readl(io->bar0);
+    sample->post = readl(io->bar0 + GP104_POST);
+    sample->cstatus = readl(io->bar0 + GP104_PFB);
+    sample->board_matches = target_matches(io->pdev);
+    sample->rom_matches = io->rom_verified;
+    sample->pci_quiet = !pci_snapshot(io->pdev, true);
+    sample->pmu_cold = true; /* The read-only Rust inspect passed. */
+    return 0;
+}
+
+static int same_owner_execute(void *opaque, struct nv_rs_pci *pci)
+{
+    struct gp104_same_owner *s = opaque;
+
+    s->checkpoint = GP104_EXECUTE;
+    if (nv_rs_pci_is_removed(pci))
+        return -ENODEV;
+    return same_owner_run(s, true);
+}
+
+static int same_owner_observe_post(void *opaque, struct nv_rs_pci *pci,
+                                   struct nv_rs_gp104_post_evidence *sample)
+{
+    struct gp104_same_owner *s = opaque;
+    struct gp104_cold *io = &s->io;
+    int error;
+
+    s->checkpoint = GP104_POST_READBACK;
+    error = pci_snapshot(io->pdev, true);
+    if (error)
+        return error;
+    sample->boot0 = readl(io->bar0);
+    sample->post = readl(io->bar0 + GP104_POST);
+    sample->cstatus = readl(io->bar0 + GP104_PFB);
+    sample->mailbox = readl(io->bar0 + GP104_MAILBOX);
+    sample->pci_quiet = !pci_snapshot(io->pdev, true);
+    s->last_post = *sample;
+    s->post_sampled = true;
+    return 0;
+}
+
+static const struct nv_rs_gp104_probe_ops same_owner_ops = {
+    .observe_cold = same_owner_observe_cold,
+    .execute = same_owner_execute,
+    .observe_post = same_owner_observe_post,
+};
+
+int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
+{
+    struct gp104_same_owner *s = &same_owner;
+    struct nv_rs_pci *pci;
+    int error;
+
+    if (s->owner.phase != NV_RS_GP104_PROBE_EMPTY)
+        return -EBUSY;
+    error = nv_rs_gp104_same_owner_target(pdev);
+    if (error)
+        return error;
+    error = pci_snapshot(pdev, false);
+    if (error)
+        goto refuse;
+    s->rom = kvmalloc(GP104_ROM_SIZE, GFP_KERNEL);
+    if (!s->rom) {
+        error = -ENOMEM;
+        goto refuse;
+    }
+
+    /* Pin D0 without a resume or reset. The probe already serializes removal
+     * and no GPU or RM client can reach this mapping.
+     */
+    pm_runtime_get_noresume(&pdev->dev);
+    error = nv_rs_pci_open_gp104_probe(pdev, &pci);
+    if (error)
+        goto put_power;
+    error = nv_rs_gp104_probe_hold(&s->owner, pci, &same_owner_ops, s, true);
+    if (error) {
+        nv_rs_pci_mark_removed(pci);
+        nv_rs_pci_put(pci);
+        goto put_power;
+    }
+
+    __module_get(THIS_MODULE);
+    s->io.pdev = pdev;
+    s->io.lease = pci;
+    pci_set_drvdata(pdev, s);
+    error = nv_rs_gp104_probe_devinit(&s->owner);
+    if (!error) {
+        error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
+        if (!error) {
+            /* The existing scratch/WPR transaction is not yet attached to
+             * this owner. Report a POST-only stop, with BME still clear.
+             */
+            s->checkpoint = GP104_WPR_UNPROVEN;
+            error = -EOPNOTSUPP;
+        }
+    }
+    dev_info(&pdev->dev,
+             "same-owner DEVINIT stage=%u rc=%d owner=%u phase=%u consumed=%u "
+             "core_error=%u io=%d last_write=%06x fb=%08x "
+             "sample=%u pci_quiet=%u post=%08x cstatus=%08x mailbox=%08x runtime=blocked\n",
+             s->checkpoint, error, s->owner.phase, s->io.phase, s->io.consumed,
+             s->outcome.error, s->io.transport_error, s->io.last_write_reg,
+             s->outcome.fb_raw, s->post_sampled, s->last_post.pci_quiet,
+             s->last_post.post, s->last_post.cstatus, s->last_post.mailbox);
+    kvfree(s->rom);
+    s->rom = NULL;
+    /* Returning a probe error here would release PCI core ownership. */
+    return 0;
+
+put_power:
+    pm_runtime_put_noidle(&pdev->dev);
+    kvfree(s->rom);
+    s->rom = NULL;
+refuse:
+    dev_err(&pdev->dev, "same-owner DEVINIT stage=%u rc=%d runtime=blocked\n",
+            GP104_PRE_LEASE, error);
+    return error;
+}
+
+bool nv_rs_gp104_same_owner_retained(void)
+{
+    return READ_ONCE(same_owner.owner.pci) != NULL;
+}
+
+void nv_rs_gp104_same_owner_pci_lost(struct pci_dev *pdev)
+{
+    struct gp104_same_owner *s = pci_get_drvdata(pdev);
+
+    if (!s)
+        return;
+    nv_rs_pci_mark_removed(s->owner.pci);
+    dev_err(&pdev->dev, "same-owner DEVINIT stage=%u rc=%d lease=retained runtime=blocked\n",
+            GP104_PCI_LOST, -ENODEV);
+}
+
+void nv_rs_gp104_same_owner_remove(struct pci_dev *pdev)
+{
+    nv_rs_gp104_same_owner_pci_lost(pdev);
+    pci_set_drvdata(pdev, NULL);
 }
 
 static ssize_t gp104_cold_devinit_store(struct device *dev,
@@ -323,7 +567,7 @@ static ssize_t gp104_cold_devinit_store(struct device *dev,
         result = -EBUSY;
         goto out_unlock;
     }
-    result = pci_snapshot(pdev);
+    result = pci_snapshot(pdev, true);
     if (result)
         goto out_unlock;
 
@@ -343,7 +587,7 @@ static ssize_t gp104_cold_devinit_store(struct device *dev,
              ctx.run ? "run" : "inspect", outcome.error, ctx.transport_error,
              ctx.consumed, ctx.phase, ctx.last_read_reg, ctx.last_read_value,
              ctx.last_write_reg, outcome.fb_raw);
-    if (ctx.consumed && !pci_snapshot(pdev))
+    if (ctx.consumed && !pci_snapshot(pdev, true))
         dev_info(dev, "cold DEVINIT after: boot0=%08x post=%08x mailbox=%08x pfb=%08x\n",
                  readl(ctx.bar0), readl(ctx.bar0 + GP104_POST),
                  readl(ctx.bar0 + GP104_MAILBOX), readl(ctx.bar0 + GP104_PFB));
@@ -384,7 +628,7 @@ static int gp104_cold_probe(struct pci_dev *pdev, const struct pci_device_id *id
     error = pci_enable_device_mem(pdev);
     if (error)
         return error;
-    error = pci_snapshot(pdev);
+    error = pci_snapshot(pdev, true);
     if (error)
         goto disable;
     error = pci_request_selected_regions_exclusive(pdev, BIT(0), GP104_DRIVER);

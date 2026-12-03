@@ -141,6 +141,132 @@ class GuestTests(unittest.TestCase):
             self.run_guest()
 
 
+class StageOnlyTests(unittest.TestCase):
+    terminal = (
+        "nvidia_rs 0000:03:00.0: same-owner DEVINIT stage=5 rc=-95 owner=3 phase=17 "
+        "consumed=1 core_error=0 io=0 last_write=10a100 fb=00000208 sample=1 "
+        "pci_quiet=1 post=00000002 cstatus=00000208 mailbox=00002000 runtime=blocked"
+    )
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.dev = self.root / guest.BDF
+        self.dev.mkdir()
+        (self.root / "dev").mkdir()
+        for name, value in zip(("vendor", "device", "subsystem_vendor", "subsystem_device"), guest.PCI_IDS):
+            (self.dev / name).write_text(value)
+        self.module = self.root / "nvidia_rs.ko"
+        self.module.write_bytes(b"fixture module")
+        self.digest = hashlib.sha256(self.module.read_bytes()).hexdigest()
+        self.logs = []
+        self.after = [self.terminal]
+        self.loads = 0
+        self.set_command(0x2)
+
+    def set_command(self, command):
+        (self.dev / "config").write_bytes(b"\xde\x10\x87\x1b" + command.to_bytes(2, "little"))
+
+    def load(self, module):
+        self.assertEqual(module, self.module)
+        self.loads += 1
+        driver = self.root / "nvidia_rs"
+        driver.mkdir()
+        (self.dev / "driver").symlink_to(driver)
+        self.logs.extend("[    0.111111] " + line for line in self.after)
+
+    def stage(self):
+        guest.run_guest(
+            "stage-only", self.dev, self.module, "p104_devinit_guest=1",
+            self.load, self.logs.append,
+            lambda *_: self.fail("stage-only must never write the legacy attribute"),
+            lambda: "\n".join(self.logs), expected_sha256=self.digest, root=self.root,
+        )
+
+    def test_post_only(self):
+        self.stage()
+        self.assertEqual(self.loads, 1)
+
+    def test_guest_cli_uses_only_same_owner_opt_in_and_post_only_verdict(self):
+        def run(mode, dev, module, cmdline, load, *_args, **kwargs):
+            self.assertEqual(mode, "stage-only")
+            self.assertEqual(kwargs["expected_sha256"], self.digest)
+            load(module)
+
+        with patch.object(sys, "argv", ["guest", "stage-only", "--expected-sha256", self.digest]), \
+             patch.object(guest.Path, "read_text", return_value="p104_devinit_guest=1"), \
+             patch.object(guest, "run_guest", side_effect=run), \
+             patch.object(guest.subprocess, "run") as insmod, \
+             patch("builtins.print") as emit:
+            self.assertEqual(guest.main(), 0)
+        insmod.assert_called_once_with(
+            ["/bin/insmod", "/kmods/nvidia_rs.ko", "gp104_same_owner_target=0000:03:00.0"],
+            check=True, timeout=10,
+        )
+        emit.assert_called_once_with(guest.STAGE_RESULT, flush=True)
+
+    def test_stage_rejects_hash_pci_and_bme_before_load(self):
+        original = (self.dev / "subsystem_device").read_text()
+        (self.dev / "subsystem_device").write_text("0xffff")
+        with self.assertRaises(guest.Refused):
+            self.stage()
+        (self.dev / "subsystem_device").write_text(original)
+        self.set_command(0x6)
+        with self.assertRaises(guest.Refused):
+            self.stage()
+        self.set_command(0x2)
+        self.module.write_bytes(b"changed")
+        with self.assertRaises(guest.Refused):
+            self.stage()
+        self.assertEqual(self.loads, 0)
+
+    def test_stage_rejects_rm_uvm_or_bme_after_load(self):
+        for fault in ("bme", "nvidia-rs-rmapi-ctl", "nvidia-rs-uvm"):
+            with self.subTest(fault=fault):
+                load = self.load
+                def bad_load(module):
+                    load(module)
+                    if fault == "bme":
+                        self.set_command(0x6)
+                    else:
+                        (self.root / "dev" / fault).touch()
+
+                with patch.object(self, "load", bad_load), self.assertRaises(guest.AttemptUnconfirmed):
+                    self.stage()
+                (self.dev / "driver").unlink()
+                (self.root / "nvidia_rs").rmdir()
+                self.set_command(0x2)
+                (self.root / "dev" / fault).unlink(missing_ok=True)
+
+    def test_terminal_rejects_wrong_fields_and_order(self):
+        token = "stage-marker"
+        for field in ("stage=5", "rc=-95", "post=00000002", "cstatus=00000208",
+                      "sample=1", "pci_quiet=1", "runtime=blocked"):
+            with self.subTest(field=field), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log(token + "\n" + self.terminal.replace(field, field + "0"), token)
+        for mailbox in ("00000000", "ffffffff", "bad02000"):
+            with self.subTest(mailbox=mailbox), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log(token + "\n" + self.terminal.replace("00002000", mailbox), token)
+        for messages in ((self.terminal, token), (token, self.terminal, self.terminal),
+                         (self.terminal, token, self.terminal), (token, token, self.terminal),
+                         (token,)):
+            with self.subTest(messages=messages), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log("\n".join(messages), token)
+
+    def test_launcher_accepts_only_the_separate_post_only_verdict(self):
+        for message, expected in ((guest.STAGE_RESULT, 0),
+                                  ("P104_DEVINIT_RESULT stage-only ok", 2),
+                                  (guest.STAGE_RESULT + "\n" + guest.STAGE_RESULT, 2)):
+            with self.subTest(message=message), tempfile.TemporaryDirectory(dir=self.root) as out:
+                (self.dev / "driver").symlink_to(self.root / "vfio-pci")
+                args = ["printf", "%s\n", message]
+                launch = prepare.guarded_launcher(args, Path(out), "stage-only", pci_path=self.dev)
+                result = subprocess.run(["sh", "-c", launch], capture_output=True)
+                self.assertEqual(result.returncode, expected)
+                (self.dev / "driver").unlink()
+
+
 class DigestTests(unittest.TestCase):
     def test_digest_syntax(self):
         self.assertEqual(guest.parse_sha256("A0" * 32), "a0" * 32)

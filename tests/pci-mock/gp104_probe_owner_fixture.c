@@ -121,7 +121,9 @@ static const struct nv_rs_gp104_probe_ops ops = {
     .activate = activate,
 };
 
-static void start(struct fixture *f)
+static void start_with_ops(struct fixture *f,
+                           const struct nv_rs_gp104_probe_ops *probe_ops,
+                           bool retain_unverified)
 {
     static struct pci_driver ordinary = { "nvidia_rs" };
     struct nv_rs_pci *pci;
@@ -147,17 +149,23 @@ static void start(struct fixture *f)
         .scratch_owned = true, .fecs_ready = true,
     };
     current = &f->dev;
-    CHECK(nv_rs_pci_open(&f->dev, &pci) == 0);
-    CHECK(nv_rs_gp104_probe_hold(&f->owner, pci, &ops, f) == 0);
-    CHECK(nv_rs_gp104_probe_hold(&f->owner, pci, &ops, f) == -EBUSY);
+    CHECK(nv_rs_pci_open_gp104_probe(&f->dev, &pci) == 0);
+    CHECK(f->dev.exclusive_bar0 && !f->dev.master);
+    CHECK(nv_rs_gp104_probe_hold(&f->owner, pci, probe_ops, f, retain_unverified) == 0);
+    CHECK(nv_rs_gp104_probe_hold(&f->owner, pci, &ops, f, false) == -EBUSY);
     CHECK(nv_rs_gp104_probe_publish(&f->owner, pci) == -EBUSY);
     CHECK(nv_rs_gp104_probe_activate(&f->owner, pci) == -EBUSY);
+}
+
+static void start(struct fixture *f)
+{
+    start_with_ops(f, &ops, false);
 }
 
 static void check_unmapped(struct fixture *f)
 {
     CHECK(allocations == 0 && f->dev.references == 1 && !f->dev.region &&
-          !f->dev.mappings && !f->dev.enables && !f->dev.master);
+          !f->dev.mappings && !f->dev.exclusive_bar0 && !f->dev.enables && !f->dev.master);
 }
 
 static void discard_mock_device(struct fixture *f)
@@ -201,6 +209,30 @@ int main(void)
 {
     struct fixture f, foreign;
     struct nv_rs_pci *pci;
+    struct nv_rs_gp104_probe_ops post_only = ops;
+
+    post_only.publish = NULL;
+    post_only.withdraw = NULL;
+    post_only.observe_runtime = NULL;
+    post_only.activate = NULL;
+
+    start_with_ops(&f, &post_only, true);
+    f.cold.rom_matches = false;
+    CHECK(nv_rs_gp104_probe_devinit(&f.owner) == -EIO);
+    CHECK(f.owner.phase == NV_RS_GP104_PROBE_QUARANTINED &&
+          f.owner.pci && f.dev.exclusive_bar0 && !f.dev.master);
+    CHECK(!f.writes && nv_rs_gp104_probe_abort_clean(&f.owner) == -EBUSY);
+    CHECK(nv_rs_gp104_probe_devinit(&f.owner) == -EBUSY);
+    discard_mock_device(&f);
+
+    start_with_ops(&f, &post_only, true);
+    posted(&f);
+    CHECK(nv_rs_gp104_probe_confirm_post(&f.owner, f.owner.pci) == 0);
+    CHECK(nv_rs_gp104_probe_publish(&f.owner, f.owner.pci) == -EOPNOTSUPP);
+    CHECK(nv_rs_gp104_probe_activate(&f.owner, f.owner.pci) == -EBUSY);
+    CHECK(f.owner.phase == NV_RS_GP104_PROBE_POSTED && f.post_reads == 3 &&
+          f.dev.exclusive_bar0 && !f.dev.master && !f.visible && !f.active);
+    discard_mock_device(&f);
 
     start(&f);
     CHECK(nv_rs_gp104_probe_abort_clean(&f.owner) == 0);

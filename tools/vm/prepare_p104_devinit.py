@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from p104_devinit_guest import BDF, parse_sha256
+from p104_devinit_guest import BDF, MODES, STAGE_RESULT, parse_sha256
 from run_vfio_guest import ROOT, build_initramfs, build_qemu_cmd, build_vfio_device_arg
 
 
@@ -31,7 +31,11 @@ def qemu_plan(out, qemu):
 
 def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") / BDF):
     serial = shlex.quote(str(out / 'serial.log'))
-    verdict = shlex.quote(f'P104_DEVINIT_RESULT {mode} ok')
+    stage_only = mode == "stage-only"
+    verdict = shlex.quote(STAGE_RESULT if stage_only else f"P104_DEVINIT_RESULT {mode} ok")
+    result_filter = (
+        "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else "grep '^P104_DEVINIT_RESULT '"
+    )
     return "\n".join((
         "#!/bin/sh",
         "set -eu",
@@ -47,7 +51,7 @@ def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") /
         f"mkdir {shlex.quote(str(out / 'started'))}",
         f"echo 'Serial log:' {serial}",
         f"{shlex.join(args)} > {serial} 2>&1 || exit 2",
-        f"result=$(tr -d '\\r' < {serial} | grep '^P104_DEVINIT_RESULT ' || true)",
+        f"result=$(tr -d '\\r' < {serial} | {result_filter} || true)",
         f'[ "$result" = {verdict} ] || {{ printf "%s\\n" "$result" >&2; exit 2; }}',
         'printf "%s\\n" "$result"',
         "",
@@ -95,7 +99,7 @@ def prepare(mode, out, qemu, module, expected_sha256):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, choices=("inspect", "run-once"))
+    parser.add_argument("--mode", required=True, choices=MODES)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--qemu", required=True, type=Path)
     parser.add_argument("--module", type=Path, default=ROOT / "kernel-open/nvidia_rs.ko")

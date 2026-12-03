@@ -108,9 +108,11 @@ until the checked GP104 firmware path and retirement are wired.
 
 ## Executable lifecycle fixture
 
-gp104_probe_owner.c implements the above lease transitions and is
-compile-checked in the kernel module. Only the host fixture supplies
-callbacks. No PCI probe or first-open entry selects this lifecycle yet.
+gp104_probe_owner.c implements the lease transitions and is
+compile-checked in the kernel module. The host fixture exercises all
+callbacks. The opt-in PCI probe supplies only the cold observer,
+DEVINIT executor and POST observer. Publication and runtime callbacks
+remain exclusive to the fixture.
 
 The fixture obtains a real nv_rs_pci_open lease over the repository's
 fake PCI device and transfers that lease into the lifecycle. A clean
@@ -135,3 +137,103 @@ storage and PCI lease through that outcome.
 This covers the mocked transition, same-lease checks, loss of PCI
 access during callbacks, partial publication and failed activation.
 The standalone inspect/run-once path remains the hardware diagnostic.
+
+## Staged ordinary PCI probe
+
+Use the explicit, load-time `gp104_same_owner_target=0000:03:00.0`
+only in a dedicated x86 VFIO guest. The current module rejects this
+parameter together with `gp104_vfio_target`. It selects the ordinary
+nvidia_rs name and nv_rs_probe path for this one PCI function during
+synchronous registration. This mode registers no RM/UVM nodes,
+ordinary GPU owner, or runtime work. Later rescan/hotplug cannot start
+a second attempt.
+
+The probe checks link/D0, exact PCI/subsystem IDs, BME clear, and
+guest-visible Transactions Pending clear before claiming an exclusive
+BAR0 lease. It skips ReBAR. It pins the device's runtime PM reference
+and the module, checks the live PROM digest with the existing
+diagnostic transport, and latches possible mutation before running
+DEVINIT. The dedicated PCI profile disables manual bind/unbind and
+refuses PM resume and AER recovery that could restore Bus Master.
+Loss or surprise removal marks the retained lease inaccessible.
+After acquisition, even an inconclusive cold check retains the
+resources until guest exit. A pre-lease rejection owns no resources.
+
+Read the `same-owner DEVINIT` terminal line. A successful PCI bind
+means the lease was retained. Runtime admission is reported separately.
+
+| Stage | Meaning |
+| --- | --- |
+| 1 | Target, PCI config or lease acquisition rejected before the retained probe |
+| 2 | Cold snapshot, ROM or inspect refused; lease quarantined |
+| 3 | DEVINIT provider failed; use phase, consumed, core_error, io and last_write |
+| 4 | Independent POST/mailbox/CSTATUS readback failed; lease quarantined |
+| 5 | POST/mailbox and raw CSTATUS 0x208 confirmed twice; WPR/ACR/FECS gate is unavailable, rc=-EOPNOTSUPP |
+| 6 | AER or remove made the retained lease inaccessible |
+
+The branch stops before the existing scratch/WPR path even at stage 5.
+The P104 scratch transaction, verified ACR/FECS continuation and
+retirement are separate work. There is no guest-side or host-side reset
+command in this probe. A clear guest BME or Transactions Pending
+sample cannot establish the host reset history or IOMMU exclusivity.
+The host IOMMU group and outside ownership are operator prerequisites.
+
+## GP104 signed ACR acceptance and retirement
+
+The gate in [gp104_acr_gate.rs](../src/nvidia/src/gpu/gp104_acr_gate.rs)
+runs under one serialized scratch owner. It accepts a staged
+Scratch, the pre-existing reservation plan and the image layout.
+The transport must attest that the allocator reservation is
+registered to this exact lease, that there are no existing
+intersecting allocations or mappings, and that the enforced
+LiveEngine, RM VideoRegion and UVM/PMA ceilings exclude the whole
+reservation. The gate checks the four non-overlapping image and
+table intervals against the actual captured scratch span. The
+SEC2 instance page must be inside the retained table interval.
+A Plan and a caller-supplied address do not establish ownership.
+
+The published P104 run provides input observations for a fixture.
+Signed SEC2 returned status zero, CPUCTL 0x10, mailboxes 0/0, and
+two WPR snapshots read 01fcd002 01fcdc03 1ffffe04 00000005.
+The bind observation was INSTANCE=0x401fcf15. WPR1 covered
+[0x1fcd00000, 0x1fcde0000), and selectors 4/5 showed disabled
+WPR2. The protected payload was retained after -EBUSY. The
+hardware record supplies no positive unload or scratch-release
+sample. The fixture models those samples separately.
+[Published report at 74e3021](https://github.com/Selten23/nvdriver/blob/74e3021e998cb29bd466df69251b1d6b4ff92b0b/docs/PASCAL_HARDWARE_REPORT.md#2026-12-02--gp104-signed-acr-execution-and-protected-vram).
+
+The gate uses the runtime layout to calculate expected WPR1 and
+INSTANCE; it does not reuse addresses from the archived capture.
+Each WPR check takes two samples of selectors 2–5. It rejects
+unstable data, incorrect selectors, all-ones and BADF. A reversed
+range denotes disabled WPR; the inclusive 128 KiB upper block is
+converted to a half-open interval.
+
+| ACR stage | Acceptance requirement |
+| --- | --- |
+| 1 | Same scratch lease, live reservation and exclusion ceilings, exact POST/CSTATUS, and owned layout |
+| 2 | Both WPR regions disabled before load |
+| 3 | SEC2 HALTED, INSTANCE clear, and context transition idle before bind |
+| 4 | Signed SEC2 execution returns status zero |
+| 5 | Fresh CPUCTL 0x10, both mailboxes zero, exact owned INSTANCE, and idle context transition |
+| 6 | Stable WPR1 equals the expected payload and WPR2 is disabled |
+| 7 | Board-specific signed retirement returns success |
+| 8 | Both WPR regions are disabled before any scratch restoration |
+| 9 | Reservation still enforced, SEC2 HALTED, INSTANCE zero and context transition idle |
+| 10 | Existing detach proof succeeds, then the whole saved scratch image is restored and read back |
+| 11 | Reservation, SEC2 detach and both WPR regions are checked again after restoration |
+
+Failures preserve the original error and stage, quarantine the
+transaction, and block repeat entry. Successful completion
+permits the caller to release the restored scratch transaction.
+The allocator reservation remains the caller's responsibility.
+The production PRAMIN backend still has no verified GP104 detach
+callback, and the same-owner PCI probe has no live signed ACR
+load/retire transport or registered scratch lease. Its existing
+POST-only stage 5 remains in effect. The ACR stage numbers above
+come from the offline gate and are a separate namespace.
+The gate neither asks for FECS nor grants runtime admission.
+
+    cargo test --offline -p nv-rs-core gp104
+    python3 tests/offline/gp104_preflight_fixture.py
+    make modules

@@ -7,6 +7,8 @@
 
 use core::ops::DerefMut;
 
+use crate::mmu::vram::Range;
+
 /// A transient, serialized I/O session. The reservation does not own this
 /// session, so retaining the reservation cannot retain the register lock.
 pub trait ScratchIo<Owner> {
@@ -100,6 +102,23 @@ impl<Owner, S: DerefMut<Target = [u32]>> Scratch<Owner, S> {
         self.phase
     }
 
+    pub(super) fn span(&self) -> Range {
+        let (_, snapshot) = self.owned.as_ref().expect("live scratch");
+        Range {
+            start: self.base,
+            end: self.base + snapshot.len() as u64 * 4,
+        }
+    }
+
+    pub(super) fn matches_session(&self, io: &impl ScratchIo<Owner>) -> bool {
+        let (owner, _) = self.owned.as_ref().expect("live scratch");
+        io.matches_owner(owner)
+    }
+
+    pub(super) fn quarantine(&mut self) {
+        self.phase = Phase::Quarantined;
+    }
+
     pub fn stage(&mut self, io: &mut impl ScratchIo<Owner>, image: &[u32]) -> Result<(), Error> {
         if self.phase != Phase::Captured {
             return Err(Error::InvalidPhase(self.phase));
@@ -131,6 +150,9 @@ impl<Owner, S: DerefMut<Target = [u32]>> Scratch<Owner, S> {
         }
         self.phase = Phase::Quarantined;
         io.verify_detached().map_err(Error::NotDetached)?;
+        if !io.matches_owner(owner) {
+            return Err(Error::WrongOwner);
+        }
         write_and_verify(io, self.base, snapshot)?;
         self.phase = Phase::Restored;
         Ok(())

@@ -33,7 +33,8 @@ struct nv_rs_gp104_runtime_evidence {
 /* Callbacks run synchronously under the caller's probe/operation serialization
  * on the retained PCI lease. Observers do not mutate hardware. Publication
  * installs closed endpoints, and withdraw must close them and remove any
- * partial publication without dropping the quarantined PCI lease.
+ * partial publication without dropping the quarantined PCI lease. Leave
+ * publication and runtime callbacks unset when the path ends at POST.
  */
 struct nv_rs_gp104_probe_ops {
     int (*observe_cold)(void *, struct nv_rs_pci *, struct nv_rs_gp104_cold_evidence *);
@@ -50,6 +51,7 @@ struct nv_rs_gp104_probe_owner {
     const struct nv_rs_gp104_probe_ops *ops;
     void *context;
     enum nv_rs_gp104_probe_phase phase;
+    bool retain_unverified;
 };
 
 /* Transfer the caller's BAR0 lease on success. A zeroed owner starts empty.
@@ -57,9 +59,10 @@ struct nv_rs_gp104_probe_owner {
  * no release from a dirty phase without a future verified retirement path.
  */
 int nv_rs_gp104_probe_hold(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *,
-                         const struct nv_rs_gp104_probe_ops *, void *);
+                         const struct nv_rs_gp104_probe_ops *, void *, bool retain_unverified);
 int nv_rs_gp104_probe_abort_clean(struct nv_rs_gp104_probe_owner *);
 int nv_rs_gp104_probe_devinit(struct nv_rs_gp104_probe_owner *);
+int nv_rs_gp104_probe_confirm_post(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *);
 int nv_rs_gp104_probe_publish(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *);
 int nv_rs_gp104_probe_activate(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *);
 

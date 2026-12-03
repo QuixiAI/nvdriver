@@ -10,6 +10,8 @@ struct nv_rs_pci;
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
+/* Exclusive BAR0, with no ReBAR reconfiguration. */
+int nv_rs_pci_open_gp104_probe(struct pci_dev *, struct nv_rs_pci **);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);

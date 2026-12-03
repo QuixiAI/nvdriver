@@ -210,6 +210,10 @@ static int __init nvidia_rs_init(void)
 {
     int status;
 
+    if (nv_rs_gp104_cold_enabled() && nv_rs_gp104_same_owner_enabled())
+        return -EINVAL;
+    if (nv_rs_gp104_same_owner_enabled())
+        return nv_rs_pci_gp104_probe_register();
     if (nv_rs_gp104_cold_enabled())
         return nv_rs_gp104_cold_register();
     protocol_version = nv_rs_protocol_version();
@@ -257,6 +261,10 @@ fail_queue:
 }
 static void __exit nvidia_rs_exit(void)
 {
+    if (nv_rs_gp104_same_owner_enabled()) {
+        nv_rs_pci_gp104_probe_unregister();
+        return;
+    }
     if (nv_rs_gp104_cold_enabled()) {
         nv_rs_gp104_cold_unregister();
         return;

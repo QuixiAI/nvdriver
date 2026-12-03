@@ -13,6 +13,15 @@ import uuid
 BDF = "0000:03:00.0"
 PCI_IDS = ("0x10de", "0x1b87", "0x10de", "0x1237")
 DRIVER = "nvidia_rs_gp104_cold"
+MODES = ("inspect", "run-once", "stage-only")
+STAGE_RESULT = "P104_SAME_OWNER_RESULT stage-only POST-only"
+STAGE_TERMINAL = re.compile(
+    rf"nvidia_rs {re.escape(BDF)}: same-owner DEVINIT "
+    r"stage=5 rc=-95 owner=3 phase=17 consumed=1 core_error=0 io=0 "
+    r"last_write=([0-9a-f]{6}) fb=00000208 sample=1 pci_quiet=1 "
+    r"post=00000002 cstatus=00000208 mailbox=([0-9a-f]{8}) runtime=blocked"
+)
+
 PREFIX = f"{DRIVER} {BDF}: cold DEVINIT "
 FIELDS = (
     r"error=(\d+) io=(-?\d+) consumed=([01]) phase=(\d+) "
@@ -97,8 +106,53 @@ def round_trip(action, attr, mark, write, read_log):
         raise AttemptUnconfirmed(f"run-once did not confirm POST, phase={phase}, syscall={write_error}")
 
 
-def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expected_sha256):
-    if mode not in ("inspect", "run-once") or "p104_devinit_guest=1" not in cmdline.split():
+def require_stage_isolation(dev, root):
+    with (dev / "config").open("rb", buffering=0) as config:
+        header = config.read(6)
+    identity = b"".join(int(value, 16).to_bytes(2, "little") for value in PCI_IDS[:2])
+    if len(header) != 6 or header[:4] != identity or int.from_bytes(header[4:], "little") & 0x4:
+        raise Refused("PCI config identity or clear Bus Master Enable could not be verified")
+    if any((root / "dev").glob("nvidia*")) or any((root / "sys/class/misc").glob("nvidia*")):
+        raise Refused("an NVIDIA device node is present")
+    if any((root / "sys/module" / name).exists() for name in ("nvidia", "nvidia_uvm", "nvidia_rs_uvm")):
+        raise Refused("stock NVIDIA or UVM module is present")
+
+
+def validate_stage_log(log, token):
+    # BusyBox dmesg prepends a monotonic timestamp; match the whole message.
+    messages = [re.sub(r"^\[\s*\d+\.\d+\]\s+", "", line) for line in log.splitlines()]
+    markers = [i for i, line in enumerate(messages) if line == token]
+    records = [(i, line) for i, line in enumerate(messages) if "same-owner DEVINIT stage=" in line]
+    if len(markers) != 1 or len(records) != 1 or records[0][0] <= markers[0]:
+        raise AttemptUnconfirmed("stage-only: stale, missing, or duplicate marker/terminal record")
+    match = STAGE_TERMINAL.fullmatch(records[0][1])
+    if not match:
+        raise AttemptUnconfirmed("stage-only: terminal record did not confirm the POST-only stop")
+    write, mailbox = match.groups()
+    if write == "000000" or mailbox == "ffffffff" or mailbox.startswith("bad") or not int(mailbox, 16) & 0x2000:
+        raise AttemptUnconfirmed("stage-only: missing write or invalid mailbox completion")
+    print(f"P104_SAME_OWNER_LOG {records[0][1]}", flush=True)
+
+
+def run_stage_only(dev, module, load, mark, read_log, root):
+    require_stage_isolation(dev, root)
+    token = "p104-same-owner-" + uuid.uuid4().hex
+    mark(token)
+    try:
+        # The exact-build module probes synchronously during its sole insmod.
+        load(module)
+        check_pci(dev)
+        driver = dev / "driver"
+        if not driver.is_symlink() or driver.resolve(strict=True).name != "nvidia_rs":
+            raise Refused("same-owner PCI binding was not retained")
+        require_stage_isolation(dev, root)
+        validate_stage_log(read_log(), token)
+    except (Refused, OSError, subprocess.SubprocessError) as error:
+        raise AttemptUnconfirmed(f"stage-only: {error}") from error
+
+
+def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expected_sha256, root=Path("/")):
+    if mode not in MODES or "p104_devinit_guest=1" not in cmdline.split():
         raise Refused("dedicated VFIO guest required")
     if dev.name != BDF:
         raise Refused("wrong guest BDF")
@@ -108,6 +162,8 @@ def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expect
     with module.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha256:
             raise Refused("wrong nvidia_rs.ko SHA256")
+    if mode == "stage-only":
+        return run_stage_only(dev, module, load, mark, read_log, root)
     load(module)
     round_trip("inspect", require_binding(dev), mark, write, read_log)
     if mode == "run-once":
@@ -131,15 +187,18 @@ def write_word(path, word):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("inspect", "run-once"))
+    parser.add_argument("mode", choices=MODES)
     parser.add_argument("--expected-sha256", required=True, type=parse_sha256)
     args = parser.parse_args()
+    stage_only = args.mode == "stage-only"
+    result = "P104_SAME_OWNER_RESULT" if stage_only else "P104_DEVINIT_RESULT"
+    target = "gp104_same_owner_target" if stage_only else "gp104_vfio_target"
     try:
         run_guest(
             args.mode, Path("/sys/bus/pci/devices") / BDF, Path("/kmods/nvidia_rs.ko"),
             Path("/proc/cmdline").read_text(),
             lambda module: subprocess.run(
-                ["/bin/insmod", str(module), f"gp104_vfio_target={BDF}"],
+                ["/bin/insmod", str(module), f"{target}={BDF}"],
                 check=True, timeout=10,
             ),
             lambda token: write_word(Path("/dev/kmsg"), "<5>" + token),
@@ -148,12 +207,12 @@ def main():
             expected_sha256=args.expected_sha256,
         )
     except AttemptUnconfirmed as error:
-        print(f"P104_DEVINIT_RESULT unconfirmed {error}", flush=True)
+        print(f"{result} unconfirmed {error}", flush=True)
         return 2
     except (Refused, OSError, subprocess.SubprocessError) as error:
-        print(f"P104_DEVINIT_RESULT refused {error}", flush=True)
+        print(f"{result} refused {error}", flush=True)
         return 1
-    print(f"P104_DEVINIT_RESULT {args.mode} ok", flush=True)
+    print(STAGE_RESULT if stage_only else f"P104_DEVINIT_RESULT {args.mode} ok", flush=True)
     return 0
 
 

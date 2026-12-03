@@ -1,0 +1,323 @@
+//! GP104 acceptance and retirement inside an already owned scratch transaction.
+//!
+//! The transport is scoped to the same serialized owner for the entire call.
+//! Only the mock transport is wired. The PCI probe remains stopped at POST.
+
+use core::ops::DerefMut;
+
+use super::{
+    gp104_scratch::{self, Phase, Scratch, ScratchIo},
+    gp104_top_reservation::{AllocationBounds, Plan},
+};
+use crate::mmu::vram::{usable_bytes, Range};
+
+const BOOT0: u32 = 0x1340_00a1;
+const POST: u32 = 2;
+const CSTATUS: u32 = 0x208;
+const SEC2_HALTED: u32 = 0x10;
+const SEC2_CONTEXT_BUSY: u32 = 0x7000;
+const SEC2_INSTANCE_VRAM: u32 = 0x4000_0000;
+const WPR_GRANULE: u64 = 0x20_000;
+const PAGE: u64 = 0x1000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Admission {
+    pub boot0: u32,
+    pub post: u32,
+    pub cstatus: u32,
+    pub bounds: AllocationBounds,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    pub wpr: Range,
+    pub shadow: Range,
+    pub hs_image: Range,
+    pub sec2_tables: Range,
+    pub sec2_instance: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sec2 {
+    pub cpuctl: u32,
+    pub mailbox0: u32,
+    pub mailbox1: u32,
+    pub instance: u32,
+    pub context_state: u32,
+}
+
+impl Sec2 {
+    fn detached(self) -> bool {
+        self.cpuctl == SEC2_HALTED
+            && self.instance == 0
+            && sane_word(self.context_state)
+            && self.context_state & SEC2_CONTEXT_BUSY == 0
+    }
+}
+
+pub trait AcrIo<Owner>: ScratchIo<Owner> {
+    /// Confirm the actual reservation is registered for this lease, with no
+    /// previous intersecting allocation or mapping. Report the enforced
+    /// LiveEngine, RM VideoRegion and UVM/PMA ceilings, not planned values.
+    fn admission(&mut self, reservation: Range) -> Result<Admission, i32>;
+
+    /// Read live SEC2 CPUCTL (0x87100), MAILBOX0/1 (0x87040/0x87044),
+    /// INSTANCE (0x87054), and context STATE (0x870dc).
+    fn sec2(&mut self) -> Result<Sec2, i32>;
+
+    /// One fresh sample of selectors 2..5 of WPR_INFO (0x100cd4), with the
+    /// original selector restored and checked before returning.
+    fn wpr(&mut self) -> Result<[u32; 4], i32>;
+
+    /// Execute only the signed GP104 SEC2 path using the supplied ranges.
+    /// Return the executed status after completion, or an I/O/timeout error.
+    fn load_signed_sec2(&mut self, layout: Layout) -> Result<u32, i32>;
+
+    /// Run the board-specific signed retirement path. Its return code alone
+    /// does not prove that WPR was cleared or that SEC2/PTE references are gone.
+    fn retire_signed(&mut self, layout: Layout) -> Result<(), i32>;
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    Admission = 1,
+    WprBeforeLoad = 2,
+    Sec2BeforeLoad = 3,
+    Sec2Load = 4,
+    Sec2Completion = 5,
+    WprAfterLoad = 6,
+    SignedRetirement = 7,
+    WprAfterRetirement = 8,
+    VerifyDetach = 9,
+    RestoreScratch = 10,
+    VerifyRelease = 11,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cause {
+    ScratchPhase(Phase),
+    WrongOwner,
+    Bounds,
+    Transport(i32),
+    FirmwareStatus(u32),
+    Sec2(Sec2),
+    WprUnstable,
+    WprInvalid,
+    WprProtection,
+    Scratch(gp104_scratch::Error),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Failure {
+    pub stage: Stage,
+    pub cause: Cause,
+}
+
+impl Stage {
+    const fn fail(self, cause: Cause) -> Failure {
+        Failure { stage: self, cause }
+    }
+
+    fn io<T>(self, result: Result<T, i32>) -> Result<T, Failure> {
+        result.map_err(|error| self.fail(Cause::Transport(error)))
+    }
+}
+
+fn inside(inner: Range, outer: Range) -> bool {
+    inner.start < inner.end && inner.start >= outer.start && inner.end <= outer.end
+}
+
+impl Layout {
+    fn fits(self, scratch: Range) -> bool {
+        let spans = [
+            (self.wpr, WPR_GRANULE),
+            (self.shadow, WPR_GRANULE),
+            (self.hs_image, 4),
+            (self.sec2_tables, PAGE),
+        ];
+        for (index, (span, alignment)) in spans.into_iter().enumerate() {
+            if !inside(span, scratch)
+                || span.start % alignment != 0
+                || span.end % alignment != 0
+                || spans[..index]
+                    .iter()
+                    .any(|(other, _)| span.start < other.end && other.start < span.end)
+            {
+                return false;
+            }
+        }
+        self.wpr.end - self.wpr.start == self.shadow.end - self.shadow.start
+            && self.sec2_instance != 0
+            && self.sec2_instance < 1 << 40
+            && self.sec2_instance % PAGE == 0
+            && inside(
+                Range {
+                    start: self.sec2_instance,
+                    end: self.sec2_instance + PAGE,
+                },
+                self.sec2_tables,
+            )
+    }
+
+    fn instance_word(self) -> u32 {
+        (self.sec2_instance >> 12) as u32 | SEC2_INSTANCE_VRAM
+    }
+}
+
+fn sane_word(word: u32) -> bool {
+    word != u32::MAX && word >> 20 != 0xbad
+}
+
+fn stable_wpr<Owner>(
+    io: &mut impl AcrIo<Owner>,
+    stage: Stage,
+) -> Result<[Option<Range>; 2], Failure> {
+    let words = stage.io(io.wpr())?;
+    if words != stage.io(io.wpr())? {
+        return Err(stage.fail(Cause::WprUnstable));
+    }
+    let mut regions = [None; 2];
+    for (index, pair) in words.chunks_exact(2).enumerate() {
+        let selector = 2 + index as u32 * 2;
+        if pair[0] & 15 != selector
+            || pair[1] & 15 != selector + 1
+            || pair.iter().any(|&word| !sane_word(word))
+        {
+            return Err(stage.fail(Cause::WprInvalid));
+        }
+        // Same address encoding as acr_wpr_region::read_region. A reversed
+        // interval is disabled; zero LO alone does not establish that.
+        let start = u64::from(pair[0] >> 4) << 12;
+        let high = u64::from(pair[1] >> 4) << 12;
+        if start <= high {
+            let end = high + WPR_GRANULE;
+            if end > usable_bytes(CSTATUS) {
+                return Err(stage.fail(Cause::WprInvalid));
+            }
+            regions[index] = Some(Range { start, end });
+        }
+    }
+    Ok(regions)
+}
+
+fn check_owner<Owner, S: DerefMut<Target = [u32]>>(
+    scratch: &Scratch<Owner, S>,
+    io: &impl AcrIo<Owner>,
+    stage: Stage,
+) -> Result<(), Failure> {
+    if !scratch.matches_session(io) {
+        return Err(stage.fail(Cause::WrongOwner));
+    }
+    Ok(())
+}
+
+fn require_sec2_detached<Owner>(io: &mut impl AcrIo<Owner>, stage: Stage) -> Result<(), Failure> {
+    let sec2 = stage.io(io.sec2())?;
+    if !sec2.detached() {
+        return Err(stage.fail(Cause::Sec2(sec2)));
+    }
+    Ok(())
+}
+
+fn require_reservation<Owner>(
+    io: &mut impl AcrIo<Owner>,
+    plan: Plan,
+    stage: Stage,
+) -> Result<(), Failure> {
+    let admitted = stage.io(io.admission(plan.scratch()))?;
+    if (admitted.boot0, admitted.post, admitted.cstatus) != (BOOT0, POST, CSTATUS)
+        || plan.scratch().end > usable_bytes(CSTATUS)
+        || !plan.excludes(admitted.bounds)
+    {
+        return Err(stage.fail(Cause::Bounds));
+    }
+    Ok(())
+}
+
+fn load_and_retire<Owner, S: DerefMut<Target = [u32]>>(
+    scratch: &mut Scratch<Owner, S>,
+    plan: Plan,
+    layout: Layout,
+    io: &mut impl AcrIo<Owner>,
+) -> Result<(), Failure> {
+    use Stage::*;
+
+    check_owner(scratch, io, Admission)?;
+    require_reservation(io, plan, Admission)?;
+    if !inside(scratch.span(), plan.scratch()) || !layout.fits(scratch.span()) {
+        return Err(Admission.fail(Cause::Bounds));
+    }
+
+    if stable_wpr(io, WprBeforeLoad)? != [None, None] {
+        return Err(WprBeforeLoad.fail(Cause::WprProtection));
+    }
+    check_owner(scratch, io, Sec2BeforeLoad)?;
+    require_sec2_detached(io, Sec2BeforeLoad)?;
+    check_owner(scratch, io, Sec2Load)?;
+    let status = Sec2Load.io(io.load_signed_sec2(layout))?;
+    if status != 0 {
+        return Err(Sec2Load.fail(Cause::FirmwareStatus(status)));
+    }
+    check_owner(scratch, io, Sec2Completion)?;
+    let sec2 = Sec2Completion.io(io.sec2())?;
+    // The verified GP104 capture used the exact HALTED readback and two
+    // zero mailboxes. A stale HALTED read alone cannot establish completion.
+    if sec2.cpuctl != SEC2_HALTED
+        || sec2.mailbox0 != 0
+        || sec2.mailbox1 != 0
+        || sec2.instance != layout.instance_word()
+        || !sane_word(sec2.context_state)
+        || sec2.context_state & SEC2_CONTEXT_BUSY != 0
+    {
+        return Err(Sec2Completion.fail(Cause::Sec2(sec2)));
+    }
+    if stable_wpr(io, WprAfterLoad)? != [Some(layout.wpr), None] {
+        return Err(WprAfterLoad.fail(Cause::WprProtection));
+    }
+
+    check_owner(scratch, io, SignedRetirement)?;
+    SignedRetirement.io(io.retire_signed(layout))?;
+    check_owner(scratch, io, WprAfterRetirement)?;
+    if stable_wpr(io, WprAfterRetirement)? != [None, None] {
+        return Err(WprAfterRetirement.fail(Cause::WprProtection));
+    }
+    check_owner(scratch, io, VerifyDetach)?;
+    require_reservation(io, plan, VerifyDetach)?;
+    require_sec2_detached(io, VerifyDetach)?;
+    scratch
+        .restore(io)
+        .map_err(|error| RestoreScratch.fail(Cause::Scratch(error)))?;
+    check_owner(scratch, io, VerifyRelease)?;
+    require_reservation(io, plan, VerifyRelease)?;
+    require_sec2_detached(io, VerifyRelease)?;
+    VerifyRelease.io(io.verify_detached())?;
+    if stable_wpr(io, VerifyRelease)? != [None, None] {
+        return Err(VerifyRelease.fail(Cause::WprProtection));
+    }
+    check_owner(scratch, io, VerifyRelease)
+}
+
+/// Accept one signed load, then retire it. Success requires disabled WPR,
+/// verified detach and readback of all original scratch words. The caller
+/// still owns the allocator reservation and decides when to unpublish it.
+/// This stage grants no FECS or runtime authorization.
+pub fn accept_and_retire<Owner, S: DerefMut<Target = [u32]>>(
+    scratch: &mut Scratch<Owner, S>,
+    plan: Plan,
+    layout: Layout,
+    io: &mut impl AcrIo<Owner>,
+) -> Result<(), Failure> {
+    if scratch.phase() != Phase::Staged {
+        return Err(Stage::Admission.fail(Cause::ScratchPhase(scratch.phase())));
+    }
+    let result = load_and_retire(scratch, plan, layout, io);
+    if result.is_err() {
+        scratch.quarantine();
+    }
+    result
+}
+
+#[cfg(test)]
+#[path = "gp104_acr_gate_tests.rs"]
+mod tests;
