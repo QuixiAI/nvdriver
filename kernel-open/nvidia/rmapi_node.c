@@ -623,6 +623,10 @@ struct nv_rs_rmapi_dma_map {
      * first asked for. */
     struct sg_table sgt;
     bool sg_mapped;
+    /* A default-PDB publisher can still have live translations. Protected
+     * by nv_rs_rmapi_alloc_lock; it owns an allocation and module reference. */
+    struct nv_rs_rmapi_alloc *default_sysmem_owner;
+    bool default_sysmem_quarantined;
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_rmapi_alloc {
@@ -1594,6 +1598,9 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
+u32 nv_rs_rmapi_default_sysmem_page_dma(u32 gpu_id, u64 token, u64 page_index,
+                                       u64 *dma_out, void **hold);
+bool nv_rs_rmapi_default_sysmem_finish(void *hold, bool confirmed);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
@@ -1736,8 +1743,17 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
     }
 }
 
-/* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
- * tears down the device's DMA context on removal. */
+/* Caller holds nv_rs_rmapi_alloc_lock. Runtime stop cannot certify PTE retirement. */
+static bool default_sysmem_preserve_on_detach(struct nv_rs_rmapi_dma_map *dm)
+{
+    if (!dm || !dm->default_sysmem_owner)
+        return false;
+    dm->default_sysmem_quarantined = true;
+    return true;
+}
+
+/* Unmap ordinary per-GPU DMA records before PCI removal. Uncertain default SYS
+ * maps leave the ledger without dropping their retained backing or DMA record. */
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {
     struct nv_rs_rmapi_dma_map *dm;
@@ -1746,6 +1762,10 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
     for (;;) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         dm = nv_rs_dma_reg_pop_for_dev(dev);
+        if (default_sysmem_preserve_on_detach(dm)) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            continue;
+        }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (!dm)
             break;
@@ -2262,7 +2282,8 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
 
 /* Resolves one 4 KiB page of a system-memory allocation for `gpu_id`. The first request for a GPU DMA-maps the whole
  * allocation (nv_rs_rmapi_dma_map_whole); when that fails, each page is mapped as it is first asked for. */
-u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
+static u32 rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index,
+                             u64 *dma_out, void **hold)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_dma_map *dm = NULL;
@@ -2285,6 +2306,10 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     if (!dev) {
+        if (hold) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return NV_RS_STATUS_INVALID_ARGUMENT;
+        }
         *dma_out = (u64)page_to_phys(alloc->pages[page_index]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
@@ -2295,6 +2320,11 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
+    if (hold && *hold && *hold != dm) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(dev);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
     if (dm) {
         put_device(dev);
     } else {
@@ -2315,6 +2345,11 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
+    if (dm->default_sysmem_quarantined ||
+        (hold && (*hold ? dm->default_sysmem_owner != alloc : dm->default_sysmem_owner != NULL))) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
     if (!dm->encoded[page_index]) {
         dma = dma_map_page(dm->dev, alloc->pages[page_index], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
         if (dma_mapping_error(dm->dev, dma)) {
@@ -2326,8 +2361,54 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     } else {
         *dma_out = dm->encoded[page_index] - 1;
     }
+    if (!rc && hold && !*hold) {
+        if (!try_module_get(THIS_MODULE)) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (!nv_rs_alloc_reg_retain_ptr(alloc)) {
+            module_put(THIS_MODULE);
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            dm->default_sysmem_owner = alloc;
+            *hold = dm;
+        }
+    }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
+}
+
+u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
+{
+    return rmapi_os_page_dma(gpu_id, token, page_index, dma_out, NULL);
+}
+
+u32 nv_rs_rmapi_default_sysmem_page_dma(u32 gpu_id, u64 token, u64 page_index,
+                                       u64 *dma_out, void **hold)
+{
+    if (!hold)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    return rmapi_os_page_dma(gpu_id, token, page_index, dma_out, hold);
+}
+
+bool nv_rs_rmapi_default_sysmem_finish(void *hold, bool confirmed)
+{
+    struct nv_rs_rmapi_dma_map *dm = hold;
+    struct nv_rs_rmapi_alloc *alloc;
+
+    if (!dm)
+        return confirmed;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (!confirmed || dm->default_sysmem_quarantined) {
+        dm->default_sysmem_quarantined = true;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        pr_err_ratelimited("nvidia_rs: retaining default SYS backing and DMA mapping with unconfirmed translations\n");
+        return false;
+    }
+    alloc = dm->default_sysmem_owner;
+    dm->default_sysmem_owner = NULL;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_rmapi_alloc_put(alloc);
+    module_put(THIS_MODULE);
+    return true;
 }
 
 /* nv_alloc_user_mapping: the physical address of the page plus the offset in it. */

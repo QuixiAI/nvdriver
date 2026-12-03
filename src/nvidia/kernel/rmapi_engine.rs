@@ -72,7 +72,11 @@ unsafe extern "C" {
         cfg2: u32,
         cfg6: u32,
     ) -> i32;
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_default_sysmem_page_dma(
+        gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64,
+        hold: *mut *mut c_void,
+    ) -> u32;
+    fn nv_rs_rmapi_default_sysmem_finish(hold: *mut c_void, confirmed: bool) -> bool;
     fn nv_rs_nvlink_link_log(
         gpu_a: u32,
         link_a: u32,
@@ -1257,45 +1261,59 @@ impl LiveEngine {
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
     /// default VA space and invalidates the MMU TLB.
     #[inline(never)]
-    pub fn map_rm_default_sysmem(
+    pub(crate) fn map_rm_default_sysmem(
         &mut self,
         va_base: u64,
         os_token: u64,
         start_page: u64,
         page_count: u64,
-    ) -> Option<()> {
-        let pde3 = self.ensure_rm_default_pdb()?;
+    ) -> Result<(), UvmPageMapError> {
+        if let Some(error) = self.uvm_page_map_poisoned {
+            return Err(UvmPageMapError::Rejected(error));
+        }
+        let pde3 = self.ensure_rm_default_pdb().ok_or(UvmPageMapError::NoMemory)?;
         if page_count == 0 {
-            return Some(());
+            return Ok(());
         }
-        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
-        // address space before any PTE is written, instead of an overflow trap.
-        let span = page_count.checked_mul(0x1000)?;
-        va_base.checked_add(span - 1)?;
-        let mut idx = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let pte4k = self.walk_or_alloc_v2_pte4k(pde3, va)?;
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            for i in 0..chunk {
-                let mut phys = 0u64;
-                if unsafe {
-                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + idx + i, &mut phys)
-                } != 0
-                {
-                    return None;
+        let span = page_count.checked_mul(0x1000).ok_or(UvmPageMapError::NoMemory)?;
+        va_base.checked_add(span - 1).ok_or(UvmPageMapError::NoMemory)?;
+        start_page.checked_add(page_count - 1).ok_or(UvmPageMapError::NoMemory)?;
+
+        let mut hold = core::ptr::null_mut();
+        let mut published = false;
+        let result = (|| {
+            let mut idx = 0u64;
+            while idx < page_count {
+                let va = va_base + idx * 0x1000;
+                let pte4k = self.walk_or_alloc_v2_pte4k(pde3, va).ok_or(status::NO_MEMORY)?;
+                let pte_start = (va >> 12) & 0x1ff;
+                let chunk = (512 - pte_start).min(page_count - idx);
+                for i in 0..chunk {
+                    let mut phys = 0u64;
+                    let rc = unsafe {
+                        nv_rs_rmapi_default_sysmem_page_dma(
+                            self.gpu_id, os_token, start_page + idx + i, &mut phys, &mut hold,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(NvStatus(rc));
+                    }
+                    // The C hold already pins the allocation and the exact device DMA map.
+                    published = true;
+                    self.pramin_write64(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | 0x0d);
                 }
-                self.pramin_write64(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | 0x0d);
+                idx += chunk;
             }
-            idx += chunk;
-        }
-        self.flush_bus();
-        if !self.flush_tlb(pde3) {
-            self.unmap_rm_default_vram(va_base, page_count * 0x1000);
-            return None;
-        }
-        Some(())
+            self.flush_bus_checked(true).and_then(|()| self.invalidate_tlb(pde3, true))
+                .map_err(|error| match error {
+                    TlbInvalidateError::BusLost => NvStatus(0x0f),
+                    TlbInvalidateError::NoAck => NvStatus(0x65),
+                })
+        })();
+
+        finish_default_sysmem_map(&mut self.uvm_page_map_poisoned, published, result, |confirmed| {
+            hold.is_null() || unsafe { nv_rs_rmapi_default_sysmem_finish(hold, confirmed) }
+        })
     }
 
     /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
@@ -1325,7 +1343,9 @@ impl LiveEngine {
     /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
     #[inline(never)]
     pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
-        if !self.active || self.pci.is_null() || self.rm_default_pdb == 0 || size == 0 {
+        if self.uvm_page_map_poisoned.is_some()
+            || !self.active || self.pci.is_null() || self.rm_default_pdb == 0 || size == 0
+        {
             return;
         }
         let pde3 = self.rm_default_pdb;
@@ -1357,6 +1377,9 @@ impl LiveEngine {
         size: u64,
         pte_kind: u8,
     ) -> Option<()> {
+        if self.uvm_page_map_poisoned.is_some() {
+            return None;
+        }
         let pde3 = self.ensure_rm_default_pdb()?;
         let page_count = size.div_ceil(0x1000);
         if page_count == 0 {
@@ -3965,6 +3988,23 @@ impl RegisterIo for LiveEngine {
     }
 }
 
+// A partial publish retains backing even when the last operation failed before
+// the invalidate. Neither clearing PTEs nor runtime stop proves retirement.
+fn finish_default_sysmem_map(
+    poison: &mut Option<NvStatus>,
+    published: bool,
+    result: Result<(), NvStatus>,
+    finish: impl FnOnce(bool) -> bool,
+) -> Result<(), UvmPageMapError> {
+    let confirmed = !published || result.is_ok();
+    if !finish(confirmed) {
+        let error = result.err().unwrap_or(NvStatus(0x0f));
+        *poison = Some(error);
+        return Err(UvmPageMapError::BackingMayBeMapped(error));
+    }
+    result.map_err(UvmPageMapError::Rejected)
+}
+
 #[inline]
 fn runlist_wait_loop(mut read_eng_rl: impl FnMut() -> u32, mut delay_1us: impl FnMut()) -> bool {
     for _ in 0..50_000 {
@@ -4092,13 +4132,10 @@ impl Engine for LiveEngine {
         start_page: u64,
         page_count: u64,
     ) -> NvStatus {
-        if self
-            .map_rm_default_sysmem(va, os_token, start_page, page_count)
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
+        match self.map_rm_default_sysmem(va, os_token, start_page, page_count) {
+            Ok(()) => status::OK,
+            Err(UvmPageMapError::BackingMayBeMapped(error) | UvmPageMapError::Rejected(error)) => error,
+            Err(_) => status::NO_MEMORY,
         }
     }
 
@@ -6260,6 +6297,41 @@ mod tests {
         assert!(pool.by_gpu(gpu).is_none());
         assert!(!pool.has_quarantined_page_tables(gpu + 1));
         assert_eq!(pool.vacant_slot(), Some(1));
+    }
+
+    #[test]
+    fn default_sysmem_partial_publish_keeps_backing_and_poisons_the_engine() {
+        let mut poison = None;
+        let timeout = NvStatus(0x65);
+        let result = finish_default_sysmem_map(&mut poison, true, Err(timeout), |confirmed| {
+            assert!(!confirmed);
+            false
+        });
+        assert!(matches!(result, Err(UvmPageMapError::BackingMayBeMapped(s)) if s == timeout));
+        assert_eq!(poison, Some(timeout));
+    }
+
+    #[test]
+    fn default_sysmem_failure_before_publish_can_drop_the_hold() {
+        let mut poison = None;
+        let result = finish_default_sysmem_map(&mut poison, false, Err(status::NO_MEMORY), |confirmed| {
+            assert!(confirmed);
+            true
+        });
+        assert!(matches!(result, Err(UvmPageMapError::Rejected(s)) if s == status::NO_MEMORY));
+        assert_eq!(poison, None);
+    }
+
+    #[test]
+    fn default_sysmem_device_detach_overrides_successful_flush() {
+        let mut poison = None;
+        let result = finish_default_sysmem_map(&mut poison, true, Ok(()), |confirmed| {
+            assert!(confirmed);
+            false
+        });
+        let gpu_lost = NvStatus(0x0f);
+        assert!(matches!(result, Err(UvmPageMapError::BackingMayBeMapped(s)) if s == gpu_lost));
+        assert_eq!(poison, Some(gpu_lost));
     }
 
     #[test]
