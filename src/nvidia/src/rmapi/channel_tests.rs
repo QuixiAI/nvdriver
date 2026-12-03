@@ -333,6 +333,10 @@ impl Engine for RecordingEngine {
         ));
         self.result("preempt")
     }
+    fn preempt_channel(&mut self, _: u32, channel: u32) -> NvStatus {
+        self.log.push(format!("preempt-channel ch={channel:x}"));
+        self.result("preempt-channel")
+    }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
             "gr-alloc group={:x} ch={:x} veid={:x} external={} first={}",
@@ -1337,6 +1341,113 @@ fn gp107_direct_copy_channel_has_no_hardware_group() {
     let ops = world.engine.take();
     assert!(ops.iter().any(|op| op == "runlist-submit rl=5"));
     assert!(!ops.iter().any(|op| op.starts_with("preempt ")));
+}
+
+/// A direct copy channel of the Pascal runtime, scheduled on runlist 5 when asked.
+fn gp107_direct_copy_channel(scheduled: bool) -> (World, u32) {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    let params = ChannelParams {
+        space: SPACE,
+        ..ChannelParams::workload(0, NOTIFIER, 0)
+    };
+    assert_eq!(world.channel(DEVICE, CH0, &params).0, 0);
+    assert_eq!(
+        world
+            .alloc(
+                CH0,
+                0x5c00_0050,
+                channel::CLASS_GP107_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    if scheduled {
+        assert_eq!(
+            world
+                .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                .0,
+            0
+        );
+    }
+    let id = world.id(CH0);
+    world.engine.take();
+    (world, id)
+}
+
+#[test]
+fn gp107_direct_channel_is_preempted_by_channel_id_at_teardown() {
+    let (mut world, id) = gp107_direct_copy_channel(true);
+    assert_eq!(world.free(CH0), 0);
+    let ops = world.engine.take();
+    let first = |name: &str| ops.iter().position(|op| op == name);
+    let preempt = first(&format!("preempt-channel ch={id:x}")).expect("channel preempt");
+    // Disable, preempt, runlist removal, unbind.
+    assert!(first(&format!("disable ch={id:x}")).unwrap() < preempt);
+    assert!(preempt < first("runlist-submit rl=5").unwrap());
+    assert!(preempt < first(&format!("unbind ch={id:x}")).unwrap());
+    assert_eq!(
+        ops.iter()
+            .filter(|op| op.starts_with("preempt-channel "))
+            .count(),
+        1
+    );
+    assert!(!ops.iter().any(|op| op.starts_with("preempt group")));
+}
+
+#[test]
+fn channel_preempt_is_only_for_a_direct_pascal_channel_on_its_runlist() {
+    let preempts = |world: &mut World| {
+        let ops = world.engine.take();
+        (
+            ops.iter()
+                .filter(|op| op.starts_with("preempt-channel "))
+                .count(),
+            ops.iter()
+                .filter(|op| op.starts_with("preempt group"))
+                .count(),
+        )
+    };
+    // Never scheduled: not on a runlist, nothing loaded.
+    let (mut world, _) = gp107_direct_copy_channel(false);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(preempts(&mut world).0, 0);
+
+    // A channel of a client's group keeps the group preempt, on Pascal and on Volta.
+    for gp107 in [true, false] {
+        let mut world = World::new();
+        world.engine.gp107 = gp107;
+        world.engine.gp107_has_gr_main = gp107;
+        let class = if gp107 {
+            let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+            gpu.boot0 = 0x1320_00a1;
+            gpu.pci_device_id = 0x1b06_10de;
+            channel::CLASS_GP107_COMPUTE
+        } else {
+            channel::CLASS_COMPUTE
+        };
+        world.compute_group(TSG, SHARE);
+        assert_eq!(
+            world
+                .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+                .0,
+            0
+        );
+        assert_eq!(world.alloc(CH0, 0x5c00_0050, class, &[0; 16]).0, 0);
+        let client = world.client;
+        assert!(world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, CH0, true));
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        world.engine.take();
+        assert_eq!(world.free(CH0), 0);
+        let (channel, group) = preempts(&mut world);
+        assert_eq!(channel, 0, "gp107={gp107}");
+        assert!(group > 0, "gp107={gp107}");
+    }
 }
 
 #[test]

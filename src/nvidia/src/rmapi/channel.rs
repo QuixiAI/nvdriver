@@ -467,6 +467,15 @@ pub trait Engine {
         timeout_us: Option<u32>,
     ) -> NvStatus;
 
+    /// W 0x2634 = channel id, then the pending bit 20 is polled: the preempt of a channel
+    /// that is on its runlist without a group header (a direct channel of the Pascal
+    /// runtime). Linux v6.8 Nouveau nvkm/engine/fifo: gf100.c:40-44 (gf100_chan_preempt,
+    /// which gk110_chan_preempt, gk110.c:35-46, uses for a channel without a hardware
+    /// group) and gf100.c:369-373 (gf100_runl_preempt_pending).
+    fn preempt_channel(&mut self, _gpu: u32, _channel: u32) -> NvStatus {
+        status::OK
+    }
+
     /// Whether a Pascal TSG owns a private MAIN image that may be patched.
     fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> bool {
         false
@@ -3206,6 +3215,13 @@ impl<A: RmAlloc> Table<A> {
             }
             if let Some(group_id) = group_id {
                 let _ = engine.preempt_group(gpu, group_id, true, None);
+                engine.bus_flush(gpu);
+            } else if direct && on_runlist {
+                // A direct Pascal channel has no group entry to preempt. Left loaded, its
+                // PBDMA keeps the old GP_GET/GP_PUT and the next channel with this id never
+                // loads its own RAMFC. Preempt, then runlist removal, as nvkm_chan_remove
+                // orders them (Nouveau fifo/chan.c:181-192).
+                let _ = engine.preempt_channel(gpu, id);
                 engine.bus_flush(gpu);
             }
             if on_runlist {

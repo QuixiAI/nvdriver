@@ -3856,6 +3856,20 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn preempt_channel(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        self.wr32(TSG_PREEMPT_REG, channel & 0xfff);
+        let mut cleared = false;
+        for _ in 0..50_000 {
+            if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
+                cleared = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        self.flush_bus();
+        if cleared { status::OK } else { NvStatus(0x65) }
+    }
+
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> bool {
         self.is_gp107(gpu)
             && self
@@ -5290,6 +5304,13 @@ impl Engine for LiveEnginePool {
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn preempt_channel(&mut self, gpu: u32, channel: u32) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(engine) => engine.preempt_channel(gpu, channel),
             None => status::INVALID_STATE,
         }
     }
