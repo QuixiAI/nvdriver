@@ -78,3 +78,28 @@ driver writes.
 
 Do **not** repeat the SET on live silicon until the payload layout is
 known (stock bytes, ucode func-2 handler, or a decoded caller struct).
+
+## The whole SET chain is dead code in the Linux driver
+
+Relocation counts in `nv-kernel.o_binary` (580.178.04), the linker's only
+way to reference a function from a call or a table:
+
+| symbol | relocations |
+|---|---|
+| `_nv060974rm` (func 2) | 2 — both from the two wrappers below |
+| `_nv060973rm` (func 5) | 1 |
+| `_nv050311rm` (dispatcher) | 1 — from `_nv014814rm` |
+| `_nv014814rm` | **0** |
+| `_nv014808rm` | **0** |
+
+Nothing in the Linux module references `_nv014814rm`/`_nv014808rm`, so
+`VOLT_SET_VOLTAGE` is unreachable at run time. Stock Linux never sets the
+rail through this RPC; its V/F comes from the PMU task stack driven by the
+INIT client loop (commands 1-38: Perf 1-4, Pmgr 6-9, VOLT 17-19, Therm
+24-27, Clock 30-34). The experimental SET was therefore not a stock path
+at all — the AER on window15 is the PMU receiving a payload shape its
+handler does not expect from a live driver.
+
+Next work is the client-loop port (`_nv053004rm` / `_nv052999rm` /
+`_nv051824rm`, vtable +0x68, five OBJVOLT constructors), per
+`volt-init-rea.md`, not another SET shape.
