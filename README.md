@@ -56,6 +56,18 @@ Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkS
 - **FlashInfer PCIe IPC AllReduce (`cudaIpc`, 4-GPU TP4, PCIe Gen2 x16):** **`22.31 us`** (B=2) / **`21.95 us`** (B=4) vs **`24.74 us`** / **`25.85 us`** stock (`-9.8%` / `-15.1%` latency).
 - **>64 GiB Late-IPC Placement & 16-Context Stress:** Verified filling 74 GiB (>64 GiB BAR1) before allocating a 4 MiB FlashInfer PCIe IPC workspace (lands below 64 GiB with zero warnings and bit-exact reductions) and 16 simultaneous CUDA + Managed contexts (`UVM_SET_RANGE_GROUP`) across 4 GPUs with zero leaks, warnings, or Xids.
 
+### Zero-CUDA Direct RMAPI Inference (`llm.asm`, Single GA100 `48 GiB`)
+
+`nvidia_rs.ko` also drives bare-metal RMAPI/UVM ioctl engines with zero `libcuda.so`, zero `cuBLAS`, and zero `libc`. Paired with the GA100 (`sm_80`, `QMDV02_04`) port of [`llm.asm`](https://github.com/alesha-pro/llm.asm/pull/109) (`436 KiB` static x86-64 ELF, hand-assembled SM80 SASS) running `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`) on a single `48 GiB` CMP 170HX (`1140 MHz` core / `1215 MHz` HBM, zero P2P):
+
+| Stack | `pp512` Prefill | `tg128` Decode | vs Stock `llama.cpp` |
+|---|---:|---:|---|
+| Stock NVIDIA `615.71.09` + `llama-bench` (`-ngl 99 -fa 1`) | `4,144.74 tok/s` | `152.43 tok/s` | baseline |
+| `nvidia_rs.ko` (`gsp_abi=615`) + `llama-bench` | `4,055.93 tok/s` | `148.36 tok/s` | `-2.1%` / `-2.7%` |
+| **`nvidia_rs.ko` (`gsp_abi=580`) + `llm.asm` (`ARCH=sm80`)** | **`5,251.32 tok/s`** (`5,252.81` `--prefill-imma`) | **`285.53 tok/s`** (`285.64` `--prefill-imma`) | **`+26.7%` prefill / `+87.4%` decode** |
+
+- **Hygiene & parity:** `256/256` exact IEEE-754 SM80 `I2F` smoke verification (`QMDV02_04 RELEASE0`), coherent English and exact Python generation, `0` Xids, and `0` kernel warnings on module unload.
+
 ### Quick Start for GA100 / CMP 170HX
 
 ```sh
