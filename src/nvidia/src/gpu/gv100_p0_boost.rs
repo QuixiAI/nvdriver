@@ -850,6 +850,76 @@ mod tests {
     }
 
     #[test]
+    fn p0_gpc_skipped_retune_notice_names_the_idle_clock() {
+        use crate::gpu::pmu_pmgr::{IdlePstateGovernor, IdlePstateMode};
+        // Same sequence as the governor tick in kernel/pmu_bringup.rs: retune, then the
+        // idle governor writing through boost_gv100_p0 and updating the live state.
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let mut notice = P0GpcClampNotice::new();
+        let mut p0_restore = None;
+        let step = notice.retune(190, false, 0, false, |ndiv| {
+            match boost_gv100_p0(&mut gpu, ndiv, |_| {}) {
+                P0BoostStatus::Boosted { saved, .. } => {
+                    p0_restore = Some(saved);
+                    true
+                }
+                _ => false,
+            }
+        });
+        assert!(step.report_clamp);
+        let applied_gpc_ndiv = step.applied;
+        assert_eq!(applied_gpc_ndiv, 172);
+        let mut idle_gov = IdlePstateGovernor::new();
+        let mut idle_tick =
+            |gpu: &mut MockGv100, st: &mut Option<SavedP0State>, util: u32, idle_ndiv: u16| {
+                idle_gov.tick_tracking_live_ndiv(
+                    true,
+                    1,
+                    util,
+                    false,
+                    idle_ndiv,
+                    applied_gpc_ndiv,
+                    st.as_mut().map(|st| &mut st.cur_gpc_ndiv),
+                    |_, ndiv| {
+                        matches!(
+                            boost_gv100_p0(gpu, ndiv, |_| {}),
+                            P0BoostStatus::Boosted { .. }
+                        )
+                    },
+                )
+            };
+        let live_gpc =
+            |gpu: &mut MockGv100| (rd(gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff;
+        // One idle second: the governor enters LowPower and writes the idle floor.
+        assert_eq!(
+            idle_tick(&mut gpu, &mut p0_restore, 0, MIN_SAFE_GPC_NDIV),
+            Some(IdlePstateMode::LowPower)
+        );
+        assert_eq!(live_gpc(&mut gpu), u32::from(MIN_SAFE_GPC_NDIV));
+        // Request 190 -> 204 while idle: the retune write is skipped (baseline 172), and
+        // the notice names the idle clock in effect, not the baseline.
+        let step = notice.retune(204, false, applied_gpc_ndiv, true, never_write);
+        assert!(step.report_clamp && !step.retuned && step.applied == 172);
+        let live = p0_restore.as_ref().map(|st| st.cur_gpc_ndiv);
+        assert_eq!(step.notice_ndiv(live), MIN_SAFE_GPC_NDIV);
+        // The idle clock changes while already idle: the next notice names the new one.
+        assert_eq!(idle_tick(&mut gpu, &mut p0_restore, 0, 80), None);
+        assert_eq!(live_gpc(&mut gpu), 80);
+        let step = notice.retune(190, false, applied_gpc_ndiv, true, never_write);
+        let live = p0_restore.as_ref().map(|st| st.cur_gpc_ndiv);
+        assert_eq!(step.notice_ndiv(live), 80);
+        // Waking restores the active clock, and the notice follows it.
+        assert_eq!(
+            idle_tick(&mut gpu, &mut p0_restore, 50, 80),
+            Some(IdlePstateMode::Active)
+        );
+        assert_eq!(live_gpc(&mut gpu), 172);
+        let step = notice.retune(204, false, applied_gpc_ndiv, true, never_write);
+        let live = p0_restore.as_ref().map(|st| st.cur_gpc_ndiv);
+        assert_eq!(step.notice_ndiv(live), 172);
+    }
+
+    #[test]
     fn p0_gpc_clamp_is_not_reported_where_no_boost_took_effect() {
         // Bring-up boost failed (not a GV100, or NAFLL not ready).
         let mut notice = P0GpcClampNotice::new();

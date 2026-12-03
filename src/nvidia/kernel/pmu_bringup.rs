@@ -2924,30 +2924,29 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     let active_ndiv = applied_gpc_ndiv.max(
                                         nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
                                     );
-                                    if let Some(pmu_pmgr::IdlePstateMode::Active) =
-                                        idle_gov.tick_with_clock(
-                                            unsafe { nv_rs_idle_pstate() },
-                                            unsafe { nv_rs_idle_pstate_delay_s() },
-                                            util_pct,
-                                            activity_seen,
-                                            idle_ndiv,
-                                            active_ndiv,
-                                            |_mode, target_ndiv| {
-                                                matches!(
-                                                    nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                                        regs,
-                                                        target_ndiv,
-                                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                                    ),
-                                                    nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted { .. }
-                                                )
-                                            },
-                                        )
-                                    {
-                                        if let Some(ref mut st) = p0_restore {
-                                            st.cur_gpc_ndiv = active_ndiv;
-                                        }
-                                    }
+                                    // Every successful idle-clock write (entering LowPower, a
+                                    // changed idle clock while idle, waking to Active) updates
+                                    // the live clock `cur_gpc_ndiv`, never the retune baseline
+                                    // `applied_gpc_ndiv` (#367).
+                                    let _ = idle_gov.tick_tracking_live_ndiv(
+                                        unsafe { nv_rs_idle_pstate() },
+                                        unsafe { nv_rs_idle_pstate_delay_s() },
+                                        util_pct,
+                                        activity_seen,
+                                        idle_ndiv,
+                                        active_ndiv,
+                                        p0_restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
+                                        |_mode, target_ndiv| {
+                                            matches!(
+                                                nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                    regs,
+                                                    target_ndiv,
+                                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                                ),
+                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted { .. }
+                                            )
+                                        },
+                                    );
                                     // Only run P0 thermal restoration while Active so it never
                                     // fights IdlePstateGovernor in LowPower mode (#169).
                                     if idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
