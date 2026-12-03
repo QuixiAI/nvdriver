@@ -375,6 +375,39 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+{
+    u16 command, status;
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !pci_is_pcie(p->pdev)) {
+        error = -ENODEV;
+        goto unlock;
+    }
+    pci_clear_master(p->pdev);
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+        command == U16_MAX || (command & PCI_COMMAND_MASTER)) {
+        error = -EIO;
+        goto unlock;
+    }
+    if (!pci_wait_for_pending_transaction(p->pdev)) {
+        error = -ETIMEDOUT;
+        goto unlock;
+    }
+    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) {
+        error = -EIO;
+        goto unlock;
+    }
+    error = 0;
+unlock:
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)
 {

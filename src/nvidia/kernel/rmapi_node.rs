@@ -369,6 +369,29 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_offset(
+    gpu_id: u32,
+    address: u64,
+    length: u64,
+    block: u32,
+) -> Option<u64> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .pascal_userd_offset(address, length, block)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
@@ -1709,8 +1732,13 @@ pub(crate) unsafe fn activate_runtime(
         if gpu_id == u32::MAX {
             return;
         }
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(vram_usable);
+        let clamped_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            vram_usable,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.vram_total_bytes = clamped_vram;
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: video_last,
@@ -1721,7 +1749,7 @@ pub(crate) unsafe fn activate_runtime(
             pci,
             main_ctx_size,
             bar1_base,
-            vram_usable,
+            clamped_vram,
             golden,
             &node.classes.channels,
         );
@@ -1782,7 +1810,7 @@ pub(crate) unsafe fn activate_runtime(
                 gpu_id,
                 uuid,
                 f.pci_device_id,
-                vram_usable,
+                clamped_vram,
                 nv_rs_pci_pdev(pci) as usize,
                 bar0_mapped as usize,
                 fault_ring_cpu,
@@ -1944,7 +1972,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
     vram_bytes: u64,
-) {
+    vram_probed: bool,
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -1952,20 +1981,32 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Err(-19);
         }
         let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Err(-19);
         }
-        let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
+        let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes
         } else {
             16 * 1024 * 1024 * 1024
         };
-        let reserved = (total_vram / 8).min(512 * 1024 * 1024);
-        let user_top = total_vram.saturating_sub(reserved);
+        let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            raw_vram,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            total_vram,
+            vram_probed,
+        )?;
+        let (_legacy_cursor, _legacy_floor, legacy_video_last) =
+            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -1983,8 +2024,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
-                last: user_top.saturating_sub(1),
+                last: legacy_video_last,
             });
+            facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
@@ -2004,13 +2046,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
-            gpu_id,
-            pci,
-            profile,
-            main_ctx_size,
-            total_vram,
-        );
         crate::uvm_interface_ffi::register_live_gv100(
             gpu_id,
             legacy_uuid,
@@ -2022,7 +2057,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
             0,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
+        if (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+        {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
+            }
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+        }
     }
+    Ok(())
 }
 
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
@@ -2044,6 +2089,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
+            unsafe extern "C" {
+                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
+            }
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);

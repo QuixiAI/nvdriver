@@ -17,6 +17,10 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_UNSET 0x20000000UL
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
+#define PCI_COMMAND_MASTER 0x04
+#define PCI_EXP_DEVSTA 0x0a
+#define PCI_EXP_DEVSTA_TRPND 0x20
+#define U16_MAX UINT16_MAX
 #define PCI_BASE_CLASS_DISPLAY 3
 #define PCIBIOS_SUCCESSFUL 0
 #define PCI_DEVFN(slot,function) (((slot)<<3)|(function))
@@ -60,6 +64,9 @@ struct resource {struct resource *child; resource_size_t start,len; unsigned lon
 struct pci_host_bridge {bool preserve_config;};
 #endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+bool pcie, pending_timeout;
+int command_read_error, device_status_read_error;
+u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
 #endif
@@ -155,6 +162,28 @@ static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){p->master=true;}
 static void pci_clear_master(struct pci_dev*p){p->master=false;}
+static bool pci_is_pcie(struct pci_dev *p)
+{
+    return p->pcie;
+}
+#ifndef NV_RS_PCI_TEST_REBAR
+static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
+{
+    assert(where == PCI_COMMAND);
+    *value = p->master ? PCI_COMMAND_MASTER : 0;
+    return p->command_read_error;
+}
+#endif
+static int pci_wait_for_pending_transaction(struct pci_dev *p)
+{
+    return !p->pending_timeout;
+}
+static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
+{
+    assert(where == PCI_EXP_DEVSTA);
+    *value = p->device_status;
+    return p->device_status_read_error;
+}
 #ifdef NV_RS_PCI_MOCK_FALCON
 static u32 nv_rs_fixture_mmio_read(const u32 *address);
 #endif

@@ -68,6 +68,19 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_map_pascal_userd(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+        owner: u64,
+        block: u32,
+        address: *mut u64,
+        cookie: *mut u64,
+    ) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_unmap_pascal_userd(cookie: u64);
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
@@ -212,7 +225,14 @@ impl OsMemory for KernelOs {
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no general framebuffer identity mapping.
+            return Err(status::NOT_SUPPORTED);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = offset
+            .checked_add(super::bar1_identity_base(gpu))
+            .ok_or(status::INVALID_ADDRESS)?;
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = offset;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
@@ -224,6 +244,42 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn map_pascal_userd(
+        &mut self,
+        gpu: u32,
+        address: u64,
+        length: u64,
+        descriptor: i32,
+        owner: u64,
+        block: u32,
+    ) -> Result<(u64, u64), NvStatus> {
+        let offset = super::pascal_userd_offset(gpu, address, length, block).ok_or(status::INVALID_ADDRESS)?;
+        let mut address = 0;
+        let mut cookie = 0;
+        // The RM node mutex protects the engine and caller's owner token.
+        match unsafe {
+            nv_rs_rmapi_os_map_pascal_userd(
+                gpu,
+                offset,
+                length,
+                descriptor,
+                owner,
+                block,
+                &mut address,
+                &mut cookie,
+            )
+        } {
+            0 => Ok((address, cookie)),
+            error => Err(NvStatus(error)),
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn unmap_pascal_userd(&mut self, cookie: u64) {
+        unsafe { nv_rs_rmapi_os_unmap_pascal_userd(cookie) };
+    }
+
     fn unmap_video(&mut self, _: u32, _: u64) {}
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(

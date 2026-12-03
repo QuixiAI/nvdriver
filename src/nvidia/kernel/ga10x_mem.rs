@@ -64,6 +64,8 @@ pub(crate) struct Ga10xMem {
     pub bar1_size: u64,
     /// User video memory nvdriver's allocator hands out: [heap_base, client_last].
     pub client_last: u64,
+    /// Effective `vram_limit_mb` / `vram_limit_mb_map` ceiling in bytes (0 = uncapped).
+    pub vram_limit_bytes: u64,
     pub int_floor: u64,
     pub int_top: u64,
     map: *mut u64,
@@ -100,7 +102,18 @@ impl Ga10xMem {
         self.int_pages = (internal >> 12) as usize;
         self.int_top = (info.heap_limit + 1) & !0x1f_ffff;
         self.int_floor = self.int_top - internal;
-        self.client_last = self.int_floor - 1;
+        let natural_client_last = self.int_floor - 1;
+        let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);
+        let Some(client_last) = nv_rs_core::mmu::vram::clamp_client_heap_last(
+            info.heap_base,
+            natural_client_last,
+            limit_mb,
+        ) else {
+            return Err(ENOSPC);
+        };
+        self.client_last = client_last;
+        self.vram_limit_bytes =
+            nv_rs_core::mmu::vram::effective_vram_limit_bytes(info.fb_length, limit_mb);
         let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
         if p.is_null() {
             return Err(ENOMEM);

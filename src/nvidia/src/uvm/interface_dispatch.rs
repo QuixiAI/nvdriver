@@ -91,10 +91,15 @@ impl UvmGpuDescriptor {
             name[i] = src[i];
             i += 1;
         }
-        let fb_size = if fb_size_bytes >= (1u64 << 30) {
+        let fb_size = if fb_size_bytes > 0 {
             fb_size_bytes
         } else {
             32 * 1024 * 1024 * 1024
+        };
+        let reserved_fb_bytes = if fb_size / 8 < 256 * 1024 * 1024 {
+            fb_size / 8
+        } else {
+            256 * 1024 * 1024
         };
         Self {
             uuid,
@@ -107,7 +112,7 @@ impl UvmGpuDescriptor {
             tpc_count: 40,
             max_tpc_per_gpc_count: 7,
             fb_size_bytes: fb_size,
-            reserved_fb_bytes: 256 * 1024 * 1024,
+            reserved_fb_bytes,
             ecc_enabled: true,
             nvlink_recovery_enabled: false,
             numa_enabled: false,
@@ -2755,6 +2760,15 @@ mod tests {
         assert!(d16.name.starts_with(b"Tesla V100-SXM2-16GB\0"));
         assert_eq!(d32.fb_size_bytes, 32 * 1024 * 1024 * 1024);
         assert!(d32.name.starts_with(b"Tesla V100-SXM2-32GB\0"));
+
+        // Sub-1 GiB clamped VRAM limits must be preserved (never expanded to 32 GiB), while
+        // fb_size_bytes == 0 retains the 32 GiB unknown-size fallback.
+        let d_small = UvmGpuDescriptor::tesla_v100(uuid16, 0x1db1 << 16, 512 * 1024 * 1024);
+        assert_eq!(d_small.fb_size_bytes, 512 * 1024 * 1024);
+        assert_eq!(d_small.reserved_fb_bytes, 64 * 1024 * 1024);
+        let d_unknown = UvmGpuDescriptor::tesla_v100(uuid32, 0x1db5 << 16, 0);
+        assert_eq!(d_unknown.fb_size_bytes, 32 * 1024 * 1024 * 1024);
+        assert_eq!(d_unknown.reserved_fb_bytes, 256 * 1024 * 1024);
 
         let mut reg = UvmInterfaceRegistry::new(false, false);
         reg.add_probed_gpu(d32).unwrap();

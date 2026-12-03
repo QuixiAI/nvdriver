@@ -1526,6 +1526,18 @@ pub trait OsMemory {
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
     /// Hardware: the end of such a mapping.
+    fn map_pascal_userd(
+        &mut self,
+        _gpu: u32,
+        _address: u64,
+        _length: u64,
+        _descriptor: i32,
+        _owner: u64,
+        _block: u32,
+    ) -> Result<(u64, u64), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    fn unmap_pascal_userd(&mut self, _cookie: u64) {}
     fn unmap_video(&mut self, gpu: u32, address: u64);
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
@@ -1691,6 +1703,8 @@ pub struct Mapping {
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
+    /// GPU file's unique USERD VMA key; zero for other mappings.
+    pub userd_cookie: u64,
 }
 
 pub const OBJECTS: usize = 2560;

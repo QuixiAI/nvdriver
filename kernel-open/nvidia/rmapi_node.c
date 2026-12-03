@@ -463,6 +463,15 @@ struct nv_rs_rmapi_file {
      * must not count for a later GPU that reuses the minor number. */
     unsigned int generation;
     struct file *control;
+    struct file *file;
+    struct file *userd_control;
+    unsigned long userd_pgoff;
+    bool userd_file;
+    u32 userd_gpu_id;
+    u32 userd_block;
+    /* One reference per successful RM map, protected by the USERD lock. */
+    u32 userd_map_refs;
+    struct list_head userd_link;
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
@@ -472,6 +481,9 @@ struct nv_rs_rmapi_gpu_node {
     char name[32];
     char bdf[32];
     bool live;
+    bool pascal_userd_gpu;
+    bool userd_runtime_live;
+    bool userd_pm_lost;
     unsigned int generation;
     /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
@@ -489,6 +501,7 @@ struct nv_rs_rmapi_gpu_node {
     int minor_index;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *proc_dir;
+    struct proc_dir_entry *caps_dir;
 #endif
 };
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
@@ -497,16 +510,24 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
+/* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
+ * mmap/fault take only USERD then allocation lock, never the revoke or RM lock. */
+static DEFINE_MUTEX(nv_rs_rmapi_userd_revoke_lock);
+static DEFINE_MUTEX(nv_rs_rmapi_userd_lock);
+static LIST_HEAD(nv_rs_rmapi_userd_files);
+static unsigned long nv_rs_rmapi_userd_last_pgoff;
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
 
-static struct nv_rs_rmapi_file *nv_rs_rmapi_context(int gpu)
+static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 {
     struct nv_rs_rmapi_file *context = kzalloc(sizeof(*context), GFP_KERNEL);
     if (!context)
         return NULL;
     context->owner = (u64)(unsigned long)context;
     context->gpu = gpu;
+    context->file = file;
+    INIT_LIST_HEAD(&context->userd_link);
     init_waitqueue_head(&context->wait);
     return context;
 }
@@ -758,11 +779,20 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
     return 0;
 }
 
+/* Stock 580.178.04 also reports the mode nvidia-modprobe must give the node: mig/monitor is
+ * 292 (0444), every other capability 256 (0400). Without the line the helper falls back to its
+ * 438 (0666) default. DeviceFileModify stays 0: nvdriver never creates or chmods a device file,
+ * udev and tools/bind_dev_nodes.sh own the nodes (matching /proc/driver/nvidia/params). */
+#define NV_RS_CAP_MODE_DEFAULT 256u
+#define NV_RS_CAP_MODE_MONITOR 292u
+
 static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
 {
     unsigned int minor = (unsigned int)(uintptr_t)m->private;
+    unsigned int mode = minor == NV_RS_CAP_MINOR_MIG_MONITOR ? NV_RS_CAP_MODE_MONITOR
+                                                             : NV_RS_CAP_MODE_DEFAULT;
     (void)v;
-    seq_printf(m, "DeviceFileMinor: %u\nDeviceFileModify: 0\n", minor);
+    seq_printf(m, "DeviceFileMinor: %u\nDeviceFileMode: %u\nDeviceFileModify: 0\n", minor, mode);
     return 0;
 }
 
@@ -1484,6 +1514,10 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
 void nv_rs_rmapi_os_kernel_unmap(u64 token);
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
 u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index);
+u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                   u64 owner, u32 block, u64 *address, u64 *cookie);
+void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
+bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
                                u32 caching);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
@@ -2101,6 +2135,9 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+        /* Do not create an identity-window mapping before or after BAR1 takeover. */
+        status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                              aligned_off, aligned_len, offset,
                                              &io_phys, &user_addr)) {
@@ -2119,6 +2156,223 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     }
     fput(target);
     return status;
+}
+
+static bool nv_rs_userd_block_available_locked(u32 gpu_id, u32 block, u64 owner)
+{
+    const struct nv_rs_rmapi_file *context;
+
+    list_for_each_entry(context, &nv_rs_rmapi_userd_files, userd_link) {
+        if (context->userd_gpu_id == gpu_id && context->userd_block == block &&
+            (!context->userd_map_refs ||
+             (u64)(unsigned long)context->userd_control->private_data != owner))
+            return false;
+    }
+    return true;
+}
+
+bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner)
+{
+    bool available;
+
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    available = nv_rs_userd_block_available_locked(gpu_id, block, owner);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    return available;
+}
+
+static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, u32 gpu_id)
+{
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
+    unsigned long flags;
+    bool live;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    live = node->live && node->generation == context->generation &&
+        node->gpu_id == gpu_id && node->userd_runtime_live;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return live;
+}
+
+u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                   u64 owner, u32 block, u64 *address, u64 *cookie)
+{
+    struct nv_rs_rmapi_file *source = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+    struct nv_rs_rmapi_file *context;
+    struct file *target;
+    u64 io_phys, user_addr;
+    u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
+
+    if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
+        !length || length > 0x200 - (offset & 0x1ff) ||
+        (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
+        return status;
+    target = fget(descriptor);
+    if (!target)
+        return status;
+    if (target->f_op != &nv_rs_rmapi_gpu_operations)
+        goto put;
+    context = target->private_data;
+    /* Libcuda can open a dedicated GPU file without REGISTER_FD. Pin its
+     * verified RM owner only after validating the GPU, generation and BAR1. */
+    if (!context || (context->control && context->control != source->file) ||
+        !nv_rs_rmapi_context_on_gpu(context, gpu_id) ||
+        !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
+                                     offset & PAGE_MASK, PAGE_SIZE, offset,
+                                     &io_phys, &user_addr) ||
+        !IS_ALIGNED(io_phys, PAGE_SIZE))
+        goto put;
+
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    if (!nv_rs_rmapi_userd_admitted_locked(context, gpu_id))
+        goto unlock;
+    if (context->userd_pgoff) {
+        /* The same file and live generation were validated above. The whole
+         * page is shared, so the pinned owner and block must also match.
+         * A cookie undergoing a zap cannot be reused. */
+        if (!context->userd_map_refs || context->userd_map_refs == U32_MAX ||
+            context->userd_control != source->file ||
+            context->userd_gpu_id != gpu_id || context->userd_block != block) {
+            goto unlock;
+        } else {
+            context->userd_map_refs++;
+            *address = user_addr;
+            *cookie = context->userd_pgoff;
+            status = 0;
+        }
+    } else if (nv_rs_rmapi_userd_last_pgoff < (MAX_LFS_FILESIZE >> PAGE_SHIFT) - 1 &&
+               nv_rs_userd_block_available_locked(gpu_id, block, owner)) {
+        int rc;
+
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        rc = nv_rs_file_map_insert_io(context->owner, io_phys, PAGE_SIZE, 3, 2);
+        if (!rc) {
+            /* The GPU file survives all its VMAs. Keep the owner token unique
+             * until that file goes away, even if its descriptor was closed. */
+            context->userd_control = get_file(source->file);
+            context->userd_gpu_id = gpu_id;
+            context->userd_block = block;
+            context->userd_map_refs = 1;
+            context->userd_file = true;
+            context->userd_pgoff = ++nv_rs_rmapi_userd_last_pgoff;
+            list_add_tail(&context->userd_link, &nv_rs_rmapi_userd_files);
+            *address = user_addr;
+            *cookie = context->userd_pgoff;
+            status = 0;
+        }
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    }
+unlock:
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+put:
+    fput(target);
+    return status;
+}
+
+/* Mark dead before releasing the fault lock, but keep the cookie and block
+ * reserved until the zap completes. The revoke mutex pins the context against
+ * file release and excludes parallel zaps. Entry and exit hold USERD lock. */
+static void nv_rs_rmapi_revoke_userd_locked(struct nv_rs_rmapi_file *context)
+{
+    struct file *control = context->userd_control;
+    loff_t start = (loff_t)context->userd_pgoff << PAGE_SHIFT;
+
+    context->userd_map_refs = 0;
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    unmap_mapping_range(context->file->f_mapping, start, PAGE_SIZE, 1);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_file_map_remove(context->owner); /* USERD entries are IO-only. */
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    list_del_init(&context->userd_link);
+    context->userd_pgoff = 0;
+    context->userd_control = NULL;
+    fput(control);
+}
+
+void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie)
+{
+    struct nv_rs_rmapi_file *context;
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    list_for_each_entry(context, &nv_rs_rmapi_userd_files, userd_link) {
+        if (context->userd_pgoff == cookie) {
+            if (--context->userd_map_refs == 0)
+                nv_rs_rmapi_revoke_userd_locked(context);
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+}
+
+static void nv_rs_rmapi_revoke_gpu_userd(int minor, u32 generation)
+{
+    struct nv_rs_rmapi_file *context, *next;
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    list_for_each_entry_safe(context, next, &nv_rs_rmapi_userd_files, userd_link) {
+        if (context->gpu == minor && context->generation == generation)
+            nv_rs_rmapi_revoke_userd_locked(context);
+    }
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+}
+
+/* Runtime stop can leave the PCI node registered. Close admission before
+ * dropping the fault lock for any zaps, including on the lost PM path. */
+void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
+{
+    struct nv_rs_rmapi_file *context, *next;
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->gpu_id == gpu_id) {
+            node->userd_runtime_live = false;
+            node->userd_pm_lost |= pm_lost;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    list_for_each_entry_safe(context, next, &nv_rs_rmapi_userd_files, userd_link) {
+        if (context->userd_gpu_id == gpu_id)
+            nv_rs_rmapi_revoke_userd_locked(context);
+    }
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+}
+
+/* Only a successful runtime activation opens admission. PM resume clears the
+ * lost latch after BAR0 verification, but does not publish an old runtime. */
+void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
+{
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (!node->live || node->gpu_id != gpu_id || !node->pascal_userd_gpu)
+            continue;
+        if (verified_pm_resume)
+            node->userd_pm_lost = false;
+        else if (!node->userd_pm_lost)
+            node->userd_runtime_live = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
 }
 
 /* Returns the init-namespace TGID (stable across PID namespaces) for TSG nice tracking. */
@@ -2241,7 +2495,7 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
-    struct nv_rs_rmapi_file *context = nv_rs_rmapi_context(-1);
+    struct nv_rs_rmapi_file *context = nv_rs_rmapi_context(file, -1);
     if (!context)
         return -ENOMEM;
     file->private_data = context;
@@ -2278,7 +2532,7 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_gpu_node *node =
         container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
     int gpu = (int)(node - nv_rs_rmapi_gpu_nodes);
-    struct nv_rs_rmapi_file *context = nv_rs_rmapi_context(gpu);
+    struct nv_rs_rmapi_file *context = nv_rs_rmapi_context(file, gpu);
     struct nv_rs_gpu_owner *owner = NULL;
     int result;
     if (!context)
@@ -2325,7 +2579,12 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
-    /* No mapping of this file is left (a mapping holds the file): its context goes. */
+    /* The final file reference implies no VMA, but a revoker may still be zapping. */
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    list_del_init(&context->userd_link);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     mapped_alloc = nv_rs_file_map_remove(context->owner);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -2334,6 +2593,8 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (context->control)
         fput(context->control);
+    if (context->userd_control)
+        fput(context->userd_control);
     kfree(context);
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
@@ -2388,9 +2649,13 @@ static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
     if (target && target->f_op == &nv_rs_rmapi_operations)
         target_context = target->private_data;
     mutex_lock(&nv_rs_rmapi_lock);
-    status = nv_rs_rmapi_register_fd(context->control != NULL, target_context != NULL,
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    status = nv_rs_rmapi_register_fd(context->control != NULL ||
+                                     (context->userd_control && context->userd_control != target),
+                                     target_context != NULL,
                                      target_context && target_context->control != NULL,
                                      target == file);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
     if (!status) {
         context->control = target;
         target = NULL;
@@ -2483,6 +2748,9 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
             }
         }
     }
+    /* A raw export could outlive a reprogramming of the aperture. */
+    if (pdev && nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines())
+        pdev = NULL;
     if (pdev)
         pci_dev_get(pdev);
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -2738,6 +3006,38 @@ static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f
 #endif
 }
 
+static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
+{
+    return context->userd_map_refs &&
+        nv_rs_rmapi_userd_admitted_locked(context, context->userd_gpu_id);
+}
+
+static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
+{
+    struct vm_area_struct *vma = vmf->vma;
+    struct nv_rs_rmapi_file *context = vma->vm_file->private_data;
+    struct nv_rs_file_map_record mapping;
+    vm_fault_t result = VM_FAULT_SIGBUS;
+    bool found;
+
+    /* Revocation marks the cookie dead under this lock, then zaps unlocked. */
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    if (vmf->pgoff == context->userd_pgoff && nv_rs_rmapi_userd_live_locked(context)) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        found = nv_rs_file_map_get(context->owner, &mapping);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (found && mapping.is_io && mapping.io_bytes == PAGE_SIZE)
+            result = vmf_insert_pfn_prot(vma, vmf->address, mapping.io_phys >> PAGE_SHIFT,
+                                         vma->vm_page_prot);
+    }
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    return result;
+}
+
+static const struct vm_operations_struct nv_rs_rmapi_userd_vm_operations = {
+    .fault = nv_rs_rmapi_userd_fault,
+};
+
 static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -2746,12 +3046,34 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     unsigned long address = vma->vm_start;
     u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT, index;
     bool has_map;
+
+    if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
+        return -EINVAL;
+
+    /* Take the mode and cookie together. A previously authorized mmap may
+     * publish its VMA after a zap; its immutable old key then faults closed. */
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    if (context->userd_file) {
+        if (!nv_rs_rmapi_userd_live_locked(context)) {
+            mutex_unlock(&nv_rs_rmapi_userd_lock);
+            return -ENODEV;
+        }
+        if (pages != 1) {
+            mutex_unlock(&nv_rs_rmapi_userd_lock);
+            return -ERANGE;
+        }
+        vma->vm_pgoff = context->userd_pgoff;
+        mutex_unlock(&nv_rs_rmapi_userd_lock);
+        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+        nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+        vma->vm_ops = &nv_rs_rmapi_userd_vm_operations;
+        return 0;
+    }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     has_map = nv_rs_file_map_get(context->owner, &mapping);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
     if (!has_map)
-        return -EINVAL;
-    if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
         return -EINVAL;
     if (mapping.is_io) {
         unsigned long size = vma->vm_end - vma->vm_start;
@@ -2759,8 +3081,10 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         struct pci_dev *pdev = NULL;
         unsigned long flags;
         int rc;
-        if (!size || size > mapping.io_bytes)
+        if (!size || size > mapping.io_bytes) {
+
             return -ERANGE;
+        }
         if (context->gpu < 0 || context->gpu >= NV_RS_RMAPI_MAX_GPUS)
             return -ENODEV;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -2952,6 +3276,11 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         atomic64_set(&node->idle_pstate_total_secs, 0);
         atomic64_set(&node->power_cap_mw, 0);
         atomic_set(&node->tensor_fp32_rate, 0);
+        /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
+        node->pascal_userd_gpu = (boot0 >> 20 & 0x1ff) == 0x130 ||
+                                (boot0 >> 20 & 0x1ff) == 0x134;
+        node->userd_runtime_live = false;
+        node->userd_pm_lost = false;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -2980,6 +3309,17 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
             proc_create_single_data("registry", 0444, node->proc_dir,
                                     nv_rs_proc_gpu_registry_show, node);
         }
+    }
+    /* Stock creates capabilities/gpu<minor>/mig for every GPU; the gi/ci files appear only
+     * once MIG is enabled, which no Volta can do. Its own tree, so a failed gpus/ directory
+     * must not skip it. */
+    if (nv_rs_proc_caps) {
+        char caps_name[16];
+
+        snprintf(caps_name, sizeof(caps_name), "gpu%d", node->minor_index);
+        node->caps_dir = proc_mkdir(caps_name, nv_rs_proc_caps);
+        if (node->caps_dir)
+            proc_mkdir("mig", node->caps_dir);
     }
 #endif
     return minor;
@@ -3092,6 +3432,10 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
     struct nv_rs_gpu_owner *owner = NULL;
+    u32 generation = 0;
+#ifdef CONFIG_PROC_FS
+    struct proc_dir_entry *caps_dir = NULL;
+#endif
     int minor;
     if (!nv_rs_rmapi_state)
         return;
@@ -3108,18 +3452,27 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
         nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        generation = nv_rs_rmapi_gpu_nodes[minor].generation;
         nv_rs_rmapi_gpu_nodes[minor].generation = nv_rs_gpu_slot_deactivate((u32)minor);
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
         nv_rs_rmapi_gpu_nodes[minor].release = NULL;
         nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
+#ifdef CONFIG_PROC_FS
+        /* Taken with the lock: a replacement GPU may already own this minor by the time the
+         * proc entry goes away, so never read the slot back after dropping the lock. */
+        caps_dir = nv_rs_rmapi_gpu_nodes[minor].caps_dir;
+        nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
+#endif
     } else {
         minor = -1;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (minor >= 0)
+    if (minor >= 0) {
+        nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
+    }
     if (owner)
         nv_rs_gpu_owner_runtime_stop(owner);
     nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
@@ -3130,6 +3483,8 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
             proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);
             nv_rs_rmapi_gpu_nodes[minor].proc_dir = NULL;
         }
+        if (caps_dir)
+            proc_remove(caps_dir);
 #endif
         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
     }

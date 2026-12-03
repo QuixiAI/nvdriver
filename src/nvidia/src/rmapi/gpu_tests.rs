@@ -1470,6 +1470,102 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 }
 
 #[test]
+fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
+    const BAD: u32 = 0xbadf_5040;
+    const GP100: u32 = 0x1300_00a1;
+    const P100_PCIE: u32 = 0x15f8_10de;
+
+    let attach = |boot, pci, pce: [u32; 6], grce, link| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot, pci, 0x10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        values[2..8].copy_from_slice(&pce);
+        values[2 + kernel_ce::PCE_COUNT] = grce;
+        values[23] = link;
+        node.gpu_attach_registers(0, &values).unwrap();
+        node
+    };
+    let mut node = attach(GP100, P100_PCIE, [BAD; 6], BAD, BAD);
+    let fallback = CeMapping::from_present_mask(0x07, 0);
+    assert_eq!(
+        node.gpus.facts(0xb300).unwrap().ce,
+        CeState::Loaded(fallback)
+    );
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let mut control = |cmd: u32, len: usize| {
+        let mut request = [0u8; 0x20];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0; len];
+        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+        assert_eq!((rc, word(&reply, 28)), (0, 0));
+        params
+    };
+    let caps = control(CMD_CE_ALL_CAPS, 136);
+    assert_eq!(&caps[..8], &[0x64, 0x03, 0x68, 0x03, 0x61, 0x03, 0, 0]);
+    assert_eq!(word(&caps, 0x80), 0x07);
+    let engines = control(CMD_ENGINES, kernel_ce::ENGINES_BYTES);
+    let copy_engines: Vec<_> = (0..word(&engines, 0) as usize)
+        .map(|index| word(&engines, 4 + 4 * index))
+        .filter(|engine| (9..=17).contains(engine))
+        .collect();
+    assert_eq!(copy_engines, [9, 10, 11]);
+
+    let default = CeMapping::default_for_arch([0x130, 0, 0xa1]).unwrap();
+    let cases = [
+        (
+            GP100,
+            P100_PCIE,
+            [3, BAD, BAD, BAD, BAD, BAD],
+            BAD,
+            BAD,
+            CeMapping::from_present_mask(0x08, 0),
+        ),
+        (GP100, P100_PCIE, [0xf; 6], BAD, BAD, default),
+        (
+            GP100,
+            P100_PCIE,
+            [BAD; 6],
+            1 << 30,
+            BAD,
+            CeMapping::from_present_mask(0x01, 0x01),
+        ),
+        (GP100, P100_PCIE, [BAD; 6], BAD, 3, default),
+        (GP100, 0x15f9_10de, [BAD; 6], BAD, BAD, default),
+        (0x1340_00a1, 0x1b87_10de, [BAD; 6], BAD, BAD, default),
+    ];
+    for (boot, pci, pce, grce, link, expected) in cases {
+        let node = attach(boot, pci, pce, grce, link);
+        let facts = node.gpus.facts(0xb300).unwrap();
+        assert_eq!(
+            facts.ce,
+            CeState::Loaded(expected),
+            "PCI {pci:#x}, PCE {pce:x?}"
+        );
+        assert_eq!(facts.active_nvlink_mask, u32::from(link == 3));
+    }
+}
+
+#[test]
 fn ce_all_caps_tracks_nvlink_active_mask() {
     let mut params = [0xa5u8; 136];
     assert_eq!(ce_all_caps(0, &mut params), status::OK);
@@ -4335,6 +4431,255 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
     assert_eq!(
         node.escape_target_gpu_id(0x57, &map_gv, &[]),
         Some(gv100_id)
+    );
+}
+
+#[test]
+fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
+    use crate::mmu::vram::clamp_vram_bytes;
+    use crate::rmapi::memory::VideoRegion;
+
+    // Unlocked CMP 170HX (64 GiB detected) clamped safely to 40 GiB (40960 MiB) (#174).
+    let detected = 64u64 << 30;
+    let clamped = clamp_vram_bytes(detected, 40_960);
+    assert_eq!(clamped, 40u64 << 30);
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    let gpu_id = gpu.card.gpu_id;
+    let f = gpu.facts.as_mut().unwrap();
+    f.bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    });
+    // Reserve the standard 512 MiB top window below the clamped 40 GiB ceiling,
+    // populating `vram_total_bytes` identically to `activate_runtime()`.
+    let usable_video_bytes = clamped - 0x2000_0000;
+    f.vram_total_bytes = clamped;
+    f.video = Some(VideoRegion {
+        base: 0,
+        last: usable_video_bytes - 1,
+    });
+    assert_eq!(node.gpus.add(gpu), Ok(0));
+    node.gpus.open(0).unwrap();
+
+    let who = caller(0x7001, true, 1);
+    let h_root = root(&mut node, &who);
+    let (st_dev, h_dev) = alloc(&mut node, &who, h_root, 0x80, &device_block(h_root));
+    assert_eq!(st_dev, status::OK.0);
+    let (st_sub, h_sub) = alloc(&mut node, &who, h_dev, 0x2080, &[0u8; 4]);
+    assert_eq!(st_sub, status::OK.0);
+
+    // 1. NVOS32_FUNCTION_INFO (0x4a, func=5) must report exact clamped usable video region.
+    let mut vid = [0u8; 0xb8];
+    vid[0..4].copy_from_slice(&h_root.to_le_bytes());
+    vid[4..8].copy_from_slice(&h_dev.to_le_bytes());
+    vid[8..12].copy_from_slice(&5u32.to_le_bytes());
+    let vid_call = Call {
+        caller: who,
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let (rc, out) = escape_call(&mut node, &vid_call, &vid, &mut Vec::new());
+    assert_eq!((rc, word(&out, 0x14)), (0, status::OK.0));
+    let total = u64::from_le_bytes(out[0x18..0x20].try_into().unwrap());
+    let free = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
+    let largest = u64::from_le_bytes(out[0x38..0x40].try_into().unwrap());
+    assert_eq!(total, usable_video_bytes);
+    assert_eq!(free, usable_video_bytes);
+    assert_eq!(largest, usable_video_bytes);
+
+    // 2. NV2080_CTRL_CMD_FB_GET_INFO_V2 (0x2080_1303) must agree on RAM_SIZE (0x08),
+    //    HEAP_SIZE (0x09), and HEAP_FREE (0x16) derived from the same clamped video region.
+    let mut fb = std::vec![0u8; 1028];
+    fb[0..4].copy_from_slice(&3u32.to_le_bytes());
+    for (i, idx) in [0x08u32, 0x09, 0x16].into_iter().enumerate() {
+        fb[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    let mut ctrl = [0u8; 0x20];
+    ctrl[0..4].copy_from_slice(&h_root.to_le_bytes());
+    ctrl[4..8].copy_from_slice(&h_sub.to_le_bytes());
+    ctrl[8..12].copy_from_slice(&0x2080_1303u32.to_le_bytes());
+    ctrl[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ctrl[24..28].copy_from_slice(&(fb.len() as u32).to_le_bytes());
+    let ctrl_call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, out) = escape_call(&mut node, &ctrl_call, &ctrl, &mut fb);
+    assert_eq!((rc, word(&out, 28)), (0, status::OK.0));
+    let expected_ram_kib = (clamped >> 10) as u32;
+    let expected_heap_kib = (total >> 10) as u32;
+    assert_eq!(
+        u32::from_le_bytes(fb[8..12].try_into().unwrap()),
+        expected_ram_kib
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb[16..20].try_into().unwrap()),
+        expected_heap_kib
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb[24..28].try_into().unwrap()),
+        (free >> 10) as u32
+    );
+
+    // 2b. Allocate 64 MiB of VRAM and confirm free memory drops identically across both
+    //     NVOS32_FUNCTION_INFO and NV2080_CTRL_CMD_FB_GET_INFO_V2, then free it.
+    let alloc_bytes = 64u64 << 20;
+    let h_mem = 0x5000_0001u32;
+    let mut alloc_req = [0u8; 0xb8];
+    alloc_req[0x00..0x04].copy_from_slice(&h_root.to_le_bytes());
+    alloc_req[0x04..0x08].copy_from_slice(&h_dev.to_le_bytes());
+    alloc_req[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+    alloc_req[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    alloc_req[0x2c..0x30].copy_from_slice(&h_mem.to_le_bytes()); // hMemory
+    alloc_req[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes()); // FLAG_HANDLE_PROVIDED
+    alloc_req[0x58..0x60].copy_from_slice(&alloc_bytes.to_le_bytes());
+    let (rc, alloc_out) = escape_call(&mut node, &vid_call, &alloc_req, &mut Vec::new());
+    assert_eq!((rc, word(&alloc_out, 0x14)), (0, status::OK.0));
+
+    let (rc, out_after) = escape_call(&mut node, &vid_call, &vid, &mut Vec::new());
+    assert_eq!((rc, word(&out_after, 0x14)), (0, status::OK.0));
+    let free_after = u64::from_le_bytes(out_after[0x20..0x28].try_into().unwrap());
+    assert_eq!(free_after, usable_video_bytes - alloc_bytes);
+
+    let mut fb_after = std::vec![0u8; 1028];
+    fb_after[0..4].copy_from_slice(&3u32.to_le_bytes());
+    for (i, idx) in [0x08u32, 0x09, 0x16].into_iter().enumerate() {
+        fb_after[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    let (rc, ctrl_out) = escape_call(&mut node, &ctrl_call, &ctrl, &mut fb_after);
+    assert_eq!((rc, word(&ctrl_out, 28)), (0, status::OK.0));
+    assert_eq!(
+        u32::from_le_bytes(fb_after[16..20].try_into().unwrap()),
+        expected_heap_kib
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb_after[24..28].try_into().unwrap()),
+        (free_after >> 10) as u32
+    );
+
+    let mut free_req = [0u8; 0xb8];
+    free_req[0x00..0x04].copy_from_slice(&h_root.to_le_bytes());
+    free_req[0x04..0x08].copy_from_slice(&h_dev.to_le_bytes());
+    free_req[0x08..0x0c].copy_from_slice(&3u32.to_le_bytes()); // FREE
+    free_req[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    free_req[0x2c..0x30].copy_from_slice(&h_mem.to_le_bytes()); // hMemory
+    free_req[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // FREE_HANDLE_PROVIDED
+    let (rc, free_out) = escape_call(&mut node, &vid_call, &free_req, &mut Vec::new());
+    assert_eq!((rc, word(&free_out, 0x14)), (0, status::OK.0));
+
+    // 3. Sub-1 GiB GV100 cap (e.g. 512 MiB total, 352 MiB user heap) must report exact
+    //    effective RAM_SIZE / HEAP_SIZE / HEAP_FREE rather than falling back to BAR1/32 GiB.
+    let small_total = 512u64 << 20;
+    let small_heap = 352u64 << 20;
+    let f2 = node.gpus.facts_mut(gpu_id).expect("gpu facts");
+    f2.vram_total_bytes = small_total;
+    f2.video = Some(VideoRegion {
+        base: 0,
+        last: small_heap - 1,
+    });
+    let mut fb_small = std::vec![0u8; 1028];
+    fb_small[0..4].copy_from_slice(&3u32.to_le_bytes());
+    for (i, idx) in [0x08u32, 0x09, 0x16].into_iter().enumerate() {
+        fb_small[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    let (rc, out) = escape_call(&mut node, &ctrl_call, &ctrl, &mut fb_small);
+    assert_eq!((rc, word(&out, 28)), (0, status::OK.0));
+    assert_eq!(
+        u32::from_le_bytes(fb_small[8..12].try_into().unwrap()),
+        (small_total >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb_small[16..20].try_into().unwrap()),
+        (small_heap >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb_small[24..28].try_into().unwrap()),
+        (small_heap >> 10) as u32
+    );
+
+    // 4. GSP-RM 0x2080_1303 reply patching caps RAM_SIZE (0x08) as well as HEAP_SIZE (0x09),
+    //    LARGEST_FREE (0x12), and HEAP_FREE (0x16) on a 64 GiB card capped to 40 GiB.
+    let mut gsp_fb = std::vec![0u8; 64];
+    gsp_fb[0..4].copy_from_slice(&4u32.to_le_bytes());
+    let gsp_phys_kib = ((64u64 << 30) >> 10) as u32;
+    for (i, (idx, val)) in [
+        (0x08u32, gsp_phys_kib),
+        (0x09, gsp_phys_kib - 0x4_0000),
+        (0x12, gsp_phys_kib - 0x4_0000),
+        (0x16, gsp_phys_kib - 0x4_0000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        gsp_fb[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+        gsp_fb[8 + i * 8..12 + i * 8].copy_from_slice(&val.to_le_bytes());
+    }
+    let gsp_heap = (40u64 << 30) - (512u64 << 20);
+    let gsp_free = gsp_heap - (1u64 << 30);
+    let gsp_largest = gsp_free - (256u64 << 20);
+    patch_fb_info_v2_gsp_reply(&mut gsp_fb, 40u64 << 30, gsp_heap, gsp_free, gsp_largest);
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[8..12].try_into().unwrap()),
+        ((40u64 << 30) >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[16..20].try_into().unwrap()),
+        (gsp_heap >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[24..28].try_into().unwrap()),
+        (gsp_largest >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[32..36].try_into().unwrap()),
+        (gsp_free >> 10) as u32
+    );
+
+    // 7. Oversized vram_limit_mb (40960 MiB) on a 12 GiB GPU must bound vram_limit_bytes by
+    //    physical framebuffer size (12 GiB), neither inflating a zero firmware RAM_SIZE past
+    //    12 GiB nor lowering a valid 12 GiB firmware RAM_SIZE to the smaller client heap.
+    let phys_fb_12g = 12u64 << 30;
+    let heap_base_12g = 2u64 << 20;
+    let natural_last_12g = phys_fb_12g - (512u64 << 20) - 1;
+    let phys_client_12g = natural_last_12g - heap_base_12g + 1;
+    let bounded_limit = crate::mmu::vram::effective_vram_limit_bytes(phys_fb_12g, 40_960);
+    assert_eq!(bounded_limit, phys_fb_12g);
+    let mut gsp_zero_ram = [0u8; 4 + 8];
+    gsp_zero_ram[0..4].copy_from_slice(&1u32.to_le_bytes());
+    gsp_zero_ram[4..8].copy_from_slice(&0x08u32.to_le_bytes()); // RAM_SIZE = 0 from FW
+    patch_fb_info_v2_gsp_reply(
+        &mut gsp_zero_ram,
+        bounded_limit,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+    );
+    let reported_kib = u32::from_le_bytes(gsp_zero_ram[8..12].try_into().unwrap());
+    assert_eq!(reported_kib, (phys_fb_12g >> 10) as u32);
+    assert!(u64::from(reported_kib) << 10 <= phys_fb_12g);
+
+    // Valid 12 GiB firmware RAM_SIZE must remain 12 GiB (not lowered to 11774 MiB client heap).
+    let mut gsp_valid_ram = [0u8; 4 + 8];
+    gsp_valid_ram[0..4].copy_from_slice(&1u32.to_le_bytes());
+    gsp_valid_ram[4..8].copy_from_slice(&0x08u32.to_le_bytes());
+    gsp_valid_ram[8..12].copy_from_slice(&((phys_fb_12g >> 10) as u32).to_le_bytes());
+    patch_fb_info_v2_gsp_reply(
+        &mut gsp_valid_ram,
+        bounded_limit,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_valid_ram[8..12].try_into().unwrap()),
+        (phys_fb_12g >> 10) as u32
     );
 }
 

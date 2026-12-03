@@ -86,6 +86,8 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci);
 bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *func);
+u32 nv_rs_vram_limit_mb(void);
+size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap);
 u64 nv_rs_pci_dsn(struct nv_rs_pci *pci);
 u32 nv_rs_p100_hbm_ndiv(void);
 size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap);

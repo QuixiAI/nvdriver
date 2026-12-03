@@ -12,16 +12,43 @@ import tempfile
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
 # machine that has it instead of silently skipping; OPEN_GPU_ROOT still overrides.
 _REPO_REFERENCE_ROOT = Path(__file__).resolve().parent.parent / "target" / "ref" / "ogkm"
-OPEN_GPU_ROOT = os.environ.get(
-    "OPEN_GPU_ROOT",
-    str(_REPO_REFERENCE_ROOT)
-    if _REPO_REFERENCE_ROOT.is_dir()
-    else "/home/geodd/open-gpu-kernel-modules",
-)
 # Both 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation drop)
 # and 620.73.04 (later installs, and the only one some cards have on disk). The R620 framing this
 # oracle checks is the same in both, matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
 EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04")
+
+
+def _read_source_version(tree: str) -> str | None:
+    try:
+        m = re.search(
+            r"^[ \t]*NVIDIA_VERSION[ \t]*:?=[ \t]*([0-9]+(?:\.[0-9]+)+)[ \t]*(?:#.*)?$",
+            (Path(tree) / "version.mk").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+    except (OSError, UnicodeError):
+        return None
+    return m.group(1) if m else None
+
+
+def _default_open_gpu_root() -> str:
+    if _REPO_REFERENCE_ROOT.is_dir():
+        return str(_REPO_REFERENCE_ROOT)
+    analysis_root = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if analysis_root:
+        candidates = [
+            *(os.path.join(analysis_root, "reference", f"open-gpu-kernel-modules-{v}") for v in EXPECTED_SOURCE_VERSIONS),
+            os.path.join(analysis_root, "reference", "open-gpu-kernel-modules"),
+        ]
+        for candidate in candidates:
+            if os.path.isdir(candidate) and _read_source_version(candidate) in EXPECTED_SOURCE_VERSIONS:
+                return candidate
+        for candidate in candidates:
+            if os.path.isdir(candidate):
+                return candidate
+    return str(Path.home() / "open-gpu-kernel-modules")
+
+
+OPEN_GPU_ROOT = os.environ.get("OPEN_GPU_ROOT") or _default_open_gpu_root()
 
 C_PROBE = r"""
 #include <stdio.h>

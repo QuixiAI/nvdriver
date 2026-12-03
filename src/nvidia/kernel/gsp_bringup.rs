@@ -3452,6 +3452,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
             let _ = nv_rs_pci_bus_master(pci, true);
         }
+        // Firmware WPR2/FRTS/VGA workspace layout must always use the physical VRAM
+        // size; `vram_limit_mb` / `vram_limit_mb_map` clamps only the client heap
+        // ceiling in `ga10x_mem.rs` (#174).
         let fb_size = boot_id
             .arch_family()
             .and_then(|fam| {
