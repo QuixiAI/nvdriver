@@ -595,3 +595,15 @@ CRCs. Module SHA-256 72903a76ac3a3739730b9d0f02fe70a76c46a47944b700be8eef97aed43
 The earlier P100 CE2 allocation fix from 51270e6 and Pascal runlist
 entries from 0ecd155 are already in this branch. This change has no
 new physical GPU or CUDA result.
+
+### Runtime verification preparation
+
+Prepared two normal-runtime guest images using the c6fc594b module
+above. Each runs the existing CUDA context and 4096-byte copy probe,
+followed by a small GGUF inference check. Both images contain the same
+model, SHA-256
+66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739.
+Two TCG control boots without GPU passthrough each emitted one failure
+verdict at PCI identity verification and did not report CUDA or model
+success. These are negative controls. The hardware launches are staged
+and have not been run with this module.
