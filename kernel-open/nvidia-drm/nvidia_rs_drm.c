@@ -126,6 +126,8 @@ struct nv_rs_drm_gem_object {
 };
 
 #define NV_RS_SEMSURF_DEFAULT_TIMEOUT_MS 5000u
+#define NV_RS_SEMSURF_MAX_TIMEOUT_MS     60000u
+#define NV_RS_SEMSURF_MAX_PENDING_FENCES 64u
 #define NV_RS_SEMSURF_MAX_PENDING_WAITS  64u
 
 struct nv_rs_semsurf_fence {
@@ -133,6 +135,7 @@ struct nv_rs_semsurf_fence {
     spinlock_t fence_lock;
     struct list_head link;
     struct list_head done_link;
+    struct list_head global_link;
     struct delayed_work timeout_work;
     struct nv_rs_drm_gem_object *ctx;
     u64 wait_value;
@@ -155,6 +158,7 @@ struct nv_rs_semsurf_wait {
 static struct workqueue_struct *nv_rs_drm_wq;
 static DEFINE_SPINLOCK(nv_rs_drm_waits_lock);
 static LIST_HEAD(nv_rs_drm_all_waits);
+static LIST_HEAD(nv_rs_drm_all_fences);
 
 static const char *nv_rs_semsurf_fence_driver_name(struct dma_fence *fence)
 {
@@ -176,7 +180,9 @@ static void nv_rs_semsurf_fence_release(struct dma_fence *fence)
 }
 
 static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
+#if !defined(NV_RS_HAVE_DMA_FENCE_INIT64) && (defined(NV_RS_KBUILD_PROBED) || LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0))
     .use_64bit_seqno = true,
+#endif
     .get_driver_name = nv_rs_semsurf_fence_driver_name,
     .get_timeline_name = nv_rs_semsurf_fence_timeline_name,
     .release = nv_rs_semsurf_fence_release,
@@ -202,6 +208,11 @@ static void nv_rs_semsurf_finish_fences(struct list_head *done_fences)
     struct nv_rs_semsurf_fence *sf, *tmp;
 
     list_for_each_entry_safe(sf, tmp, done_fences, done_link) {
+        unsigned long gflags;
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        list_del_init(&sf->global_link);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
         list_del_init(&sf->done_link);
         if (cancel_delayed_work(&sf->timeout_work)) {
             drm_gem_object_put(&sf->ctx->base);
@@ -287,6 +298,11 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 
     /* Release list-owned refs (and cancel timers for any other timed-out fences). */
     list_for_each_entry_safe(cur, tmp, &timed_out, done_link) {
+        unsigned long gflags;
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        list_del_init(&cur->global_link);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
         list_del_init(&cur->done_link);
         if (cur != sf && cancel_delayed_work(&cur->timeout_work)) {
             drm_gem_object_put(&cur->ctx->base);
@@ -329,8 +345,11 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
                                                     u32 timeout_value_ms)
 {
     struct nv_rs_semsurf_fence *sf;
-    unsigned long flags;
+    unsigned long flags, gflags;
     u32 timeout_ms = timeout_value_ms ? timeout_value_ms : NV_RS_SEMSURF_DEFAULT_TIMEOUT_MS;
+
+    if (timeout_ms > NV_RS_SEMSURF_MAX_TIMEOUT_MS)
+        timeout_ms = NV_RS_SEMSURF_MAX_TIMEOUT_MS;
 
     sf = kzalloc(sizeof(*sf), GFP_KERNEL);
     if (!sf)
@@ -338,35 +357,57 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
     spin_lock_init(&sf->fence_lock);
     INIT_LIST_HEAD(&sf->link);
     INIT_LIST_HEAD(&sf->done_link);
+    INIT_LIST_HEAD(&sf->global_link);
     INIT_DELAYED_WORK(&sf->timeout_work, nv_rs_semsurf_timeout_work);
     sf->ctx = ctx;
     sf->wait_value = wait_value;
     sf->on_ctx_list = false;
+#if defined(NV_RS_HAVE_DMA_FENCE_INIT64) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0))
+    dma_fence_init64(&sf->base, &nv_rs_semsurf_fence_ops, &sf->fence_lock,
+                     ctx->sem_context, wait_value);
+#else
     dma_fence_init(&sf->base, &nv_rs_semsurf_fence_ops, &sf->fence_lock,
                    ctx->sem_context, wait_value);
+#endif
 
+    spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
     spin_lock_irqsave(&ctx->sem_lock, flags);
+    if (ctx->sem_closing) {
+        spin_unlock_irqrestore(&ctx->sem_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        dma_fence_put(&sf->base);
+        return ERR_PTR(-ECANCELED);
+    }
     if (ctx->sem_value >= wait_value) {
         dma_fence_signal(&sf->base);
         spin_unlock_irqrestore(&ctx->sem_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
     } else {
         struct nv_rs_semsurf_fence *iter;
         struct list_head *insert_pos = &ctx->sem_fences;
+        unsigned int pending = 0;
 
-        /* Keep ctx->sem_fences sorted by ascending wait_value for ordered timeout/signaling. */
+        /* Cap pending fences per context and keep sorted by ascending wait_value. */
         list_for_each_entry(iter, &ctx->sem_fences, link) {
-            if (iter->wait_value > wait_value) {
+            pending++;
+            if (insert_pos == &ctx->sem_fences && iter->wait_value > wait_value)
                 insert_pos = &iter->link;
-                break;
-            }
+        }
+        if (pending >= NV_RS_SEMSURF_MAX_PENDING_FENCES) {
+            spin_unlock_irqrestore(&ctx->sem_lock, flags);
+            spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+            dma_fence_put(&sf->base);
+            return ERR_PTR(-ENOSPC);
         }
         /* List-owned ref + timer-owned refs (ctx + fence). */
         dma_fence_get(&sf->base);
         sf->on_ctx_list = true;
         list_add_tail(&sf->link, insert_pos);
+        list_add_tail(&sf->global_link, &nv_rs_drm_all_fences);
         dma_fence_get(&sf->base);
         drm_gem_object_get(&ctx->base);
         spin_unlock_irqrestore(&ctx->sem_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
         queue_delayed_work(nv_rs_drm_wq, &sf->timeout_work, msecs_to_jiffies(timeout_ms));
     }
     return &sf->base;
@@ -376,16 +417,19 @@ static void nv_rs_semsurf_cancel_unpublished(struct nv_rs_drm_gem_object *ctx,
                                              struct dma_fence *fence)
 {
     struct nv_rs_semsurf_fence *sf = container_of(fence, struct nv_rs_semsurf_fence, base);
-    unsigned long flags;
+    unsigned long flags, gflags;
     bool removed = false;
 
+    spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
     spin_lock_irqsave(&ctx->sem_lock, flags);
     if (sf->on_ctx_list) {
         list_del_init(&sf->link);
+        list_del_init(&sf->global_link);
         sf->on_ctx_list = false;
         removed = true;
     }
     spin_unlock_irqrestore(&ctx->sem_lock, flags);
+    spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
 
     if (cancel_delayed_work_sync(&sf->timeout_work)) {
         drm_gem_object_put(&ctx->base);
@@ -616,14 +660,16 @@ static void nv_rs_drm_gem_close_object(struct drm_gem_object *obj, struct drm_fi
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
     LIST_HEAD(aborted_waits);
+    LIST_HEAD(cancel_fences);
     struct nv_rs_semsurf_wait *w, *tmp;
+    struct nv_rs_semsurf_fence *sf, *sftmp;
     unsigned long flags, gflags;
 
     (void)file_priv;
     if (nv_gem->kind != NV_RS_GEM_KIND_SEMSURF)
         return;
 
-    /* Detach any armed or unsatisfiable waits when the client closes its context handle. */
+    /* Detach pending waits and cancel pending fences when the client closes its context handle. */
     spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
     spin_lock_irqsave(&nv_gem->sem_lock, flags);
     nv_gem->sem_closing = true;
@@ -634,8 +680,18 @@ static void nv_rs_drm_gem_close_object(struct drm_gem_object *obj, struct drm_fi
             list_move_tail(&w->global_link, &aborted_waits);
         }
     }
+    list_for_each_entry_safe(sf, sftmp, &nv_gem->sem_fences, link) {
+        list_del_init(&sf->link);
+        list_del_init(&sf->global_link);
+        sf->on_ctx_list = false;
+        list_add_tail(&sf->done_link, &cancel_fences);
+        dma_fence_set_error(&sf->base, -ECANCELED);
+        dma_fence_signal(&sf->base);
+    }
     spin_unlock_irqrestore(&nv_gem->sem_lock, flags);
     spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+
+    nv_rs_semsurf_finish_fences(&cancel_fences);
 
     list_for_each_entry_safe(w, tmp, &aborted_waits, global_link) {
         list_del_init(&w->global_link);
@@ -1733,6 +1789,39 @@ static void __exit nv_rs_drm_exit(void)
             drm_gem_object_put(&w->ctx->base);
             dma_fence_put(w->in_fence);
             kfree(w);
+        }
+    }
+    /* Step 3: Cancel and synchronously disarm all remaining semsurf fence timeout timers. */
+    {
+        LIST_HEAD(aborted_fences);
+        struct nv_rs_semsurf_fence *sf, *sftmp;
+        unsigned long gflags;
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        list_for_each_entry_safe(sf, sftmp, &nv_rs_drm_all_fences, global_link) {
+            unsigned long flags;
+
+            spin_lock_irqsave(&sf->ctx->sem_lock, flags);
+            if (sf->on_ctx_list) {
+                list_del_init(&sf->link);
+                sf->on_ctx_list = false;
+                dma_fence_set_error(&sf->base, -ECANCELED);
+                dma_fence_signal(&sf->base);
+                list_move_tail(&sf->global_link, &aborted_fences);
+            } else {
+                list_del_init(&sf->global_link);
+            }
+            spin_unlock_irqrestore(&sf->ctx->sem_lock, flags);
+        }
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+
+        list_for_each_entry_safe(sf, sftmp, &aborted_fences, global_link) {
+            list_del_init(&sf->global_link);
+            if (cancel_delayed_work_sync(&sf->timeout_work)) {
+                drm_gem_object_put(&sf->ctx->base);
+                dma_fence_put(&sf->base);
+            }
+            dma_fence_put(&sf->base);
         }
     }
     if (nv_rs_drm_wq) {
