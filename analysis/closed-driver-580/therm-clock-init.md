@@ -99,6 +99,19 @@ Still unlocated: THERM func 3 (#23) and CLK func 0x0b (#258). They may
 use a word-store header or a different builder range; the trace's
 non-zero fields would pin them.
 
+## Negative: the raw ROM's `Bit 'P'` slots are not the clock tables
+
+`pmu_volt::BitPerfTables` reads u32 "pointers" at slots 0x28/0x2c/0x30.
+That is wrong for the PCIe ROM: its `BIT 'P'` data starts at `0x2be` and
+is packed (the first u32 is `0x9c9e0002`), and the nine-group emitters
+already assign slot 0x28 to `PWR_SENSOR` and 0x2c to `PWR_POLICY`. A
+diagnostic run on the raw ROM resolved most slots to the sentinels
+`0x217ff`/`0x8`, not table pointers. Do not use `clk_domain_ptr` /
+`clk_prog_ptr` / `clk_vf_point_ptr` to build groups. The kernel's
+`pmu_vbios_capture` handle may lay the token out differently; deriving
+the THERM/CLK entries needs that captured image or the stock request
+bytes, not this file.
+
 ## Missing payloads
 
 The trace gives the class IDs but not the bytes for:
