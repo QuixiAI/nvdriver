@@ -738,3 +738,28 @@ unavailable MMIO and the existing behavior for other chips. The kernel
 module and UVM bridge passed static checks with 77/77 stock CRCs.
 The normal-runtime images use module SHA-256 9fdb7c37b62b83808c2971266e45e5b976f8c22f3cd131763187cf59c753efee.
 No physical GPU was switched for this verification.
+
+## Physical VFIO retest of 3267916 on 2026-12-03
+
+Two separate Q35/KVM guests each received one physical PCIe GPU. The
+staged `nvidia_rs.ko` SHA-256 was
+`9fdb7c37b62b83808c2971266e45e5b976f8c22f3cd131763187cf59c753efee`.
+Both guests used NVIDIA userspace 580.178.04.
+
+| GPU | Last successful CUDA call | First failed CUDA call | Kernel status | QEMU |
+| --- | --- | --- | --- | --- |
+| Tesla P100 PCIe 16 GB (GP100) | `cuDeviceGet` | `cuDevicePrimaryCtxRetain=801` | `RM_ALLOC 0xc06f=0x56` | Clean poweroff, exit 0 |
+| P104-100 (GP104) | `cuDeviceGet` | `cuDevicePrimaryCtxRetain=801` | `RM_ALLOC 0xc06f=0x56` | Clean poweroff, exit 0 |
+
+On GP100, note `4c470077=2` means the capacity probe rejected an
+available CSTATUS sample. Note `4c470078=0` records that sample and
+`4c470079=1` identifies the missing USERD BAR1 binding when CUDA
+requested the channel. The GP100 FBPA topology read also returned
+`badf3000`. The GP104 trace shows the same channel allocation failure
+without the GP100-only notes, so the exact internal cause on GP104 was
+not established by this run.
+
+Both guests stopped before the CUDA copy and model inference stages.
+The P104 cold stock PMU capture is a separate procedure and was not
+run in this comparison. After the host reboot the stock NVIDIA driver
+enumerated both GPUs again.
