@@ -89,9 +89,20 @@ Done today:
 - #136 comment `7394694772` asks for the #23/#258 unit bytes and the
   #259-#261 `+0x1c` values.
 
+## 23:40 UTC — PMU ucode located
+
+- `/home/master/.cache/driver-qa/pmu/gv100_pmu_ls.bin` + `pmu_ls.clean`
+  (5.1 MiB disassembly) exist locally.
+- The halt PC `0x1bad` maps to byte `0x1bad0` (16-byte units): a
+  `ld b32 $r9 D[0x10e4]` list walk with a bad DMEM pointer; `r14=0xc1dc`
+  is that pointer. The copy-out failure is a ucode shape/state problem,
+  not the transport. Documented in `pmu-ucode-copyout.md`.
+- The VOLT type check at `0x25d80` is a single byte compare with 2.
+
 ## Next
 
-1. Confirm the #23/#258 units with the trace; then pin the builder.
+1. Read `volt-region.txt` for the func-2 handler.
+2. Confirm the #23/#258 units with the trace; then pin the builder.
 2. Annotate the remaining copy-out class-map entries as inferred.
 3. Keep the gate green; refresh the backup at 05:30.
 4. Morning #136 update.
