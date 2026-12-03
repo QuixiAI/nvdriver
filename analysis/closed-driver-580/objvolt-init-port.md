@@ -723,3 +723,40 @@ timeout (the OEM's `_nv052461rm` caller resumes the PMU with its own
 interval) and a TIMEOUT that does not poison the transport. Test with a
 `volt_timeout_us` override around the in-INIT post, then re-check whether
 the DEVICE group replies `0`.
+
+## Second HW window: 2 s wait still times out; the PMU does not service LPQ
+
+Fresh cold boot, same window, `volt_wait_us=2000000`:
+
+```
+PMU CMDSTEP gpu=0x00000300 unit=0xe func=0x0 step=16 status=0x65
+GV100 PMU VOLT ... load=0xc0c0c065 get=0xc0 set=0xffff ... vid0_pwm1=0x43->0x43
+```
+
+The DEVICE post was still not serviced after 2 s (the sequence took ~3 s
+from first open to the VOLT line). So the problem is not the interval: the
+PMU is not consuming LPQ commands posted from `init_done`. ACR commands on
+the same transport work, but those run before the INIT message.
+
+The OEM's INIT interrupt handler `_nv051847rm` does five things before
+`_nv051824rm` (the client list):
+
+1. `_nv052268rm` flushes 0x34 bytes at super-surface `0x10610`, checks the
+   `0xa7c66ad2` build-identification magic and copies 16 bytes from
+   `0x10614` (`_nv052695rm(0x10, ...)`).
+2. `_nv059880rm` stores the 0x14-byte build record at driver `+0x16c4`.
+3. `_nv052414rm`/`_nv052416rm` initialize the three queue descriptors at
+   `[obj+0x610]+0x48 + {0, 0xd0, 0x1a0}` from the INIT message (`+0x10`,
+   `+0x12`, `+0x18`; `_nv028633rm` sets `size>>1` and the callbacks,
+   `_nv028635rm` the reset form).
+4. `_nv052431rm(message+0x1e, message+0x1c)` initializes the sw-managed
+   area (`_nv052004rm`: 32-byte alignment, max 0x1020 bytes, 0xff table).
+5. only then `_nv051824rm`.
+
+`receive_init` currently reads the two build fields at `0x10624`/`0x10634`
+and sets `ready`, without the magic check, the queue descriptors or the
+sw-managed area. Posting the VOLT groups before those steps is the
+remaining difference from the OEM, and the likely reason the PMU's
+command processor is not running yet. Next port step: `_nv051847rm`'s
+1-4 before `init_done` (log the INIT message bytes and the `0x10610`
+magic first).

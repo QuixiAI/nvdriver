@@ -101,6 +101,7 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_volt_groups() -> bool;
     fn nv_rs_volt_init() -> bool;
+    fn nv_rs_volt_wait_us() -> u32;
     fn nv_rs_volt_early() -> bool;
     fn nv_rs_init_groups() -> bool;
     fn nv_rs_volt_probe() -> bool;
@@ -503,6 +504,9 @@ struct Persist {
     /// The budget of the starts while they run (`level_guard::Budget`):
     /// every wait started meanwhile ends no later. `None` in the teardown.
     budget: Option<level_guard::Budget>,
+    /// Per-wait interval override in microseconds (`volt_wait_us`); `None`
+    /// uses `fixed.default_us`. Set only around the in-INIT VOLT post.
+    wait_us_override: Option<u32>,
     /// Heap-backed scratch buffers for `RM_PMU_UNIT_PMGR` (`0x294`) and `RM_PMU_UNIT_VOLT` (`0xd8`)
     /// RPCs so kernel stack frames stay strictly <= 1,024 bytes.
     pmgr_rpc_buf: [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
@@ -549,6 +553,7 @@ impl Persist {
             (&raw mut (*place).fecs_start).write(None);
             (&raw mut (*place).gpccs_start).write(None);
             (&raw mut (*place).budget).write(None);
+            (&raw mut (*place).wait_us_override).write(None);
             (&raw mut (*place).volt_raised).write(false);
             (&raw mut (*place).live_volt_uv).write(pmu_volt::BOOT_VOLT_UV);
             (&raw mut (*place).volt_attempted).write(false);
@@ -750,7 +755,12 @@ impl PmuIo<'_, '_> {
     }
     fn deadline(&self, microseconds: u32) -> u64 {
         let duration = if microseconds == 0 {
-            self.parts.fixed.default_us
+            // The in-INIT VOLT post may need much longer than the original's
+            // default interval: the PMU is still finishing its own INIT when
+            // `_nv051824rm` posts the first group. `volt_wait_us` overrides it
+            // for that call only.
+            unsafe { (*self.parts.persist.as_ptr()).wait_us_override }
+                .unwrap_or(self.parts.fixed.default_us)
         } else {
             microseconds
         };
@@ -1366,8 +1376,13 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
                 && unsafe { nv_rs_volt_init() }
             {
                 let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                let saved_wait = *field!(self, wait_us_override);
+                let wait_us = unsafe { nv_rs_volt_wait_us() };
+                *field!(self, wait_us_override) =
+                    if wait_us != 0 { Some(wait_us) } else { None };
                 let (raised, live) =
                     runtime_pmu_volt_init_and_scale(self, transport, req_volt_uv);
+                *field!(self, wait_us_override) = saved_wait;
                 *field!(self, volt_raised) = raised;
                 *field!(self, live_volt_uv) = live;
                 *field!(self, volt_attempted) = true;

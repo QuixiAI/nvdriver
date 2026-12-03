@@ -309,6 +309,13 @@ static bool volt_init = 0;
 module_param(volt_init, bool, 0444);
 MODULE_PARM_DESC(volt_init, "Opt-in: post the R1 VOLT groups inside the INIT message callback (OEM _nv051824rm placement; requires volt_groups=1; default: 0)");
 bool nv_rs_volt_init(void) { return volt_init; }
+/* Per-wait interval override for the in-INIT VOLT post. The PMU may still
+ * be finishing its own INIT when _nv051824rm posts the first group; the
+ * original default (~0.1 s) times out. 0 keeps the original interval. */
+static unsigned int volt_wait_us = 0;
+module_param(volt_wait_us, uint, 0444);
+MODULE_PARM_DESC(volt_wait_us, "Override the per-wait interval (microseconds) for the in-INIT VOLT post (default: 0 = original ~0.1 s)");
+u32 nv_rs_volt_wait_us(void) { return volt_wait_us; }
 /* Voyager policy: opt in to the stock 184/1380 MHz P0 point without the PMU
  * VOLT unit. The P0 boost writes the calibrated stock VID-duty table itself,
  * so the 172/1290 MHz safety cap can be lifted for that one point. Values
