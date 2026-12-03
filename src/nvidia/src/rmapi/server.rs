@@ -306,7 +306,7 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
             return Some(method);
         }
     }
-    if let Some(method) = METHODS.iter().find(|method| method.id == cmd) {
+    if let Some(method) = crate::rmapi::control_lookup::first_by_id(cmd) {
         return Some(method);
     }
     match cmd {
