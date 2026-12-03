@@ -51,13 +51,58 @@ See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the complete 3-
 
 ---
 
+## Ampere GA100 (`CMP 170HX` / `A100`) Physical Silicon Bring-Up & Benchmarks
+
+This branch adds end-to-end physical silicon support for **Ampere GA100** GPUs (including **CMP 170HX** 8 GB, 10 GB, and expanded 48/80 GiB cards and **A100** PCIe) under both **GSP-RM `580.178.04`** (`gsp_abi=580`) and **GSP-RM `615.71.09`** (`gsp_abi=615`):
+
+- **Hardware Copy Engine VRAM Scrubber (`vram_scrub_ce=1`, `vram_scrub_bg=1`):** Parallel 8-lane LCE scrubbing (`~216 GB/s` aggregate, `~1.15 s` full 80 GiB initial zero sweep) with housekeeping/idle-CPU background worker placement.
+- **Static BAR1 PCIe P2P (`ga100_bar1_p2p=1`, `force_p2p=0x11`):** Bare-metal AMD EPYC static BAR1 peer mappings with zero GSP-RM dynamic P2P override keys required, paired with VMM/CUDA IPC (`gsp_vmm_ipc=1`) and FlashInfer PCIe IPC all-reduce across 4 GPUs.
+- **VRAM-Resident UVM Page Tables (`uvm_pt_vidmem=1`):** Eliminates host-memory page-table walk bottlenecks on large multi-GPU allocations while keeping full 4K/2M/512M UVM page-table management in Rust.
+- **PCIe Gen3 / Gen4 Link Transitions (`NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`):** Forwards `RMPcieLinkSpeed` and `RmForceEnableGen2` to GSP-RM alongside bare-metal `NVGMC_SI` hypervisor (`OS_HYPERVISOR_UNKNOWN`) and host-bridge/chipset identification so unlocked CMP 170HX cards transition cleanly to PCIe Gen3 and Gen4 x16.
+- **Opt-In HBM2e Clock & DDLL Controls (`ga100_hbm_ndiv`, `ga100_hbm_ddll`):** Guarded GA100 HBM2e PLL divider and DDLL helpers with per-GPU validation and rollback.
+
+### 4x 80 GiB CMP 170HX (GA100) Paired PCIe Gen4 x16 Benchmark (`GLM-5.3-Flash` W4A16 + DFlash2, TP4)
+
+Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkSta=1104`)** with identical vLLM container, `GPU_UTIL=0.75`, FlashInfer PCIe IPC all-reduce, and DFlash2 speculative decoding (`0` Xids, `0` kernel warnings, `0` PCIe AER uncorrectable errors, `12/12` BAR1 P2P pairs passing):
+
+| Workload (`4x 80 GiB GA100`, PCIe Gen4 x16, TP4 + DFlash2) | Stock `615.71.09` | **`nvidia_rs.ko`** | Delta |
+|---|---:|---:|---:|
+| **Greedy Output Parity (8/8 prompts: B=1, 4.6K, 18.4K)** | baseline | **8/8 exact SHA-256 match** | identical |
+| **B=1 Greedy Decode** | `248.64 tok/s` | **`248.89 tok/s`** | **+0.10% (parity)** |
+| **B=1 Greedy TTFT** | `70.57 ms` | **`66.49 ms`** | **-5.78% (faster)** |
+| **4.6K Prefill (`4,587` tok)** | `6,413.9 tok/s` (`716.8 ms`) | **`6,667.4 tok/s`** (`689.2 ms`) | **+3.95%** |
+| **18.4K Prefill (`18,370` tok)** | `6,926.5 tok/s` (`2,652.2 ms`) | **`7,125.1 tok/s`** (`2,578.2 ms`) | **+2.87%** |
+| **4.6K / 18.4K Post-Prefill Decode** | `322.8 / 275.3 tok/s` | **`320.6 / 274.3 tok/s`** | -0.68% / -0.36% |
+| **B=4 Concurrent (`4 x 1,088 -> 256`)** | `479.8` E2E / `700.3` sum dec | **`450.2` E2E / `664.5` sum dec** | -6.16% / -5.11% |
+| **B=8 Concurrent (`8 x 1,088 -> 256`)** | `595.5` E2E / `900.9` sum dec | **`571.8` E2E / `847.1` sum dec** | -3.97% / -5.97% |
+| **Model Weight Load (`163.87 GiB`, 4 GPUs)** | `114.66 s` | **`123.69 s`** | +7.9% |
+
+*Single-GPU and dual-GPU GA100 (`CMP 170HX`) hardware runs also verify `llama.cpp` (`Qwen3-14B Q4_K_M`), PyTorch/cuBLAS FP16 GEMM, NCCL `AllReduce`, `cudaMemcpyPeer`, Triton, FlashInfer, CUDA Graphs, and `nvidia-smi` / NVML telemetry across both `580.178.04` and `615.71.09` userspace stacks.*
+
+### Quick Start for GA100 / CMP 170HX
+
+```sh
+# Load nvidia_rs.ko for GA100 with GSP-RM 615.71.09 (use gsp_abi=580 for 580.178.04 userspace)
+sudo insmod kernel-open/nvidia_rs.ko \
+  pci_target="0000:81:00.0,0000:a1:00.0,0000:c1:00.0,0000:c2:00.0" \
+  bringup=9 runtime_engines=1 gsp_abi=615 \
+  ga100_bar1_p2p=1 gsp_vmm_ipc=1 uvm_pt_vidmem=1 force_p2p=0x11 \
+  unpriv_profiling=0 \
+  NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5"
+```
+
+> **Note on device permissions:** Keep `/dev/nvidia-rs-*` device nodes root-owned (`0600`, the default) on multi-user systems. Use `gsp_abi=580` when pairing with `580.178.04` firmware/userspace and `gsp_abi=615` when pairing with `615.71.09`.
+
+---
+
 ## Supported GPUs (At a Glance)
 
 | Family | Representative GPUs | Status |
 |---|---|---|
 | **Volta (`GV100`)** | Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100, Titan V, **CMP 100-210** | **Live physical silicon verified (0-diff)** on 8× V100-SXM2-32GB (with default `1107 MHz` HBM2 + dynamic P0 boost + 25.781 Gbps NVLink 2.0) |
 | **Maxwell & Pascal** | GTX 750–1080 Ti, Titan X, Tesla M40/M60/P4/P40/P100 | **Native Rust HALs implemented & Unicorn-verified offline** *(awaiting physical silicon test)* |
-| **Turing, Ampere, Hopper, Ada, Blackwell, Rubin** | RTX 20/30/40/50 series, T4, A100, H100/H200, L40S, B100/B200/GB200, GR100, **CMP 30HX–170HX** | **GSP-RM (`620.70.06` / `580`) + MMU V2/V3 HALs wired & verified offline** *(awaiting physical silicon test)* |
+| **Ampere (`GA100`)** | **CMP 170HX** (8 GB / 10 GB / 48 GB / 80 GB), **A100** PCIe | **Live physical silicon verified** on 1x, 2x, and 4x 80 GiB CMP 170HX at PCIe Gen4 x16 (`GSP-RM 580` & `615`, BAR1 P2P, VMM IPC, CE scrubber, vLLM TP4) |
+| **Turing, Ampere (GA10x), Hopper, Ada, Blackwell, Rubin** | RTX 20/30/40/50 series, T4, H100/H200, L40S, B100/B200/GB200, GR100, CMP 30HX-90HX | **GSP-RM (`620.70.06` / `615` / `580`) + MMU V2/V3 HALs wired & verified offline** *(physical bring-up in progress)* |
 
 For the full **43-chip architecture matrix**, **verified workload parity table**, and **disassembly-backed table of unlocked NVIDIA restrictions**, see **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)**.
 
@@ -102,7 +147,10 @@ Key tunable parameters:
 - `live_pci_irq=1` *(default)* — Enables storm-guarded hardware MSI-X/PCI IRQ servicing across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`live_pci_irq=0` to disable).
 - `enable_resizable_bar=1` *(default)* — Automatically expands BAR1 to the largest supported ReBAR aperture.
 - `force_p2p=0x11` *(default)* — Enables PCIe P2P Read+Write (`0x211` opts into PCIe P2P Atomics).
-- `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat).
+- `gsp_abi=620` *(default)*: Selects GSP-RM ABI framing (`580` for `580.178.04`, `615` for `615.71.09`, `620` for `620.70.06`).
+- `ga100_bar1_p2p=1` *(opt-in for static BAR1 P2P)*, `gsp_vmm_ipc=1`, `uvm_pt_vidmem=1`: Enables bare-metal AMD EPYC static BAR1 P2P, VMM/CUDA IPC sharing, and VRAM-resident UVM page tables on GA100.
+- `vram_scrub_ce=1`, `vram_scrub_bg=1`, `vram_scrub_ce_lanes=8`: Controls multi-lane hardware Copy Engine VRAM zeroing and background housekeeping-CPU scrubbing on GA100.
+- `NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`: Forwards PCIe link-speed overrides (`RMPcieLinkSpeed`, `RmForceEnableGen2`) into GSP-RM boot system info.
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
 
 ### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
@@ -177,7 +225,8 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 ## Known Limitations & Roadmap
 
 - **GV100 Dynamic V/F Above 1290 MHz:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V`) for `1425–1530 MHz` across all silicon bins requires full PMU `VFE` + `THERM` + `CLK` + `VOLT` prerequisite bring-up. Until complete, `nvidia_rs.ko` safely caps GPC to `1290 MHz` by default whenever voltage scaling is inactive.
-- **Non-Volta & Display-Attached Silicon:** Maxwell, Pascal, and Turing–Blackwell–Rubin GSP-RM/Display HALs are implemented and verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`), but have not yet been validated on physical non-Volta or display-attached GPUs.
+- **Other Non-Volta & Display-Attached Silicon:** Volta (`GV100`) and Ampere (`GA100`) compute workloads are validated on physical silicon; Maxwell, Pascal, Turing, GA10x, Ada, Hopper, Blackwell, Rubin, and display-attached GPUs are verified offline or in active bring-up.
+- **GA100 PCIe Gen4 on Unlocked CMP 170HX:** Training unlocked CMP 170HX cards to PCIe Gen4 x16 requires the Gen3 RM speed walk followed by the E1 PHY initialization sequence, and cards should be warm-rebooted rather than driver-unloaded while trained above Gen2.
 - **Discrete PCIe GPUs Only (x86_64 & ARM64):** Tegra integrated SoCs (Jetson Orin / Thor) are not supported.
 
 ---
