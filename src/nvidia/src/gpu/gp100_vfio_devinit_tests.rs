@@ -124,6 +124,10 @@ impl OwnedBar0Transport for Fake {
         Ok(())
     }
 }
+fn empty_prom() -> Box<[u8; PROM_BYTES]> {
+    vec![0; PROM_BYTES].into_boxed_slice().try_into().unwrap()
+}
+
 fn rom() -> Box<[u8; PROM_BYTES]> {
     std::fs::read(std::env::var("GP100_PROM").unwrap())
         .unwrap()
@@ -136,7 +140,7 @@ fn rom() -> Box<[u8; PROM_BYTES]> {
 #[test]
 #[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn inspect_is_read_only() {
-    let mut s = Box::new([0; PROM_BYTES]);
+    let mut s = empty_prom();
     let mut a = Attempt::new(Fake::new(rom()));
     assert_eq!(
         a.inspect(&mut s).unwrap().provenance.authenticated_sha256,
@@ -148,16 +152,16 @@ fn inspect_is_read_only() {
 }
 #[test]
 fn exact_opt_in_required() {
-    let mut s = Box::new([0; PROM_BYTES]);
-    let mut a = Attempt::new(Fake::new(Box::new([0; PROM_BYTES])));
+    let mut s = empty_prom();
+    let mut a = Attempt::new(Fake::new(empty_prom()));
     assert_eq!(a.run_once("wrong", &mut s).unwrap_err().code(), 1002);
     assert_eq!(a.transport().writes, 0);
     assert!(a.into_clean_transport().is_ok())
 }
 #[test]
 fn dma_refused_before_write() {
-    let mut s = Box::new([0; PROM_BYTES]);
-    let mut f = Fake::new(Box::new([0; PROM_BYTES]));
+    let mut s = empty_prom();
+    let mut f = Fake::new(empty_prom());
     f.dma = true;
     let mut a = Attempt::new(f);
     assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1004);
@@ -167,7 +171,7 @@ fn dma_refused_before_write() {
 #[test]
 #[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn first_write_error_quarantines() {
-    let mut s = Box::new([0; PROM_BYTES]);
+    let mut s = empty_prom();
     let mut f = Fake::new(rom());
     f.fail = true;
     let mut a = Attempt::new(f);
@@ -178,7 +182,7 @@ fn first_write_error_quarantines() {
 #[test]
 #[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn complete_holds_and_matches_measured_stock_cstatus() {
-    let mut s = Box::new([0; PROM_BYTES]);
+    let mut s = empty_prom();
     let mut f = Fake::new(rom());
     f.samples.extend_from_slice(
         &[PhysicalState {
@@ -201,7 +205,7 @@ fn complete_holds_and_matches_measured_stock_cstatus() {
 #[test]
 #[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn different_raw_cstatus_is_retained_but_not_memory_ready() {
-    let mut s = Box::new([0; PROM_BYTES]);
+    let mut s = empty_prom();
     let mut f = Fake::new(rom());
     f.samples.extend_from_slice(
         &[PhysicalState {
@@ -222,7 +226,7 @@ fn different_raw_cstatus_is_retained_but_not_memory_ready() {
 #[test]
 #[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn inspected_can_repeat_full_preflight_then_consume_once() {
-    let mut s = Box::new([0; PROM_BYTES]);
+    let mut s = empty_prom();
     let mut f = Fake::new(rom());
     f.samples.extend_from_slice(
         &[PhysicalState {
@@ -250,7 +254,7 @@ fn inspected_can_repeat_full_preflight_then_consume_once() {
 #[test]
 #[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn absent_physical_post_quarantines() {
-    let mut s = Box::new([0; PROM_BYTES]);
+    let mut s = empty_prom();
     let mut f = Fake::new(rom());
     f.samples.extend_from_slice(
         &[PhysicalState {
@@ -265,8 +269,8 @@ fn absent_physical_post_quarantines() {
 }
 #[test]
 fn wrong_prom_refused_without_write() {
-    let mut s = Box::new([0; PROM_BYTES]);
-    let mut f = Fake::new(Box::new([0; PROM_BYTES]));
+    let mut s = empty_prom();
+    let mut f = Fake::new(empty_prom());
     f.prom[0] ^= 1;
     f.provenance.authenticated_sha256 = [0; 32];
     let mut a = Attempt::new(f);
@@ -277,7 +281,7 @@ fn wrong_prom_refused_without_write() {
 #[test]
 #[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn unauthenticated_raw_tail_is_not_a_parser_or_launch_input() {
-    let mut s = Box::new([0; PROM_BYTES]);
+    let mut s = empty_prom();
     let mut f = Fake::new(rom());
     f.prom[AUTHENTICATED_BYTES + 0x123] ^= 0x5a;
     let mut a = Attempt::new(f);
