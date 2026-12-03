@@ -1860,6 +1860,7 @@ fn boot_maxwell_pascal_pre_gsp(
         }
         let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
         drop(guard);
+        unsafe { crate::gp107_firmware::scrub_protected_video(lease)? };
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
         // The signed-PMU boost path carries GP107 board, clock and voltage data. GP104/GP106 run at boot
         // clocks until their own tables are mapped; never hand them GP107 voltage settings.
