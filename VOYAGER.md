@@ -116,6 +116,26 @@ Voyager deltas (this host, this fork):
   state, not into GV100 first-open; Phase 1 verifies the VBIOS curve and real
   temperatures before any fan patch is considered.
 
+## Window 2026-12-03: post-init INIT groups still refused (0xd6)
+
+The `552b20e0...` build (`init_groups=1`, `volt_groups=0`, three fixes) ran on
+GPU1 (`03:00.0`, mixed bind, GPU0 stock). The Perf/Pmgr groups were posted
+after `wait_init`, not from `init_done`, and the first Perf group still
+returned `PMU CMDSTEP gpu=0x300 unit=0x13 func=0 step=0 status=0xd6` — the PMU
+replied `0x56` (object not constructed) and the `0x80` is the transport's halt
+bit. Moving the post was necessary (the bootstrap-message post is wrong) but
+not sufficient: without the OBJVOLT object graph (`+0x152`) and the
+`_nv053004rm` INIT client loop, the PMU has no unit `0x13` object to receive a
+BOARDOBJGRP and refuses it. Next port is the client loop + object graph, not
+another retry of the direct post.
+
+The first-open teardown again logged `bringup note 414300ff dead0007`
+(`41430076 = 1` before it). Per the rebind hazard above, `nvidia_rs` was
+removed cleanly (`rmmod` rc=0) and **GPU1 was left unbound** — no stock
+rebind, no reboot. GPU0 stayed on stock `580.178.04`. A cold power off is
+required before GPU1 returns to service; the route stays down until then.
+Dmesg: `/home/master/.cache/driver-qa/dmesg-20261203-initgroups.log`.
+
 ## Phase 1 test (GPU1 only, mixed bind)
 
 1. Stop the active route (currently Bonsai 2.5, `lmctl use voyager/bonsai25-27b`),

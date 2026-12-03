@@ -481,3 +481,22 @@ So the next port is `_nv053004rm` + `_nv052999rm` + the client list
 (`_nv051824rm`, vtable +0x68 at `PMU+0x18d8`), then the five constructors and
 the secondary `0xc10` surfaces. The VFE parser (`VfeLayout`), `BitPerfTables`
 pointers and the 768,750 uV target are already in place.
+
+## 2026-12-03 hardware result: 0xd6 at the first Perf group
+
+Window on GPU1 with `init_groups=1` and the groups posted after `wait_init`:
+the first Perf group (`unit=0x13 func=0 step=0`) returns `0xd6` (`0x80|0x56`,
+PMU refused with object-not-constructed). So the direct BOARDOBJGRP post is
+refused regardless of timing; the OEM posts through the INIT client loop
+(`_nv053004rm`) after the OBJVOLT object graph exists (`+0x152` gate,
+`_nv060700rm`). The order to port is:
+
+1. the OBJVOLT constructors (`_nv000275rm`, `_nv000276rm`, `_nv018024rm`,
+   `_nv060874rm`) and the `+0x152` object graph,
+2. `_nv052999rm` (VBIOS command-list node: `+0x18` table, `+8` count,
+   `+0xc` index) and the chunk walkers,
+3. `_nv053004rm` (INIT client loop) driven from `PMU+0x18d8` (vtable `+0x68`),
+4. then the VFE/THERM/CLK group commands ride the loop and the VOLT_LOAD.
+
+The teardown again raised `414300ff dead0007`; GPU1 was left unbound, no
+stock rebind, cold power off required.
