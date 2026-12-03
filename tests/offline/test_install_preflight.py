@@ -255,6 +255,43 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("Selected kernel output is explicitly empty", result["observed_build_blockers"])
         self.assertTrue(all(v == "unverified" for v in result["kernel_build"]["files"].values()))
 
+    def test_regular_firmware_siblings_do_not_trigger_visibility_warning(self):
+        self.put(self.fw, "nvidia/README")
+        self.put(self.fw, "nvidia-rs/LICENSE")
+        self.put(self.fw, "nvidia/580.178.04/gsp_ga10x.bin")
+        result = self.report()
+        self.assertEqual(len(result["firmware"]["files"]), 1)
+        self.assertNotIn("nvidia/README", result["firmware"]["visibility"])
+        self.assertNotIn("nvidia-rs/LICENSE", result["firmware"]["visibility"])
+        self.assertFalse(any("Firmware inventory incomplete" in x for x in result["warnings"]))
+
+    def test_rustup_without_rustc_is_unverified(self):
+        self.prepared()
+        for location in ("path", "cargo", "absent"):
+            with self.subTest(location=location):
+                home = self.root / location
+                home.mkdir()
+                if location == "cargo":
+                    rustup = self.put(home, ".cargo/bin/rustup", "not executed")
+                    rustup.chmod(0o700)
+                def which(name):
+                    if name == "rustc":
+                        return None
+                    if name == "rustup":
+                        return "/fake/rustup" if location == "path" else None
+                    return "/fake/tool"
+                with mock.patch.object(Path, "home", return_value=home):
+                    result = self.report(which=which)
+                    blocker = "Required build/inspection command not found: rustc"
+                    self.assertEqual(blocker in result["observed_build_blockers"], location == "absent")
+                    self.assertEqual(any("rustup" in x and "unverified" in x for x in result["warnings"]),
+                                     location != "absent")
+                    self.assertFalse(result["command_fallbacks"]["rustc"])
+                    with mock.patch.dict(preflight.os.environ, {"RUSTC": ""}):
+                        result = self.report(which=which)
+                        self.assertIn("Configured RUSTC override is not an executable command",
+                                      result["observed_build_blockers"])
+
     def test_missing_make_is_reported(self):
         result = self.report(which=lambda name: None if name == "make" else "/fake/tool")
         self.assertTrue(any("not found: make" in x for x in result["observed_build_blockers"]))

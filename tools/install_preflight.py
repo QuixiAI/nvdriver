@@ -129,6 +129,13 @@ def firmware_inventory(firmware_root):
         versions, state = directory_entries(firmware_root / family)
         visibility[family] = state
         for version in versions:
+            # Regular metadata files are not firmware directories. If the
+            # type cannot be determined, retain the directory visibility probe.
+            try:
+                if version.is_file():
+                    continue
+            except OSError:
+                pass
             entries, state = directory_entries(version)
             visibility[version.relative_to(firmware_root).as_posix()] = state
             for entry in entries:
@@ -150,12 +157,16 @@ def firmware_inventory(firmware_root):
             "note": "Inventory only; firmware ABI and per-GPU compatibility are not verified."}
 
 
-def rust_fallback_available():
+def cargo_command_available(name):
     try:
-        fallback = Path.home() / ".cargo/bin/rustc"
+        fallback = Path.home() / ".cargo/bin" / name
         return fallback.is_file() and os.access(fallback, os.X_OK)
     except (OSError, RuntimeError):
         return False
+
+
+def rust_fallback_available():
+    return cargo_command_available("rustc")
 
 
 def rust_override_state():
@@ -241,7 +252,12 @@ def collect(release, output, sys_root=Path("/sys"),
         elif rust_state == "unverified":
             warnings.append("Configured RUSTC override requires manual command validation")
     elif not (tools["rustc"] or fallback_tools["rustc"]):
-        missing.append("Required build/inspection command not found: rustc")
+        # utils.mk tries rustup before looking for a standalone compiler.
+        # Its presence is not proof of a configured toolchain; never invoke it.
+        if which("rustup") or cargo_command_available("rustup"):
+            warnings.append("rustc availability unverified; rustup may resolve the compiler")
+        else:
+            missing.append("Required build/inspection command not found: rustc")
     if config.get("CONFIG_CC_IS_CLANG") == "y" and not tools["clang"]:
         warnings.append("Target kernel uses Clang; ensure LLVM toolchain or explicit compiler overrides")
     sb = secure_boot(sys_root)
