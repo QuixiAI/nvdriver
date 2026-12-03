@@ -647,7 +647,8 @@ pub enum HbmOutcome {
     Unlocked = 3,
     /// A survey refused the card before the target write (the baseline survey, the one a
     /// start or step runs first, or the `PMC_BOOT_0` canary just before the target write);
-    /// the target was never written, the clock is unchanged and writes stay inhibited.
+    /// the target coefficient was never written and writes stay inhibited. A rollback may
+    /// still have rewritten the unchanged baseline, so this is not "no PLL write at all".
     SurveyFailed = 4,
     /// PLL did not lock or read back at the target; verified back at the previous clock.
     RolledBack = 5,

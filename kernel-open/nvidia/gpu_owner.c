@@ -284,10 +284,10 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         break;
     case 4:
         if (requested_ndiv)
-            pr_warn("nvidia_rs: GV100 HBM2 clock: survey failed (%s); clock not touched, v100_hbm_ndiv=%u ignored until the next bring-up\n",
+            pr_warn("nvidia_rs: GV100 HBM2 clock: survey failed (%s); target coefficient not written, v100_hbm_ndiv=%u ignored until the next bring-up\n",
                     fault, requested_ndiv);
         else
-            pr_info("nvidia_rs: GV100 HBM2 clock: survey failed (%s); clock not touched, v100_hbm_ndiv writes are ignored until the next bring-up\n",
+            pr_info("nvidia_rs: GV100 HBM2 clock: survey failed (%s); target coefficient not written, v100_hbm_ndiv writes are ignored until the next bring-up\n",
                     fault);
         break;
     case 5:
