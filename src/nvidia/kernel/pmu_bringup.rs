@@ -1509,6 +1509,18 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             let at_r12 = self.registers.read32(0x0010_a1c4).unwrap_or(0);
             self.parts.notes.note(0x504d_00bc, r12);
             self.parts.notes.note(0x504d_00bd, at_r12);
+            // `D[$r12]` is relative to the data memory base (DMB, ICD 0x17);
+            // also read the word-scaled address for comparison.
+            let _ = self.registers.write32(0x0010_a200, 0x0000_1708);
+            let dmb = self.registers.read32(0x0010_a20c).unwrap_or(0);
+            let dmb_addr = r12.wrapping_add(dmb);
+            let _ = self.registers.write32(0x0010_a1c0, dmb_addr);
+            let at_dmb = self.registers.read32(0x0010_a1c4).unwrap_or(0);
+            let _ = self.registers.write32(0x0010_a1c0, r12 << 2);
+            let at_word = self.registers.read32(0x0010_a1c4).unwrap_or(0);
+            self.parts.notes.note(0x504d_00c1, dmb);
+            self.parts.notes.note(0x504d_00c2, at_dmb);
+            self.parts.notes.note(0x504d_00c3, at_word);
         }
     }
     /// Name the reply-queue refusal instead of leaving a bare `Err(0x56)`.
