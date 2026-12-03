@@ -105,9 +105,10 @@ control input struct (`input[0]` = 1, uV at `input+8`).
 
 ## Open points
 
-1. The `+0x460` callback object's invoker: `_nv050320rm` installs the
-   pointer, but the indirect call site has not been identified yet. It
-   should be one of the INIT clients (`Pmu+0x18d8`, vtable `+0x68`).
+1. The callback object: `_nv050320rm` installs `_nv014814rm` at
+   `obj+0x460`, but `_nv050291rm` enables bits 8/9 of `*(obj+0x881b8)`
+   and invokes `+0x350`, a different callback. Both live in the same
+   0x470-byte object; the relationship and the `+0x460` invoker are open.
 2. Whether the remaining 0xB8 bytes of the 0xC0 struct are truly zero on
    stock. The trace lists only `+0x10`, `+0x14`, `+0x1c`; ask for a raw
    #259 dump if any doubt remains.
