@@ -597,3 +597,100 @@ Checked the finding against public sources:
 The public data therefore supports the transport/unit model but does not
 provide a shortcut around the OBJVOLT construction; the port order above
 stands.
+
+## 2026-12-03: the second surfaces are copy-out buffers, not missing writers
+
+Disassembly of the three constructors settles what the "secondary" `0xc10`
+surfaces are. Each group registers **two** descriptors with `_nv017931rm`:
+
+| group | primary registration | copy-out registration |
+|---|---|---|
+| DEVICE `_nv060941rm` | `0x1e4b50`, hdr `0x10`, entry `0x40`, fb `0x810` | none |
+| RAIL `_nv060968rm` | `0x1e5770`, hdr `0x20`, entry `0x50`, fb `0xa20` | `0x1e6da0`, hdr `0x10`, entry `0x60`, fb `0xc10` |
+| POLICY `_nv060945rm` | `0x1e5360`, hdr `0x10`, entry `0x20`, fb `0x410` | `0x1e6190`, hdr `0x10`, entry `0x60`, fb `0xc10` |
+
+`_nv017931rm(hdr, group, entry, fb)` stores `group+0 = 0`,
+`group+2 = max(hdr, entry)`, `group+4 = surface_offset` (the first stack
+argument: `0x1e4b50`/`0x1e5770`/`0x1e6da0`/`0x1e5360`/`0x1e6190`) and
+`group+8 = fb_bytes`; the class is the byte the constructor stores at
+`group+3` (`0x13`, `0x12`, `0x14`). The second descriptor is the
+**copy-out** target, not a second group to fill: `_nv012207rm` takes the
+`bCopyOut` flag, flushes the primary surface with `_nv052565rm(addr, size, 0)`
+before `_nv052461rm`, and after the submit re-reads `param_1+4/+8` and calls
+`_nv052565rm(..., 1)` to invalidate/read the copy-out region. `_nv060700rm`
+passes `bCopyOut = 1` for all three posts.
+
+So `pmu_objvolt::secondary_implemented() == false` was the wrong gate: there is
+nothing for the driver to write in the secondaries. The `+0x152` construction
+gate should require the five regions to be **mapped** in the super surface
+(`0x207a00` covers them: policy `0x1e5360+0x410 = 0x1e5770`, rail
+`0x1e5770+0xa20 = 0x1e6190`, policy copy-out `0x1e6190+0xc10 = 0x1e6da0`,
+rail copy-out `0x1e6da0+0xc10 = 0x1e79b0`), plus the primary layouts and at
+least one active VBIOS device. The RPC format our driver already sends is
+right: `[0]=0`, `[1]=unit`, `[2]=function`, `[0x10]=class` (the class is
+`group+3`; there is no copy-out byte in the RPC).
+
+## 2026-12-03: the client list is a driver-side work queue
+
+`_nv053004rm(list_id)` / `_nv053003rm(list_id)` are the **dequeue-and-run**
+halves of a driver-side task queue, not a PMU client registry:
+
+- `_nv052999rm(queue, task)` allocates a queue node (`_nv042687rm`), takes a
+  0x40-bit slot bitmap, stores the task function pointer at node `+0x18`,
+  enqueues it with `_nv042700rm` and registers the node in the bitmap at
+  `client+0x48` with `_nv017882rm`.
+- `_nv053004rm` walks the same nodes and calls `node+0x18` when the node's
+  index reaches its count; `_nv053003rm` is the other half (it runs the
+  full node and holds the result). `_nv051824rm` first drains the queued
+  tasks, then walks the real client list at `PMU+0x18d8` and calls each
+  client's `vtable+0x68`.
+
+So the PMU never sees a "client list": the PMU-visible state is the group
+surfaces plus the RPCs the tasks and constructors issue. `_nv016598rm`
+(`GpuPrereqInit(bLoad)`) is the exact order: `_nv060700rm` posts the three
+VOLT groups, `_nv060702rm` issues `VOLT_LOAD`, then `_nv053004rm` runs the
+queued init tasks. Porting the queue machinery is therefore optional; the
+mandatory work is the **surface contents** (VBIOS-driven entry writers) and
+the placement.
+
+Placement: `_nv051824rm` runs from the INIT interrupt pass, i.e. from
+`receive_init` after the bootstrap message is consumed and `ready` is set.
+Our `Io::init_done` hook is that exact point, but it currently does nothing
+for VOLT (the earlier attempt predates the `init_done(transport)` signature
+and timed out on the first Perf group). The post-`wait_init` and post-FECS
+placements have been tried and halt at `PC 0x560`; the in-INIT-message
+placement is the only OEM-supported one not yet exercised with the fixed
+signature. Next window: `v100_p0_volt_uv=768750 volt_groups=1 volt_init=1`
+(and separately `volt_probe=1`) to compare the in-message post against the
+read-only probe.
+
+## Why the P0-table path cannot substitute for VOLT
+
+`gv100_p0_boost::cap_gpc_ndiv` already has a stock-point opt-in
+(`voyager_stock_turbo`), but `pmu_bringup` refuses it when
+`VID0_PRIV_LEVEL_MASK` (`0x20324`) reports the Level-3 lock: on this board
+the value is `0x8f`, so the CPU VID-duty write is dropped by hardware and
+1380 MHz would run at the 718750 uV boot point. The check is
+`vid_writes_locked(priv)` -> the stock-turbo branch is skipped, not just
+logged. So the 1380 point needs the PMU VOLT overlay; there is no
+software-only substitute.
+
+### `volt_init` (added 2026-12-03)
+
+`pmu_bringup::PmuIo::init_done` now runs the three VOLT group posts,
+`VOLT_LOAD` and the GET/SET sequence when `volt_groups=1 volt_init=1` (and
+`runtime_engines=1`, `v100_p0_volt_uv != 0`). This is the `_nv051824rm` /
+`_nv016598rm` placement: `receive_init` has consumed the bootstrap message
+and set `ready`, so `execute` is legal on the same transport. The
+`volt_attempted` flag keeps the later post-`wait_init`/post-FECS copies from
+running a second time. The group surfaces are bounds-checked against
+`fixed.surface_bytes` before the first post (all five `_nv017931rm`
+registrations must fit), and each of the six surface writes now aborts the
+VOLT path with a CMDSTEP `0x21..0x26` entry instead of being ignored.
+
+Next window (single variable against the #353 halt): `v100_p0_volt_uv=768750
+volt_groups=1 volt_init=1 runtime_engines=1`, first open through
+`tools/rmapi_namespace_launcher.py` + `nvidia-smi`, `dmesg` captured from
+before the open. A success shows `PMU CMDSTEP` statuses `0` and a
+`pwm_before -> pwm_after` duty change; a halt shows the group's CMDSTEP
+`0xd6` plus the EXCI/PC dump, and `414300ff` decides the rollback.

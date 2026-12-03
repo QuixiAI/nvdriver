@@ -69,7 +69,8 @@ use nv_rs_core::{
         firmware_unpack::{self, Workspace},
         gr_fecs_start as fecs, gr_level, intr_table, level_guard, nvdec_hs_inputs as constructed,
         nvdec_hs_run as flcn, pmgr_i2c, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service, pmu_level,
-        pmu_init_groups, pmu_ls_start, pmu_pmgr, pmu_surface_size, pmu_unload, pmu_volt,
+        pmu_init_groups, pmu_ls_start, pmu_objvolt, pmu_pmgr, pmu_surface_size, pmu_unload,
+        pmu_volt,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -99,6 +100,7 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_volt_groups() -> bool;
+    fn nv_rs_volt_init() -> bool;
     fn nv_rs_volt_early() -> bool;
     fn nv_rs_init_groups() -> bool;
     fn nv_rs_volt_probe() -> bool;
@@ -1348,15 +1350,29 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     }
     /// `_nv051824rm`: after the bootstrap message the OEM runs
     /// `_nv053004rm(…, 0x2d)` and the client list before the PMU leaves INIT.
-    /// The OBJVOLT client is the one this level owns, and its group post must
-    /// happen here; posting after `wait_init` is the placement that halted the
-    /// PMU at PC 0x560. `transport` is the one whose `receive_init` called
-    /// back, so the post uses it directly instead of re-entering the field.
+    /// `_nv016598rm` posts the three VOLT groups, issues `VOLT_LOAD` and drains
+    /// the queued init tasks from this callback. `transport` is the one whose
+    /// `receive_init` called back, so the post uses it directly instead of
+    /// re-entering the field. `volt_init` selects this placement; the
+    /// post-`wait_init` and post-FECS variants remain for comparison.
     fn init_done(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        // _nv016598rm posts the client groups after the PMU is initialized,
-        // not inside the bootstrap message. The post-init path below does
-        // that; a synchronous LPQ post here timed out at the first Perf
-        // group and left the PMU halted.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
+            if override_uv != 0
+                && !*field!(self, volt_attempted)
+                && unsafe { nv_rs_runtime_engines() }
+                && unsafe { nv_rs_volt_groups() }
+                && unsafe { nv_rs_volt_init() }
+            {
+                let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                let (raised, live) =
+                    runtime_pmu_volt_init_and_scale(self, transport, req_volt_uv);
+                *field!(self, volt_raised) = raised;
+                *field!(self, live_volt_uv) = live;
+                *field!(self, volt_attempted) = true;
+            }
+        }
         let _ = transport;
         Ok(())
     }
@@ -4065,6 +4081,24 @@ fn runtime_pmu_volt_init_and_scale(
         return (false, pmu_volt::BOOT_VOLT_UV);
     }
 
+    // `+0x152`: the five `_nv017931rm` registrations must fit the mapped
+    // super surface. `_nv017933rm` resolves `surface_base + group+4` without
+    // a bounds check, so an unmapped copy-out region would let the PMU read
+    // or write outside the allocation.
+    let surface_bytes = u32::try_from(io.parts.fixed.surface_bytes).unwrap_or(u32::MAX);
+    if !pmu_objvolt::regions_within(surface_bytes) {
+        unsafe {
+            nv_rs_cmd_step_log(
+                gpu_id,
+                u32::from(pmu_volt::UNIT_VOLT),
+                0,
+                0x20,
+                0x40,
+            );
+        }
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
+
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
 
@@ -4097,15 +4131,31 @@ fn runtime_pmu_volt_init_and_scale(
     let mut dev_ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
     let volt_config = pmu_volt::VbiosVoltConfig::gv100_v100_pcie();
     pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, &volt_config);
-    let _ = io
+    let dev_written = io
         .surface_at(pmu_volt::SS_OFF_VOLT_DEVICE_SET, dev_hdr.len())
-        .and_then(|at| io.bar2_bytes(at, dev_hdr.len(), |i| black_box(dev_hdr[i])));
-    let _ = io
+        .and_then(|at| io.bar2_bytes(at, dev_hdr.len(), |i| black_box(dev_hdr[i])))
+        .is_ok();
+    if !dev_written {
+        unsafe {
+            nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x21, 0x40);
+        }
+        *field!(io, budget) = saved_budget;
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
+    let dev_written = io
         .surface_at(
             pmu_volt::SS_OFF_VOLT_DEVICE_SET + pmu_volt::VOLT_DEVICE_HDR_BYTES as u32,
             dev_ent.len(),
         )
-        .and_then(|at| io.bar2_bytes(at, dev_ent.len(), |i| black_box(dev_ent[i])));
+        .and_then(|at| io.bar2_bytes(at, dev_ent.len(), |i| black_box(dev_ent[i])))
+        .is_ok();
+    if !dev_written {
+        unsafe {
+            nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x22, 0x40);
+        }
+        *field!(io, budget) = saved_budget;
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
     let mut dev_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_DEVICE);
     let dev_st = match {
         transport.execute_with_scratch_data(
@@ -4124,15 +4174,31 @@ fn runtime_pmu_volt_init_and_scale(
     pmu_volt::write_volt_rail_grp_hdr(&mut rail_hdr, 0x01, 0x01);
     let mut rail_ent = [0u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES];
     pmu_volt::write_volt_rail_logic_entry(&mut rail_ent, hw_boot_uv);
-    let _ = io
+    let rail_written = io
         .surface_at(pmu_volt::SS_OFF_VOLT_RAIL_SET, rail_hdr.len())
-        .and_then(|at| io.bar2_bytes(at, rail_hdr.len(), |i| black_box(rail_hdr[i])));
-    let _ = io
+        .and_then(|at| io.bar2_bytes(at, rail_hdr.len(), |i| black_box(rail_hdr[i])))
+        .is_ok();
+    if !rail_written {
+        unsafe {
+            nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x23, 0x40);
+        }
+        *field!(io, budget) = saved_budget;
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
+    let rail_written = io
         .surface_at(
             pmu_volt::SS_OFF_VOLT_RAIL_SET + pmu_volt::VOLT_RAIL_HDR_BYTES as u32,
             rail_ent.len(),
         )
-        .and_then(|at| io.bar2_bytes(at, rail_ent.len(), |i| black_box(rail_ent[i])));
+        .and_then(|at| io.bar2_bytes(at, rail_ent.len(), |i| black_box(rail_ent[i])))
+        .is_ok();
+    if !rail_written {
+        unsafe {
+            nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x24, 0x40);
+        }
+        *field!(io, budget) = saved_budget;
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
     let mut rail_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_RAIL);
     let rail_st = match {
         transport.execute_with_scratch_data(
@@ -4151,15 +4217,31 @@ fn runtime_pmu_volt_init_and_scale(
     pmu_volt::write_volt_policy_grp_hdr(&mut pol_hdr, 0x01, 0x00);
     let mut pol_ent = [0u8; pmu_volt::VOLT_POLICY_ENTRY_BYTES];
     pmu_volt::write_volt_policy_single_rail_entry(&mut pol_ent, 0x00);
-    let _ = io
+    let pol_written = io
         .surface_at(pmu_volt::SS_OFF_VOLT_POLICY_SET, pol_hdr.len())
-        .and_then(|at| io.bar2_bytes(at, pol_hdr.len(), |i| black_box(pol_hdr[i])));
-    let _ = io
+        .and_then(|at| io.bar2_bytes(at, pol_hdr.len(), |i| black_box(pol_hdr[i])))
+        .is_ok();
+    if !pol_written {
+        unsafe {
+            nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x25, 0x40);
+        }
+        *field!(io, budget) = saved_budget;
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
+    let pol_written = io
         .surface_at(
             pmu_volt::SS_OFF_VOLT_POLICY_SET + pmu_volt::VOLT_POLICY_HDR_BYTES as u32,
             pol_ent.len(),
         )
-        .and_then(|at| io.bar2_bytes(at, pol_ent.len(), |i| black_box(pol_ent[i])));
+        .and_then(|at| io.bar2_bytes(at, pol_ent.len(), |i| black_box(pol_ent[i])))
+        .is_ok();
+    if !pol_written {
+        unsafe {
+            nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x26, 0x40);
+        }
+        *field!(io, budget) = saved_budget;
+        return (false, pmu_volt::BOOT_VOLT_UV);
+    }
     let mut pol_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_POLICY);
     let pol_st = match {
         transport.execute_with_scratch_data(
