@@ -656,5 +656,36 @@ mod tests {
         };
         inspect_p104_cold_devinit(&mut io, &raw).expect("board layout fits the PIO ports");
         assert!(io.writes.is_empty() && !io.consumed);
+
+        // The separate stock host-DMA format is a reference for offline
+        // comparison. This fixture does not authorize either DMA or a launch.
+        let image = vbios_devinit::parse_devinit_from_rom(&raw).expect("stock-format view");
+        assert_eq!(
+            (image.ucode_rom_offset, image.tables_rom_off, image.scripts_rom_off),
+            (0x29550, 0x4972, 0x8453),
+        );
+        let mut code = vec![0xa5; 0x3e00];
+        let mut data = vec![0xa5; 0x5400];
+        let packed = vbios_devinit::pack_devinit_buffers(&raw, &image, &mut code, &mut data)
+            .expect("board ROM fits the stock host-DMA packing");
+        assert_eq!(
+            packed,
+            vbios_devinit::PackedDevinit {
+                code_buf_size: 0x3e00,
+                data_buf_size: 0x5400,
+                non_sec_code_off: 0,
+                non_sec_code_size: 0x100,
+                sec_code_off: 0x100,
+                sec_code_size: 0x3d00,
+            }
+        );
+        assert_eq!(&code[..0x3d30], &raw[0x29550..0x2d280]);
+        assert_eq!(&code[0x3d30..], &[0; 0xd0]);
+        assert_eq!(&data[..0x2f8], &raw[0x2d280..0x2d578]);
+        assert_eq!(&data[0x2f8..0x2fc], &[0; 4]);
+        assert_eq!(&data[0x2fc..0x500], &raw[0x2d57c..0x2d780]);
+        assert_eq!(&data[0x500..0xb00], &raw[0x4972..0x4f72]);
+        assert_eq!(&data[0xb00..0x53cd], &raw[0x8453..0xcd20]);
+        assert_eq!(&data[0x53cd..], &[0; 0x33]);
     }
 }
