@@ -99,6 +99,14 @@ Done today:
   not the transport. Documented in `pmu-ucode-copyout.md`.
 - The VOLT type check at `0x25d80` is a single byte compare with 2.
 
+## 23:50 UTC — ucode VOLT type check clarified
+
+- `volt-region.txt` confirms `0x1e4b50` (VOLT_DEVICE) and `0x1e5770`
+  (VOLT_RAIL) in the ucode.
+- The `0x25d80` byte==2 check is on the internal request object, **not**
+  the surface entry. The stock surface entry byte 0 is 3, matching our
+  writer; do not change it to 2.
+
 ## Next
 
 1. Read `volt-region.txt` for the func-2 handler.

@@ -53,11 +53,20 @@ still does not match what the ucode expects for four type-2 devices.
 ...
 ```
 
-This matches the earlier finding: the VOLT handler expects a `+0x152`
-object whose byte at `r12` is `2`. The host-side probe read
-`D[0x528] = 0x102` (low byte 2) but the PMU still fell through, so the
-probe's DMEM address/base was wrong, not the ucode check. The ucode
-confirms the check itself is a single byte compare.
+This matches the earlier finding: the VOLT handler checks a byte at
+`r12` against `2`. The host-side probe read `D[0x528] = 0x102` (low byte
+2) but the PMU still fell through, so the probe's DMEM address/base was
+wrong, not the ucode check.
+
+**Do not change the surface entry's byte 0 to 2.** The stock surface
+read-back (issue #136) starts `03 .. 80, 300000, ...`; byte 0 is the
+board object's `super.type` (3), and our `write_volt_device_pwm_entry`
+matches it. The ucode's `== 2` check is on the internal request object,
+not the surface entry. The earlier "one-byte test" idea was a misread.
+
+The same region independently confirms the super-surface offsets used
+by the driver: `0x1e4b50` (VOLT_DEVICE) at `0x25efa` and `0x1e5770`
+(VOLT_RAIL) at `0x25e26`.
 
 ## Consequence
 
