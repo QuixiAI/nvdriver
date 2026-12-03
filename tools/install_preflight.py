@@ -85,7 +85,7 @@ def pci_devices(sys_root):
     devices = []
     unidentified = []
     for entry in entries:
-        if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", entry.name):
+        if not re.fullmatch(r"[0-9a-fA-F]{4,}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", entry.name):
             continue
         vendor = read_text(entry / "vendor")
         if vendor is None:
@@ -142,6 +142,17 @@ def rust_fallback_available():
         return False
 
 
+def rust_override_available():
+    """Check a configured compiler executable without invoking or reporting it."""
+    override = os.environ.get("RUSTC")
+    if not override:
+        return False
+    try:
+        return shutil.which(override) is not None
+    except (OSError, ValueError):
+        return False
+
+
 def collect(release, output, sys_root=Path("/sys"),
             firmware_root=Path("/lib/firmware"), which=shutil.which):
     files = {name: file_state(output / name) for name in (
@@ -156,6 +167,7 @@ def collect(release, output, sys_root=Path("/sys"),
         "rustc": rust_fallback_available(),
         "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")),
     }
+    overrides = {"rustc": rust_override_available()}
     missing = []
     warnings = []
     for name in ("Makefile", "include/config/auto.conf", "include/generated/autoconf.h"):
@@ -172,7 +184,7 @@ def collect(release, output, sys_root=Path("/sys"),
     if config_source is None:
         warnings.append("Kernel configuration not readable; mitigation/compiler detection unverified")
     for name in ("make", "rustc", "modinfo"):
-        if not tools[name] and not fallback_tools.get(name, False):
+        if not (tools[name] or fallback_tools.get(name, False) or overrides.get(name, False)):
             missing.append(f"Required build/inspection command not found: {name}")
     if config.get("CONFIG_CC_IS_CLANG") == "y" and not tools["clang"]:
         warnings.append("Target kernel uses Clang; ensure LLVM toolchain or explicit compiler overrides")
@@ -199,6 +211,7 @@ def collect(release, output, sys_root=Path("/sys"),
                          "config_source": config_source,
                          "flags": {flag: config.get(flag) for flag in KERNEL_FLAGS}},
         "commands_on_path": tools, "command_fallbacks": fallback_tools,
+        "command_overrides": overrides,
         "secure_boot": sb,
         "runtime_lockdown": read_text(sys_root / "kernel/security/lockdown"),
         "runtime_signature_enforcement": read_text(sys_root / "module/module/parameters/sig_enforce"),
