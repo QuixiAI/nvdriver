@@ -1,0 +1,92 @@
+# THERM (unit 0x14) and CLK (unit 0x0d) INIT groups
+
+Evidence: Cool3reeze's VFIO trace of stock 580.178.04 (issue #136 comment
+`7390853459`), the `_nv017931rm` class map (`group-class-map.txt`), and the
+constructor disassembly. Labels: [T] trace, [O] object, [I] inference.
+
+## OEM command order (trace)
+
+```
+17-19  unit 0x0e  group SETs classes 0x13, 0x12, 0x14   (VOLT)
+20     unit 0x0e  func 3                                (LOAD)
+21     unit 0x0e  func 4                                (GET)
+22     unit 0x14  func 6
+23     unit 0x14  func 3
+24-27  unit 0x14  group SETs classes 0x25,0x22,0x23,0x24 (THERM)
+28     unit 0x14  func 0x0a
+29     unit 0x14  func 4
+30-34  unit 0x0d  group SETs classes 1,2,3,4,5          (CLK)
+35-36  unit 0x0d  func 0x0a
+37     unit 0x0d  class 6 group SET
+38     unit 0x13  func 2                                (PERF)
+```
+
+The late SET (#259) is preceded by #257 (unit 0x0e func 5) and #258
+(unit 0x0d func 0x0b). Nothing in 17-38 is a SET.
+
+## THERM registrations (unit 0x14)
+
+Each constructor registers a primary SET group and a copy-out of the same
+class. Primary = first `_nv017931rm` call [I].
+
+| class | primary surface | size | slots | constructor |
+|---|---|---|---|---|
+| `0x25` | `0x3c8c0` | `0x220` | `0x10` | `_nv059442rm` |
+| `0x22` | `0x3c4b0` | `0x410` | `0x20` | `_nv059036rm` |
+| `0x23` | `0x394b0` | `0x3000` | `0x30` | `_nv058901rm` |
+| `0x24` | `0x3cae0` | `0x1250` | `0x90` | `_nv059151rm` |
+
+Copy-outs: `0x41d20/0x410/0x20`, `0x43850/0x210/0x10`,
+`0x3dd30/0x3ff0/0x40`, `0x42130/0x1720/0xb0`.
+
+The trace's four THERM classes are exactly `0x25,0x22,0x23,0x24`, so
+unit `0x14` = THERM is confirmed [T+O]. The primary surfaces are the
+`0x39-0x3c` cluster; the `0x3d-0x43` cluster holds the copy-outs.
+
+## CLK registrations (unit 0x0d)
+
+| class | primary surface | size | slots | constructor |
+|---|---|---|---|---|
+| `0x01` | `0x79d30` | `0x3270` | `0x190` | `_nv020295rm` |
+| `0x02` | `0x7f3f0` | `0xaf80` | `0xb0` | `_nv020005rm` |
+| `0x03` | `0x79500` | `0x830` | `0x40` | `_nv020139rm` |
+| `0x04` | `0x7ebc0` | `0x830` | `0x40` | `_nv020625rm` |
+| `0x05` | `0x8a370` | `0x20220` | `0x20` | `_nv020041rm` (variant A) |
+| `0x05` | `0x8a370` | `0x10110` | `0x20` | `_nv020035rm` (variant B) |
+| `0x06` | `0x7cfa0` | `0x1c20` | `0xe0` | `_nv019994rm` |
+
+Copy-outs: `0x27a0c0/0x430/0x20`, `0x159280/0x1020/0x10`,
+`0xaabc0/0x610/0x30`, `0xac840/0xc410/0x620`, `0xb8c50` (two sizes),
+plus `0x542000/0x10610/0x830` (a third class-4 registration whose unit/
+class byte was not captured).
+
+The trace's classes 1-5 and 6 match the registrations, so unit `0x0d` =
+CLK is confirmed [T+O].
+
+### Open: the class 5 size variant
+
+Two constructors register the same surface `0x8a370` with different
+sizes (`0x20220` vs `0x10110`). They are alternative shapes selected by
+GPU/config; which one runs on a V100-PCIE-32GB is not yet known. The
+trace's #34 request length would settle it (ask Cool3reeze). Do not post
+class 5 until then.
+
+## Missing payloads
+
+The trace gives the class IDs but not the bytes for:
+
+- unit `0x14` funcs 6, 3, `0x0a`, 4;
+- unit `0x0d` funcs `0x0a` (two) and `0x0b` (#258);
+- the group SET entries for every class above.
+
+Only the group SET surfaces/classes are known. Posting empty headers is
+not the stock shape; the PMU may accept the header but the SET handler
+will not find the objects it needs.
+
+## Consequence
+
+Implement the confirmed THERM groups first (classes 0x25,0x22,0x23,0x24
+with the primary surfaces) behind a default-off switch. CLK classes 1-4
+and 6 are usable if their entries can be built; class 5 waits for the
+size answer. No hardware until the off-line headers are validated against
+the VBIOS tables and the user approves a window.
