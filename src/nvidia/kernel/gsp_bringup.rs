@@ -2928,13 +2928,12 @@ impl LiveGspSession {
     }
 
     #[inline(never)]
-    fn free_client_if_registered(&mut self, client: u32) {
-        if !self.active
-            || self.pci.is_null()
-            || self.workspace.is_null()
-            || !self.has_client(client)
-        {
-            return;
+    fn free_client_if_registered(&mut self, client: u32) -> Result<(), NvStatus> {
+        if !self.active || !self.has_client(client) {
+            return Ok(());
+        }
+        if self.pci.is_null() || self.workspace.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
         let ws = unsafe { &mut *self.workspace };
         let mut host = GspPciHost::with_ws(self.pci, ws);
@@ -2977,12 +2976,13 @@ impl LiveGspSession {
         if st != NvStatus::OK && st != NvStatus(0x57) {
             // Leave client registration and tracking intact so a subsequent close/teardown can retry.
             unsafe { nv_rs_gsp_log(self.pci, 93, client, st.0) };
-            return;
+            return Err(st);
         }
         self.remove_client(client);
         host_flush_bus(&mut host);
         host_flush_tlb_ga102_all(&mut host);
         self.purge_client_tracking(client);
+        Ok(())
     }
 
     #[inline(never)]
@@ -4380,17 +4380,54 @@ pub fn static_info_subrevision(gpu_id: u32) -> Option<u8> {
 }
 
 #[inline(never)]
-pub fn free_client_on_all_sessions(client: u32) {
+pub fn free_client_on_all_sessions(client: u32) -> Result<(), NvStatus> {
     if client == 0 {
-        return;
+        return Ok(());
     }
     let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let mut first_err: Option<NvStatus> = None;
     for session in pool.sessions.iter_mut() {
         if session.active {
-            session.free_client_if_registered(client);
+            if let Err(st) = session.free_client_if_registered(client) {
+                if first_err.is_none() {
+                    first_err = Some(st);
+                }
+            }
         }
     }
+    match first_err {
+        Some(st) => Err(st),
+        None => Ok(()),
+    }
+}
+
+/// Returns `true` if `client` is still registered on any active GSP session or any session
+/// failed to quiesce PCI bus-mastering DMA during teardown (`dma_retained`).
+#[inline(never)]
+pub fn client_active_on_any_session_or_dma_retained(client: u32) -> bool {
+    if client == 0 {
+        return false;
+    }
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions
+        .iter()
+        .any(|s| s.dma_retained || (s.active && s.has_client(client)))
+}
+
+/// Returns `true` if `gpu_id` has an active GSP session holding `client` or failed to quiesce
+/// PCI bus-mastering DMA during teardown (`dma_retained`).
+#[inline(never)]
+pub fn gpu_has_client_or_dma_retained(gpu_id: u32, client: u32) -> bool {
+    if client == 0 {
+        return false;
+    }
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions
+        .iter()
+        .any(|s| s.gpu_id == gpu_id && (s.dma_retained || (s.active && s.has_client(client))))
 }
 
 /// # Safety
@@ -7372,7 +7409,7 @@ pub fn forward_escape_with_gpu(
             let parent = rd_u32_le(top, 4);
             let object = rd_u32_le(top, 8);
             if client != 0 && object == client {
-                session.free_client_if_registered(client);
+                let _ = session.free_client_if_registered(client);
                 None
             } else if !session.has_client(client) {
                 None

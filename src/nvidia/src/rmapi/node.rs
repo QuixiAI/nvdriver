@@ -1268,13 +1268,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let kind_override = word(top, 0x28);
         let in_va = quad(top, 0x30);
         let dev_handle = word(top, 4);
-        let dma_gpu = self
+        let explicit_dma_gpu = self
             .classes
             .memory
             .find(client, dma)
-            .map(|m| m.gpu)
-            .or_else(|| self.classes.ancestor_device(client, dma).map(|d| d.gpu_id))
-            .or_else(|| self.classes.find(client, dev_handle).map(|e| e.gpu_id));
+            .and_then(|m| (m.gpu != 0).then_some(m.gpu))
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, dma)
+                    .and_then(|d| (d.gpu_id != 0).then_some(d.gpu_id))
+            });
+        let dev_gpu = self
+            .classes
+            .find(client, dev_handle)
+            .and_then(|e| (e.gpu_id != 0).then_some(e.gpu_id));
+        if let (Some(dg), Some(hg)) = (explicit_dma_gpu, dev_gpu) {
+            if dg != hg {
+                return status::INVALID_ARGUMENT;
+            }
+        }
+        let dma_gpu = explicit_dma_gpu.or(dev_gpu);
         let (va_space_handle, virt_range, virt_kind) =
             match self.classes.memory.find(client, dma).map(|m| m.backing) {
                 Some(Backing::Virtual {
@@ -1285,15 +1298,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind),
                 _ => (0, None, 0),
             };
-        let space_pdb =
-            match self
-                .classes
-                .resolve_space_page_dir(client, va_space_handle, dev_handle, dma)
-            {
-                Some(dir) if dir.sysmem => return status::NOT_SUPPORTED,
-                Some(dir) => dir.address,
-                None => 0,
-            };
+        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_with_gpu(
+            client,
+            va_space_handle,
+            dev_handle,
+            dma,
+        ) {
+            Some((_, dir)) if dir.sysmem => return status::NOT_SUPPORTED,
+            Some((dir_gpu, dir)) => (dir_gpu, dir.address),
+            None => (0, 0),
+        };
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -1306,6 +1320,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
         // Mapping target: the GPU of the virtual (DMA) object; backing pins remain on `phys_gpu`.
         let gpu = dma_gpu.unwrap_or(phys_gpu);
+        if space_dir_gpu != 0 && space_dir_gpu != gpu {
+            return status::INVALID_ARGUMENT;
+        }
         if matches!(backing, Backing::Video { .. }) && gpu != phys_gpu {
             return status::NOT_SUPPORTED;
         }
@@ -4161,6 +4178,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.server.close_owner(owner, &mut bound)
     }
 
+    /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
+    /// OS event records so memory objects and DMA mappings stay pinned across close.
+    pub fn retain_client_owner(&mut self, client: u32, retained_owner: u64) -> bool {
+        self.classes.events.purge_client(client);
+        self.server.set_client_owner(client, retained_owner)
+    }
+
+    /// Frees a single client (and any remaining OS event records for it) using `os` and `engine`.
+    pub fn close_client_full(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+    ) -> bool {
+        self.classes.events.purge_client(client);
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        self.server.free_client_by_handle(client, &mut bound)
+    }
+
     /// Returns `true` if `client` is a live client owned by `owner`.
     pub fn client_owned_by(&self, client: u32, owner: u64) -> bool {
         self.server.client_owner(client) == Some(owner)
@@ -4355,6 +4397,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         minor: u32,
     ) -> usize {
+        self.gpu_release_full_except(os, engine, minor, |_| false)
+    }
+
+    /// [`Self::gpu_release_full`] skipping devices whose client satisfies `should_skip_client`.
+    pub fn gpu_release_full_except<F: FnMut(u32) -> bool>(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        minor: u32,
+        should_skip_client: F,
+    ) -> usize {
         let instance = self
             .gpus
             .gpu_id_of_minor(minor)
@@ -4367,7 +4420,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(instance) = instance {
             self.cache.flush(instance as u8);
         }
-        self.detach_full(os, engine, gpu_id)
+        self.detach_full_except(os, engine, gpu_id, should_skip_client)
     }
 
     /// Frees the devices bound to `gpu_id` (the GPU is going away).
@@ -4387,9 +4440,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         gpu_id: u32,
     ) -> usize {
+        self.detach_full_except(os, engine, gpu_id, |_| false)
+    }
+
+    /// [`Self::detach_full`] skipping devices whose client satisfies `should_skip_client`.
+    pub fn detach_full_except<F: FnMut(u32) -> bool>(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        mut should_skip_client: F,
+    ) -> usize {
         self.gpu_nice.remove_gpu(gpu_id);
         let mut freed = 0;
-        while let Some(device) = self.classes.device_on(gpu_id) {
+        while let Some(device) = self
+            .classes
+            .device_on_matching(gpu_id, |c| !should_skip_client(c))
+        {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,

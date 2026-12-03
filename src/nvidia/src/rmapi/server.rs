@@ -1327,6 +1327,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         freed
     }
 
+    /// Reassigns `client_handle`'s owning file token (used when remote GSP teardown fails on
+    /// close so local memory objects and DMA mappings stay pinned under a retired owner).
+    pub fn set_client_owner(&mut self, client_handle: u32, new_owner: u64) -> bool {
+        let Some(slot) = self.client_slot(client_handle) else {
+            return false;
+        };
+        if let Some(client) = self.clients[slot].as_mut() {
+            client.owner = new_owner;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Frees a single client by handle regardless of owner (used to retire retained GSP
+    /// clients once firmware confirms free or hardware teardown quiesces the GPU).
+    pub fn free_client_by_handle<O: Objects>(
+        &mut self,
+        client_handle: u32,
+        objects: &mut O,
+    ) -> bool {
+        let Some(slot) = self.client_slot(client_handle) else {
+            return false;
+        };
+        self.free_client(slot, objects);
+        true
+    }
+
     /// The checks of `_rmapiRmControl` that precede the parameter copy.
     pub fn control_plan(&self, caller: &Caller, request: &Control) -> ControlPlan {
         if is_null_command(request.cmd) {

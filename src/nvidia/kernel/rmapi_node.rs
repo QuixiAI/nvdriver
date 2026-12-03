@@ -32,6 +32,10 @@ const EINVAL: i32 = -22;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
+/// Sentinel `owner` assigned to clients whose remote GSP `FREE` failed on file close so their
+/// local memory objects and DMA mappings remain pinned until GSP confirms free or stops.
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_GSP_OWNER: u64 = u64::MAX - 1;
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
@@ -2363,6 +2367,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
                 }
+                retry_retained_gsp_clients(node_ptr);
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
@@ -3076,9 +3081,21 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
             crate::gsp_bringup::teardown_gsp_rm(gpu_id);
         }
-        // Devices bound to the GPU go first, whoever owns them.
+        // Devices bound to the GPU go first, whoever owns them (unless retained for an active
+        // or non-quiesced GSP-RM session).
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+        {
+            (&mut *node).detach_full_except(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu_id,
+                |client| {
+                    (&*node).server.client_owner(client) == Some(RETAINED_GSP_OWNER)
+                        && crate::gsp_bringup::gpu_has_client_or_dma_retained(gpu_id, client)
+                },
+            );
+            retry_retained_gsp_clients(node);
+        }
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
@@ -3846,7 +3863,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             }
                             nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::FreeRootBoth => {
                                 let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                                crate::gsp_bringup::free_client_on_all_sessions(client);
+                                if let Err(gsp_st) =
+                                    crate::gsp_bringup::free_client_on_all_sessions(client)
+                                {
+                                    let b = gsp_st.0.to_le_bytes();
+                                    top[12] = b[0];
+                                    top[13] = b[1];
+                                    top[14] = b[2];
+                                    top[15] = b[3];
+                                    return 0;
+                                }
                             }
                             nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::LocalOnly => {}
                         }
@@ -4367,6 +4393,50 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn retry_retained_gsp_clients(node: *mut Node) {
+    unsafe {
+        let mut retained = [0u32; 16];
+        let mut skip = 0usize;
+        loop {
+            let mut count = 0usize;
+            let mut seen = 0usize;
+            (&*node).for_each_client_of_owner(RETAINED_GSP_OWNER, |client| {
+                if seen >= skip && count < retained.len() {
+                    retained[count] = client;
+                    count += 1;
+                }
+                seen += 1;
+            });
+            if count == 0 {
+                break;
+            }
+            let mut freed_any = false;
+            for &client in &retained[..count] {
+                if crate::gsp_bringup::any_active_session()
+                    && crate::gsp_bringup::free_client_on_all_sessions(client).is_err()
+                {
+                    continue;
+                }
+                if crate::gsp_bringup::client_active_on_any_session_or_dma_retained(client) {
+                    continue;
+                }
+                if (&mut *node).close_client_full(
+                    &mut KernelOs,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    client,
+                ) {
+                    freed_any = true;
+                }
+            }
+            if !freed_any {
+                skip = skip.saturating_add(count);
+            }
+        }
+    }
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety
@@ -4392,16 +4462,41 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         crate::gsp_route::close(&mut (*node).gpu_nice, owner);
         #[cfg(not(nv_rs_edu_guest))]
         {
-            (&*node).server.for_each_client_of_owner(owner, |client| {
-                crate::gsp_bringup::remove_client_tracking(client);
-            });
+            retry_retained_gsp_clients(node);
+            let mut freed_gsp = 0usize;
             if crate::gsp_bringup::any_active_session() {
-                (&*node).for_each_client_of_owner(owner, |client| {
-                    crate::gsp_bringup::free_client_on_all_sessions(client);
+                let mut batch = [0u32; 16];
+                loop {
+                    let count = (&*node).clients_of_owner(owner, &mut batch);
+                    if count == 0 {
+                        break;
+                    }
+                    for &client in &batch[..count] {
+                        if crate::gsp_bringup::free_client_on_all_sessions(client).is_err() {
+                            // Remote GSP FREE failed/unconfirmed: retain the client under a dead
+                            // sentinel owner so local memory objects and DMA mappings stay pinned
+                            // until a later retry or GPU teardown quiesces GSP.
+                            let _ = (&mut *node).retain_client_owner(client, RETAINED_GSP_OWNER);
+                        } else {
+                            crate::gsp_bringup::remove_client_tracking(client);
+                            if (&mut *node).close_client_full(
+                                &mut KernelOs,
+                                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                                client,
+                            ) {
+                                freed_gsp += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                (&*node).server.for_each_client_of_owner(owner, |client| {
+                    crate::gsp_bringup::remove_client_tracking(client);
                 });
             }
-            (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner)
-                as i32
+            let freed_rest =
+                (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner);
+            (freed_gsp + freed_rest) as i32
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -4743,11 +4838,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             return EINVAL;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let freed = (&mut *node).gpu_release_full(
-            &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            minor,
-        ) as i32;
+        let freed = {
+            let gpu_id = (&*node).gpus.gpu_id_of_minor(minor);
+            (&mut *node).gpu_release_full_except(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                minor,
+                |client| {
+                    (&*node).server.client_owner(client) == Some(RETAINED_GSP_OWNER)
+                        && gpu_id.is_some_and(|gid| {
+                            crate::gsp_bringup::gpu_has_client_or_dma_retained(gid, client)
+                        })
+                },
+            ) as i32
+        };
         #[cfg(nv_rs_edu_guest)]
         let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
         #[cfg(not(nv_rs_edu_guest))]

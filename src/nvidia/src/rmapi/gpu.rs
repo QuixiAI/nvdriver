@@ -4312,6 +4312,8 @@ pub struct SemaphoreWaiter {
     pub wait_value: u64,
     pub new_value: u64,
     pub notif_handle: u64,
+    pub notif_serial: u64,
+    pub notif_file: u64,
     pub notified: bool,
 }
 
@@ -4472,10 +4474,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// The first device bound to `gpu_id`, in table order.
     pub fn device_on(&self, gpu_id: u32) -> Option<Entry> {
+        self.device_on_matching(gpu_id, |_| true)
+    }
+    /// The first device bound to `gpu_id` whose client matches `pred`, in table order.
+    pub fn device_on_matching(
+        &self,
+        gpu_id: u32,
+        mut pred: impl FnMut(u32) -> bool,
+    ) -> Option<Entry> {
         self.entries
             .iter()
             .flatten()
-            .find(|entry| entry.kind == Kind::Device && entry.gpu_id == gpu_id)
+            .find(|entry| {
+                entry.kind == Kind::Device && entry.gpu_id == gpu_id && pred(entry.client)
+            })
             .copied()
     }
     pub fn len(&self) -> usize {
@@ -5065,6 +5077,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
     ) -> Result<(), NvStatus> {
         let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
+        if size != 0 {
+            for r in self.mapper_live_maps.iter().flatten() {
+                if r.gpu_id == gpu && r.space_pdb == space_pdb && r.size != 0 {
+                    let r_end = r.va.saturating_add(r.size);
+                    if r.va < end && r_end > va {
+                        return Err(status::INVALID_ARGUMENT);
+                    }
+                }
+            }
+        }
         let mut exact_match = false;
         for slot in self.dma_maps.iter().flatten() {
             if slot.size == 0 {
@@ -5143,6 +5165,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .va
                 .checked_add(rec.size)
                 .ok_or(status::INVALID_ARGUMENT)?;
+            for r in self.mapper_live_maps.iter().flatten() {
+                if r.gpu_id == rec.gpu && r.space_pdb == rec.space_pdb && r.size != 0 {
+                    let r_end = r.va.saturating_add(r.size);
+                    if r.va < end && r_end > rec.va {
+                        return Err(status::INVALID_ARGUMENT);
+                    }
+                }
+            }
             for existing in self.dma_maps.iter().flatten() {
                 if existing.size == 0 {
                     continue;
@@ -6908,6 +6938,32 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
+    fn resolve_sem_notif_event(&self, client: u32, notif_handle: u64) -> Option<(u64, u64)> {
+        if notif_handle == 0 {
+            return None;
+        }
+        if let Some(os_ev) = self
+            .classes
+            .events
+            .os
+            .iter()
+            .flatten()
+            .find(|os_ev| os_ev.client == client && os_ev.serial == notif_handle)
+        {
+            return Some((os_ev.serial, os_ev.file));
+        }
+        let ev_handle = u32::try_from(notif_handle).ok()?;
+        let ev = self.classes.events.event(client, ev_handle)?;
+        self.classes
+            .events
+            .os
+            .iter()
+            .flatten()
+            .find(|os_ev| os_ev.client == client && os_ev.serial == ev.record)
+            .map(|os_ev| (os_ev.serial, os_ev.file))
+    }
+
+    #[inline(never)]
     fn service_sem_waiters(&mut self, client: u32, handle: u32, index: u64, _initial_val: u64) {
         let Some((sem_gpu, sem_backing)) = self
             .classes
@@ -6955,28 +7011,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 if !w.notified {
                     if w.notif_handle != 0 {
-                        self.os.signal_event(w.notif_handle);
-                        let mut file_to_post = 0u64;
-                        for os_ev in self.classes.events.os.iter().flatten() {
-                            if os_ev.serial == w.notif_handle {
-                                file_to_post = os_ev.file;
-                                break;
-                            }
-                        }
-                        if file_to_post == 0 {
-                            if let Some(ev) =
-                                self.classes.events.event(w.client, w.notif_handle as u32)
-                            {
-                                for os_ev in self.classes.events.os.iter().flatten() {
-                                    if os_ev.serial == ev.record {
-                                        file_to_post = os_ev.file;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if file_to_post != 0 {
-                            self.os.post_os_event_file(file_to_post);
+                        let still_live = w.notif_serial != 0
+                            && w.notif_file != 0
+                            && self.classes.events.os.iter().flatten().any(|os_ev| {
+                                os_ev.client == w.client
+                                    && os_ev.serial == w.notif_serial
+                                    && os_ev.file == w.notif_file
+                            });
+                        if still_live {
+                            self.os.signal_event(w.notif_handle);
+                            self.os.post_os_event_file(w.notif_file);
                         }
                     }
                     if let Some(slot) = self.classes.sem_waiters[slot_idx].as_mut() {
@@ -7206,6 +7250,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 if new_value != 0 && new_value <= wait_value {
                     return status::INVALID_STATE;
                 }
+                let (notif_serial, notif_file) = if notif_handle != 0 {
+                    let Some((serial, file)) =
+                        self.resolve_sem_notif_event(object.client, notif_handle)
+                    else {
+                        return status::OBJECT_NOT_FOUND;
+                    };
+                    (serial, file)
+                } else {
+                    (0, 0)
+                };
                 let cur_val = match self.sem_surf_slot_read(object.client, object.handle, index) {
                     Ok(v) => v,
                     Err(st) => return st,
@@ -7238,6 +7292,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     wait_value,
                     new_value,
                     notif_handle,
+                    notif_serial,
+                    notif_file,
                     notified: false,
                 });
                 if let Some(entry) = self.classes.sem_surf_mut(object.client, object.handle) {
@@ -7469,14 +7525,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
-    fn count_mapper_splits(
-        &self,
-        client: u32,
-        h_virt: u32,
-        space_pdb: u64,
-        va: u64,
-        len: u64,
-    ) -> usize {
+    fn count_mapper_splits(&self, gpu_id: u32, space_pdb: u64, va: u64, len: u64) -> usize {
         if len == 0 {
             return 0;
         }
@@ -7487,8 +7536,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .flatten()
             .filter(|r| {
                 !r.pending_cleanup
-                    && r.client == client
-                    && r.h_virt == h_virt
+                    && r.gpu_id == gpu_id
                     && r.space_pdb == space_pdb
                     && r.size != 0
                     && r.va < va
@@ -7509,14 +7557,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
-    fn retire_mapper_live_range(
-        &mut self,
-        client: u32,
-        h_virt: u32,
-        space_pdb: u64,
-        va: u64,
-        len: u64,
-    ) {
+    fn retire_mapper_live_range(&mut self, gpu_id: u32, space_pdb: u64, va: u64, len: u64) {
         if len == 0 {
             return;
         }
@@ -7526,12 +7567,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let Some(r) = self.classes.mapper_live_maps[idx] else {
                 continue;
             };
-            if r.pending_cleanup
-                || r.client != client
-                || r.h_virt != h_virt
-                || r.space_pdb != space_pdb
-                || r.size == 0
-            {
+            if r.pending_cleanup || r.gpu_id != gpu_id || r.space_pdb != space_pdb || r.size == 0 {
                 continue;
             }
             let r_end = r.va.saturating_add(r.size);
@@ -7811,8 +7847,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     #[inline(never)]
     fn rollback_scatter_map_prefix(
         &mut self,
-        client: u32,
-        h_virt: u32,
         gpu_id: u32,
         space_pdb: u64,
         va: u64,
@@ -7824,8 +7858,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let mut next_range: Option<MapperLiveRange> = None;
             for r in self.classes.mapper_live_maps.iter().flatten() {
                 if r.pending_cleanup
-                    || r.client != client
-                    || r.h_virt != h_virt
+                    || r.gpu_id != gpu_id
                     || r.space_pdb != space_pdb
                     || r.size == 0
                 {
@@ -7903,10 +7936,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let space_pdb =
             match self
                 .classes
-                .resolve_space_page_dir(client, space, mapper.device, h_virt)
+                .resolve_space_page_dir_with_gpu(client, space, mapper.device, h_virt)
             {
-                Some(dir) if dir.sysmem => return status::NOT_SUPPORTED,
-                Some(dir) => dir.address,
+                Some((_, dir)) if dir.sysmem => return status::NOT_SUPPORTED,
+                Some((dir_gpu, _)) if dir_gpu != 0 && dir_gpu != mapper.gpu_id => {
+                    return status::INVALID_ARGUMENT;
+                }
+                Some((_, dir)) => dir.address,
                 None => 0,
             };
         let pte_adjust = phys_off & 0xfff;
@@ -7953,7 +7989,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         if map_len_aligned != 0 {
             let map_end = va.saturating_add(map_len_aligned);
-            let overlaps_pending = self.classes.mapper_live_maps.iter().flatten().any(|r| {
+            let overlaps_conflict = self.classes.mapper_live_maps.iter().flatten().any(|r| {
                 r.pending_cleanup
                     && r.gpu_id == mapper.gpu_id
                     && r.space_pdb == space_pdb
@@ -7961,18 +7997,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     && r.va < map_end
                     && r.va.saturating_add(r.size) > va
             }) || self.classes.dma_maps.iter().flatten().any(|rec| {
-                rec.pending_cleanup
-                    && rec.gpu == mapper.gpu_id
+                rec.gpu == mapper.gpu_id
                     && rec.space_pdb == space_pdb
                     && rec.size != 0
                     && rec.va < map_end
                     && rec.va.saturating_add(rec.size) > va
             });
-            if overlaps_pending {
+            if overlaps_conflict {
                 return status::INVALID_ARGUMENT;
             }
             let split_count =
-                self.count_mapper_splits(client, h_virt, space_pdb, va, map_len_aligned);
+                self.count_mapper_splits(mapper.gpu_id, space_pdb, va, map_len_aligned);
             // Reserve 1 slot for the new mapping (or cleanup record) + `split_count` slots/pins
             // before taking any backing pin or writing PTEs.
             if !self.reserve_mapper_slots_and_pins(1 + split_count, 1 + split_count) {
@@ -8175,8 +8210,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                                 self.engine.take_last_map_unconfirmed(mapper.gpu_id);
                             if mapped_bytes > 0 {
                                 let rolled_back = self.rollback_scatter_map_prefix(
-                                    client,
-                                    h_virt,
                                     mapper.gpu_id,
                                     space_pdb,
                                     va,
@@ -8230,7 +8263,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return map_st;
         }
         if map_len_aligned != 0 {
-            self.retire_mapper_live_range(client, h_virt, space_pdb, va, map_len_aligned);
+            self.retire_mapper_live_range(mapper.gpu_id, space_pdb, va, map_len_aligned);
             if let Some(slot) = self.classes.mapper_live_maps.ensure_slot() {
                 *slot = Some(MapperLiveRange {
                     client,
@@ -8286,10 +8319,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let space_pdb =
             match self
                 .classes
-                .resolve_space_page_dir(client, space, mapper.device, h_virt)
+                .resolve_space_page_dir_with_gpu(client, space, mapper.device, h_virt)
             {
-                Some(dir) if dir.sysmem => return status::NOT_SUPPORTED,
-                Some(dir) => dir.address,
+                Some((_, dir)) if dir.sysmem => return status::NOT_SUPPORTED,
+                Some((dir_gpu, _)) if dir_gpu != 0 && dir_gpu != mapper.gpu_id => {
+                    return status::INVALID_ARGUMENT;
+                }
+                Some((_, dir)) => dir.address,
                 None => 0,
             };
         let Some(raw_va) = virt_range.base.checked_add(virt_off) else {
@@ -8331,6 +8367,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return status::INVALID_ARGUMENT;
             }
             let end = va.saturating_add(unmap_len_aligned);
+            let overlaps_dma = self.classes.dma_maps.iter().flatten().any(|rec| {
+                rec.gpu == mapper.gpu_id
+                    && rec.space_pdb == space_pdb
+                    && rec.size != 0
+                    && rec.va < end
+                    && rec.va.saturating_add(rec.size) > va
+            });
+            if overlaps_dma {
+                return status::INVALID_ARGUMENT;
+            }
             let split_count = self
                 .classes
                 .mapper_live_maps
@@ -8338,11 +8384,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .flatten()
                 .filter(|r| {
                     !r.pending_cleanup
-                        && r.client == client
-                        && r.h_virt == h_virt
                         && r.size != 0
                         && r.va < va
                         && r.va.saturating_add(r.size) > end
+                        && ((r.gpu_id == mapper.gpu_id && r.space_pdb == space_pdb)
+                            || (r.client == client && r.h_virt == h_virt))
                 })
                 .count();
             if split_count > 0 && !self.reserve_mapper_slots_and_pins(split_count, split_count) {
@@ -8374,19 +8420,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 if st != status::OK {
                     return st;
                 }
-                self.retire_mapper_live_range(
-                    client,
-                    h_virt,
-                    r.space_pdb,
-                    ov_start,
-                    ov_end - ov_start,
-                );
+                self.retire_mapper_live_range(r.gpu_id, r.space_pdb, ov_start, ov_end - ov_start);
             }
             let st = self.unmap_range_for_pdb(mapper.gpu_id, space_pdb, va, unmap_len_aligned);
             if st != status::OK {
                 return st;
             }
-            self.retire_mapper_live_range(client, h_virt, space_pdb, va, unmap_len_aligned);
+            self.retire_mapper_live_range(mapper.gpu_id, space_pdb, va, unmap_len_aligned);
         }
         status::OK
     }
