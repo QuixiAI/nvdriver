@@ -1085,9 +1085,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(status) => return status,
                 };
                 top[32..40].copy_from_slice(&address.to_le_bytes());
-                // A BAR1 mapping is reflected and write-combined (observed on the original:
-                // the workload's request 0xc0000 comes back as 0x010d0000).
-                set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                // Stock libcuda's full-channel USERD query keeps the default reply flags.
+                // The GPU-fd mapping still uses its existing write-combined BAR1 policy.
+                let full_userd_query = userd_block.is_some()
+                    && sent == 0
+                    && offset == 0
+                    && length == crate::fifo::USERD_BYTES as u64;
+                if !full_userd_query {
+                    set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                }
                 if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
