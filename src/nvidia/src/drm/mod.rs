@@ -241,13 +241,14 @@ pub const fn validate_gem_prime_fence_attach(
 /// `nv_drm_semsurf_fence_ctx_create_ioctl` (`nvidia-drm-fence.c:1312`).
 pub const fn validate_semsurf_fence_ctx_create(
     modeset_enabled: bool,
+    pad: u32,
     nvkms_params_ptr: u64,
     nvkms_params_size: u64,
 ) -> Result<(), i32> {
     if !modeset_enabled {
         return Err(EOPNOTSUPP);
     }
-    if nvkms_params_ptr == 0 || nvkms_params_size == 0 || nvkms_params_size > 65536 {
+    if pad != 0 || nvkms_params_ptr == 0 || nvkms_params_size == 0 || nvkms_params_size > 65536 {
         return Err(EINVAL);
     }
     Ok(())
@@ -274,10 +275,15 @@ pub const fn validate_semsurf_fence_create(
 pub const fn validate_semsurf_fence_wait(
     modeset_enabled: bool,
     fd: i32,
+    pre_wait_value: u64,
+    post_wait_value: u64,
     ctx_type: Option<GemObjectType>,
 ) -> Result<(), i32> {
     if !modeset_enabled {
         return Err(EOPNOTSUPP);
+    }
+    if pre_wait_value >= post_wait_value {
+        return Err(EINVAL);
     }
     if fd < 0 || !matches!(ctx_type, Some(GemObjectType::SemSurf)) {
         return Err(EINVAL);
@@ -451,17 +457,28 @@ mod tests {
             Ok(())
         );
 
-        assert_eq!(validate_semsurf_fence_ctx_create(true, 0x1000, 32), Ok(()));
+        assert_eq!(
+            validate_semsurf_fence_ctx_create(true, 1, 0x1000, 32),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_semsurf_fence_ctx_create(true, 0, 0x1000, 32),
+            Ok(())
+        );
         assert_eq!(
             validate_semsurf_fence_create(true, 0, Some(GemObjectType::SemSurf)),
             Ok(())
         );
         assert_eq!(
-            validate_semsurf_fence_wait(true, -1, Some(GemObjectType::SemSurf)),
+            validate_semsurf_fence_wait(true, 5, 10, 10, Some(GemObjectType::SemSurf)),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_semsurf_fence_wait(true, 5, Some(GemObjectType::SemSurf)),
+            validate_semsurf_fence_wait(true, -1, 1, 2, Some(GemObjectType::SemSurf)),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_semsurf_fence_wait(true, 5, 1, 2, Some(GemObjectType::SemSurf)),
             Ok(())
         );
         assert_eq!(

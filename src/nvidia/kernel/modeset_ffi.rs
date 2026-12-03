@@ -780,3 +780,88 @@ pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_userspace(
         Err(err) => err,
     }
 }
+
+fn gem_type_from_u32(v: u32) -> Option<nv_rs_core::drm::GemObjectType> {
+    match v {
+        0 => Some(nv_rs_core::drm::GemObjectType::NvkmsMemory),
+        1 => Some(nv_rs_core::drm::GemObjectType::DmaBuf),
+        2 => Some(nv_rs_core::drm::GemObjectType::UserMemory),
+        3 => Some(nv_rs_core::drm::GemObjectType::SemSurf),
+        4 => Some(nv_rs_core::drm::GemObjectType::PrimeFenceCtx),
+        _ => None,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CTX_CREATE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_ctx_create(
+    modeset_enabled: u8,
+    pad: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_ctx_create(
+        modeset_enabled != 0,
+        pad,
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_create(
+    modeset_enabled: u8,
+    pad: u32,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_create(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_WAIT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_wait(
+    modeset_enabled: u8,
+    fd: i32,
+    pre_wait_value: u64,
+    post_wait_value: u64,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_wait(
+        modeset_enabled != 0,
+        fd,
+        pre_wait_value,
+        post_wait_value,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_ATTACH`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_attach(
+    modeset_enabled: u8,
+    target_present: u8,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_attach(
+        modeset_enabled != 0,
+        target_present != 0,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
