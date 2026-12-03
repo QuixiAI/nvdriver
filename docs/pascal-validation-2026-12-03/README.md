@@ -1478,3 +1478,22 @@ P100 serial SHA-256:
 `8c9f81ba823dde7e6c314d6e70befdb28508b423258a95eea322f234e3fe4dc9`.
 P104 serial SHA-256:
 `3a2529e3888952194e87b457b9d7104b2b64fcb04ee101c3edcab17031203800`.
+
+### P104 normal runtime POST samples
+
+The exact `fc540dc9` diagnostic module reads POST for P104 at
+the same two checkpoints as P100. The physical P104 VFIO run
+read POST zero both before legacy initialization (`4c470380=0`)
+and after it (`4c470382=0`). Neither read reported an error.
+Late CSTATUS was also zero. The normal runtime reached enumeration
+but did not admit BAR1 USERD, then returned CUDA 801 from primary
+context retention. In the separate private stage-only test above,
+P104 reached POST 2 and CSTATUS `0x208`. The two sampled public
+checkpoints have no evidence of completed POST. Neither transfer nor
+inference was reached. Stock NVIDIA was restored without reboot.
+
+The diagnostic module passed the static gate and all 77 UVM bridge
+CRC comparisons. Module SHA-256:
+`e5d9fc584912809de9c0a299b766179242295b5fabb33839bc22b551222ecf11`.
+P104 serial SHA-256:
+`5b891471f46f92a98574ca82bd67745814a514200529e29797363229e5152ab2`.
