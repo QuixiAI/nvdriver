@@ -599,8 +599,12 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
                             s->checkpoint = GP104_PRIVATE_ACR_REJECTED;
                             error = same_owner_signed_acr(s, pci);
                             if (!error) {
-                                s->checkpoint = GP104_PRIVATE_ACR_HELD;
-                                error = -EOPNOTSUPP;
+                                error = pci_snapshot(pdev, true);
+                                s->last_post.pci_quiet = !error;
+                                if (!error) {
+                                    s->checkpoint = GP104_PRIVATE_ACR_HELD;
+                                    error = -EOPNOTSUPP;
+                                }
                             }
                         }
                     }
