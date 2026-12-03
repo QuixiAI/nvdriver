@@ -86,6 +86,8 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
     signed = mode in SIGNED_MODES
     if (signed and len(signed_inputs) != len(SIGNED_INPUTS)) or (not signed and signed_inputs):
         raise SystemExit("refused: both firmware inputs are required for signed ACR modes only")
+    if mode in RESERVATION_MODES and not reservation:
+        raise SystemExit("refused: explicit scratch parameters are required for reservation modes")
     if not qemu.is_file() or not os.access(qemu, os.X_OK):
         raise SystemExit("refused: QEMU path is not executable")
 
