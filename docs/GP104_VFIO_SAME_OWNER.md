@@ -854,3 +854,23 @@ and masks. A hard error during the second pass emits the failing
 receipt. A request wait timeout can emit the most recent incomplete
 second pass. A complete second pass allows the existing ACK and
 leaves no failure receipt.
+
+### Exact IDLESTATE 0x81 during the owned phase-5 request
+
+The physical `54bcf80` run recorded cause 3, field 4, attempted
+and valid masks `0xf`. The actual second-pass IDLESTATE was
+`0x81`; the later rejection snapshot read `1`. The Falcon
+[register map](https://github.com/envytools/envytools/blob/master/rnndb/falcon.xml#L108-L112)
+identifies offset `0x04c` as engine-dependent busy status. There
+is no GP104-specific meaning established here for bit 7.
+
+The preserved bind can accept the exact captured word `0x81`
+only in a pass that proves the fresh stock phase-5 word
+`0x008ed03d`, pending INSTANCE for the exact owned address, the
+matching request, attached zero, IRQ exactly 8, and BIND_DONE
+zero. CPUCTL, SCTL, BOOTVEC, DMACTL and ENGINE_RESET retain their
+existing equality checks. A partial request cannot authorize
+`0x81`. The repeated pre-ACK validation and the one ACK rule
+remain. Admission, pre-clear completion, and final readback
+still require zero IDLESTATE and retain the other existing
+checks. The runtime remains blocked at stage 20.

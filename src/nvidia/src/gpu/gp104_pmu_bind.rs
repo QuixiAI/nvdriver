@@ -24,6 +24,7 @@ const CPUCTL_RESET_STATE: u32 = 0x20;
 const CPUCTL_HALTED_ALIAS: u32 = flcn::CPUCTL_HALTED | flcn::CPUCTL_ALIAS_EN;
 const INSTANCE_PENDING: u32 = 1 << 31;
 const STOCK_PENDING_STATE: u32 = 0x008e_d03d;
+const STOCK_PHASE5_IDLESTATE: u32 = 0x81;
 const PMU_SCTL: u32 = pmu::PMU_BASE + 0x240;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -360,19 +361,26 @@ fn admission(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
 // instrumented pre-ACK pass. A failure records the actual read, if enabled.
 fn check_acr_state(
     checks: &mut BindChecks<'_, impl RegisterIo>,
-    binding: bool,
-) -> Result<(), NvStatus> {
+    accept_idle: impl FnOnce(u32) -> bool,
+) -> Result<u32, NvStatus> {
     checks.check(AckField::Control, |value| value == CPUCTL_HALTED_ALIAS)?;
     checks.check(AckField::Security, |value| value == 0x7021)?;
     checks.check(AckField::Boot, |value| value == 0x5e00)?;
-    // Physical 34f585a reports IDLESTATE bit 0 during the pending bind.
-    checks.check(AckField::Idle, |value| value <= u32::from(binding))?;
+    let idle = checks.read(AckField::Idle)?;
+    checks.require(AckField::Idle, accept_idle(idle))?;
     checks.check(AckField::Dma, |value| value == 1)?;
-    checks.check(AckField::Reset, |value| value == 0)
+    checks.check(AckField::Reset, |value| value == 0)?;
+    Ok(idle)
 }
 
-fn preserved_acr_state(io: &mut impl RegisterIo, binding: bool) -> Result<(), NvStatus> {
-    check_acr_state(&mut BindChecks { io, sample: None }, binding)
+fn preserved_acr_state(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    check_acr_state(&mut BindChecks { io, sample: None }, |idle| idle == 0).map(|_| ())
+}
+
+// The idle sample is provisional. If it is 0x81, the caller must
+// prove the exact fresh phase-5 context in the same validation pass.
+fn check_pending_acr_state(checks: &mut BindChecks<'_, impl RegisterIo>) -> Result<u32, NvStatus> {
+    check_acr_state(checks, |idle| matches!(idle, 0 | 1 | STOCK_PHASE5_IDLESTATE))
 }
 
 fn admit(io: &mut impl RegisterIo, policy: ResetPolicy) -> Result<u32, NvStatus> {
@@ -380,7 +388,7 @@ fn admit(io: &mut impl RegisterIo, policy: ResetPolicy) -> Result<u32, NvStatus>
         ResetPolicy::Existing => admission(io),
         ResetPolicy::PreserveAcrState => {
             require(unbound(io)? == 0)?;
-            preserved_acr_state(io, false)?;
+            preserved_acr_state(io)?;
             Ok(CPUCTL_HALTED_ALIAS)
         }
     }
@@ -449,6 +457,7 @@ fn bind_idle(
 fn stock_unattached(
     checks: &mut BindChecks<'_, impl RegisterIo>,
     word: u32,
+    require_pending: bool,
 ) -> Result<(bool, bool), NvStatus> {
     let request = checks.read(AckField::Request)?;
     let attached = checks.read(AckField::Attached)?;
@@ -456,7 +465,10 @@ fn stock_unattached(
     let irq = checks.read(AckField::Irq)?;
     checks.require(AckField::Request, request == 0 || request == word)?;
     checks.require(AckField::Attached, attached == 0)?;
-    checks.require(AckField::Instance, instance == word || instance == (word | INSTANCE_PENDING))?;
+    checks.require(
+        AckField::Instance,
+        instance == (word | INSTANCE_PENDING) || (!require_pending && instance == word),
+    )?;
     checks.require(AckField::Irq, irq & !pmu::IRQ_CONTEXT_SWITCH == 0)?;
     Ok((request == word, irq == pmu::IRQ_CONTEXT_SWITCH))
 }
@@ -465,8 +477,10 @@ fn stock_request_ready(
     checks: &mut BindChecks<'_, impl RegisterIo>,
     word: u32,
     before: u32,
+    idle: u32,
 ) -> Result<bool, NvStatus> {
-    let (owned_request, context_irq) = stock_unattached(checks, word)?;
+    let require_pending = idle == STOCK_PHASE5_IDLESTATE;
+    let (owned_request, context_irq) = stock_unattached(checks, word, require_pending)?;
     checks.check(AckField::Done, |value| value == 0)?;
     let state = checks.read(AckField::State)?;
     checks.require(AckField::State, state == STOCK_PENDING_STATE || (state == before && state & 0x7002 == 0))?;
@@ -475,7 +489,9 @@ fn stock_request_ready(
             | (u32::from(!context_irq) << 1)
             | (u32::from(state != STOCK_PENDING_STATE) << 2);
     }
-    Ok(owned_request && context_irq && state == STOCK_PENDING_STATE)
+    let ready = owned_request && context_irq && state == STOCK_PENDING_STATE;
+    checks.require(AckField::Idle, !require_pending || ready)?;
+    Ok(ready)
 }
 
 fn stock_attached(io: &mut impl RegisterIo, word: u32) -> Result<(), NvStatus> {
@@ -504,14 +520,14 @@ fn bind_preserved(
     let itfen = read(io, pmu::ITFEN)?;
     io.write32(pmu::ITFEN, itfen | 1)?;
     *stage = Stage::StockAfterItfen;
-    preserved_acr_state(io, false)?;
+    preserved_acr_state(io)?;
     require(unbound(io)? == 0)?;
 
     *stage = Stage::StockDebug;
     let debug = read(io, pmu::DEBUG1)?;
     io.write32(pmu::DEBUG1, debug | 0x1_0000)?;
     *stage = Stage::StockAfterDebug;
-    preserved_acr_state(io, false)?;
+    preserved_acr_state(io)?;
     require(unbound(io)? == 0)?;
 
     // Neither phase 5 nor a foreign context may predate this INSTANCE write.
@@ -521,8 +537,13 @@ fn bind_preserved(
     *stage = Stage::StockInstance;
     io.write32(pmu::INSTANCE, word)?;
     *stage = Stage::StockAfterInstance;
-    preserved_acr_state(io, true)?;
-    stock_unattached(&mut BindChecks { io, sample: None }, word)?;
+    let mut checks = BindChecks { io, sample: None };
+    let idle = check_pending_acr_state(&mut checks)?;
+    if idle == STOCK_PHASE5_IDLESTATE {
+        stock_request_ready(&mut checks, word, before, idle)?;
+    } else {
+        stock_unattached(&mut checks, word, false)?;
+    }
 
     *stage = Stage::StockWaitRequest;
     let mut acknowledged = false;
@@ -533,7 +554,7 @@ fn bind_preserved(
             if state & 2 != 0 {
                 require(phase == 0)?;
                 *stage = Stage::StockBeforeIrqClear;
-                preserved_acr_state(io, false)?;
+                preserved_acr_state(io)?;
                 stock_attached(io, word)?;
                 require(read(io, pmu::BIND_STATE)? & 0x7002 == 2)?;
                 *stage = Stage::StockIrqClear;
@@ -542,12 +563,13 @@ fn bind_preserved(
             require(phase != 2)?;
         } else {
             // The owned request and its IRQ may appear in different reads.
-            preserved_acr_state(io, true)?;
-            if stock_request_ready(&mut BindChecks { io, sample: None }, word, before)? {
+            let mut checks = BindChecks { io, sample: None };
+            let idle = check_pending_acr_state(&mut checks)?;
+            if stock_request_ready(&mut checks, word, before, idle)? {
                 *stage = Stage::StockBeforeAck;
                 let mut checks = BindChecks { io, sample: Some(pre_ack.insert(PreAckSample::new())) };
-                check_acr_state(&mut checks, true)?;
-                if stock_request_ready(&mut checks, word, before)? {
+                let idle = check_pending_acr_state(&mut checks)?;
+                if stock_request_ready(&mut checks, word, before, idle)? {
                     *pre_ack = None;
                     *stage = Stage::StockAck;
                     io.write32(pmu::CTXACK, 2)?;
@@ -643,7 +665,7 @@ pub fn bind(
         let irq = unbound(io)?;
         if preserve {
             require(irq == 0)?;
-            preserved_acr_state(io, false)?;
+            preserved_acr_state(io)?;
         } else {
             stopped(io, allow_reset_state)?;
         }
@@ -666,7 +688,7 @@ pub fn bind(
         )?;
         if preserve {
             require(read(io, PMU_IRQ_STATUS)? == 0 && read(io, pmu::BIND_STATE)? & 0x7002 == 2)?;
-            preserved_acr_state(io, false)?;
+            preserved_acr_state(io)?;
         } else {
             stopped(io, allow_reset_state)?;
         }

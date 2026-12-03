@@ -444,6 +444,7 @@ fn reset_free_gp104_refuses_mismatched_entry_without_writes_or_fallback() {
         (pmu::BOOTVEC, 0xbadf_1301),
         (pmu::DMACTL, 3),
         (pmu::IDLESTATE, 1),
+        (pmu::IDLESTATE, 0x81),
         (pmu::ENGINE_RESET, 1),
         (PMU_IRQ_STATUS, 0x40),
         (pmu::INSTANCE, place.instance()),
@@ -691,7 +692,9 @@ fn reset_free_gp104_waits_for_staggered_request_before_ack() {
 struct SecondCheckFault {
     device: Device,
     fault: Option<(u32, Result<u32, NvStatus>)>,
+    followup: Option<(u32, Result<u32, NvStatus>)>,
     persist: bool,
+    clear_idle_on_ack: bool,
     instance_written: bool,
     armed: bool,
 }
@@ -701,7 +704,7 @@ impl RegisterIo for SecondCheckFault {
         if self.armed {
             if let Some((register, value)) = self.fault {
                 if register == offset {
-                    self.fault = None;
+                    self.fault = self.followup.take();
                     if let (true, Ok(raw)) = (self.persist, value) {
                         self.device.regs.insert(register, raw);
                     }
@@ -716,7 +719,11 @@ impl RegisterIo for SecondCheckFault {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.instance_written |= offset == pmu::INSTANCE;
-        self.device.write32(offset, value)
+        self.device.write32(offset, value)?;
+        if offset == pmu::CTXACK && self.clear_idle_on_ack {
+            self.device.regs.insert(pmu::IDLESTATE, 0);
+        }
+        Ok(())
     }
 }
 
@@ -727,6 +734,8 @@ fn reset_free_gp104_records_actual_second_check_failure_without_rereading() {
     for (field, value, cause, attempted, valid) in [
         (AckField::Control, Ok(0x10), PreAckCause::Predicate, 0x001, 0x001),
         (AckField::Idle, Ok(0xbadf_1301), PreAckCause::Unavailable, 0x00f, 0x007),
+        (AckField::Idle, Ok(0x80), PreAckCause::Predicate, 0x00f, 0x00f),
+        (AckField::Idle, Ok(0x83), PreAckCause::Predicate, 0x00f, 0x00f),
         (AckField::Request, Ok(place.instance() + 1), PreAckCause::Predicate, 0x3ff, 0x3ff),
         (AckField::Done, Err(transport), PreAckCause::Transport, 0x7ff, 0x3ff),
         (AckField::State, Ok(0x008e_003f), PreAckCause::Predicate, 0xfff, 0xfff),
@@ -735,7 +744,8 @@ fn reset_free_gp104_records_actual_second_check_failure_without_rereading() {
         device.stock_pending_instance = true;
         let register = ACK_REGS[field as usize];
         let mut io = SecondCheckFault {
-            device, fault: Some((register, value)), persist: false,
+            device, fault: Some((register, value)), followup: None, persist: false,
+            clear_idle_on_ack: false,
             instance_written: false, armed: false,
         };
         let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
@@ -757,7 +767,8 @@ fn reset_free_gp104_returns_last_incomplete_second_check_on_request_timeout() {
     let mut device = acr_stopped_device();
     device.stock_pending_instance = true;
     let mut io = SecondCheckFault {
-        device, fault: Some((PMU_CTX_REQUEST, Ok(0))), persist: true,
+        device, fault: Some((PMU_CTX_REQUEST, Ok(0))), followup: None, persist: true,
+        clear_idle_on_ack: false,
         instance_written: false, armed: false,
     };
     let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
@@ -768,4 +779,66 @@ fn reset_free_gp104_returns_last_incomplete_second_check_on_request_timeout() {
     assert_eq!((sample.attempted, sample.valid), (0xfff, 0xfff));
     assert_eq!(sample.values[AckField::Request as usize], 0);
     assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
+}
+
+fn phase5_idle_pulse(followup: Option<(AckField, u32)>) -> SecondCheckFault {
+    let mut device = acr_stopped_device();
+    device.stock_pending_instance = true;
+    device.change_on_write = Some((pmu::INSTANCE, pmu::IDLESTATE, 1));
+    SecondCheckFault {
+        device, fault: Some((pmu::IDLESTATE, Ok(0x81))),
+        followup: followup.map(|(field, value)| (ACK_REGS[field as usize], Ok(value))),
+        persist: false, clear_idle_on_ack: true, instance_written: false, armed: false,
+    }
+}
+
+#[test]
+fn reset_free_gp104_accepts_exact_phase5_idle_pulse_and_requires_idle_after_ack() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    let mut io = phase5_idle_pulse(None);
+    assert_eq!(
+        bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None),
+        Ok(place.instance())
+    );
+    assert!(io.fault.is_none());
+    assert_eq!(io.device.regs[&pmu::IDLESTATE], 0);
+    assert_eq!(io.device.writes.iter().filter(|&&(reg, _)| reg == pmu::CTXACK).count(), 1);
+    assert!(io.device.writes.contains(&(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)));
+
+    let mut io = phase5_idle_pulse(None);
+    io.clear_idle_on_ack = false;
+    io.device.change_on_write = Some((pmu::CTXACK, pmu::IDLESTATE, 0x81));
+    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
+        .unwrap_err();
+    assert_eq!(error.stage, Stage::StockBeforeIrqClear);
+    assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::IRQSCLR));
+}
+
+#[test]
+fn reset_free_gp104_phase5_idle_pulse_requires_owned_pending_context() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    for (field, value, failed, cause) in [
+        (AckField::Request, 0, AckField::Idle, PreAckCause::Predicate),
+        (AckField::Request, place.instance() + 1, AckField::Request, PreAckCause::Predicate),
+        (AckField::Irq, 0, AckField::Idle, PreAckCause::Predicate),
+        (AckField::Irq, 0x48, AckField::Irq, PreAckCause::Predicate),
+        (AckField::Instance, place.instance(), AckField::Instance, PreAckCause::Predicate),
+        (AckField::Instance, place.instance() + 1, AckField::Instance, PreAckCause::Predicate),
+        (AckField::Attached, place.instance(), AckField::Attached, PreAckCause::Predicate),
+        (AckField::Done, 1, AckField::Done, PreAckCause::Predicate),
+        (AckField::State, 0x008e_003f, AckField::State, PreAckCause::Predicate),
+        (AckField::State, 0, AckField::Idle, PreAckCause::Predicate),
+        (AckField::State, 0xbadf_1301, AckField::State, PreAckCause::Unavailable),
+        (AckField::Instance, u32::MAX, AckField::Instance, PreAckCause::Unavailable),
+    ] {
+        let mut io = phase5_idle_pulse(Some((field, value)));
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
+            .unwrap_err();
+        assert_eq!(error.stage, Stage::StockBeforeAck);
+        let sample = error.pre_ack.unwrap();
+        assert_eq!(sample.values[AckField::Idle as usize], 0x81);
+        assert_eq!(sample.values[field as usize], value);
+        assert_eq!((sample.cause, sample.failed), (cause, failed as u32 + 1));
+        assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
+    }
 }
