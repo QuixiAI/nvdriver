@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Portable preflight tests against temporary synthetic kernel/sysfs trees."""
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("install_preflight", ROOT / "tools/install_preflight.py")
+preflight = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(preflight)
+
+
+class PreflightTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.build = self.root / "build"
+        self.sys = self.root / "sys"
+        self.fw = self.root / "firmware"
+
+    def put(self, root, path, data="x"):
+        dest = root / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            dest.write_bytes(data)
+        else:
+            dest.write_text(data, encoding="utf-8")
+        return dest
+
+    def report(self, release="6.12-test", which=lambda _: "/fake/tool"):
+        return preflight.collect(release, self.build, self.sys, self.fw, which)
+
+    def prepared(self, config="CONFIG_MODULES=y\nCONFIG_MODVERSIONS=y\n"):
+        for name in ("Makefile", "include/generated/autoconf.h", "Module.symvers"):
+            self.put(self.build, name)
+        self.put(self.build, "include/config/auto.conf", config)
+        self.put(self.build, "include/config/kernel.release", "6.12-test")
+
+    def test_prepared_kernel_not_a_compatibility_verdict(self):
+        self.prepared()
+        result = self.report()
+        self.assertEqual(result["observed_build_blockers"], [])
+        self.assertEqual(result["kernel_build"]["config_source"], "include/config/auto.conf")
+        self.assertEqual(result["kernel_build"]["flags"]["CONFIG_MODVERSIONS"], "y")
+        self.assertEqual(result["secure_boot"]["state"], "unknown")
+        self.assertEqual(result["pci"]["visibility"], "missing")
+        self.assertIn("Advisory", result["scope"])
+
+    def test_missing_headers_and_signature_state(self):
+        result = self.report()
+        self.assertEqual(result["kernel_build"]["files"]["Makefile"], "missing")
+        self.assertTrue(any("Makefile: missing" in x for x in result["observed_build_blockers"]))
+        self.assertTrue(any("configuration not readable" in x for x in result["warnings"]))
+        self.prepared("CONFIG_MODULES=y\nCONFIG_MODULE_SIG_FORCE=y\n")
+        self.assertTrue(any("enforces module signatures" in x for x in self.report()["warnings"]))
+
+    def test_permission_denied_not_missing(self):
+        with mock.patch.object(Path, "open", side_effect=PermissionError):
+            self.assertEqual(preflight.file_state(self.build / "Makefile"), "inaccessible")
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError):
+            self.assertEqual(preflight.pci_devices(self.sys)["visibility"], "inaccessible")
+
+    def test_mismatch_modversions_and_disabled_modules(self):
+        self.prepared("# CONFIG_MODULES is not set\nCONFIG_MODVERSIONS=y\n")
+        (self.build / "Module.symvers").unlink()
+        result = self.report("6.13-other")
+        self.assertEqual(result["kernel_build"]["flags"]["CONFIG_MODULES"], "n")
+        self.assertTrue(any("release differs" in x for x in result["observed_build_blockers"]))
+        self.assertTrue(any("MODULES disabled" in x for x in result["observed_build_blockers"]))
+        self.assertTrue(any("Module.symvers" in x for x in result["observed_build_blockers"]))
+
+    def test_secure_boot_enabled_disabled_and_invalid(self):
+        name = f"firmware/efi/efivars/SecureBoot-{preflight.EFI_GLOBAL}"
+        for val, expected in [(1, "enabled"), (0, "disabled"), (2, "unknown")]:
+            self.put(self.sys, name, bytes((7, 0, 0, 0, val)))
+            self.assertEqual(preflight.secure_boot(self.sys)["state"], expected)
+        self.put(self.sys, name, b"\x01")
+        self.assertEqual(preflight.secure_boot(self.sys)["state"], "unknown")
+
+    def test_mixed_pci_ownership_and_compressed_firmware(self):
+        for bdf, vendor, device, cls, driver in (
+            ("0000:01:00.0", "0x10de", "0x2702", "0x030000", "nvidia"),
+            ("0000:02:00.0", "0x10de", "0x2330", "0x120000", "nvdriver"),
+            ("0000:02:00.1", "0x10de", "0x228e", "0x040300", None),
+            ("0000:03:00.0", "0x1002", "0x1234", "0x030000", "amdgpu"),
+        ):
+            root = self.sys / "bus/pci/devices" / bdf
+            self.put(root, "vendor", vendor)
+            self.put(root, "device", device)
+            self.put(root, "class", cls)
+            if driver:
+                (root / "driver").symlink_to(self.root / driver)
+        self.put(self.fw, "nvidia/580.178.04/gsp_ga10x.bin.zst")
+        self.put(self.fw, "nvidia-rs/580.178.04/gv100.fw")
+        result = self.report()
+        self.assertEqual([d["driver"] for d in result["pci"]["nvidia_functions"]],
+                         ["nvidia", "nvdriver", "unbound"])
+        self.assertEqual([d["display_or_accelerator"] for d in result["pci"]["nvidia_functions"]],
+                         [True, True, False])
+        self.assertEqual(len(result["firmware"]["files"]), 2)
+        self.assertTrue(any("Stock NVIDIA owns" in x for x in result["warnings"]))
+
+    def test_missing_make_is_reported(self):
+        result = self.report(which=lambda name: None if name == "make" else "/fake/tool")
+        self.assertTrue(any("not found: make" in x for x in result["observed_build_blockers"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Read-only installation diagnostics; no driver loading, sudo or system writes."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+
+EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+KERNEL_FLAGS = (
+    "CONFIG_MODULES", "CONFIG_CC_IS_CLANG", "CONFIG_MODVERSIONS",
+    "CONFIG_MODULE_SIG_FORCE", "CONFIG_X86_KERNEL_IBT", "CONFIG_CFI_CLANG",
+    "CONFIG_MITIGATION_RETHUNK", "CONFIG_MITIGATION_RETPOLINE",
+    "CONFIG_ARM64_BTI_KERNEL", "CONFIG_ARM64_PTR_AUTH_KERNEL",
+    "CONFIG_SHADOW_CALL_STACK",
+)
+TOOLS = ("make", "rustc", "python3", "modinfo", "cc", "clang",
+         "ld", "ld.lld", "nm", "llvm-nm", "objdump", "readelf")
+
+
+def read_text(path):
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+
+
+def file_state(path):
+    try:
+        with path.open("rb") as handle:
+            handle.read(1)
+        return "readable"
+    except FileNotFoundError:
+        return "missing"
+    except PermissionError:
+        return "inaccessible"
+    except OSError:
+        return "unavailable"
+
+
+def directory_entries(path):
+    try:
+        return sorted(path.iterdir()), "visible"
+    except FileNotFoundError:
+        return [], "missing"
+    except PermissionError:
+        return [], "inaccessible"
+    except OSError:
+        return [], "unavailable"
+
+
+def kernel_config(output):
+    for name in (".config", "include/config/auto.conf"):
+        data = read_text(output / name)
+        if data is not None:
+            config = {}
+            for line in data.splitlines():
+                if line.startswith("CONFIG_") and "=" in line:
+                    key, value = line.split("=", 1)
+                    config[key] = value
+                elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+                    config[line[2:-11]] = "n"
+            return config, name
+    return {}, None
+
+
+def secure_boot(sys_root):
+    path = sys_root / "firmware/efi/efivars" / f"SecureBoot-{EFI_GLOBAL}"
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return {"state": "unknown", "source": "EFI variable not readable"}
+    # Linux efivarfs prefixes the value with four bytes of attributes.
+    if len(data) == 5 and data[4] in (0, 1):
+        return {"state": "enabled" if data[4] else "disabled",
+                "source": "EFI SecureBoot variable"}
+    return {"state": "unknown", "source": "unexpected EFI variable format"}
+
+
+def pci_devices(sys_root):
+    entries, visibility = directory_entries(sys_root / "bus/pci/devices")
+    devices = []
+    for entry in entries:
+        if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", entry.name):
+            continue
+        if read_text(entry / "vendor") != "0x10de":
+            continue
+        try:
+            driver = (entry / "driver").readlink().name
+        except FileNotFoundError:
+            driver = "unbound"
+        except OSError:
+            driver = "unknown"
+        pci_class = read_text(entry / "class")
+        devices.append({
+            "bdf": entry.name, "device": read_text(entry / "device"),
+            "class": pci_class, "driver": driver,
+            "display_or_accelerator": (pci_class.startswith(("0x03", "0x12"))
+                                       if pci_class is not None else None),
+            "boot_vga": read_text(entry / "boot_vga"),
+        })
+    return {"visibility": visibility, "nvidia_functions": devices}
+
+
+def firmware_inventory(firmware_root):
+    found = []
+    visibility = {}
+    for family, prefix in (("nvidia", "gsp_"), ("nvidia-rs", "")):
+        versions, state = directory_entries(firmware_root / family)
+        visibility[family] = state
+        for version in versions:
+            entries, _ = directory_entries(version)
+            for entry in entries:
+                if not entry.name.startswith(prefix):
+                    continue
+                if not re.search(r"\.(?:bin|fw)(?:\.(?:xz|zst|gz))?$", entry.name):
+                    continue
+                found.append({
+                    "file": f"{family}/{version.name}/{entry.name}",
+                    "state": file_state(entry),
+                })
+    return {"visibility": visibility, "files": found,
+            "note": "Inventory only; firmware ABI and per-GPU compatibility are not verified."}
+
+
+def collect(release, output, sys_root=Path("/sys"),
+            firmware_root=Path("/lib/firmware"), which=shutil.which):
+    files = {name: file_state(output / name) for name in (
+        "Makefile", ".config", "include/config/auto.conf",
+        "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
+    )}
+    config, config_source = kernel_config(output)
+    configured_release = read_text(output / "include/config/kernel.release")
+    tools = {name: bool(which(name)) for name in TOOLS}
+    # Match the project's build/inspection fallbacks without executing tools.
+    rust_fallback = Path.home() / ".cargo/bin/rustc"
+    fallback_tools = {
+        "rustc": rust_fallback.is_file() and os.access(rust_fallback, os.X_OK),
+        "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")),
+    }
+    missing = []
+    warnings = []
+    for name in ("Makefile", "include/config/auto.conf", "include/generated/autoconf.h"):
+        if files[name] != "readable":
+            missing.append(f"Kernel build file {name}: {files[name]}")
+    if configured_release is not None and configured_release != release:
+        missing.append("Prepared kernel release differs from requested release")
+    if config.get("CONFIG_MODULES") == "n":
+        missing.append("Target kernel explicitly has CONFIG_MODULES disabled")
+    if config.get("CONFIG_MODVERSIONS") == "y" and files["Module.symvers"] != "readable":
+        missing.append("CONFIG_MODVERSIONS enabled but Module.symvers is not readable")
+    elif files["Module.symvers"] != "readable":
+        warnings.append("Module.symvers not readable; verify external-module symbol availability")
+    if config_source is None:
+        warnings.append("Kernel configuration not readable; mitigation/compiler detection unverified")
+    for name in ("make", "rustc", "modinfo"):
+        if not tools[name] and not fallback_tools.get(name, False):
+            missing.append(f"Required build/inspection command not found: {name}")
+    if config.get("CONFIG_CC_IS_CLANG") == "y" and not tools["clang"]:
+        warnings.append("Target kernel uses Clang; ensure LLVM toolchain or explicit compiler overrides")
+    sb = secure_boot(sys_root)
+    if sb["state"] == "enabled":
+        warnings.append("Secure Boot enabled; verify signing key and enrollment before installation")
+    elif sb["state"] == "unknown":
+        warnings.append("Secure Boot state unknown; check before loading modules")
+    if config.get("CONFIG_MODULE_SIG_FORCE") == "y":
+        warnings.append("Target kernel enforces module signatures")
+    pci = pci_devices(sys_root)
+    if any(d["driver"] == "nvidia" for d in pci["nvidia_functions"]):
+        warnings.append("Stock NVIDIA owns PCI functions; assess active desktop/workloads before replacement")
+    if pci["visibility"] != "visible":
+        warnings.append("PCI enumeration unavailable; GPU ownership unverified")
+    firmware = firmware_inventory(firmware_root)
+    return {
+        "schema": 1, "running_kernel": platform.release(), "target_kernel": release,
+        "host_architecture": platform.machine(),
+        "kernel_build": {"files": files, "configured_release": configured_release,
+                         "config_source": config_source,
+                         "flags": {flag: config.get(flag) for flag in KERNEL_FLAGS}},
+        "commands_on_path": tools, "command_fallbacks": fallback_tools,
+        "secure_boot": sb,
+        "runtime_lockdown": read_text(sys_root / "kernel/security/lockdown"),
+        "runtime_signature_enforcement": read_text(sys_root / "module/module/parameters/sig_enforce"),
+        "pci": pci, "firmware": firmware,
+        "observed_build_blockers": missing, "warnings": warnings,
+        "scope": "Advisory checks only; no build, module load, GPU operations or compatibility verdict. Command presence is not toolchain validation.",
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernel-release", default=os.environ.get("KERNEL_UNAME") or platform.release())
+    parser.add_argument("--kernel-output", type=Path,
+                        help="Prepared kernel build tree; defaults to Makefile-style environment or /lib/modules/<release>/build")
+    args = parser.parse_args(argv)
+    output = args.kernel_output
+    if output is None:
+        override = next((os.environ[key] for key in
+                         ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC")
+                         if os.environ.get(key)), None)
+        output = Path(override) if override else Path("/lib/modules") / args.kernel_release / "build"
+    print(json.dumps(collect(args.kernel_release, output), indent=2))
+
+
+if __name__ == "__main__":
+    main()
