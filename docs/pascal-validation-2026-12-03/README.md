@@ -419,3 +419,13 @@ tests passed, and the two separate GP104 archive comparisons passed.
 Module static checks and the UVM bridge passed with 77/77 stock CRCs.
 The guest was prepared with module SHA-256
 cc706ff698f4dae95c2a5283623de91d2002e3035092df4c641b8c64c0edac1f.
+
+The module now rejects signed ACR without the same-owner target and
+scratch reservation parameters, and rejects FECS without signed ACR.
+The kernel returns EINVAL before selecting a driver path for those
+incomplete profiles. In QEMU without PCI passthrough, four invalid
+combinations returned EINVAL. A complete FECS configuration reached
+the PCI check and returned ENODEV, as expected. None left the module
+loaded. This configuration-guard run used module SHA-256
+a3308ef0d4d6f4f8d52b0963cb31209a2f3605a13539f19fbc22e96e3f9165db.
+The module static and UVM bridge checks passed again.
