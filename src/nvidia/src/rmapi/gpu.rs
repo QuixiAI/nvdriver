@@ -7672,9 +7672,31 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
+    fn async_scrub_video_backing(&mut self, gpu: u32, backing: Backing) {
+        if let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = backing
+        {
+            let engine = &mut *self.engine;
+            let _ = self
+                .classes
+                .memory
+                .visit_video_extents(offset, bytes, scatter_id, |ext| {
+                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                    engine.async_scrub_video_memory(gpu, ext.base, len);
+                    Ok(())
+                });
+        }
+    }
+
+    #[inline(never)]
     fn unpin_and_release_backing(&mut self, gpu: u32, size: u64, backing: Backing) {
         self.classes.memory.unpin_export(gpu, backing);
         if !self.classes.memory.has_backing_ref(gpu, backing) {
+            self.async_scrub_video_backing(gpu, backing);
             self.classes.memory.release_video_scatter(backing);
             let tmp = memory::Object {
                 client: 0,
@@ -9717,6 +9739,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .memory
                 .has_backing_ref(memory.gpu, memory.backing)
             {
+                self.async_scrub_video_backing(memory.gpu, memory.backing);
                 self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
             }

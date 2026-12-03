@@ -34,9 +34,40 @@ pub trait V2TableHost {
         self.zero(phys, bytes);
         Ok(())
     }
+    fn try_read64(&mut self, phys: u64) -> Result<u64, NvStatus> {
+        let lo = u64::from(self.try_read32(phys)?);
+        let hi = u64::from(self.try_read32(phys + 4)?);
+        Ok(lo | (hi << 32))
+    }
+    fn try_write64(&mut self, phys: u64, val: u64) -> Result<(), NvStatus> {
+        self.try_write32(phys, val as u32)?;
+        self.try_write32(phys + 4, (val >> 32) as u32)
+    }
+    fn try_is_zero_table(&mut self, base: u64, u64_count: u64) -> Result<bool, NvStatus> {
+        let mut i = 0u64;
+        while i < u64_count {
+            if self.try_read64(base + i * 8)? != 0 {
+                return Ok(false);
+            }
+            i += 1;
+        }
+        Ok(true)
+    }
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64>;
     fn free_vram(&mut self, _phys: u64, _bytes: u64) {}
     fn sysmem_dma(&mut self, page_index: u64) -> Option<u64>;
+    /// Optional batch lookup that resolves `page_count` consecutive sysmem DMA addresses
+    /// starting at `start_page` into the host's DMA journal. Returns `Ok(true)` if handled,
+    /// `Ok(false)` to fall back to per-page `sysmem_dma`, or `Err(status)` on failure.
+    fn sysmem_dma_batch(&mut self, _start_page: u64, _page_count: u64) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    /// Hint that a host-owned page table `[base, base + u64_count * 8)` was just zeroed.
+    fn pt_mark_zero_table(&mut self, _base: u64, _u64_count: u16) {}
+    /// Returns `true` only when the host positively knows the 64-bit entry at `phys` is zero.
+    fn pt_entry_known_zero(&self, _phys: u64) -> bool {
+        false
+    }
     fn flush_and_invalidate(&mut self, pde3: u64) -> NvStatus;
     /// Reserves capacity for at least `additional` deferred table-free records before
     /// detaching empty page tables from their parent entries.
@@ -70,20 +101,21 @@ pub trait V2TableHost {
 
 #[inline(never)]
 fn try_read64(host: &mut impl V2TableHost, phys: u64) -> Result<u64, NvStatus> {
-    let lo = u64::from(host.try_read32(phys)?);
-    let hi = u64::from(host.try_read32(phys + 4)?);
-    Ok(lo | (hi << 32))
+    host.try_read64(phys)
 }
 
 #[inline(never)]
 fn try_write64(host: &mut impl V2TableHost, phys: u64, val: u64) -> Result<(), NvStatus> {
-    host.try_write32(phys, val as u32)?;
-    host.try_write32(phys + 4, (val >> 32) as u32)
+    host.try_write64(phys, val)
 }
 
 #[inline(never)]
 fn write64_journaled(host: &mut impl V2TableHost, phys: u64, val: u64) -> Result<(), NvStatus> {
-    let old = try_read64(host, phys)?;
+    let old = if host.pt_entry_known_zero(phys) {
+        0
+    } else {
+        try_read64(host, phys)?
+    };
     if !host.journal_push_pte(phys, old) {
         return Err(status::NO_MEMORY);
     }
@@ -172,10 +204,12 @@ fn read_or_alloc_pde(
         Ok(entry_phys(existing))
     } else {
         let page = host.alloc_vram(bytes, PAGE_4K).ok_or(status::NO_MEMORY)?;
-        if let Err(st) = host
-            .try_zero(page, bytes)
-            .and_then(|()| try_write64(host, entry_addr, ((page >> 12) << 8) | 2))
-        {
+        if let Err(st) = host.try_zero(page, bytes) {
+            host.free_vram(page, bytes);
+            return Err(st);
+        }
+        host.pt_mark_zero_table(page, 512);
+        if let Err(st) = try_write64(host, entry_addr, ((page >> 12) << 8) | 2) {
             host.free_vram(page, bytes);
             return Err(st);
         }
@@ -218,6 +252,7 @@ fn demote_2m_to_4k(
     let base_phys = entry_phys(big_entry);
     let meta = pte_meta(big_entry);
     let pte4k = host.alloc_vram(PAGE_4K, PAGE_4K).ok_or(status::NO_MEMORY)?;
+    host.pt_mark_zero_table(pte4k, 512);
     for k in 0..512u64 {
         let phys = base_phys + k * PAGE_4K;
         if let Err(st) = try_write64(host, pte4k + k * 8, meta | ((phys >> 12) << 8)) {
@@ -250,6 +285,7 @@ fn demote_2m_to_64k(
         host.free_vram(pt_big, PAGE_4K);
         return Err(st);
     }
+    host.pt_mark_zero_table(pt_big, 32);
     for k in 0..32u64 {
         let phys = base_phys + k * PAGE_64K;
         if let Err(st) = try_write64(host, pt_big + k * 8, meta | ((phys >> 12) << 8)) {
@@ -276,10 +312,12 @@ fn ensure_slot_pte4k(host: &mut impl V2TableHost, slot_addr: u64) -> Result<u64,
         Ok(entry_phys(small))
     } else {
         let page = host.alloc_vram(PAGE_4K, PAGE_4K).ok_or(status::NO_MEMORY)?;
-        if let Err(st) = host
-            .try_zero(page, PAGE_4K)
-            .and_then(|()| try_write64(host, slot_addr + 8, ((page >> 12) << 8) | 2))
-        {
+        if let Err(st) = host.try_zero(page, PAGE_4K) {
+            host.free_vram(page, PAGE_4K);
+            return Err(st);
+        }
+        host.pt_mark_zero_table(page, 512);
+        if let Err(st) = try_write64(host, slot_addr + 8, ((page >> 12) << 8) | 2) {
             host.free_vram(page, PAGE_4K);
             return Err(st);
         }
@@ -334,14 +372,7 @@ fn is_zero_region(
     base: u64,
     u64_count: u64,
 ) -> Result<bool, NvStatus> {
-    let mut i = 0u64;
-    while i < u64_count {
-        if try_read64(host, base + i * 8)? != 0 {
-            return Ok(false);
-        }
-        i += 1;
-    }
-    Ok(true)
+    host.try_is_zero_table(base, u64_count)
 }
 
 struct FreeBatch {
@@ -538,7 +569,7 @@ pub fn map_vram_range(
         if rem >= PAGE_2M
             && (cur_va & (PAGE_2M - 1)) == 0
             && (cur_phys & (PAGE_2M - 1)) == 0
-            && (big_entry & 0x6) == 0
+            && (big_entry & 0x6) != 2
             && (small_entry & 0x6) == 0
         {
             pass2_writes += 1;
@@ -562,10 +593,15 @@ pub fn map_vram_range(
                     }
                     return status::NO_MEMORY;
                 };
-                if let Err(st) = host
-                    .try_zero(pb, PAGE_4K)
-                    .and_then(|()| try_write64(host, slot_addr, ((pb >> 12) << 8) | 2))
-                {
+                if let Err(st) = host.try_zero(pb, PAGE_4K) {
+                    host.free_vram(pb, PAGE_4K);
+                    if dirty_demote {
+                        let _ = host.flush_and_invalidate(pde3);
+                    }
+                    return st;
+                }
+                host.pt_mark_zero_table(pb, 32);
+                if let Err(st) = try_write64(host, slot_addr, ((pb >> 12) << 8) | 2) {
                     host.free_vram(pb, PAGE_4K);
                     if dirty_demote {
                         let _ = host.flush_and_invalidate(pde3);
@@ -575,10 +611,9 @@ pub fn map_vram_range(
             }
             let big_idx = (cur_va >> 16) & 0x1f;
             let count = (32 - big_idx).min(rem / PAGE_64K);
-            pass2_writes += count as usize;
-            if (small_entry & 0x6) == 2 {
-                pass2_writes += (count * 16) as usize;
-            }
+            // Reserve worst-case PTE journal slots (pt_big + cleared pte4k) in case a later
+            // 4 KiB tail in this same 2 MiB slot allocates `pte4k` before Pass 2 runs.
+            pass2_writes += (count * 17) as usize;
             off += count * PAGE_64K;
             continue;
         }
@@ -668,7 +703,7 @@ pub fn map_vram_range(
         if rem >= PAGE_2M
             && (cur_va & (PAGE_2M - 1)) == 0
             && (cur_phys & (PAGE_2M - 1)) == 0
-            && (big_entry & 0x6) == 0
+            && (big_entry & 0x6) != 2
             && (small_entry & 0x6) == 0
         {
             let pte_2m = encode_v2_pte(cur_phys, APERTURE_VIDMEM, pte_kind, read_only, volatile);
@@ -738,8 +773,55 @@ pub fn map_vram_range(
     NvStatus::OK
 }
 
+#[inline]
+fn sysmem_dma_at(host: &mut impl V2TableHost, start_page: u64, idx: u64) -> Option<u64> {
+    host.journal_get_dma(idx as usize)
+        .or_else(|| host.sysmem_dma(start_page + idx))
+}
+
+#[inline(never)]
+fn sysmem_contiguous_run(
+    host: &mut impl V2TableHost,
+    start_page: u64,
+    idx: u64,
+    pages: u64,
+    align_mask: u64,
+) -> Option<u64> {
+    let base = sysmem_dma_at(host, start_page, idx)?;
+    if (base & align_mask) != 0 {
+        return None;
+    }
+    let mut k = 1u64;
+    while k < pages {
+        if sysmem_dma_at(host, start_page, idx + k) != Some(base.wrapping_add(k * PAGE_4K)) {
+            return None;
+        }
+        k += 1;
+    }
+    Some(base)
+}
+
+#[inline(never)]
+fn sysmem_count_64k_blocks(
+    host: &mut impl V2TableHost,
+    start_page: u64,
+    idx: u64,
+    max_blocks: u64,
+) -> u64 {
+    let mut count = 0u64;
+    while count < max_blocks {
+        if sysmem_contiguous_run(host, start_page, idx + count * 16, 16, PAGE_64K - 1).is_none() {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Maps `page_count` 4 KiB coherent system-memory pages starting at `start_page` onto
-/// `[va_base, va_base + page_count * 4096)`.
+/// `[va_base, va_base + page_count * 4096)`, using 2 MiB and 64 KiB `APERTURE_SYSMEM_COHERENT`
+/// PTEs whenever consecutive DMA addresses (e.g. IOMMU-coalesced buffers) are aligned and
+/// physically contiguous.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn map_sysmem_range(
@@ -775,24 +857,36 @@ pub fn map_sysmem_range(
     }
     host.set_map_unconfirmed(false);
     host.journal_clear();
-    for k in 0..page_count {
-        let Some(phys) = host.sysmem_dma(start_page + k) else {
+    match host.sysmem_dma_batch(start_page, page_count) {
+        Ok(true) => {}
+        Ok(false) => {
+            for k in 0..page_count {
+                let Some(phys) = host.sysmem_dma(start_page + k) else {
+                    host.journal_clear();
+                    return status::INVALID_ADDRESS;
+                };
+                if !host.journal_push_dma(phys) {
+                    host.journal_clear();
+                    return status::NO_MEMORY;
+                }
+            }
+        }
+        Err(st) => {
             host.journal_clear();
-            return status::INVALID_ADDRESS;
-        };
-        if !host.journal_push_dma(phys) {
-            host.journal_clear();
-            return status::NO_MEMORY;
+            return st;
         }
     }
 
-    // Pass 1: prepare all PDE0 / PTE4K tables before writing any sysmem leaf PTE.
+    // Pass 1: prepare all PDE0 / PT_BIG / PTE4K tables and demote overlapping entries
+    // before writing any sysmem leaf PTE.
     let mut dirty_demote = false;
+    let mut pass2_writes = 0usize;
     let mut idx = 0u64;
     let mut s1_pde0_key: u64 = u64::MAX;
     let mut s1_pde0_val: u64 = 0;
     while idx < page_count {
         let va = va_base + idx * PAGE_4K;
+        let rem_pages = page_count - idx;
         let pde0_key = va >> 29;
         let pde0 = if s1_pde0_key == pde0_key {
             s1_pde0_val
@@ -814,16 +908,77 @@ pub fn map_sysmem_range(
         };
         let i0 = (va >> 21) & 0xff;
         let slot_addr = pde0 + i0 * 16;
-        let big_entry = match try_read64(host, slot_addr) {
-            Ok(b) => b,
-            Err(st) => {
-                if dirty_demote {
-                    let _ = host.flush_and_invalidate(pde3);
+        let (big_entry, small_entry) =
+            match (try_read64(host, slot_addr), try_read64(host, slot_addr + 8)) {
+                (Ok(b), Ok(s)) => (b, s),
+                (Err(st), _) | (_, Err(st)) => {
+                    if dirty_demote {
+                        let _ = host.flush_and_invalidate(pde3);
+                    }
+                    host.journal_clear();
+                    return st;
                 }
-                host.journal_clear();
-                return st;
+            };
+
+        if rem_pages >= 512
+            && (va & (PAGE_2M - 1)) == 0
+            && (big_entry & 0x6) != 2
+            && (small_entry & 0x6) == 0
+            && sysmem_contiguous_run(host, start_page, idx, 512, PAGE_2M - 1).is_some()
+        {
+            pass2_writes += 1;
+            idx += 512;
+            continue;
+        }
+
+        if rem_pages >= 16 && (va & (PAGE_64K - 1)) == 0 {
+            let big_idx = (va >> 16) & 0x1f;
+            let max_blocks = (32 - big_idx).min(rem_pages / 16);
+            let count = sysmem_count_64k_blocks(host, start_page, idx, max_blocks);
+            if count > 0 {
+                if (big_entry & 0x1) != 0 {
+                    if let Err(st) = demote_2m_to_64k(host, slot_addr, big_entry) {
+                        if dirty_demote {
+                            let _ = host.flush_and_invalidate(pde3);
+                        }
+                        host.journal_clear();
+                        return st;
+                    }
+                    dirty_demote = true;
+                } else if (big_entry & 0x6) != 2 {
+                    let Some(pb) = host.alloc_vram(PAGE_4K, PAGE_4K) else {
+                        if dirty_demote {
+                            let _ = host.flush_and_invalidate(pde3);
+                        }
+                        host.journal_clear();
+                        return status::NO_MEMORY;
+                    };
+                    if let Err(st) = host.try_zero(pb, PAGE_4K) {
+                        host.free_vram(pb, PAGE_4K);
+                        if dirty_demote {
+                            let _ = host.flush_and_invalidate(pde3);
+                        }
+                        host.journal_clear();
+                        return st;
+                    }
+                    host.pt_mark_zero_table(pb, 32);
+                    if let Err(st) = try_write64(host, slot_addr, ((pb >> 12) << 8) | 2) {
+                        host.free_vram(pb, PAGE_4K);
+                        if dirty_demote {
+                            let _ = host.flush_and_invalidate(pde3);
+                        }
+                        host.journal_clear();
+                        return st;
+                    }
+                }
+                // Reserve worst-case PTE journal slots (pt_big + cleared pte4k) in case a later
+                // 4 KiB tail in this same 2 MiB slot allocates `pte4k` before Pass 2 runs.
+                pass2_writes += (count * 17) as usize;
+                idx += count * 16;
+                continue;
             }
-        };
+        }
+
         let has_pt_big = (big_entry & 0x6) == 2;
         if has_pt_big {
             let pt_big = entry_phys(big_entry);
@@ -850,21 +1005,15 @@ pub fn map_sysmem_range(
             }
         }
         let pte_start = (va >> 12) & 0x1ff;
-        let mut chunk = (512 - pte_start).min(page_count - idx);
-        if has_pt_big {
+        let mut chunk = (512 - pte_start).min(rem_pages);
+        if has_pt_big || (pte_start & 15) != 0 || rem_pages >= 16 {
             chunk = chunk.min(16 - (pte_start & 15));
         }
+        pass2_writes += chunk as usize;
         idx += chunk;
     }
 
-    let Some(pages_usize) = usize::try_from(page_count).ok() else {
-        if dirty_demote {
-            let _ = host.flush_and_invalidate(pde3);
-        }
-        host.journal_clear();
-        return status::INVALID_ARGUMENT;
-    };
-    if !host.journal_reserve_ptes(pages_usize) {
+    if !host.journal_reserve_ptes(pass2_writes) {
         if dirty_demote {
             let _ = host.flush_and_invalidate(pde3);
         }
@@ -878,6 +1027,7 @@ pub fn map_sysmem_range(
     let mut s2_pde0_val: u64 = 0;
     while idx < page_count {
         let va = va_base + idx * PAGE_4K;
+        let rem_pages = page_count - idx;
         let pde0_key = va >> 29;
         let pde0 = if s2_pde0_key == pde0_key {
             s2_pde0_val
@@ -908,18 +1058,78 @@ pub fn map_sysmem_range(
                     return st;
                 }
             };
+
+        if rem_pages >= 512
+            && (va & (PAGE_2M - 1)) == 0
+            && (big_entry & 0x6) != 2
+            && (small_entry & 0x6) == 0
+        {
+            if let Some(base_phys) = sysmem_contiguous_run(host, start_page, idx, 512, PAGE_2M - 1)
+            {
+                let pte_2m = encode_v2_pte(
+                    base_phys,
+                    APERTURE_SYSMEM_COHERENT,
+                    pte_kind,
+                    read_only,
+                    volatile,
+                );
+                if let Err(st) = write64_journaled(host, slot_addr, pte_2m) {
+                    let _ = rollback_journaled_ptes(host, pde3);
+                    return st;
+                }
+                idx += 512;
+                continue;
+            }
+        }
+
+        if rem_pages >= 16 && (va & (PAGE_64K - 1)) == 0 {
+            let big_idx = (va >> 16) & 0x1f;
+            let max_blocks = (32 - big_idx).min(rem_pages / 16);
+            let count = sysmem_count_64k_blocks(host, start_page, idx, max_blocks);
+            if count > 0 {
+                let pt_big = entry_phys(big_entry);
+                if (small_entry & 0x6) == 2 {
+                    let pte4k = entry_phys(small_entry);
+                    let s_start = big_idx * 16;
+                    let s_end = (big_idx + count) * 16;
+                    for s in s_start..s_end {
+                        if let Err(st) = write64_journaled(host, pte4k + s * 8, 0) {
+                            let _ = rollback_journaled_ptes(host, pde3);
+                            return st;
+                        }
+                    }
+                }
+                for i in 0..count {
+                    let Some(phys) = sysmem_dma_at(host, start_page, idx + i * 16) else {
+                        let _ = rollback_journaled_ptes(host, pde3);
+                        return status::INVALID_ADDRESS;
+                    };
+                    let pte_64k = encode_v2_pte(
+                        phys,
+                        APERTURE_SYSMEM_COHERENT,
+                        pte_kind,
+                        read_only,
+                        volatile,
+                    );
+                    if let Err(st) = write64_journaled(host, pt_big + (big_idx + i) * 8, pte_64k) {
+                        let _ = rollback_journaled_ptes(host, pde3);
+                        return st;
+                    }
+                }
+                idx += count * 16;
+                continue;
+            }
+        }
+
         let has_pt_big = (big_entry & 0x6) == 2;
         let pte4k = entry_phys(small_entry);
         let pte_start = (va >> 12) & 0x1ff;
-        let mut chunk = (512 - pte_start).min(page_count - idx);
-        if has_pt_big {
+        let mut chunk = (512 - pte_start).min(rem_pages);
+        if has_pt_big || (pte_start & 15) != 0 || rem_pages >= 16 {
             chunk = chunk.min(16 - (pte_start & 15));
         }
         for i in 0..chunk {
-            let Some(phys) = host
-                .journal_get_dma((idx + i) as usize)
-                .or_else(|| host.sysmem_dma(start_page + idx + i))
-            else {
+            let Some(phys) = sysmem_dma_at(host, start_page, idx + i) else {
                 let _ = rollback_journaled_ptes(host, pde3);
                 return status::INVALID_ADDRESS;
             };
@@ -1176,10 +1386,8 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                 let pt_big = entry_phys(big_entry);
                 let big_idx = (cur_va >> 16) & 0x1f;
                 let count = (32 - big_idx).min(rem / PAGE_64K);
-                for i in 0..count {
-                    if let Err(st) = try_write64(host, pt_big + (big_idx + i) * 8, 0) {
-                        return defer_batch(&mut batch, host, pde3, st);
-                    }
+                if let Err(st) = host.try_zero(pt_big + big_idx * 8, count * 8) {
+                    return defer_batch(&mut batch, host, pde3, st);
                 }
                 let mut small_entry = match try_read64(host, slot_addr + 8) {
                     Ok(s) => s,
@@ -1187,10 +1395,8 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                 };
                 if (small_entry & 0x6) == 2 {
                     let pte4k = entry_phys(small_entry);
-                    for s in (big_idx * 16)..((big_idx + count) * 16) {
-                        if let Err(st) = try_write64(host, pte4k + s * 8, 0) {
-                            return defer_batch(&mut batch, host, pde3, st);
-                        }
+                    if let Err(st) = host.try_zero(pte4k + (big_idx * 16) * 8, count * 16 * 8) {
+                        return defer_batch(&mut batch, host, pde3, st);
                     }
                     let zeroed = if big_idx == 0 && count == 32 {
                         true
@@ -1238,10 +1444,8 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                 };
                 if (small_entry & 0x6) == 2 {
                     let pte4k = entry_phys(small_entry);
-                    for i in 0..chunk {
-                        if let Err(st) = try_write64(host, pte4k + (pte_start + i) * 8, 0) {
-                            return defer_batch(&mut batch, host, pde3, st);
-                        }
+                    if let Err(st) = host.try_zero(pte4k + pte_start * 8, chunk * 8) {
+                        return defer_batch(&mut batch, host, pde3, st);
                     }
                     let zeroed = if pte_start == 0 && chunk == 512 {
                         true
@@ -2397,5 +2601,359 @@ mod tests {
             NvStatus(0x65)
         );
         assert!(host.inner.unconfirmed);
+    }
+
+    #[test]
+    fn sysmem_contiguous_uses_2m_and_64k_and_demotes_cleanly() {
+        let mut host = MockV2Host::new();
+        host.sysmem_base = 0x4000_0000;
+        let pde3 = host.alloc_pdb();
+        let va = 0x2_0000_0000;
+        // 512 contiguous 4K pages (2 MiB) aligned to 2 MiB + 16 contiguous pages (64 KiB) aligned to 64 KiB.
+        assert_eq!(
+            map_sysmem_range(
+                &mut host,
+                pde3,
+                va,
+                0,
+                528,
+                KIND_GENERIC_MEMORY,
+                false,
+                false
+            ),
+            NvStatus::OK
+        );
+        // First 2 MiB must be a single 2M SYSMEM PTE.
+        let (pte_2m, sz_2m) = host.translate(pde3, va).expect("2M sysmem mapping");
+        assert_eq!(sz_2m, PAGE_2M);
+        assert_eq!(entry_phys(pte_2m), 0x4000_0000);
+        assert_eq!((pte_2m >> 1) & 3, APERTURE_SYSMEM_COHERENT);
+        let (_, sz_2m_tail) = host
+            .translate(pde3, va + PAGE_2M - PAGE_4K)
+            .expect("2M tail");
+        assert_eq!(sz_2m_tail, PAGE_2M);
+        // Trailing 64 KiB must be a 64K SYSMEM PTE.
+        let (pte_64k, sz_64k) = host
+            .translate(pde3, va + PAGE_2M)
+            .expect("64K sysmem mapping");
+        assert_eq!(sz_64k, PAGE_64K);
+        assert_eq!(entry_phys(pte_64k), 0x4000_0000 + PAGE_2M);
+        assert_eq!((pte_64k >> 1) & 3, APERTURE_SYSMEM_COHERENT);
+        // Partial 4 KiB unmap inside the 2 MiB SYSMEM page must demote cleanly and keep neighbors.
+        assert_eq!(
+            unmap_range(&mut host, pde3, va + PAGE_4K, PAGE_4K),
+            NvStatus::OK
+        );
+        let (pte0, sz0) = host.translate(pde3, va).expect("demoted page 0");
+        assert_eq!(sz0, PAGE_4K);
+        assert_eq!(entry_phys(pte0), 0x4000_0000);
+        assert_eq!((pte0 >> 1) & 3, APERTURE_SYSMEM_COHERENT);
+        assert_eq!(host.translate(pde3, va + PAGE_4K), None);
+        let (pte2, sz2) = host
+            .translate(pde3, va + 2 * PAGE_4K)
+            .expect("demoted page 2");
+        assert_eq!(sz2, PAGE_4K);
+        assert_eq!(entry_phys(pte2), 0x4000_0000 + 2 * PAGE_4K);
+        // Full unmap cleans everything.
+        assert_eq!(
+            unmap_range(&mut host, pde3, va, 528 * PAGE_4K),
+            NvStatus::OK
+        );
+        assert_eq!(host.translate(pde3, va), None);
+        assert_eq!(host.translate(pde3, va + PAGE_2M), None);
+    }
+
+    #[test]
+    fn mixed_64k_then_4k_sysmem_and_vram_with_strict_bitmap_and_journal() {
+        // Reproduces 64K-run followed by 4K-tail in the same 2 MiB slot with strict
+        // journal capacity (no silent realloc beyond Pass-1 reservation) and a bitmap
+        // oracle that asserts exact agreement with VRAM contents on every query.
+        struct StrictBitmapHost {
+            inner: MockV2Host,
+            journal_cap: usize,
+            sysmem_pages: Vec<u64>,
+            bitmaps: std::collections::BTreeMap<u64, (u16, [u64; 8])>,
+        }
+        impl StrictBitmapHost {
+            fn new() -> Self {
+                Self {
+                    inner: MockV2Host::new(),
+                    journal_cap: 0,
+                    sysmem_pages: Vec::new(),
+                    bitmaps: std::collections::BTreeMap::new(),
+                }
+            }
+            fn assert_bitmap_matches(&self, base: u64) {
+                let Some(&(cnt, bits)) = self.bitmaps.get(&base) else {
+                    return;
+                };
+                for idx in 0..usize::from(cnt) {
+                    let phys = base + (idx as u64) * 8;
+                    let lo = u64::from(*self.inner.vram.get(&phys).unwrap_or(&0));
+                    let hi = u64::from(*self.inner.vram.get(&(phys + 4)).unwrap_or(&0));
+                    let actual_nz = (lo | (hi << 32)) != 0;
+                    let bm_nz = ((bits[idx >> 6] >> (idx & 63)) & 1) != 0;
+                    assert_eq!(
+                        bm_nz, actual_nz,
+                        "bitmap mismatch at base={base:#x} idx={idx} phys={phys:#x}"
+                    );
+                }
+            }
+        }
+        impl V2TableHost for StrictBitmapHost {
+            fn read32(&mut self, phys: u64) -> u32 {
+                self.inner.read32(phys)
+            }
+            fn write32(&mut self, phys: u64, val: u32) {
+                self.inner.write32(phys, val);
+                let base = phys & !0xfff;
+                if let Some((cnt, bits)) = self.bitmaps.get_mut(&base) {
+                    let idx = ((phys & 0xfff) >> 3) as usize;
+                    if idx < usize::from(*cnt) {
+                        if val != 0 {
+                            bits[idx >> 6] |= 1u64 << (idx & 63);
+                        } else {
+                            self.bitmaps.remove(&base);
+                        }
+                    }
+                }
+            }
+            fn try_write64(&mut self, phys: u64, val: u64) -> Result<(), NvStatus> {
+                self.inner.write32(phys, val as u32);
+                self.inner.write32(phys + 4, (val >> 32) as u32);
+                let base = phys & !0xfff;
+                if let Some((cnt, bits)) = self.bitmaps.get_mut(&base) {
+                    let off = phys & 0xfff;
+                    if (off & 7) != 0 {
+                        self.bitmaps.remove(&base);
+                    } else {
+                        let idx = (off >> 3) as usize;
+                        if idx < usize::from(*cnt) {
+                            let mask = 1u64 << (idx & 63);
+                            if val != 0 {
+                                bits[idx >> 6] |= mask;
+                            } else {
+                                bits[idx >> 6] &= !mask;
+                            }
+                        }
+                    }
+                }
+                self.assert_bitmap_matches(base);
+                Ok(())
+            }
+            fn zero(&mut self, phys: u64, bytes: u64) {
+                self.inner.zero(phys, bytes);
+                let end = phys + bytes;
+                let mut cur = phys;
+                while cur < end {
+                    let base = cur & !0xfff;
+                    let page_end = (base + 0x1000).min(end);
+                    if let Some((cnt, bits)) = self.bitmaps.get_mut(&base) {
+                        let s = ((cur - base) >> 3) as usize;
+                        let e = (((page_end - base) >> 3) as usize).min(usize::from(*cnt));
+                        for idx in s..e {
+                            bits[idx >> 6] &= !(1u64 << (idx & 63));
+                        }
+                    }
+                    self.assert_bitmap_matches(base);
+                    cur = page_end;
+                }
+            }
+            fn try_is_zero_table(&mut self, base: u64, u64_count: u64) -> Result<bool, NvStatus> {
+                self.assert_bitmap_matches(base);
+                let mut actual = true;
+                for i in 0..u64_count {
+                    if self.inner.try_read64(base + i * 8)? != 0 {
+                        actual = false;
+                        break;
+                    }
+                }
+                if let Some(&(cnt, bits)) = self.bitmaps.get(&base) {
+                    if u64::from(cnt) == u64_count {
+                        let bm = bits.iter().all(|&w| w == 0);
+                        assert_eq!(bm, actual, "is_all_zero mismatch at {base:#x}");
+                        return Ok(bm);
+                    }
+                }
+                Ok(actual)
+            }
+            fn pt_mark_zero_table(&mut self, base: u64, u64_count: u16) {
+                self.bitmaps.insert(base, (u64_count, [0u64; 8]));
+                self.assert_bitmap_matches(base);
+            }
+            fn pt_entry_known_zero(&self, phys: u64) -> bool {
+                let base = phys & !0xfff;
+                self.assert_bitmap_matches(base);
+                let Some(&(cnt, bits)) = self.bitmaps.get(&base) else {
+                    return false;
+                };
+                let idx = ((phys & 0xfff) >> 3) as usize;
+                idx < usize::from(cnt) && ((bits[idx >> 6] >> (idx & 63)) & 1) == 0
+            }
+            fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
+                self.inner.alloc_vram(bytes, align)
+            }
+            fn free_vram(&mut self, phys: u64, bytes: u64) {
+                let mut b = phys & !0xfff;
+                while b < phys + bytes {
+                    self.bitmaps.remove(&b);
+                    b += 0x1000;
+                }
+                self.inner.free_vram(phys, bytes);
+            }
+            fn sysmem_dma(&mut self, page_index: u64) -> Option<u64> {
+                self.sysmem_pages.get(page_index as usize).copied()
+            }
+            fn flush_and_invalidate(&mut self, pde3: u64) -> NvStatus {
+                self.inner.flush_and_invalidate(pde3)
+            }
+            fn journal_clear(&mut self) {
+                self.journal_cap = 0;
+                self.inner.journal_clear();
+            }
+            fn journal_reserve_ptes(&mut self, count: usize) -> bool {
+                self.journal_cap = count;
+                self.inner.journal_reserve_ptes(count)
+            }
+            fn journal_push_pte(&mut self, addr: u64, old_val: u64) -> bool {
+                if self.inner.pte_journal.len() >= self.journal_cap {
+                    return false;
+                }
+                self.inner.journal_push_pte(addr, old_val)
+            }
+            fn journal_pop_pte(&mut self) -> Option<(u64, u64)> {
+                self.inner.journal_pop_pte()
+            }
+            fn journal_push_dma(&mut self, phys: u64) -> bool {
+                self.inner.journal_push_dma(phys)
+            }
+            fn journal_get_dma(&self, index: usize) -> Option<u64> {
+                self.inner.journal_get_dma(index)
+            }
+        }
+
+        let mut host = StrictBitmapHost::new();
+        let pde3 = host.inner.alloc_pdb();
+        // 16 contiguous 4K pages (64 KiB aligned) followed by 5 non-contiguous 4K pages
+        // in the same fresh 2 MiB slot.
+        for k in 0..16u64 {
+            host.sysmem_pages.push(0x4000_0000 + k * PAGE_4K);
+        }
+        for k in 0..5u64 {
+            host.sysmem_pages.push(0x5000_0000 + k * 2 * PAGE_4K);
+        }
+        let va = 0x2_0004_0000;
+        assert_eq!(
+            map_sysmem_range(&mut host, pde3, va, 0, 21, KIND_GENERIC_MEMORY, false, true),
+            NvStatus::OK
+        );
+        for k in 0..21u64 {
+            let (pte, sz) = host
+                .inner
+                .translate(pde3, va + k * PAGE_4K)
+                .expect("mapped sysmem page");
+            let expected_phys = host.sysmem_pages[k as usize];
+            if k < 16 {
+                assert_eq!(sz, PAGE_64K);
+                assert_eq!(entry_phys(pte), 0x4000_0000);
+            } else {
+                assert_eq!(sz, PAGE_4K);
+                assert_eq!(entry_phys(pte), expected_phys);
+            }
+        }
+
+        // Randomized stress over a 4 MiB window (1024 pages) mixing 4K/64K/2M VRAM + sysmem + unmap.
+        let base_va = 0x2_0020_0000u64;
+        let win_pages = 1024usize;
+        let mut expected: Vec<Option<(u64, u64)>> = std::vec![None; win_pages];
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for step in 0..200u64 {
+            let op = next_u64() % 3;
+            let align_choice = [1usize, 16, 512][(next_u64() % 3) as usize];
+            let p_start = ((next_u64() as usize) % (win_pages / align_choice)) * align_choice;
+            let max_len = (win_pages - p_start).min(if align_choice == 512 { 512 } else { 80 });
+            let p_len = ((next_u64() as usize) % max_len).max(1);
+            let va_cur = base_va + (p_start as u64) * PAGE_4K;
+            if op == 0 {
+                let vram_base = 0x1_0000_0000
+                    + (((next_u64() % 256) * (align_choice as u64)) & !0xfffu64) * PAGE_4K;
+                assert_eq!(
+                    map_vram_range(
+                        &mut host,
+                        pde3,
+                        va_cur,
+                        vram_base,
+                        (p_len as u64) * PAGE_4K,
+                        KIND_GENERIC_MEMORY,
+                        false,
+                        false,
+                    ),
+                    NvStatus::OK
+                );
+                for i in 0..p_len {
+                    expected[p_start + i] =
+                        Some((vram_base + (i as u64) * PAGE_4K, APERTURE_VIDMEM));
+                }
+            } else if op == 1 {
+                host.sysmem_pages.clear();
+                let mut i = 0usize;
+                while i < p_len {
+                    if (next_u64() & 1) == 0 && p_len - i >= 16 {
+                        let blk = 0x6000_0000 + ((step * 64 + i as u64) << 16);
+                        for k in 0..16u64 {
+                            host.sysmem_pages.push(blk + k * PAGE_4K);
+                        }
+                        i += 16;
+                    } else {
+                        host.sysmem_pages
+                            .push(0x7000_0000 + ((step * 2048 + i as u64 * 2 + 1) << 12));
+                        i += 1;
+                    }
+                }
+                assert_eq!(
+                    map_sysmem_range(
+                        &mut host,
+                        pde3,
+                        va_cur,
+                        0,
+                        p_len as u64,
+                        KIND_GENERIC_MEMORY,
+                        false,
+                        true,
+                    ),
+                    NvStatus::OK
+                );
+                for i in 0..p_len {
+                    expected[p_start + i] = Some((host.sysmem_pages[i], APERTURE_SYSMEM_COHERENT));
+                }
+            } else {
+                assert_eq!(
+                    unmap_range(&mut host, pde3, va_cur, (p_len as u64) * PAGE_4K),
+                    NvStatus::OK
+                );
+                for i in 0..p_len {
+                    expected[p_start + i] = None;
+                }
+            }
+            for (i, exp) in expected.iter().enumerate() {
+                let va_i = base_va + (i as u64) * PAGE_4K;
+                let got = host.inner.translate(pde3, va_i).map(|(pte, sz)| {
+                    let phys = entry_phys(pte) + (va_i & (sz - 1));
+                    let ap = (pte >> 1) & 3;
+                    (phys, ap)
+                });
+                assert_eq!(got, *exp, "step={step} op={op} page={i} va={va_i:#x}");
+            }
+        }
+        assert_eq!(
+            unmap_range(&mut host, pde3, base_va, (win_pages as u64) * PAGE_4K),
+            NvStatus::OK
+        );
     }
 }

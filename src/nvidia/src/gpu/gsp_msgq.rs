@@ -288,7 +288,29 @@ fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
 #[inline]
 fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
     let n = dst.len().min(src.len());
-    let mut i = 0;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let w = core::hint::black_box(u64::from_ne_bytes([
+            src[i],
+            src[i + 1],
+            src[i + 2],
+            src[i + 3],
+            src[i + 4],
+            src[i + 5],
+            src[i + 6],
+            src[i + 7],
+        ]));
+        let b = w.to_ne_bytes();
+        dst[i] = b[0];
+        dst[i + 1] = b[1];
+        dst[i + 2] = b[2];
+        dst[i + 3] = b[3];
+        dst[i + 4] = b[4];
+        dst[i + 5] = b[5];
+        dst[i + 6] = b[6];
+        dst[i + 7] = b[7];
+        i += 8;
+    }
     while i < n {
         dst[i] = core::hint::black_box(src[i]);
         i += 1;
@@ -297,8 +319,21 @@ fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
 
 #[inline]
 fn zero_bytes_novec(dst: &mut [u8]) {
-    let mut i = 0;
-    while i < dst.len() {
+    let n = dst.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let b = core::hint::black_box(0u64).to_ne_bytes();
+        dst[i] = b[0];
+        dst[i + 1] = b[1];
+        dst[i + 2] = b[2];
+        dst[i + 3] = b[3];
+        dst[i + 4] = b[4];
+        dst[i + 5] = b[5];
+        dst[i + 6] = b[6];
+        dst[i + 7] = b[7];
+        i += 8;
+    }
+    while i < n {
         dst[i] = core::hint::black_box(0);
         i += 1;
     }
@@ -649,19 +684,19 @@ impl SysmemGspQueue {
         Ok(self.rx_write_ptr.wrapping_sub(self.rx_read_ptr))
     }
 
-    /// Sends one raw NVDM over MCTP frame (`nvdm_type`, `nvdm_payload`) in `shared_mem` and
-    /// advances `NV_PGSP_QUEUE_HEAD(0)`. `nvdm_payload` is e.g. `RpcHeader + body` (for `0x25`)
-    /// or `GmcApiHeader + body` (for `0x26`).
+    /// Sends one raw NVDM over MCTP frame (`nvdm_type`, `nvdm_payload`) in `shared_mem`,
+    /// syncing only the exact written cmdq slot byte ranges via `sync_write_range`, and
+    /// advances `NV_PGSP_QUEUE_HEAD(0)`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn send_nvdm_620(
+    pub fn send_nvdm_620_ranged(
         &mut self,
         shared_mem: &mut [u8],
         scratch: &mut [u8],
         io: &mut impl RegisterIo,
         nvdm_type: u8,
         nvdm_payload: &[u8],
-        mut sync_write: impl FnMut(),
+        mut sync_write_range: impl FnMut(usize, usize),
     ) -> Result<(), NvStatus> {
         if self.tx_broken || self.rx_broken {
             return Err(NvStatus(0x40));
@@ -681,9 +716,13 @@ impl SysmemGspQueue {
         }
         let mut free = self.cmdq_free_slots_620(io)?;
         if free < n_elements {
+            let cmdq_sync_off = self.cmdq_off + MSGQ_ENTRY_OFF;
+            let cmdq_sync_bytes = (self.cmdq_count as usize) * MSG_PAGE_BYTES;
             if !self.cmdq_count.is_power_of_two()
                 && self.tx_write_ptr.checked_add(n_elements).is_none()
-                && self.advance_past_u32_wrap_620(shared_mem, io, free, &mut sync_write)?
+                && self.advance_past_u32_wrap_620(shared_mem, io, free, &mut || {
+                    sync_write_range(cmdq_sync_off, cmdq_sync_bytes);
+                })?
             {
                 free = self.cmdq_free_slots_620(io)?;
             }
@@ -701,6 +740,7 @@ impl SysmemGspQueue {
         wr_u32_le(scratch, 0x14, 0);
         copy_bytes_novec(&mut scratch[MSG_ELEM_HDR_620_NO_ENC..total], nvdm_payload);
 
+        let first_slot = self.tx_write_ptr % self.cmdq_count;
         let mut rem = &scratch[..total];
         for i in 0..n_elements {
             let slot = self.tx_write_ptr.wrapping_add(i) % self.cmdq_count;
@@ -712,12 +752,82 @@ impl SysmemGspQueue {
             }
             rem = &rem[chunk..];
         }
+        let first_span = n_elements.min(self.cmdq_count - first_slot);
+        let first_off = self.cmdq_off + MSGQ_ENTRY_OFF + (first_slot as usize) * MSG_PAGE_BYTES;
+        sync_write_range(first_off, (first_span as usize) * MSG_PAGE_BYTES);
+        if first_span < n_elements {
+            let wrap_span = n_elements - first_span;
+            sync_write_range(
+                self.cmdq_off + MSGQ_ENTRY_OFF,
+                (wrap_span as usize) * MSG_PAGE_BYTES,
+            );
+        }
 
-        sync_write();
         let new_head = self.tx_write_ptr.wrapping_add(n_elements);
         io.write32(NV_PGSP_QUEUE_HEAD_0, new_head)?;
         self.tx_write_ptr = new_head;
         Ok(())
+    }
+
+    /// Sends one raw NVDM over MCTP frame (`nvdm_type`, `nvdm_payload`) in `shared_mem` and
+    /// advances `NV_PGSP_QUEUE_HEAD(0)`. `nvdm_payload` is e.g. `RpcHeader + body` (for `0x25`)
+    /// or `GmcApiHeader + body` (for `0x26`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_nvdm_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        io: &mut impl RegisterIo,
+        nvdm_type: u8,
+        nvdm_payload: &[u8],
+        mut sync_write: impl FnMut(),
+    ) -> Result<(), NvStatus> {
+        let mut synced = false;
+        self.send_nvdm_620_ranged(shared_mem, scratch, io, nvdm_type, nvdm_payload, |_, _| {
+            if !synced {
+                sync_write();
+                synced = true;
+            }
+        })
+    }
+
+    /// Sends one R620 `NVDM_TYPE_RM_RPC` (`0x25`) packet (`RpcHeader + payload`) with
+    /// exact-range DMA syncs.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_rpc_one_620_ranged(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        sync_write_range: impl FnMut(usize, usize),
+    ) -> Result<u32, NvStatus> {
+        let total = RPC_HEADER_BYTES
+            .checked_add(payload.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > nvdm_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let seq = self.tx_seq;
+        let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
+        rpc.encode(&mut nvdm_buf[..RPC_HEADER_BYTES])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        copy_bytes_novec(&mut nvdm_buf[RPC_HEADER_BYTES..total], payload);
+        self.send_nvdm_620_ranged(
+            shared_mem,
+            scratch,
+            io,
+            NVDM_TYPE_RM_RPC,
+            &nvdm_buf[..total],
+            sync_write_range,
+        )?;
+        self.tx_seq = seq.wrapping_add(1);
+        Ok(seq)
     }
 
     /// Sends one R620 `NVDM_TYPE_RM_RPC` (`0x25`) packet (`RpcHeader + payload`).
@@ -732,37 +842,24 @@ impl SysmemGspQueue {
         function: u32,
         payload: &[u8],
         gfid: u32,
-        sync_write: impl FnMut(),
+        mut sync_write: impl FnMut(),
     ) -> Result<u32, NvStatus> {
-        let total = RPC_HEADER_BYTES
-            .checked_add(payload.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > nvdm_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let seq = self.tx_seq;
-        let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
-        rpc.encode(&mut nvdm_buf[..RPC_HEADER_BYTES])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        copy_bytes_novec(&mut nvdm_buf[RPC_HEADER_BYTES..total], payload);
-        self.send_nvdm_620(
+        self.send_rpc_one_620_ranged(
             shared_mem,
             scratch,
+            nvdm_buf,
             io,
-            NVDM_TYPE_RM_RPC,
-            &nvdm_buf[..total],
-            sync_write,
-        )?;
-        self.tx_seq = seq.wrapping_add(1);
-        Ok(seq)
+            function,
+            payload,
+            gfid,
+            |_, _| sync_write(),
+        )
     }
 
-    /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`), fragmenting with
-    /// `CONTINUATION_RECORD` (`0x47`) whenever payload exceeds `max_rpc_bytes`, and reports
-    /// `(status, published)` on error so callers know if fragment 0 already reached the queue.
+    /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`) with exact-range DMA syncs.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn send_rpc_fragmented_620_tracked(
+    pub fn send_rpc_fragmented_620_ranged(
         &mut self,
         shared_mem: &mut [u8],
         scratch: &mut [u8],
@@ -772,7 +869,7 @@ impl SysmemGspQueue {
         payload: &[u8],
         gfid: u32,
         max_rpc_bytes: usize,
-        mut sync_write: impl FnMut(),
+        mut sync_write_range: impl FnMut(usize, usize),
     ) -> Result<(u32, u32), (NvStatus, bool)> {
         if self.tx_broken || self.rx_broken {
             return Err((NvStatus(0x40), false));
@@ -792,10 +889,14 @@ impl SysmemGspQueue {
         if total_pages <= self.cmdq_count {
             let mut free = self.cmdq_free_slots_620(io).map_err(|e| (e, false))?;
             if free < total_pages {
+                let cmdq_sync_off = self.cmdq_off + MSGQ_ENTRY_OFF;
+                let cmdq_sync_bytes = (self.cmdq_count as usize) * MSG_PAGE_BYTES;
                 if !self.cmdq_count.is_power_of_two()
                     && self.tx_write_ptr.checked_add(total_pages).is_none()
                     && self
-                        .advance_past_u32_wrap_620(shared_mem, io, free, &mut sync_write)
+                        .advance_past_u32_wrap_620(shared_mem, io, free, &mut || {
+                            sync_write_range(cmdq_sync_off, cmdq_sync_bytes);
+                        })
                         .map_err(|e| (e, false))?
                 {
                     free = self.cmdq_free_slots_620(io).map_err(|e| (e, false))?;
@@ -810,7 +911,7 @@ impl SysmemGspQueue {
                 .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
         let mut packets = 0u32;
         while let Some((hdr, chunk)) = splitter.next_chunk() {
-            if let Err(e) = self.send_rpc_one_620(
+            if let Err(e) = self.send_rpc_one_620_ranged(
                 shared_mem,
                 scratch,
                 nvdm_buf,
@@ -818,7 +919,7 @@ impl SysmemGspQueue {
                 hdr.function,
                 chunk,
                 gfid,
-                &mut sync_write,
+                &mut sync_write_range,
             ) {
                 if packets > 0 {
                     self.tx_broken = true;
@@ -829,6 +930,36 @@ impl SysmemGspQueue {
             packets += 1;
         }
         Ok((start_seq, packets))
+    }
+
+    /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`), fragmenting with
+    /// `CONTINUATION_RECORD` (`0x47`) whenever payload exceeds `max_rpc_bytes`, and reports
+    /// `(status, published)` on error so callers know if fragment 0 already reached the queue.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_rpc_fragmented_620_tracked(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        max_rpc_bytes: usize,
+        mut sync_write: impl FnMut(),
+    ) -> Result<(u32, u32), (NvStatus, bool)> {
+        self.send_rpc_fragmented_620_ranged(
+            shared_mem,
+            scratch,
+            nvdm_buf,
+            io,
+            function,
+            payload,
+            gfid,
+            max_rpc_bytes,
+            |_, _| sync_write(),
+        )
     }
 
     /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`), fragmenting with
@@ -898,17 +1029,15 @@ impl SysmemGspQueue {
     }
 
     /// Polls `statq` in `shared_mem` for the next 620.73.04 MCTP+NVDM message
-    /// (`GspMsgQueueReceiveStatus`, `message_queue_cpu.c:634`).
-    ///
-    /// On success returns `Some((nvdm_type, nvdm_payload_len))` where the payload sits in
-    /// `scratch[MSG_ELEM_HDR_620_NO_ENC .. MSG_ELEM_HDR_620_NO_ENC + nvdm_payload_len]`.
+    /// (`GspMsgQueueReceiveStatus`, `message_queue_cpu.c:634`), syncing only the exact
+    /// received slot byte ranges via `sync_read_range`.
     #[inline(never)]
-    pub fn recv_one_620(
+    pub fn recv_one_620_ranged(
         &mut self,
         shared_mem: &mut [u8],
         scratch: &mut [u8],
         io: &mut impl RegisterIo,
-        mut sync_read: impl FnMut(),
+        mut sync_read_range: impl FnMut(usize, usize),
         mut sync_write_page: impl FnMut(usize),
     ) -> Result<Option<(u8, usize)>, NvStatus> {
         if !self.statq_linked || self.statq_count == 0 {
@@ -922,7 +1051,6 @@ impl SysmemGspQueue {
             if avail == 0 {
                 return Ok(None);
             }
-            sync_read();
             let first_slot = self.rx_read_ptr % self.statq_count;
             let first_off =
                 self.statq_off + self.statq_entry_off + (first_slot as usize) * MSG_PAGE_BYTES;
@@ -934,16 +1062,12 @@ impl SysmemGspQueue {
                 self.rx_broken = true;
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            copy_bytes_novec(
-                &mut scratch[..MSG_PAGE_BYTES],
-                &shared_mem[first_off..first_off + MSG_PAGE_BYTES],
-            );
-
-            let mctp_magic = rd_u32_le(scratch, 0x00);
-            let mctp_payload_size = rd_u32_le(scratch, 0x04) as usize;
-            let mctp_hdr = rd_u32_le(scratch, 0x08);
-            let nvdm_hdr = rd_u32_le(scratch, 0x0c);
-            let nvdm_size = rd_u32_le(scratch, 0x10) as usize;
+            sync_read_range(first_off, MSG_PAGE_BYTES);
+            let mctp_magic = rd_u32_le(shared_mem, first_off);
+            let mctp_payload_size = rd_u32_le(shared_mem, first_off + 0x04) as usize;
+            let mctp_hdr = rd_u32_le(shared_mem, first_off + 0x08);
+            let nvdm_hdr = rd_u32_le(shared_mem, first_off + 0x0c);
+            let nvdm_size = rd_u32_le(shared_mem, first_off + 0x10) as usize;
 
             if !(MSG_ELEM_HDR_620_NO_ENC..=GSP_QUEUE_ELEM_SIZE_MAX_620).contains(&mctp_payload_size)
             {
@@ -958,27 +1082,6 @@ impl SysmemGspQueue {
             if n_elements > avail && self.statq_avail_620(io)? < n_elements {
                 return Ok(None);
             }
-            if n_elements > avail {
-                sync_read();
-            }
-            for i in 1..n_elements {
-                let slot = self.rx_read_ptr.wrapping_add(i) % self.statq_count;
-                let src_off =
-                    self.statq_off + self.statq_entry_off + (slot as usize) * MSG_PAGE_BYTES;
-                if src_off
-                    .checked_add(MSG_PAGE_BYTES)
-                    .is_none_or(|end| end > shared_mem.len())
-                {
-                    self.rx_broken = true;
-                    return Err(NvStatus::INVALID_ARGUMENT);
-                }
-                let dst_off = (i as usize) * MSG_PAGE_BYTES;
-                copy_bytes_novec(
-                    &mut scratch[dst_off..dst_off + MSG_PAGE_BYTES],
-                    &shared_mem[src_off..src_off + MSG_PAGE_BYTES],
-                );
-            }
-
             if mctp_magic == MCTP_MAGIC_SEEN {
                 self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n_elements);
                 io.write32(NV_PGSP_MSGQ_TAIL_0, self.rx_read_ptr)?;
@@ -991,6 +1094,32 @@ impl SysmemGspQueue {
             {
                 self.rx_broken = true;
                 return Err(NvStatus(0x2f));
+            }
+            let first_copy = mctp_payload_size.min(MSG_PAGE_BYTES);
+            copy_bytes_novec(
+                &mut scratch[..first_copy],
+                &shared_mem[first_off..first_off + first_copy],
+            );
+            for i in 1..n_elements {
+                let slot = self.rx_read_ptr.wrapping_add(i) % self.statq_count;
+                let src_off =
+                    self.statq_off + self.statq_entry_off + (slot as usize) * MSG_PAGE_BYTES;
+                if src_off
+                    .checked_add(MSG_PAGE_BYTES)
+                    .is_none_or(|end| end > shared_mem.len())
+                {
+                    self.rx_broken = true;
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let dst_off = (i as usize) * MSG_PAGE_BYTES;
+                let copy_len = mctp_payload_size
+                    .saturating_sub(dst_off)
+                    .min(MSG_PAGE_BYTES);
+                sync_read_range(src_off, copy_len);
+                copy_bytes_novec(
+                    &mut scratch[dst_off..dst_off + copy_len],
+                    &shared_mem[src_off..src_off + copy_len],
+                );
             }
 
             // Mark message seen (`MCTP_MAGIC_SEEN`) and advance RX tail (`message_queue_cpu.c:775,814`).
@@ -1006,6 +1135,23 @@ impl SysmemGspQueue {
         }
         self.rx_broken = true;
         Err(NvStatus(0x2f))
+    }
+
+    /// Polls `statq` in `shared_mem` for the next 620.73.04 MCTP+NVDM message
+    /// (`GspMsgQueueReceiveStatus`, `message_queue_cpu.c:634`).
+    ///
+    /// On success returns `Some((nvdm_type, nvdm_payload_len))` where the payload sits in
+    /// `scratch[MSG_ELEM_HDR_620_NO_ENC .. MSG_ELEM_HDR_620_NO_ENC + nvdm_payload_len]`.
+    #[inline(never)]
+    pub fn recv_one_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        io: &mut impl RegisterIo,
+        mut sync_read: impl FnMut(),
+        sync_write_page: impl FnMut(usize),
+    ) -> Result<Option<(u8, usize)>, NvStatus> {
+        self.recv_one_620_ranged(shared_mem, scratch, io, |_, _| sync_read(), sync_write_page)
     }
 
     // ------------------------------------------------------------------------

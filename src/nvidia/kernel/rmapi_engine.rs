@@ -6649,6 +6649,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        if self.by_gpu_mut(gpu).is_none() && crate::gsp_bringup::has_active_session(gpu) {
+            crate::gsp_bringup::async_scrub_video_memory(gpu, offset, bytes);
+        }
+    }
+
     fn p2p_mailbox_setup(
         &mut self,
         gpu_a: u32,

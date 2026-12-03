@@ -478,6 +478,252 @@ pub fn encode_memcopy_push(
     Some((len, total))
 }
 
+/// Maximum number of tracked asynchronously-scrubbed VRAM extents.
+pub const ASYNC_SCRUB_CAPACITY: usize = 64;
+
+/// Wrap-safe monotonic sequence check: returns `true` iff hardware semaphore `done`
+/// has reached or passed `target` (valid for up to `2^31 - 1` in-flight submissions).
+#[inline]
+pub const fn scrub_seq_reached(done: u32, target: u32) -> bool {
+    (done.wrapping_sub(target) as i32) >= 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AsyncScrubExtent {
+    pub base: u64,
+    pub len: u64,
+    pub seq: u32,
+}
+
+/// Bounded, sorted, non-overlapping tracker of freed VRAM ranges queued for (or already
+/// completed by) the background Copy Engine scrubber.
+///
+/// Every entry `(base, len, seq)` guarantees that once the CE semaphore reaches `seq`,
+/// `[base, base + len)` contains zeroed DRAM and cleared CBC metadata. Evicting an entry
+/// is always safe (it only forces a synchronous re-scrub on a later allocation).
+pub struct AsyncScrubTracker {
+    entries: [AsyncScrubExtent; ASYNC_SCRUB_CAPACITY],
+    len: usize,
+}
+
+impl AsyncScrubTracker {
+    pub const fn new() -> Self {
+        Self {
+            entries: [AsyncScrubExtent {
+                base: 0,
+                len: 0,
+                seq: 0,
+            }; ASYNC_SCRUB_CAPACITY],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn delete_at(&mut self, idx: usize) {
+        if idx >= self.len {
+            return;
+        }
+        let mut i = idx;
+        while i + 1 < self.len {
+            self.entries[i] = self.entries[i + 1];
+            i += 1;
+        }
+        self.len -= 1;
+    }
+
+    fn insert_at(&mut self, idx: usize, entry: AsyncScrubExtent) {
+        if self.len >= ASYNC_SCRUB_CAPACITY || idx > self.len {
+            return;
+        }
+        let mut i = self.len;
+        while i > idx {
+            self.entries[i] = self.entries[i - 1];
+            i -= 1;
+        }
+        self.entries[idx] = entry;
+        self.len += 1;
+    }
+
+    /// Removes `[base, base + len)` from all tracked intervals, splitting or trimming
+    /// partially overlapping entries.
+    #[inline(never)]
+    pub fn remove_range(&mut self, base: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = base.checked_add(len) else {
+            self.clear();
+            return;
+        };
+        let mut i = 0usize;
+        while i < self.len {
+            let e = self.entries[i];
+            let e_end = e.base.saturating_add(e.len);
+            if e_end <= base {
+                i += 1;
+                continue;
+            }
+            if e.base >= end {
+                break;
+            }
+            if e.base >= base && e_end <= end {
+                self.delete_at(i);
+            } else if e.base < base && e_end > end {
+                let left = AsyncScrubExtent {
+                    base: e.base,
+                    len: base - e.base,
+                    seq: e.seq,
+                };
+                let right = AsyncScrubExtent {
+                    base: end,
+                    len: e_end - end,
+                    seq: e.seq,
+                };
+                if self.len < ASYNC_SCRUB_CAPACITY {
+                    self.entries[i] = left;
+                    self.insert_at(i + 1, right);
+                    i += 2;
+                } else {
+                    // Preserve the larger leftover fragment when at capacity.
+                    self.entries[i] = if left.len >= right.len { left } else { right };
+                    i += 1;
+                }
+            } else if e.base < base {
+                self.entries[i].len = base - e.base;
+                i += 1;
+            } else {
+                self.entries[i].base = end;
+                self.entries[i].len = e_end - end;
+                i += 1;
+            }
+        }
+    }
+
+    /// Records that `[base, base + len)` is scrubbed once the CE semaphore reaches `seq`.
+    #[inline(never)]
+    pub fn insert(&mut self, base: u64, len: u64, seq: u32) {
+        if len == 0 || base.checked_add(len).is_none() {
+            return;
+        }
+        self.remove_range(base, len);
+        let end = base + len;
+        let mut pos = 0usize;
+        while pos < self.len && self.entries[pos].base < base {
+            pos += 1;
+        }
+        let merge_left = pos > 0
+            && self.entries[pos - 1]
+                .base
+                .saturating_add(self.entries[pos - 1].len)
+                == base
+            && self.entries[pos - 1].seq == seq;
+        let merge_right =
+            pos < self.len && end == self.entries[pos].base && self.entries[pos].seq == seq;
+        if merge_left && merge_right {
+            let right_len = self.entries[pos].len;
+            self.entries[pos - 1].len = self.entries[pos - 1]
+                .len
+                .saturating_add(len)
+                .saturating_add(right_len);
+            self.delete_at(pos);
+            return;
+        }
+        if merge_left {
+            self.entries[pos - 1].len = self.entries[pos - 1].len.saturating_add(len);
+            return;
+        }
+        if merge_right {
+            self.entries[pos].base = base;
+            self.entries[pos].len = self.entries[pos].len.saturating_add(len);
+            return;
+        }
+        if self.len == ASYNC_SCRUB_CAPACITY {
+            let mut victim = 0usize;
+            let mut min_len = self.entries[0].len;
+            let mut i = 1usize;
+            while i < self.len {
+                if self.entries[i].len < min_len {
+                    min_len = self.entries[i].len;
+                    victim = i;
+                }
+                i += 1;
+            }
+            if len < min_len {
+                return;
+            }
+            self.delete_at(victim);
+            if victim < pos {
+                pos -= 1;
+            }
+        }
+        self.insert_at(pos, AsyncScrubExtent { base, len, seq });
+    }
+
+    /// If `[base, base + len)` is completely covered by tracked scrubbed intervals,
+    /// consumes `[base, base + len)` and returns the highest `seq` that must complete.
+    #[inline(never)]
+    pub fn take_covering(&mut self, base: u64, len: u64) -> Option<u32> {
+        if len == 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        let mut cur = base;
+        let mut max_seq: Option<u32> = None;
+        let mut i = 0usize;
+        while i < self.len {
+            let e = self.entries[i];
+            let e_end = e.base.saturating_add(e.len);
+            if e_end <= cur {
+                i += 1;
+                continue;
+            }
+            if e.base > cur {
+                return None;
+            }
+            max_seq = Some(match max_seq {
+                None => e.seq,
+                Some(m) => {
+                    if scrub_seq_reached(e.seq, m) {
+                        e.seq
+                    } else {
+                        m
+                    }
+                }
+            });
+            cur = e_end.min(end);
+            if cur == end {
+                break;
+            }
+            i += 1;
+        }
+        if cur != end {
+            return None;
+        }
+        self.remove_range(base, len);
+        max_seq
+    }
+}
+
+impl Default for AsyncScrubTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +876,36 @@ mod tests {
         // Trailing semaphore release payload == 9
         assert_eq!(buf[21], 9);
         assert_eq!(buf[23], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+    }
+
+    #[test]
+    fn async_scrub_tracker_covers_splits_coalesces_and_wraps() {
+        let mut t = AsyncScrubTracker::new();
+        t.insert(0x1000_0000, 0x0ac0_0000, 10);
+        t.insert(0x1ac0_0000, 0x0540_0000, 11);
+        // Combined range covered across two entries -> returns max seq (11).
+        assert_eq!(t.take_covering(0x1000_0000, 0x1000_0000), Some(11));
+        assert!(t.is_empty());
+
+        // Partial sub-range consumes middle and preserves both sides.
+        t.insert(0x2000_0000, 0x0040_0000, 20);
+        assert_eq!(t.take_covering(0x2010_0000, 0x0010_0000), Some(20));
+        assert_eq!(t.len(), 2);
+        // Gap in the middle must fail coverage.
+        assert_eq!(t.take_covering(0x2000_0000, 0x0040_0000), None);
+        assert_eq!(t.take_covering(0x2000_0000, 0x0010_0000), Some(20));
+        assert_eq!(t.take_covering(0x2020_0000, 0x0020_0000), Some(20));
+        assert!(t.is_empty());
+
+        // Same-seq adjacent ranges coalesce.
+        t.insert(0x3000_0000, 0x10_0000, 30);
+        t.insert(0x3010_0000, 0x10_0000, 30);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.take_covering(0x3000_0000, 0x20_0000), Some(30));
+
+        // Wrap-safe sequence comparison across u32::MAX -> 0.
+        assert!(scrub_seq_reached(0, u32::MAX));
+        assert!(scrub_seq_reached(5, u32::MAX - 2));
+        assert!(!scrub_seq_reached(u32::MAX - 2, 5));
     }
 }

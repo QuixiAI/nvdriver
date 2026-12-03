@@ -703,6 +703,65 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
 }
+int nv_rs_pci_bar0_read64(struct nv_rs_pci *p, u64 offset, u64 *value)
+{
+    int error = 0;
+    if (!p || !value || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (p->length < 8 || offset > p->length - 8)
+        error = -ERANGE;
+    else {
+        char __iomem *src = (char __iomem *)p->bar0 + offset;
+        u32 lo = readl(src);
+        u32 hi = readl(src + 4);
+        *value = (u64)lo | ((u64)hi << 32);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write64(struct nv_rs_pci *p, u64 offset, u64 value)
+{
+    int error = 0;
+    if (!p || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (p->length < 8 || offset > p->length - 8)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        writel((u32)value, dst);
+        writel((u32)(value >> 32), dst + 4);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *p, u64 offset, u32 count, bool *all_zero)
+{
+    u32 i;
+    int error = 0;
+    if (!p || !all_zero || (offset & 3)) return -EINVAL;
+    *all_zero = true;
+    if (count == 0) return 0;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 8 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *src = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++) {
+            if (readl(src + 8 * i) != 0 || readl(src + 8 * i + 4) != 0) {
+                *all_zero = false;
+                break;
+            }
+        }
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
 {
     u32 i;

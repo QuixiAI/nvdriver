@@ -1533,27 +1533,36 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
-static struct page *nv_rs_sysmem_pool_pop_page(void)
+static u64 nv_rs_sysmem_pool_pop_pages(struct page **pages, u64 count)
 {
-    struct page *page;
+    u64 popped = 0;
 
     mutex_lock(&nv_rs_sysmem_pool_lock);
-    page = (struct page *)nv_rs_sysmem_pool_pop();
+    while (popped < count) {
+        struct page *page = (struct page *)nv_rs_sysmem_pool_pop();
+        if (!page)
+            break;
+        pages[popped++] = page;
+    }
     mutex_unlock(&nv_rs_sysmem_pool_lock);
-    if (page)
-        clear_highpage(page);
-    return page;
+    for (u64 i = 0; i < popped; i++)
+        clear_highpage(pages[i]);
+    return popped;
 }
 
-static void nv_rs_sysmem_pool_push_page(struct page *page)
+static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count)
 {
-    bool pooled;
+    u64 index = 0;
 
     mutex_lock(&nv_rs_sysmem_pool_lock);
-    pooled = nv_rs_sysmem_pool_push(page);
+    while (index < count) {
+        if (!nv_rs_sysmem_pool_push(pages[index]))
+            break;
+        index++;
+    }
     mutex_unlock(&nv_rs_sysmem_pool_lock);
-    if (!pooled)
-        __free_page(page);
+    while (index < count)
+        __free_page(pages[index++]);
 }
 
 /*
@@ -1662,6 +1671,7 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
 u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
+u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
@@ -1878,10 +1888,10 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
                             alloc->count);
     } else {
         int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
-        for (index = 0; index < alloc->count; index++) {
-            if (retain_mb != 0)
-                nv_rs_sysmem_pool_push_page(alloc->pages[index]);
-            else
+        if (retain_mb != 0) {
+            nv_rs_sysmem_pool_push_pages(alloc->pages, alloc->count);
+        } else {
+            for (index = 0; index < alloc->count; index++)
                 __free_page(alloc->pages[index]);
         }
     }
@@ -2142,10 +2152,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
-    for (index = 0; index < count; index++) {
-        alloc->pages[index] = nv_rs_sysmem_pool_pop_page();
-        if (!alloc->pages[index])
-            alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+    index = nv_rs_sysmem_pool_pop_pages(alloc->pages, count);
+    for (; index < count; index++) {
+        alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
         if (!alloc->pages[index]) {
             while (index--)
                 __free_page(alloc->pages[index]);
@@ -2657,6 +2666,96 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         }
     } else {
         *dma_out = dm->encoded[page_index] - 1;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Batch variant of nv_rs_rmapi_os_page_dma: acquires nv_rs_rmapi_alloc_lock and resolves the
+ * GPU DMA map once for `count` consecutive 4 KiB pages starting at `start_page`. */
+u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_rmapi_dma_map *dm = NULL;
+    struct device *dev;
+    u64 i;
+    u32 rc = 0;
+
+    if (!count)
+        return 0;
+    if (!dma_out)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if (dev)
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || start_page > alloc->count || count > alloc->count - start_page) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (dev)
+            put_device(dev);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (!dev) {
+        for (i = 0; i < count; i++)
+            dma_out[i] = (u64)page_to_phys(alloc->pages[start_page + i]);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return 0;
+    }
+    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(dev);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
+    if (dm) {
+        put_device(dev);
+    } else {
+        dm = kvzalloc(struct_size(dm, encoded, alloc->count), GFP_KERNEL);
+        if (!dm) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            put_device(dev);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
+        dm->dev = dev;
+        dm->gpu_id = gpu_id;
+        dm->count = alloc->count;
+        (void)nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
+        if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            nv_rs_rmapi_dma_map_destroy(dm);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
+    }
+    if (dm->map_bytes) {
+        u64 mapped_pages = dm->map_bytes >> PAGE_SHIFT;
+        if (!dm->count || !dm->encoded[0] ||
+            start_page > mapped_pages || count > mapped_pages - start_page) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            u64 base = (dm->encoded[0] - 1) + (start_page << PAGE_SHIFT);
+            for (i = 0; i < count; i++)
+                dma_out[i] = base + (i << PAGE_SHIFT);
+        }
+    } else if (start_page > dm->count || count > dm->count - start_page) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        for (i = 0; i < count; i++) {
+            u64 idx = start_page + i;
+            if (!dm->encoded[idx]) {
+                dma_addr_t dma = dma_map_page(dm->dev, alloc->pages[idx], 0,
+                                              PAGE_SIZE, DMA_BIDIRECTIONAL);
+                if (dma_mapping_error(dm->dev, dma)) {
+                    rc = NV_RS_STATUS_NO_MEMORY;
+                    break;
+                }
+                dm->encoded[idx] = (u64)dma + 1;
+                dma_out[i] = (u64)dma;
+            } else {
+                dma_out[i] = dm->encoded[idx] - 1;
+            }
+        }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;

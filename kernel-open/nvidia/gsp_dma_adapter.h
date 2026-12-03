@@ -34,8 +34,10 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 			  size_t *out_total_bytes, u32 *out_pt_entries,
 			  void **out_handle);
 void nv_rs_gsp_queue_sync_write(void *handle);
+void nv_rs_gsp_queue_sync_write_range(void *handle, size_t byte_off, size_t len);
 void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off);
 void nv_rs_gsp_queue_sync_read(void *handle);
+void nv_rs_gsp_queue_sync_read_range(void *handle, size_t byte_off, size_t len);
 void nv_rs_gsp_queue_free(void *handle);
 
 int nv_rs_gsp_pci_info(struct nv_rs_pci *pci, struct nv_rs_gsp_pci_info *out);

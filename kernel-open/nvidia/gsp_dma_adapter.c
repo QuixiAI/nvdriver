@@ -392,6 +392,26 @@ static void gsp_queue_sync_range_for_device(struct nv_rs_gsp_queue *q,
 	}
 }
 
+static void gsp_queue_sync_range_for_cpu(struct nv_rs_gsp_queue *q,
+					 size_t off, size_t len)
+{
+	size_t end;
+
+	if (!q || len == 0 || off >= q->total_bytes)
+		return;
+	end = min_t(size_t, q->total_bytes,
+		    len > q->total_bytes - off ? q->total_bytes : off + len);
+	while (off < end) {
+		size_t hp = off >> PAGE_SHIFT;
+		size_t page_off = off & (PAGE_SIZE - 1);
+		size_t chunk = min_t(size_t, PAGE_SIZE - page_off, end - off);
+
+		dma_sync_single_for_cpu(q->dev, q->dmas[hp] + page_off,
+					chunk, DMA_BIDIRECTIONAL);
+		off += chunk;
+	}
+}
+
 void nv_rs_gsp_queue_sync_write(void *handle)
 {
 	struct nv_rs_gsp_queue *q = handle;
@@ -409,6 +429,16 @@ void nv_rs_gsp_queue_sync_write(void *handle)
 		gsp_queue_sync_range_for_device(q, NV_GSP_PAGE_SIZE * 2,
 						q->cmdq_bytes - NV_GSP_PAGE_SIZE);
 	}
+}
+
+void nv_rs_gsp_queue_sync_write_range(void *handle, size_t byte_off, size_t len)
+{
+	struct nv_rs_gsp_queue *q = handle;
+
+	if (!q || len == 0 || byte_off >= q->total_bytes)
+		return;
+	dma_wmb();
+	gsp_queue_sync_range_for_device(q, byte_off, len);
 }
 
 void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off)
@@ -433,6 +463,16 @@ void nv_rs_gsp_queue_sync_read(void *handle)
 	for (i = 0; i < q->num_host_pages; ++i)
 		dma_sync_single_for_cpu(q->dev, q->dmas[i], PAGE_SIZE,
 					DMA_BIDIRECTIONAL);
+	dma_rmb();
+}
+
+void nv_rs_gsp_queue_sync_read_range(void *handle, size_t byte_off, size_t len)
+{
+	struct nv_rs_gsp_queue *q = handle;
+
+	if (!q || len == 0 || byte_off >= q->total_bytes)
+		return;
+	gsp_queue_sync_range_for_cpu(q, byte_off, len);
 	dma_rmb();
 }
 

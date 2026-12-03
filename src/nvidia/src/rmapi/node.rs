@@ -1375,12 +1375,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             else {
                 return status::INVALID_ARGUMENT;
             };
-            let dma_align =
-                if est_aligned >= memory::PAGE_2M && matches!(backing, Backing::Video { .. }) {
-                    memory::PAGE_2M
-                } else {
-                    0x1_0000
-                };
+            let dma_align = if est_aligned >= memory::PAGE_2M
+                && matches!(backing, Backing::Video { .. } | Backing::System { .. })
+            {
+                memory::PAGE_2M
+            } else {
+                0x1_0000
+            };
             self.classes
                 .alloc_dma_va(gpu, space_pdb, est_aligned.max(0x1000), dma_align)
         };
@@ -1680,6 +1681,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(Some((old_gpu, old_size, old_backing))) => {
                         self.classes.memory.unpin_export(old_gpu, old_backing);
                         if !self.classes.memory.has_backing_ref(old_gpu, old_backing) {
+                            if let Backing::Video {
+                                offset,
+                                bytes,
+                                scatter_id,
+                                ..
+                            } = old_backing
+                            {
+                                let _ = self.classes.memory.visit_video_extents(
+                                    offset,
+                                    bytes,
+                                    scatter_id,
+                                    |ext| {
+                                        let len =
+                                            ext.last.saturating_sub(ext.base).saturating_add(1);
+                                        engine.async_scrub_video_memory(old_gpu, ext.base, len);
+                                        Ok(())
+                                    },
+                                );
+                            }
                             self.classes.memory.release_video_scatter(old_backing);
                             let tmp = memory::Object {
                                 client: 0,
@@ -1859,6 +1879,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if let Some(b) = removed_rec.phys_backing {
                     self.classes.memory.unpin_export(removed_rec.phys_gpu, b);
                     if !self.classes.memory.has_backing_ref(removed_rec.phys_gpu, b) {
+                        if let Backing::Video {
+                            offset,
+                            bytes,
+                            scatter_id,
+                            ..
+                        } = b
+                        {
+                            let _ = self.classes.memory.visit_video_extents(
+                                offset,
+                                bytes,
+                                scatter_id,
+                                |ext| {
+                                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                                    engine.async_scrub_video_memory(
+                                        removed_rec.phys_gpu,
+                                        ext.base,
+                                        len,
+                                    );
+                                    Ok(())
+                                },
+                            );
+                        }
                         self.classes.memory.release_video_scatter(b);
                         let tmp = memory::Object {
                             client: 0,
