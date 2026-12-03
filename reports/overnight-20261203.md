@@ -58,6 +58,22 @@ the unit `0x0e/0x0d/0x14` commands between #39 and #259. A follow-up
   (`04afcb2f`, `group-class-map.txt`); unit `0x14` = THERM classes
   `0x22..0x25`, unit `0x0d` = CLK classes 1-6.
 
+## PMU ucode (local R&D)
+
+The LS image and a 5.1 MiB disassembly are in
+`/home/master/.cache/driver-qa/pmu/` (`gv100_pmu_ls.bin`, `pmu_ls.clean`,
+`volt-region.txt`). New findings:
+
+- The window15 copy-out halt `0x1bad` maps to byte `0x1bad0` (16-byte
+  PC units): `ld b32 $r9 D[0x10e4]`, a list walk with `r14 = 0xc1dc` as
+  the bad DMEM pointer. The `0x65` is a ucode shape/state failure, not
+  the transport. See `pmu-ucode-copyout.md`.
+- The `0x25d80` byte==2 check is on the internal request object, not the
+  surface entry; the stock surface entry byte 0 is 3, so the device
+  writer is correct. Do not change it to 2.
+- The same region confirms the `0x1e4b50` / `0x1e5770` super-surface
+  offsets.
+
 ## Gate
 
 `tools/validate_all.sh --offline` with the project toolchain: all PASS,
@@ -77,3 +93,5 @@ Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
 4. Copy-out stays off until a four-device stock span exists.
 5. CLK class 5 is resolved to `0x20220` (`_nv020035rm` is dead); CLK
    func 3 is `_nv012608rm` (unit `0x0d`, len `0x24`).
+6. Use the local ucode to decode the VOLT func-2 handler if window16
+   still AERs; no hardware is needed to read it.
