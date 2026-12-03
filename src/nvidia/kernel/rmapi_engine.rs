@@ -1835,6 +1835,9 @@ impl LiveEngine {
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) {
+        if self.uvm_page_map_poisoned.is_some() {
+            return;
+        }
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
@@ -1852,7 +1855,6 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.pascal_tlb_before_submit = None;
         self.first_pascal_submit_recorded = false;
-        self.uvm_page_map_poisoned = None;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
@@ -2815,7 +2817,7 @@ impl LiveEngine {
         self.attrib_cb_phys = 0;
         self.bar1_identity_base = 0;
         self.rm_default_pdb = 0;
-        if self.pascal_userd_bar1.is_none() {
+        if !self.has_pascal_userd_bar1() && self.uvm_page_map_poisoned.is_none() {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
@@ -3447,6 +3449,9 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        if self.uvm_page_map_poisoned.is_some() {
+            return Err(-16);
+        }
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = if profile.id.is_maxwell() {
@@ -3476,7 +3481,6 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.pascal_tlb_before_submit = None;
         self.first_pascal_submit_recorded = false;
-        self.uvm_page_map_poisoned = None;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -4825,6 +4829,20 @@ impl LiveEnginePool {
         }
     }
 
+    // An uncertain translation has no checked retirement path here. Keep its slot
+    // and GPU identity across deactivate, and block reactivation on any slot.
+    fn has_quarantined_page_tables(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && e.uvm_page_map_poisoned.is_some())
+    }
+
+    fn vacant_slot(&self) -> Option<usize> {
+        self.engines.iter().position(|e| {
+            !e.active && !e.has_pascal_userd_bar1() && e.uvm_page_map_poisoned.is_none()
+        })
+    }
+
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
         self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id)
     }
@@ -4832,7 +4850,8 @@ impl LiveEnginePool {
     pub(crate) fn owns_legacy_resources(&self, gpu_id: u32) -> bool {
         self.engines
             .iter()
-            .any(|e| e.gpu_id == gpu_id && (e.active || e.has_pascal_userd_bar1()))
+            .any(|e| e.gpu_id == gpu_id
+                && (e.active || e.has_pascal_userd_bar1() || e.uvm_page_map_poisoned.is_some()))
     }
 
     pub fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveEngine> {
@@ -4896,14 +4915,16 @@ impl LiveEnginePool {
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) {
-        if self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1()) {
+        if self.has_quarantined_page_tables(gpu_id)
+            || self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1())
+        {
             return;
         }
         let slot = self
             .engines
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
-            .or_else(|| self.engines.iter().position(|e| !e.active && !e.has_pascal_userd_bar1()));
+            .or_else(|| self.vacant_slot());
         if let Some(idx) = slot {
             self.engines[idx].activate(
                 gpu_id,
@@ -4927,6 +4948,9 @@ impl LiveEnginePool {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        if self.has_quarantined_page_tables(gpu_id) {
+            return Err(-16);
+        }
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
@@ -4943,8 +4967,8 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
-        let engine = self.engines.iter_mut().find(|e| !e.active && !e.has_pascal_userd_bar1()).ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+        let index = self.vacant_slot().ok_or(-28)?;
+        self.engines[index].activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -6223,6 +6247,20 @@ impl Engine for LiveEnginePool {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn uncertain_page_tables_reserve_the_gpu_and_engine_slot() {
+        let mut pool = LiveEnginePool::new();
+        let gpu = 1;
+        pool.engines[0].gpu_id = gpu;
+        pool.engines[0].uvm_page_map_poisoned = Some(status::NO_MEMORY);
+
+        assert!(pool.has_quarantined_page_tables(gpu));
+        assert!(pool.owns_legacy_resources(gpu));
+        assert!(pool.by_gpu(gpu).is_none());
+        assert!(!pool.has_quarantined_page_tables(gpu + 1));
+        assert_eq!(pool.vacant_slot(), Some(1));
+    }
 
     #[test]
     fn preempt_wait_honors_manual_timeout_budget_and_default() {
