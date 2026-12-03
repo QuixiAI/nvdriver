@@ -295,6 +295,7 @@ struct SurfaceEntry {
     owner_device_handle: u32,
     rm_device_id: u32,
     owner_surface_handle: u32,
+    backing_token: u64,
     acquire_count: u16,
     grant_count: u16,
 }
@@ -326,6 +327,8 @@ pub struct SurfaceRegistry {
     surfaces: [SurfaceEntry; MAX_SURFACES],
     grants: [SurfaceGrantEntry; MAX_SURFACE_GRANTS],
     acquires: [SurfaceAcquireEntry; MAX_SURFACE_ACQUIRES],
+    reaped_tokens: [u64; MAX_SURFACES],
+    reaped_len: usize,
 }
 
 impl Default for SurfaceRegistry {
@@ -347,6 +350,7 @@ impl SurfaceRegistry {
                 owner_device_handle: 0,
                 rm_device_id: 0,
                 owner_surface_handle: 0,
+                backing_token: 0,
                 acquire_count: 0,
                 grant_count: 0,
             }; MAX_SURFACES],
@@ -362,6 +366,8 @@ impl SurfaceRegistry {
                 acquirer_surface_handle: 0,
                 surface_id: 0,
             }; MAX_SURFACE_ACQUIRES],
+            reaped_tokens: [0; MAX_SURFACES],
+            reaped_len: 0,
         }
     }
 
@@ -417,15 +423,32 @@ impl SurfaceRegistry {
     fn reap_if_unused(&mut self, idx: usize) {
         let s = &mut self.surfaces[idx];
         if s.in_use && s.orphaned && s.acquire_count == 0 && s.grant_count == 0 {
+            let tok = s.backing_token;
             *s = SurfaceEntry::default();
+            if tok != 0 && self.reaped_len < MAX_SURFACES {
+                self.reaped_tokens[self.reaped_len] = tok;
+                self.reaped_len += 1;
+            }
         }
     }
 
-    /// Registers a surface for `(file_id, device_handle)` on `rm_device_id`.
-    /// Enforces stock 580.178.04 userspace `useFd == TRUE`, 1 KiB plane offset
-    /// alignment, 256 B pitch alignment for pitch layout, and non-zero bounds.
+    /// Pops the next opaque backing token for a surface that has been fully
+    /// reaped (orphaned with zero remaining acquires and grants). Returns `0`
+    /// when no reaped backings are pending.
+    pub fn pop_reaped_backing(&mut self) -> u64 {
+        if self.reaped_len == 0 {
+            return 0;
+        }
+        self.reaped_len -= 1;
+        let tok = self.reaped_tokens[self.reaped_len];
+        self.reaped_tokens[self.reaped_len] = 0;
+        tok
+    }
+
+    /// Registers a surface for `(file_id, device_handle)` on `rm_device_id` with
+    /// an optional opaque kernel `backing_token` retained until the surface is reaped.
     #[allow(clippy::too_many_arguments)]
-    pub fn register(
+    pub fn register_with_backing(
         &mut self,
         file_id: u64,
         device_handle: u32,
@@ -439,6 +462,7 @@ impl SurfaceRegistry {
         height: u32,
         layout: u32,
         format: u32,
+        backing_token: u64,
     ) -> Result<u32, i32> {
         if file_id == 0 || device_handle == 0 || rm_device_id >= MAX_RM_DEVICES {
             return Err(EINVAL);
@@ -516,10 +540,45 @@ impl SurfaceRegistry {
             owner_device_handle: device_handle,
             rm_device_id,
             owner_surface_handle: handle,
+            backing_token,
             acquire_count: 0,
             grant_count: 0,
         };
         Ok(handle)
+    }
+
+    /// Convenience wrapper around [`Self::register_with_backing`] with `backing_token = 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &mut self,
+        file_id: u64,
+        device_handle: u32,
+        rm_device_id: u32,
+        use_fd: bool,
+        plane0_fd: i32,
+        plane0_offset: u64,
+        plane0_pitch: u32,
+        plane0_size: u64,
+        width: u32,
+        height: u32,
+        layout: u32,
+        format: u32,
+    ) -> Result<u32, i32> {
+        self.register_with_backing(
+            file_id,
+            device_handle,
+            rm_device_id,
+            use_fd,
+            plane0_fd,
+            plane0_offset,
+            plane0_pitch,
+            plane0_size,
+            width,
+            height,
+            layout,
+            format,
+            0,
+        )
     }
 
     /// Unregisters a surface owned by `(file_id, device_handle, surface_handle)`.
@@ -1082,17 +1141,23 @@ mod tests {
     fn test_release_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4)
+            .register_with_backing(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4, 0xdead_beef)
             .unwrap();
         reg.grant(1, 10, h, 99).unwrap();
         let ah = reg.acquire(2, 20, 0, 99).unwrap();
-        // Owner unregisters -> orphaned while acquirer holds reference
+        // Owner unregisters -> orphaned while acquirer + grant hold references; backing NOT reaped yet
         reg.unregister(1, 10, h, false).unwrap();
+        assert_eq!(reg.pop_reaped_backing(), 0);
         // Wrong file release is a no-op and does not release file 2's handle
         assert_eq!(reg.release(3, 20, ah), Ok(()));
         assert_eq!(reg.release(2, 20, ah), Ok(()));
+        // Grant fd still alive -> backing still retained
+        assert_eq!(reg.pop_reaped_backing(), 0);
         // Repeat release on valid device is an idempotent no-op
         assert_eq!(reg.release(2, 20, ah), Ok(()));
+        // Closing grant fd drops last reference -> backing reaped now
         reg.release_file(99);
+        assert_eq!(reg.pop_reaped_backing(), 0xdead_beef);
+        assert_eq!(reg.pop_reaped_backing(), 0);
     }
 }

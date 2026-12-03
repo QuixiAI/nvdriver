@@ -738,10 +738,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
     height: u32,
     layout: u32,
     format: u32,
+    backing_token: u64,
     out_surface_handle: *mut u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
-    match reg.register(
+    match reg.register_with_backing(
         file_id,
         device_handle,
         rm_device_id,
@@ -754,6 +755,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
         height,
         layout,
         format,
+        backing_token,
     ) {
         Ok(h) => {
             if !out_surface_handle.is_null() {
@@ -865,6 +867,14 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_release_device(file_id: u64, device
 pub unsafe extern "C" fn nv_rs_nvkms_surface_release_file(file_id: u64) {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
     reg.release_file(file_id);
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: pops the next backing token for a
+/// fully reaped surface (0 when none remain).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_pop_reaped_backing() -> u64 {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    reg.pop_reaped_backing()
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED`.

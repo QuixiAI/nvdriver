@@ -41,7 +41,7 @@ extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_d
                                         u8 use_fd, s32 plane0_fd, u64 plane0_offset,
                                         u32 plane0_pitch, u64 plane0_size, u32 width,
                                         u32 height, u32 layout, u32 format,
-                                        u32 *out_surface_handle);
+                                        u64 backing_token, u32 *out_surface_handle);
 extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
                                           u8 skip_sync);
 extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
@@ -53,6 +53,7 @@ extern int nv_rs_nvkms_surface_acquire(u64 acquirer_file_id, u32 acquirer_device
 extern int nv_rs_nvkms_surface_release(u64 acquirer_file_id, u32 device_handle, u32 surface_handle);
 extern void nv_rs_nvkms_surface_release_device(u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_surface_release_file(u64 file_id);
+extern u64 nv_rs_nvkms_surface_pop_reaped_backing(void);
 extern int nv_rs_nvkms_validate_fbcon_disabled_userspace(u64 address, u32 size, u8 device_exists);
 
 /* Exact NvKmsIoctlParams UAPI from 580.178.04 nvkms-ioctl.h. */
@@ -156,9 +157,6 @@ struct nv_rs_kms_swap_group_slot {
 };
 
 struct nv_rs_kms_surface_backing {
-    bool in_use;
-    u32 device_handle;
-    u32 surface_handle;
     struct dma_buf *dmabuf;
     struct file *rm_filp;
 };
@@ -172,7 +170,6 @@ struct nv_rs_modeset_file {
     bool unicast_event_pending;
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
     struct nv_rs_kms_swap_group_slot swap_groups[NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE];
-    struct nv_rs_kms_surface_backing surfaces[NV_RS_KMS_MAX_SURFACE_BACKINGS_PER_FILE];
 };
 
 /*
@@ -183,32 +180,19 @@ static DEFINE_MUTEX(nv_rs_modeset_owner_lock);
 
 static const struct file_operations nv_rs_modeset_fops;
 
-static void nv_rs_modeset_put_surface_backing_locked(struct nv_rs_modeset_file *f,
-                                                   u32 device_handle,
-                                                   u32 surface_handle,
-                                                   bool all_for_device,
-                                                   bool all_for_file)
+static void nv_rs_modeset_drain_reaped_backings_locked(void)
 {
-    u32 i;
+    u64 tok;
 
-    for (i = 0; i < NV_RS_KMS_MAX_SURFACE_BACKINGS_PER_FILE; i++) {
-        struct nv_rs_kms_surface_backing *b = &f->surfaces[i];
+    while ((tok = nv_rs_nvkms_surface_pop_reaped_backing()) != 0) {
+        struct nv_rs_kms_surface_backing *b =
+            (struct nv_rs_kms_surface_backing *)(uintptr_t)tok;
 
-        if (!b->in_use)
-            continue;
-        if (!all_for_file && b->device_handle != device_handle)
-            continue;
-        if (!all_for_file && !all_for_device && b->surface_handle != surface_handle)
-            continue;
         if (b->dmabuf)
             dma_buf_put(b->dmabuf);
         if (b->rm_filp)
             fput(b->rm_filp);
-        b->in_use = false;
-        b->device_handle = 0;
-        b->surface_handle = 0;
-        b->dmabuf = NULL;
-        b->rm_filp = NULL;
+        kfree(b);
     }
 }
 
@@ -221,12 +205,11 @@ static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f,
     if (all_for_file) {
         nv_rs_nvkms_ownership_release_file(file_id);
         nv_rs_nvkms_surface_release_file(file_id);
-        nv_rs_modeset_put_surface_backing_locked(f, 0, 0, true, true);
     } else {
         nv_rs_nvkms_ownership_release_device(file_id, device_handle);
         nv_rs_nvkms_surface_release_device(file_id, device_handle);
-        nv_rs_modeset_put_surface_backing_locked(f, device_handle, 0, true, false);
     }
+    nv_rs_modeset_drain_reaped_backings_locked();
 }
 
 static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
@@ -441,10 +424,9 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
     u32 rm_device_id = 0;
     u32 surface_handle = 0;
     struct nv_rs_kms_device_slot *dev;
-    struct nv_rs_kms_surface_backing *backing = NULL;
+    struct nv_rs_kms_surface_backing *backing;
     struct dma_buf *dmabuf = NULL;
     struct file *rm_filp = NULL;
-    u32 i;
     int rc;
 
     if (!p->address || p->size != NV_RS_KMS_REGISTER_SURFACE_SIZE)
@@ -475,10 +457,9 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
         return -EINVAL;
 
     /*
-     * Retain a real kernel reference to the backing memory object until owner
-     * unregisters the surface: accept either a dma-buf fd (validating size) or
-     * an NVIDIA RM char-device fd (major 195), rejecting unrelated fds such as
-     * /dev/null.
+     * Retain a real kernel reference to the backing memory object until the
+     * surface is fully reaped (including across orphan lifetimes while acquiring
+     * clients or grant fds still hold references).
      */
     dmabuf = dma_buf_get(plane0_fd);
     if (IS_ERR(dmabuf)) {
@@ -497,6 +478,17 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
         return -EINVAL;
     }
 
+    backing = kzalloc(sizeof(*backing), GFP_KERNEL);
+    if (!backing) {
+        if (dmabuf)
+            dma_buf_put(dmabuf);
+        if (rm_filp)
+            fput(rm_filp);
+        return -ENOMEM;
+    }
+    backing->dmabuf = dmabuf;
+    backing->rm_filp = rm_filp;
+
     mutex_lock(&nv_rs_modeset_owner_lock);
     mutex_lock(&f->lock);
     dev = nv_rs_modeset_find_device_locked(f, device_handle);
@@ -507,35 +499,14 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
             dma_buf_put(dmabuf);
         if (rm_filp)
             fput(rm_filp);
+        kfree(backing);
         return -EINVAL;
-    }
-    for (i = 0; i < NV_RS_KMS_MAX_SURFACE_BACKINGS_PER_FILE; i++) {
-        if (!f->surfaces[i].in_use) {
-            backing = &f->surfaces[i];
-            break;
-        }
-    }
-    if (!backing) {
-        mutex_unlock(&f->lock);
-        mutex_unlock(&nv_rs_modeset_owner_lock);
-        if (dmabuf)
-            dma_buf_put(dmabuf);
-        if (rm_filp)
-            fput(rm_filp);
-        return -ENOSPC;
     }
     rm_device_id = dev->rm_device_id;
     rc = nv_rs_nvkms_surface_register((u64)(uintptr_t)f, device_handle, rm_device_id,
                                       use_fd, plane0_fd, plane0_offset, plane0_pitch,
                                       plane0_size, width, height, layout, format,
-                                      &surface_handle);
-    if (rc == 0) {
-        backing->in_use = true;
-        backing->device_handle = device_handle;
-        backing->surface_handle = surface_handle;
-        backing->dmabuf = dmabuf;
-        backing->rm_filp = rm_filp;
-    }
+                                      (u64)(uintptr_t)backing, &surface_handle);
     mutex_unlock(&f->lock);
     mutex_unlock(&nv_rs_modeset_owner_lock);
     if (rc) {
@@ -543,6 +514,7 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
             dma_buf_put(dmabuf);
         if (rm_filp)
             fput(rm_filp);
+        kfree(backing);
         return rc;
     }
 
@@ -550,10 +522,8 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
                          NV_RS_KMS_REGISTER_SURFACE_REPLY_OFFSET,
                      &surface_handle, sizeof(surface_handle))) {
         mutex_lock(&nv_rs_modeset_owner_lock);
-        mutex_lock(&f->lock);
         nv_rs_nvkms_surface_unregister((u64)(uintptr_t)f, device_handle, surface_handle, 0);
-        nv_rs_modeset_put_surface_backing_locked(f, device_handle, surface_handle, false, false);
-        mutex_unlock(&f->lock);
+        nv_rs_modeset_drain_reaped_backings_locked();
         mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EFAULT;
     }
@@ -586,8 +556,7 @@ static long nv_rs_modeset_unregister_surface(struct nv_rs_modeset_file *f,
     rc = nv_rs_nvkms_surface_unregister((u64)(uintptr_t)f, req.device_handle,
                                         req.surface_handle, req.skip_sync);
     if (rc == 0)
-        nv_rs_modeset_put_surface_backing_locked(f, req.device_handle, req.surface_handle,
-                                                 false, false);
+        nv_rs_modeset_drain_reaped_backings_locked();
     mutex_unlock(&f->lock);
     mutex_unlock(&nv_rs_modeset_owner_lock);
     if (rc)
@@ -717,6 +686,7 @@ static long nv_rs_modeset_acquire_surface(struct nv_rs_modeset_file *f,
     if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, reply, sizeof(reply))) {
         mutex_lock(&nv_rs_modeset_owner_lock);
         nv_rs_nvkms_surface_release((u64)(uintptr_t)f, reply[0], reply[1]);
+        nv_rs_modeset_drain_reaped_backings_locked();
         mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EFAULT;
     }
@@ -743,6 +713,8 @@ static long nv_rs_modeset_release_surface(struct nv_rs_modeset_file *f,
         return -EINVAL;
     }
     rc = nv_rs_nvkms_surface_release((u64)(uintptr_t)f, req[0], req[1]);
+    if (rc == 0)
+        nv_rs_modeset_drain_reaped_backings_locked();
     mutex_unlock(&f->lock);
     mutex_unlock(&nv_rs_modeset_owner_lock);
     if (rc)
