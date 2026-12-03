@@ -6,7 +6,12 @@
 #    nvidia_rs_drm are installed, but load only when asked for by name
 #  - nvidia_rs parameters: GPUs to own, GSP-RM boot path and ABI, reported driver version
 #  - /dev/nvidia-rs-* bind-mounted onto the /dev/nvidia* paths libcuda and NVML open
+#  - install.sh's /dev/char/195:* links (#178), and with nvidia-container-toolkit a read-only
+#    /dev/char mount in the CDI spec (#159): NVML resolves the misc-major nodes through /dev/char
 #  - the GV100/Maxwell/Pascal firmware packs install.sh extracts from the 580.178.04 installer
+# /sys/module/{nvidia,nvidia_uvm}/initstate is not staged, unlike tools/rmapi_namespace_launcher.py
+# (docs/NIX.md, "No /sys/module/nvidia"): the check on it that blocks NVML (#133, #410) is in the
+# setuid /usr/bin/nvidia-modprobe, which NixOS does not install.
 {
   config,
   lib,
@@ -101,7 +106,22 @@ in {
 
     services.udev.extraRules = ''
       ACTION=="add", SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nvdriver-bind@%k.service"
+      # the char-major-195 names NVML looks the nodes up by (install.sh, #178)
+      SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl", SYMLINK+="char/195:255"
+      SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", SYMLINK+="char/195:%n"
+      SUBSYSTEM=="misc", KERNEL=="nvidia-rs-modeset", SYMLINK+="char/195:254"
+      SUBSYSTEM=="misc", KERNEL=="nvidia-rs-uvm", SYMLINK+="char/504:0"
     '';
+
+    # NVML in a container resolves the nodes through /dev/char, which a container's own /dev lacks
+    # (#159); install.sh patches the same mount into the toolkit's generated spec
+    hardware.nvidia-container-toolkit.mounts = lib.mkIf config.hardware.nvidia-container-toolkit.enable [
+      {
+        hostPath = "/dev/char";
+        containerPath = "/dev/char";
+        mountOptions = ["ro" "nosuid" "rbind"];
+      }
+    ];
 
     # one instance per node, so a GPU node that appears while another is being bound is not missed
     systemd.services."nvdriver-bind@" = {

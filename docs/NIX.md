@@ -111,6 +111,10 @@ to the GPU gets at most the firmware framebuffer. To load the other modules anyw
   `/dev/nvidia-rs-uvm` onto `/dev/nvidiactl`, `/dev/nvidiaN` and `/dev/nvidia-uvm`, the paths
   unmodified userspace opens (the same as `tools/bind_dev_nodes.sh`). A udev rule starts
   `nvdriver-bind@<node>.service` as each node appears.
+- The `/dev/char` links `install.sh`'s udev rule publishes: `195:255`, `195:N`, `195:254` and
+  `504:0`, pointing at the control, GPU, modeset and UVM nodes. NVML looks the nodes up through
+  them, and without them `nvidia-smi` reports *GPU access blocked by the operating system*
+  (#178).
 - The firmware packs `install.sh` extracts for GV100, Maxwell and Pascal
   (`nvidia-rs/580.178.04/{gv100,gm20x,gp100,gp10x}.fw`), added to `hardware.firmware` next to the
   stock GSP firmware. `tools/extract_gv100_firmware.py` copies them unchanged out of the 580.178.04
@@ -118,7 +122,27 @@ to the GPU gets at most the firmware framebuffer. To load the other modules anyw
   installer.
 - With `hardware.nvidia-container-toolkit.enable`, each bind also restarts
   `nvidia-container-toolkit-cdi-generator.service`. The toolkit does that on the `nvidia`
-  module's udev event, which `nvidia_rs` never sends.
+  module's udev event, which `nvidia_rs` never sends. The module also adds the host's
+  `/dev/char` to `hardware.nvidia-container-toolkit.mounts` (read-only, `nosuid`, `rbind`), so
+  the generated CDI spec mounts it into every GPU container. NVML in a container resolves the
+  nodes through it too, and a container's own `/dev` has no `/dev/char` (#159). `install.sh`
+  patches the same mount into the spec that `nvidia-cdi-refresh.service` writes.
+
+#### No `/sys/module/nvidia`
+
+The module does not stage `/sys/module/nvidia/initstate` or `/sys/module/nvidia_uvm/initstate`.
+The kernel creates those only for modules with those exact names. `tools/rmapi_namespace_launcher.py`
+stages them in a private mount namespace for each process it starts. The check on them that makes
+NVML fail with *GPU access blocked by the operating system* (#133) is in the setuid
+`/usr/bin/nvidia-modprobe`, which libnvidia-ml runs. Its result depends on the helper version
+(#410). NixOS does not install that helper. It runs `nvidia-modprobe` from its own udev rules, and
+only on the stock modules' events. Without the helper, the libraries do not require the files:
+with `/sys/module` hidden in a private mount namespace on a NixOS host, `nvidia-smi -L` (NVML
+620.73.04) and `cuInit` / `cuDeviceGetCount` (libcuda 620.73.04) succeeded as an unprivileged
+user. NVML 580.178.04 failed with *Driver/library version mismatch* whether the files were
+visible or not, so it got as far as the version check. That host ran the stock 620.73.04 module,
+not nvidia_rs. Covering `/sys/module` for the whole host would hide every module loaded
+after the cover from kmod (#62).
 
 ### Options
 
@@ -166,6 +190,7 @@ Volta with CUDA 13 also needs [`volta-forever`](https://github.com/nbald/volta-f
 lsmod | grep nvidia_rs
 journalctl -k -b | grep -iE 'nvidia_rs|gsp'
 findmnt -l -o TARGET,SOURCE | grep -F /dev/nvidia      # bind mounts onto the stock paths
+ls -l /dev/char/195:* /dev/char/504:0                   # the links NVML resolves the nodes through
 systemctl status 'nvdriver-bind@*'
 timeout 30 nvidia-smi
 NIXPKGS_ALLOW_UNFREE=1 nix shell --impure nixpkgs#cudaPackages.saxpy -c timeout 60 saxpy   # a CUDA kernel

@@ -5,16 +5,18 @@
 # default userspace (580.178.04) and the open-module setting (Turing and newer); `stable` uses
 # nixpkgs' 620 driver, which moves nvidia_rs to the other GSP-RM boot path, and the closed-module
 # setting a Volta or older host uses, under which hardware.nvidia installs `mod`, not `open`.
+# `stable` also enables nvidia-container-toolkit; its CDI generator needs a GPU and fails here,
+# but the script it runs shows whether /dev/char is in the spec's mounts.
 {
   pkgs,
   nvdriver,
 }: let
-  node = open: args: {
+  node = open: args: extra: {
     config,
     lib,
     ...
   }: {
-    imports = [nvdriver.nixosModules.default];
+    imports = [nvdriver.nixosModules.default extra];
 
     # qemu-vm.nix pins videoDrivers to [ "modesetting" ] with mkVMOverride; at the same priority the
     # lists merge, which is enough to enable hardware.nvidia
@@ -28,8 +30,8 @@ in
     name = "nvdriver-nixos-module";
 
     nodes = {
-      machine = node true {};
-      stable = node false {userspace = "stable";};
+      machine = node true {} {};
+      stable = node false {userspace = "stable";} {hardware.nvidia-container-toolkit.enable = true;};
     };
 
     testScript = {nodes, ...}: let
@@ -65,6 +67,17 @@ in
           machine.succeed("test -c /dev/nvidiactl -a -c /dev/nvidia-uvm")
           machine.succeed("systemctl show -p Result 'nvdriver-bind@nvidia-rs-rmapi-ctl.service' | grep -x Result=success")
 
+      with subtest("the /dev/char names NVML resolves point at the nvidia_rs nodes"):
+          machine.wait_until_succeeds("test \"$(readlink -f /dev/char/195:255)\" = /dev/nvidia-rs-rmapi-ctl")
+          machine.wait_until_succeeds("test \"$(readlink -f /dev/char/504:0)\" = /dev/nvidia-rs-uvm")
+
+      with subtest("the CDI spec mounts the host's /dev/char"):
+          stable.succeed(
+              "grep -F 'additionalMount \"/dev/char\" \"/dev/char\"' "
+              "\"$(systemctl show -P ExecStart nvidia-container-toolkit-cdi-generator.service"
+              " | grep -o '/nix/store/[^ ;]*' | head -n 1)\""
+          )
+
       with subtest("the firmware nvidia_rs asks for is installed"):
           machine.succeed("test -e \"$(cat /sys/module/firmware_class/parameters/path)/nvidia/${version}/gsp_tu10x.bin\"")
           stable.succeed("test -e \"$(cat /sys/module/firmware_class/parameters/path)/nvidia/${stableVersion}/gsp_tu10x.bin\"")
@@ -78,6 +91,7 @@ in
           machine.fail("lsmod | grep -E '^nvidia_rs_(modeset|drm|peermem) '")
           machine.succeed("modprobe nvidia_rs_modeset && modprobe nvidia_rs_drm")
           machine.succeed("test -c /dev/nvidia-rs-modeset")
+          machine.wait_until_succeeds("test \"$(readlink -f /dev/char/195:254)\" = /dev/nvidia-rs-modeset")
           machine.succeed("dmesg | grep -F 'nvidia_rs_drm: registered'")
     '';
   }
