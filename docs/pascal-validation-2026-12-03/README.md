@@ -1564,3 +1564,35 @@ driver load. Module removal while that owner was live returned
 EAGAIN. The guest driver suppresses PCI bind/unbind attributes,
 so the explicit unbind attempt stopped at the expected guard.
 No runtime CUDA result was produced by that comparison.
+
+## PR 453 review follow-up and QEMU EDU
+
+The source tested was `8946e9a7584e6890284f1158dd330fe687c49bc8` on
+Linux 7.0.0-44 with QEMU 10.2.1 and KVM. The tests used the emulated EDU
+PCI device exclusively. The NVIDIA cards were outside both guests.
+
+| Guest configuration | IRQ modes | RMAPI assertions per mode | Result |
+| --- | --- | ---: | --- |
+| Without virtual IOMMU | MSI, INTx | 458 | Passed |
+| Intel virtual IOMMU, strict mode | MSI, INTx | 458 | Passed |
+
+Both guests exited with status 0 and no result validation errors. The 458
+assertions include the `GF100_ZBC_CLEAR` case. The four committed report and
+serial fixtures are new captures. The JSON reports use repository-relative
+artifact paths and record SHA-256 digests of the kernel, initramfs, and guest
+module. Replaying the captures and their tampering cases passed both tests in
+`tests/vm/test_result_gate.py`.
+
+The same source passed 1,491 workspace tests with 164 ignored. Eight opt-in GP100
+lifecycle tests also passed with two captured ROM fixtures before the final
+default SYS mapping change. The production module's static validation and
+UVM bridge CRC check passed. The EDU fixture compiled using the standalone
+guest crate, which does not include the production UVM FFI module cited in
+the review. No EDU stub was needed.
+
+The review fixes also cover PCI disconnect compatibility, GP104 reservation
+preflight, fixture robustness, and retention of system-memory backing and
+its DMA map when translation state cannot be confirmed. In that exceptional
+state, the driver prevents reactivation and may retain the module until a
+verified recovery path exists. These changes were not tested on physical
+Pascal GPUs. The firmware and PMU findings remain open.
