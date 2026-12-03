@@ -459,7 +459,9 @@ static int same_owner_observe_post(void *opaque, struct nv_rs_pci *pci,
     struct gp104_cold *io = &s->io;
     int error;
 
-    s->checkpoint = GP104_POST_READBACK;
+    if (s->checkpoint == GP104_EXECUTE)
+        if (s->checkpoint == GP104_EXECUTE)
+        s->checkpoint = GP104_POST_READBACK;
     error = pci_snapshot(io->pdev, true);
     if (error)
         return error;

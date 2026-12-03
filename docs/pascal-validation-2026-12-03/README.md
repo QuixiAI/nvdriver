@@ -877,3 +877,25 @@ reservation, signed ACR, BAR1 USERD and CUDA. The P104 was restored
 to stock NVIDIA in place and the host boot ID did not change.
 The next `pmu-prepare-fbq` image was staged only, using the
 observed 8 GiB capacity and the pinned GP10x and WPR inputs.
+
+## P104 signed ACR refusal and P100 ROM check
+
+In the first physical signed-only P104 guest the private reservation
+passed for [8136, 8144) MiB, but ACR returned `-EINVAL`. A repeat
+with the diagnostic notes below identified production SEC2 image
+preparation (`4c4703d0=5`, `4c4703d2=0`, `4c4703d1=0xffffffea`)
+before VRAM staging, `stage=10`, `acr=not-started`. The stage
+now survives POST revalidation, and the next note distinguishes
+table composition from image preparation.
+
+The P100 handoff image built from `e3b5fc3` stopped before PMU
+writes (`consumed=0`), at the complete PROM digest check. A
+read-only stock capture after restoring NVIDIA reproduced the same
+digest as the guest. The current and archived PROM data differ
+at 1,412 bytes in the trailing mapped aperture, from `0x38a80`
+through `0x3b780`. Both declared PCI ROM images, which end at
+`0x1fc00`, are byte-identical. The terminal owner path was
+therefore not reached on hardware. The existing full-aperture
+digest remains the admission gate for this run.
+
+Both boards returned to NVIDIA 580.178.04 without a host reboot.

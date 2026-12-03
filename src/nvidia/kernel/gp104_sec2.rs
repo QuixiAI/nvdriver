@@ -280,6 +280,7 @@ fn execute(
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
     let binding = gpu_registry::private_gp104_reservation(key, lease)?;
+    note(pci, 0x4c47_03d0, 3);
     let layout = &CAPTURE_LAYOUT;
     if layout.wpr.start < binding.range.start || layout.sec2_tables.end > binding.range.end {
         return Err(-22);
@@ -306,12 +307,15 @@ fn execute(
         end: layout.sec2_tables.end,
     }))?;
 
+    note(pci, 0x4c47_03d0, 4);
     let mut registers = unsafe { lease.lock_register_io()? };
     // Same exact fuse register and debug selector as the archived GP104 preparation.
     let fuse = registers.read(0x10_ac08)?;
     if fuse == u32::MAX || fuse >> 20 == 0xbad {
         return Err(-5);
     }
+    note(pci, 0x4c47_03d2, u32::from(fuse & 0x10_0000 != 0));
+    note(pci, 0x4c47_03d0, 5);
     let prepared = sec2::prepare(
         pack,
         fuse & 0x10_0000 != 0,
@@ -322,7 +326,9 @@ fn execute(
         loader.bytes_mut(),
     )
     .map_err(|_| -22)?;
+    note(pci, 0x4c47_03d0, 6);
     sec2::compose_tables(&prepared, &mut tables).map_err(|_| -22)?;
+    note(pci, 0x4c47_03d0, 7);
     let wpr_on_entry = private_wpr(&mut registers)?;
     let cstatus = registers.read(LOCAL_MEMORY_RANGE)?;
     let count = ((binding.range.end - binding.range.start) >> 20) as u32;
@@ -338,6 +344,7 @@ fn execute(
     if plan.scratch() != binding.range {
         return Err(-22);
     }
+    note(pci, 0x4c47_03d0, 8);
     let bounds = check_issuer_limit(plan, effective_vram_limit_mb(pci))?;
     let io = unsafe {
         Gp104ScratchIo::attach(
@@ -348,6 +355,7 @@ fn execute(
             None,
         )?
     };
+    note(pci, 0x4c47_03d0, 9);
     let mut transport = Transport {
         io,
         lease,
@@ -729,8 +737,10 @@ pub unsafe extern "C" fn nv_rs_gp104_bootstrap_private(
     }
     let key = unsafe { key.read() };
     let result = (|| {
+        note(pci, 0x4c47_03d0, 1);
         let lease = unsafe { gpu_registry::acquire_private(key, pci)? };
         let pack = Pack::parse(unsafe { slice::from_raw_parts(fw, fw_len) }).map_err(|_| -22)?;
+        note(pci, 0x4c47_03d0, 2);
         execute(
             &lease,
             key,
@@ -739,5 +749,11 @@ pub unsafe extern "C" fn nv_rs_gp104_bootstrap_private(
             out,
         )
     })();
-    result.map_or_else(|error| error, |()| 0)
+    result.map_or_else(
+        |error| {
+            note(pci, 0x4c47_03d1, error as u32);
+            error
+        },
+        |()| 0,
+    )
 }
