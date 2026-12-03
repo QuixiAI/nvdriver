@@ -43,7 +43,8 @@ SET closed on a PMU that did not get the groups.
 
 ## Window16/17
 
-Window16 (safe sequence check, no SET):
+Window16 (late SET, sanity off): `window16.sh` in
+`/home/master/.cache/driver-qa/`.
 
 ```
 sudo insmod kernel-open/nvidia_rs.ko pci_target=0000:03:00.0 \
@@ -51,12 +52,13 @@ sudo insmod kernel-open/nvidia_rs.ko pci_target=0000:03:00.0 \
   v100_pmu_power=1 v100_pmu_groups=9 v100_pmu_copyout=0 runtime_engines=1
 ```
 
-Success: groups 1-9 status 0, VOLT 3 + LOAD + GET status 0, no SET
-CMDSTEP, no AER. Stop at the first non-zero.
+Success: groups 1-9 status 0, VOLT 3 + LOAD + GET status 0, the late
+SET returns 0 and PWM/µV moves, no AER. This is the one variable
+against window15 (SET at ~#21). Stop at the first non-zero/AER.
 
-Window17 (only if 16 is clean): add `volt_sanity=1`; the late SET runs
-after FECS. Success: sanity status 0, SET status 0, PWM/µV moves, no
-AER. Stop on the first AER; `dead0007` -> PSU cold boot, no rebind.
+Window17 (only if 16 is clean): add `volt_sanity=1`; the func-5 sanity
+runs before the SET. Success: sanity status 0, SET status 0, no AER.
+Stop on the first AER; `dead0007` -> PSU cold boot, no rebind.
 
 ## Open
 
