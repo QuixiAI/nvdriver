@@ -2110,6 +2110,11 @@ pub struct GspSystemInfo580Inputs {
     pub hypervisor_type: Option<u32>,
     /// `bIsPassthru` (`+0x34a`): true when running as PCI passthrough guest under a hypervisor.
     pub is_passthru: bool,
+    /// Host bridge PCI vendor/device IDs (`0000:00:00.0`, `FHBBusInfo`).
+    pub fhb_vendor: u16,
+    pub fhb_device: u16,
+    /// `PDB_PROP_CL_PCIE_FORCE_GEN2_ENABLE` (`CL_FLAGS` bit 19, from `RmForceEnableGen2=1`).
+    pub cl_force_gen2_enable: bool,
 }
 
 /// Encodes `GspSystemInfo` exactly as `rpcGspSetSystemInfo_v17_00` fills it for a bare-metal x86-64
@@ -2147,8 +2152,11 @@ pub fn encode_gsp_system_info_580(inp: &GspSystemInfo580Inputs, out: &mut [u8]) 
     wr_u32_le(out, 0x060, u32::from(inp.revision)); // PCIRevisionID
     // 0x064 pcieAtomicsCplDeviceCapMask: 0 on GA100.
     out[0x068] = core::hint::black_box(OOR_ARCH_X86_64);
-    // 0x070 clPdbProperties, 0x078 Chipset, 0x08a FHBBusInfo, 0x094 chipsetIDInfo: host-chipset
-    // tables (clSyncWithGsp); not modelled, left 0.
+    // 0x070 clPdbProperties, 0x078 Chipset, 0x08a FHBBusInfo, 0x094 chipsetIDInfo:
+    // forward RmForceEnableGen2=1 as PCIE_CONFIG_ACCESSIBLE | PCIE_FORCE_GEN2_ENABLE when set.
+    if inp.cl_force_gen2_enable {
+        wr_u64_le(out, 0x070, (1u64 << 0) | (1u64 << 19));
+    }
     out[0x07c] = core::hint::black_box(u8::from(inp.gpu_behind_bridge));
     out[0x07d] = core::hint::black_box(u8::from(inp.flr_supported));
     out[0x07e] = core::hint::black_box(u8::from(inp.bar0_64bit));

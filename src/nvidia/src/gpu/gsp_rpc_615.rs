@@ -808,6 +808,16 @@ pub mod nvgmc_si {
     /// Unstable chipset PDB flags (`gmcapi_system_info_unstable.h`).
     pub const CL_FLAGS: u16 = 0x1033;
     pub const CL_FLAG_PCIE_CONFIG_ACCESSIBLE: u64 = 1 << 0;
+    pub const CL_FLAG_ASLM_SUPPORTS_FAST_LINK_UPGRADE: u64 = 1 << 4;
+    pub const CL_FLAG_ASLM_SUPPORTS_GEN2_LINK_UPGRADE: u64 = 1 << 6;
+    pub const CL_FLAG_IS_CHIPSET_IN_ASPM_POR_LIST: u64 = 1 << 7;
+    pub const CL_FLAG_PCIE_FORCE_GEN2_ENABLE: u64 = 1 << 19;
+    pub const CL_FLAG_IS_CHIPSET_IO_COHERENT: u64 = 1 << 32;
+    pub const CL_FLAG_WAR_AMD_5107271: u64 = 1 << 37;
+    /// `CS_AMD_X370` (`nvdevid.h` chipset ID for AMD Family 17h/19h Zen/EPYC platforms).
+    pub const CS_AMD_X370: u32 = 67;
+    /// `OS_HYPERVISOR_UNKNOWN` (`nv-hypervisor.h`: 0=XEN..3=KVM, 4=UNKNOWN/bare-metal).
+    pub const OS_HYPERVISOR_UNKNOWN: u32 = 4;
 
     pub const SYS_TIMER_OFFSET_NS: u16 = 0x1040;
 
@@ -879,14 +889,34 @@ pub fn encode_gsp_system_info_615(
     };
     w.set_seq64(0, nvgmc_si::CONSOLE_MEM_SIZE, &[0, max_user_va]);
 
-    // Chipset info: PCIe config accessible (`PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE`).
-    w.set_seq64(0, nvgmc_si::CL_FLAGS, &[nvgmc_si::CL_FLAG_PCIE_CONFIG_ACCESSIBLE]);
-    w.set_seq64(0, nvgmc_si::FHB_BUSINFO, &[0, 0]);
+    // Chipset info: match Stock 615 clSyncWithGsp (IO coherent + ASLM link upgrade +
+    // optional PCIE_FORCE_GEN2_ENABLE + AMD EPYC/Zen CS_AMD_X370 when AMD host bridge present).
+    let mut cl_flags = nvgmc_si::CL_FLAG_PCIE_CONFIG_ACCESSIBLE
+        | nvgmc_si::CL_FLAG_ASLM_SUPPORTS_FAST_LINK_UPGRADE
+        | nvgmc_si::CL_FLAG_ASLM_SUPPORTS_GEN2_LINK_UPGRADE
+        | nvgmc_si::CL_FLAG_IS_CHIPSET_IO_COHERENT;
+    let (chipset_id, chipset_businfo) = if inp.fhb_vendor == 0x1022 {
+        cl_flags |= nvgmc_si::CL_FLAG_IS_CHIPSET_IN_ASPM_POR_LIST | nvgmc_si::CL_FLAG_WAR_AMD_5107271;
+        (nvgmc_si::CS_AMD_X370, (0x1022u64 << 16) | 0x790eu64)
+    } else {
+        (0u32, 0u64)
+    };
+    if inp.cl_force_gen2_enable || reg.force_enable_gen2 == Some(1) {
+        cl_flags |= nvgmc_si::CL_FLAG_PCIE_FORCE_GEN2_ENABLE;
+    }
+    w.set_seq64(0, nvgmc_si::CL_FLAGS, &[cl_flags]);
+    let fhb_businfo = (u64::from(inp.fhb_vendor) << 16) | u64::from(inp.fhb_device);
+    w.set_seq64(0, nvgmc_si::FHB_BUSINFO, &[fhb_businfo, chipset_businfo]);
     w.set_seq32(0, nvgmc_si::FHB_BUSINFO_REVISION_ID, &[0, 0]);
-    w.set_imm32(0, nvgmc_si::CHIPSET, 0);
+    w.set_imm32(0, nvgmc_si::CHIPSET, chipset_id);
 
     w.set_imm32(0, nvgmc_si::HOST_PAGE_SIZE, 4096);
-    w.set_seq32(0, nvgmc_si::HYPERVISOR_TYPE, &[0, 0]);
+    // Default to OS_HYPERVISOR_UNKNOWN (4 = bare metal); sending 0 advertises OS_HYPERVISOR_XEN,
+    // which causes GSP-RM to lock down PCIe Gen3/Gen4 link speed transitions.
+    let hypervisor_type = inp
+        .hypervisor_type
+        .unwrap_or(nvgmc_si::OS_HYPERVISOR_UNKNOWN);
+    w.set_seq32(0, nvgmc_si::HYPERVISOR_TYPE, &[hypervisor_type, 0]);
 
     w.set_seq32(
         0,
@@ -922,6 +952,9 @@ pub fn encode_gsp_system_info_615(
     }
 
     let mut platform_flags = 0u64;
+    if inp.is_passthru {
+        platform_flags |= nvgmc_si::PLATFORM_FLAG_IS_PASSTHRU;
+    }
     if inp.is_primary {
         platform_flags |= nvgmc_si::PLATFORM_FLAG_IS_PRIMARY;
     }
@@ -2939,8 +2972,6 @@ mod tests {
         let other = GspSystemInfo580Inputs {
             sys_timer_offset_ns: 0x1234_5678_9abc,
             clock_boost_supported: true,
-            hypervisor_type: Some(2),
-            is_passthru: true,
             ..base
         };
         let mut a = [0u8; 4096];
@@ -2951,6 +2982,66 @@ mod tests {
             .unwrap();
         assert_eq!(na, nb);
         assert_eq!(a[..na], b[..nb]);
+    }
+
+    #[test]
+    fn system_info_615_encodes_bare_metal_hypervisor_fhb_and_gen2_cl_flag() {
+        let inp = GspSystemInfo580Inputs {
+            bar0_phys: 0xde00_0000,
+            vendor: 0x10de,
+            device: 0x20c2,
+            fhb_vendor: 0x1022,
+            fhb_device: 0x1480,
+            ..Default::default()
+        };
+        let reg = GspUnlockRegistryConfig {
+            pcie_link_speed: Some(5),
+            force_enable_gen2: Some(1),
+            ..Default::default()
+        };
+        let mut buf = [0u8; 4096];
+        let n = encode_gsp_system_info_615(&inp, reg, &mut buf).unwrap();
+        let mut hv = None;
+        let mut cl_flags = None;
+        let mut fhb = None;
+        let mut pcie_speed = None;
+        let mut last_key = [0u8; 64];
+        let mut last_len = 0usize;
+        nvkv_decode(&buf[..n], |_idx, key, val| {
+            match (key, val) {
+                (nvgmc_si::HYPERVISOR_TYPE, NvkvValue::U32(v)) => hv = Some(v),
+                (nvgmc_si::CL_FLAGS, NvkvValue::U64(v)) => cl_flags = Some(v),
+                (nvgmc_si::FHB_BUSINFO, NvkvValue::U64(v)) => fhb = Some(v),
+                (nvgmc_si::REGKEY_NAME, NvkvValue::Array8(b)) => {
+                    let take = b.len().min(last_key.len());
+                    last_key[..take].copy_from_slice(&b[..take]);
+                    last_len = take;
+                }
+                (nvgmc_si::REGKEY_VALUE_U32, NvkvValue::U32(v)) => {
+                    if &last_key[..last_len] == b"RMPcieLinkSpeed\0" {
+                        pcie_speed = Some(v);
+                    }
+                }
+                _ => {}
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(hv, Some(nvgmc_si::OS_HYPERVISOR_UNKNOWN));
+        assert_eq!(
+            cl_flags,
+            Some(
+                nvgmc_si::CL_FLAG_PCIE_CONFIG_ACCESSIBLE
+                    | nvgmc_si::CL_FLAG_ASLM_SUPPORTS_FAST_LINK_UPGRADE
+                    | nvgmc_si::CL_FLAG_ASLM_SUPPORTS_GEN2_LINK_UPGRADE
+                    | nvgmc_si::CL_FLAG_IS_CHIPSET_IN_ASPM_POR_LIST
+                    | nvgmc_si::CL_FLAG_PCIE_FORCE_GEN2_ENABLE
+                    | nvgmc_si::CL_FLAG_IS_CHIPSET_IO_COHERENT
+                    | nvgmc_si::CL_FLAG_WAR_AMD_5107271
+            )
+        );
+        assert_eq!(fhb, Some((0x1022u64 << 16) | 0x1480u64));
+        assert_eq!(pcie_speed, Some(5));
     }
 
     struct Mock615Host {

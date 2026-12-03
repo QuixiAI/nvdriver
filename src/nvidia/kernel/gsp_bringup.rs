@@ -348,6 +348,10 @@ extern "C" {
         per_device: *mut *const core::ffi::c_char,
     ) -> u32;
     fn nv_rs_pci_gsp_sysinfo(pci: *mut c_void, out: *mut RawPciSysinfo) -> i32;
+    fn nv_rs_pci_lease_p2p_topology(
+        pci: *mut c_void,
+        out: *mut crate::ga100_platform_hooks::RawP2pTopo,
+    ) -> i32;
     fn nv_rs_pci_self_read_config32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_mark_boot_dead(pci: *mut c_void, err: i32);
@@ -7399,6 +7403,8 @@ fn populate_580_boot_queues(
 
     let mut raw_pci = RawPciSysinfo::default();
     let sysinfo_ok = unsafe { nv_rs_pci_gsp_sysinfo(pci, &mut raw_pci) } == 0;
+    let (pcie_link_speed, force_enable_gen2) = lookup_pcie_registry_overrides(&raw_pci);
+    let (fhb_vendor, fhb_device) = lookup_fhb_vendor_device(pci);
     ws.pci_domain = raw_pci.domain;
     ws.pci_bus = raw_pci.bus as u16;
     ws.pci_slot = raw_pci.slot as u16;
@@ -7441,6 +7447,9 @@ fn populate_580_boot_queues(
             None
         },
         is_passthru: sysinfo_ok && raw_pci.is_passthru != 0,
+        fhb_vendor,
+        fhb_device,
+        cl_force_gen2_enable: force_enable_gen2 == Some(1),
     };
     let sys_len = encode_gsp_system_info_580(&sys_inputs, &mut ws.tx_payload).ok_or(-22)?;
     enqueue_580_shared_rpc::<KernelSequencerHost<'_>>(
@@ -7462,7 +7471,6 @@ fn populate_580_boot_queues(
         qprof.bar1_p2p_registry,
         family,
     );
-    let (pcie_link_speed, force_enable_gen2) = lookup_pcie_registry_overrides(&raw_pci);
     let reg_cfg = nv_rs_core::gpu::gsp_rpc::GspUnlockRegistryConfig {
         enable_resizable_bar: unsafe { crate::ga100_platform_hooks::nv_rs_enable_resizable_bar() },
         enable_dyn_bar1_p2p: p2p_dyn_bar1,
@@ -7579,7 +7587,9 @@ fn populate_615_boot_queues(
     let _ = dma.flush_backing(&libos_args_buf.backing);
 
     let mut raw_pci = RawPciSysinfo::default();
-    let _ = unsafe { nv_rs_pci_gsp_sysinfo(pci, &mut raw_pci) };
+    let sysinfo_ok = unsafe { nv_rs_pci_gsp_sysinfo(pci, &mut raw_pci) } == 0;
+    let (pcie_link_speed, force_enable_gen2) = lookup_pcie_registry_overrides(&raw_pci);
+    let (fhb_vendor, fhb_device) = lookup_fhb_vendor_device(pci);
     ws.pci_domain = raw_pci.domain;
     ws.pci_bus = raw_pci.bus as u16;
     ws.pci_slot = raw_pci.slot as u16;
@@ -7614,11 +7624,18 @@ fn populate_615_boot_queues(
         vf_bar1_64bit: raw_pci.vf_bar1_64bit != 0,
         vf_bar2_64bit: raw_pci.vf_bar2_64bit != 0,
         notify_op_surface_pa: bd.notify_op_dma.as_ref().map_or(0, |b| b.mapping.address),
-        // 580 GspSystemInfo fields that encode_gsp_system_info_615 does not read.
+        // 580-only GspSystemInfo fields that encode_gsp_system_info_615 does not read.
         sys_timer_offset_ns: 0,
         clock_boost_supported: false,
-        hypervisor_type: None,
-        is_passthru: false,
+        hypervisor_type: if sysinfo_ok {
+            Some(u32::from(raw_pci.hypervisor_type))
+        } else {
+            None
+        },
+        is_passthru: sysinfo_ok && raw_pci.is_passthru != 0,
+        fhb_vendor,
+        fhb_device,
+        cl_force_gen2_enable: force_enable_gen2 == Some(1),
     };
     // 615.71.09 boots only GA100 (boot_tu102_ga100), whose BAR1 P2P registry path the
     // host-bridge policy covers.
@@ -7628,7 +7645,6 @@ fn populate_615_boot_queues(
         BootQueueProfile::ga100_libos2().bar1_p2p_registry,
         ArchFamily::Ampere,
     );
-    let (pcie_link_speed, force_enable_gen2) = lookup_pcie_registry_overrides(&raw_pci);
     let reg_cfg = nv_rs_core::gpu::gsp_rpc::GspUnlockRegistryConfig {
         enable_resizable_bar: unsafe { crate::ga100_platform_hooks::nv_rs_enable_resizable_bar() },
         enable_dyn_bar1_p2p: p2p_dyn_bar1,
@@ -7640,6 +7656,16 @@ fn populate_615_boot_queues(
     let nvkv_len = encode_gsp_system_info_615(&sys_inputs, reg_cfg, &mut ws.tx_payload)
         .map_err(|_| -22)?;
     Ok(nvkv_len)
+}
+
+#[inline(never)]
+fn lookup_fhb_vendor_device(pci: *mut c_void) -> (u16, u16) {
+    let mut topo = crate::ga100_platform_hooks::RawP2pTopo::default();
+    if unsafe { nv_rs_pci_lease_p2p_topology(pci, &mut topo) } == 0 {
+        (topo.host_vendor, topo.host_device)
+    } else {
+        (0, 0)
+    }
 }
 
 #[inline(never)]
