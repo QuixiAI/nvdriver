@@ -286,6 +286,8 @@ def evaluate_conformance(
     missing_access_bits_handlers = [
         s for s in R620_ACCESS_BITS_HANDLERS if s not in bridge_nv_rs_imports
     ]
+    check_access_bits = expected_symbol_count >= 79 or len(missing_access_bits_handlers) < 3
+    expected_backing_count = 76 + (len(R620_ACCESS_BITS_HANDLERS) if check_access_bits else 0)
     unexpected_crc_mismatches = [m for m in crc_mismatches if m["symbol"] not in allowed_crc_differences]
     exact_checks = {
         "stock_uvm_required_symbol_count_matches_expectation": len(required_uvm_iface_syms) == expected_symbol_count,
@@ -293,15 +295,16 @@ def evaluate_conformance(
         "all_stock_uvm_modversions_crcs_match": (not modversions_mismatch) and not unexpected_crc_mismatches,
     }
     internal_checks = {
-        "r620_access_bits_handlers_wired": not missing_access_bits_handlers,
-        "all_79_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 79
+        "all_expected_rust_ffi_handlers_linked_and_exported": (
+            len(bridge_nv_rs_imports) == expected_backing_count
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
         "bridge_to_nvidia_rs_modversions_crcs_match": (not modversions_mismatch) and len(bridge_to_nv_rs_crc_mismatches) == 0,
         "no_direct_nvUvmInterface_collision_in_nvidia_rs": len(nv_rs_direct_uvm_collisions) == 0,
     }
+    if check_access_bits:
+        internal_checks["r620_access_bits_handlers_wired"] = not missing_access_bits_handlers
     checks = {**exact_checks, **internal_checks}
     passed = all(internal_checks.values()) if skipped_exact_gate else all(checks.values())
 

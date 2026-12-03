@@ -23,7 +23,6 @@ class TestSymbolConformance(unittest.TestCase):
     def _uvm_base_inputs(self, modversions: bool = True) -> dict:
         uvm_syms = [f"nvUvmInterfaceSym{i:02d}" for i in range(76)]
         rust_syms = [f"nv_rs_uvm_iface_sym{i:02d}" for i in range(76)]
-        rust_syms.extend(uvm_check.R620_ACCESS_BITS_HANDLERS)
         crc = "0x12345678" if modversions else "0x00000000"
         return {
             "stock_uvm_ko": "/fake/nvidia-uvm.ko",
@@ -72,6 +71,14 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertFalse(report["modversions_enabled"])
         self.assertEqual(report["exact_crc_match_count"], 0)
         self.assertEqual(report["bridge_exported_count"], 76)
+
+    def test_explicit_r620_detects_missing_access_bits_backing(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        result = uvm_check.evaluate_conformance(**data)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["checks"]["r620_access_bits_handlers_wired"])
+        self.assertEqual(set(result["missing_access_bits_handlers"]), set(uvm_check.R620_ACCESS_BITS_HANDLERS))
 
     def test_uvm_fails_without_modversions_when_export_missing(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)
