@@ -693,6 +693,16 @@ impl PmuIo<'_, '_> {
     fn reg_read(&mut self, offset: u32) -> Result<u32, NvStatus> {
         RegisterIo::read32(self.registers, offset)
     }
+    /// The build identification the PMU publishes at super-surface 0x10610
+    /// (`_nv052268rm`): `0xa7c66ad2`, then the 16-byte build record.
+    fn init_build_magic(&mut self) -> u32 {
+        let mut bytes = [0u8; 4];
+        if pmu_fbq::Io::surface_read(self, 0x1_0610, &mut bytes).is_ok() {
+            u32::from_le_bytes(bytes)
+        } else {
+            0
+        }
+    }
     fn reg_write(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         RegisterIo::write32(self.registers, offset, value)
     }
@@ -1375,6 +1385,25 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
                 && unsafe { nv_rs_volt_groups() }
                 && unsafe { nv_rs_volt_init() }
             {
+                // The OEM INIT handler flushes 0x34 bytes at 0x10610 and
+                // checks the 0xa7c66ad2 build magic before it posts the
+                // groups (`_nv052268rm`). Without the magic the PMU is not
+                // publishing its build identification yet; posting would
+                // time out and poison the transport.
+                const BUILD_MAGIC: u32 = 0xa7c6_6ad2;
+                let mut magic = self.init_build_magic();
+                let mut waited_us = 0u32;
+                while magic != BUILD_MAGIC && waited_us < 2_000_000 {
+                    unsafe { nv_rs_os_busy_us(1_000) };
+                    waited_us += 1_000;
+                    magic = self.init_build_magic();
+                }
+                self.parts.notes.note(0x504d_00b6, waited_us);
+                self.parts.notes.note(0x504d_00b7, magic);
+                if magic != BUILD_MAGIC {
+                    let _ = transport;
+                    return Ok(());
+                }
                 let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
                 let saved_wait = *field!(self, wait_us_override);
                 let wait_us = unsafe { nv_rs_volt_wait_us() };
@@ -1407,6 +1436,20 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
                 u32::from(step),
                 status.0,
             );
+        }
+        if step == 15 || step == 16 {
+            // `pmu_level::interrupt_pass` only samples PMC_INTR_0, so a PMU
+            // halt is invisible in this phase: the transport sees a wait
+            // timeout. Read the PMU's own IRQSTAT/CPUCTL and message queue
+            // indices so a halt can be told from a slow reply.
+            let irq = self.registers.read32(pmu_irq_service::IRQSTAT).unwrap_or(0);
+            let cpuctl = self.registers.read32(0x0010_a100).unwrap_or(0);
+            let head = self.registers.read32(pmu_fbq::MSGQ_HEAD).unwrap_or(0);
+            let tail = self.registers.read32(pmu_fbq::MSGQ_TAIL).unwrap_or(0);
+            self.parts.notes.note(0x504d_00b0, irq);
+            self.parts.notes.note(0x504d_00b1, cpuctl);
+            self.parts.notes.note(0x504d_00b2, head);
+            self.parts.notes.note(0x504d_00b3, tail);
         }
     }
     /// Name the reply-queue refusal instead of leaving a bare `Err(0x56)`.
