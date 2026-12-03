@@ -758,6 +758,12 @@ pub trait Engine {
         status::OK
     }
 
+    /// Returns the shared OS page-allocation token backing GSP-RM's `RM_USER_SHARED_DATA`
+    /// (`0x00de`) telemetry buffer on `gpu`, if a live GSP session owns one.
+    fn user_shared_data_backing(&self, _gpu: u32) -> Option<u64> {
+        None
+    }
+
     /// Returns `true` if `gpu` has an active hardware/GSP address space whose PTEs are still live.
     fn address_space_active(&self, gpu: u32) -> bool {
         self.present(gpu)
@@ -6094,6 +6100,7 @@ mod unit_tests {
                     cache: 0,
                     gpu_cacheable: false,
                     kernel_mapped: false,
+                    shared: false,
                 },
             })
             .unwrap();

@@ -2453,6 +2453,19 @@ impl GrFloorsweeping {
     }
 }
 
+/// Board-specific framebuffer topology populated from GSP-RM or hardware discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbTopology {
+    pub bus_width: u32,
+    pub ram_type: u32,
+    pub fbp_count: u32,
+    pub fbp_mask: u32,
+    pub ltc_count: u32,
+    pub ltc_mask: u32,
+    pub l2_size: u32,
+    pub bank_swizzle_alignment: Option<u32>,
+}
+
 /// What the original's probe and attach leave in the GPU object for the commands above.
 /// The register-derived fields are named with the routine that fills them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2480,6 +2493,8 @@ pub struct GpuFacts {
     pub vram_total_bytes: u64,
     /// PCI BAR bases and sizes from probe (`0x20801803`).
     pub bars: Option<PciBars>,
+    /// Board-specific FB topology from GSP-RM or hardware registers (`0x20801303`).
+    pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
@@ -2723,6 +2738,7 @@ impl GpuFacts {
             video: None,
             vram_total_bytes: 0,
             bars: None,
+            fb_topology: None,
             gr_fs: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
@@ -3348,47 +3364,78 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     heap_stats: Option<(u64, u64, u64)>,
     params: &mut [u8],
 ) -> NvStatus {
-    if gpu.is_ga10x() {
+    let topology = if let Some(topo) = gpu.fb_topology {
+        Some(topo)
+    } else if gpu.is_ga10x() {
         let [_, imp, _] = gpu.arch();
-        // Per-die Ampere GA10x defaults (`RAM_TYPE_GDDR6 = 0x11`, 64-bit / 2 LTC / 1 MiB L2 per FBP):
-        // - GA102 (`imp=2`): 384-bit, 6 FBPs, 12 LTCs, 6 MiB L2
-        // - GA103 (`imp=3`): 320-bit, 5 FBPs, 10 LTCs, 5 MiB L2
-        // - GA104 (`imp=4`): 256-bit, 4 FBPs, 8 LTCs, 4 MiB L2
-        // - GA106 (`imp=6`): 192-bit, 3 FBPs, 6 LTCs, 3 MiB L2
-        // - GA107 (`imp=7`): 128-bit, 2 FBPs, 4 LTCs, 2 MiB L2
-        // Unestablished GA10x implementations return `NOT_SUPPORTED` for topology indices.
-        let topology = match imp {
-            2 => Some((384, 0x11, 6, 0xfff, 0x60_0000)),
-            3 => Some((320, 0x11, 5, 0x3ff, 0x50_0000)),
-            4 => Some((256, 0x11, 4, 0xff, 0x40_0000)),
-            6 => Some((192, 0x11, 3, 0x3f, 0x30_0000)),
-            7 => Some((128, 0x11, 2, 0x0f, 0x20_0000)),
+        // Per-die Ampere GA10x defaults (`RAM_TYPE_GDDR6 = 0x11`, 64-bit / 2 LTC / 1 MiB L2 per FBP).
+        // GA106 (`imp=6`) ships in both 192-bit (3 FBPs) and 128-bit (2 FBPs) board configs, so
+        // without board-specific GPU/GSP topology (`gpu.fb_topology`) it is left unknown (`None`)
+        // rather than guessing 192-bit.
+        match imp {
+            2 => Some(FbTopology {
+                bus_width: 384,
+                ram_type: 0x11,
+                fbp_count: 6,
+                fbp_mask: 0x3f,
+                ltc_count: 12,
+                ltc_mask: 0xfff,
+                l2_size: 0x60_0000,
+                bank_swizzle_alignment: None,
+            }),
+            3 => Some(FbTopology {
+                bus_width: 320,
+                ram_type: 0x11,
+                fbp_count: 5,
+                fbp_mask: 0x1f,
+                ltc_count: 10,
+                ltc_mask: 0x3ff,
+                l2_size: 0x50_0000,
+                bank_swizzle_alignment: None,
+            }),
+            4 => Some(FbTopology {
+                bus_width: 256,
+                ram_type: 0x11,
+                fbp_count: 4,
+                fbp_mask: 0x0f,
+                ltc_count: 8,
+                ltc_mask: 0xff,
+                l2_size: 0x40_0000,
+                bank_swizzle_alignment: None,
+            }),
+            7 => Some(FbTopology {
+                bus_width: 128,
+                ram_type: 0x11,
+                fbp_count: 2,
+                fbp_mask: 0x03,
+                ltc_count: 4,
+                ltc_mask: 0x0f,
+                l2_size: 0x20_0000,
+                bank_swizzle_alignment: None,
+            }),
             _ => None,
-        };
-        fb_info_v2_with_arch_heap_opt(
-            bars,
-            usable_vram_bytes,
-            explicit_heap_bytes,
-            allocated_vram_bytes,
-            heap_stats,
-            topology,
-            params,
-        )
+        }
     } else {
-        fb_info_v2_with_arch_heap(
-            bars,
-            usable_vram_bytes,
-            explicit_heap_bytes,
-            allocated_vram_bytes,
-            heap_stats,
-            0x1000,    // 4096-bit HBM2 bus width
-            0xf,       // NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2
-            8,         // FBP count
-            0xff,      // LTC mask
-            0x60_0000, // 6 MiB L2 cache
-            params,
-        )
-    }
+        Some(FbTopology {
+            bus_width: 0x1000, // 4096-bit HBM2 bus width
+            ram_type: 0xf,     // NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2
+            fbp_count: 8,
+            fbp_mask: 0xff,
+            ltc_count: 8,
+            ltc_mask: 0xff,
+            l2_size: 0x60_0000, // 6 MiB L2 cache
+            bank_swizzle_alignment: None,
+        })
+    };
+    fb_info_v2_with_arch_heap_opt(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        heap_stats,
+        topology,
+        params,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3433,13 +3480,27 @@ fn fb_info_v2_with_arch_heap(
     l2_size: u32,
     params: &mut [u8],
 ) -> NvStatus {
+    let fbp_mask = if fbp_count < 32 {
+        (1u32 << fbp_count) - 1
+    } else {
+        u32::MAX
+    };
     fb_info_v2_with_arch_heap_opt(
         bars,
         usable_vram_bytes,
         explicit_heap_bytes,
         allocated_vram_bytes,
         heap_stats,
-        Some((bus_width, ram_type, fbp_count, ltc_mask, l2_size)),
+        Some(FbTopology {
+            bus_width,
+            ram_type,
+            fbp_count,
+            fbp_mask,
+            ltc_count: ltc_mask.count_ones(),
+            ltc_mask,
+            l2_size,
+            bank_swizzle_alignment: None,
+        }),
         params,
     )
 }
@@ -3451,7 +3512,7 @@ fn fb_info_v2_with_arch_heap_opt(
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     heap_stats: Option<(u64, u64, u64)>,
-    topology: Option<(u32, u32, u32, u32, u32)>,
+    topology: Option<FbTopology>,
     params: &mut [u8],
 ) -> NvStatus {
     let count = get(params, 0) as usize;
@@ -3506,20 +3567,24 @@ fn fb_info_v2_with_arch_heap_opt(
             | 0x3a
             | 0x3c..=0x44 => 0,
             0x4 | 0x19 => match topology {
-                Some((_, _, fbp_count, _, _)) => fbp_count,
+                Some(t) => t.fbp_count,
                 None => return status::NOT_SUPPORTED,
             },
             0x5 => bar1_kib,
-            0x6 | 0x1d | 0x1f => bar1_avail_kib,
+            0x6 => match topology.and_then(|t| t.bank_swizzle_alignment) {
+                Some(align) => align,
+                None => return status::NOT_SUPPORTED,
+            },
+            0x1d | 0x1f => bar1_avail_kib,
             0x7 | 0x8 | 0x20 => ram_kib,
             0x9 => heap_kib,
             0xa => heap_kib.min(bar1_kib),
             0xb => match topology {
-                Some((bus_width, _, _, _, _)) => bus_width,
+                Some(t) => t.bus_width,
                 None => return status::NOT_SUPPORTED,
             },
             0xd => match topology {
-                Some((_, ram_type, _, _, _)) => ram_type,
+                Some(t) => t.ram_type,
                 None => return status::NOT_SUPPORTED,
             },
             0xe => 1, // BANK_COUNT
@@ -3527,28 +3592,22 @@ fn fb_info_v2_with_arch_heap_opt(
             0x12 => largest_free_kib,
             0x13 => largest_base_kib,
             0x14 | 0x1a => match topology {
-                Some((_, _, fbp_count, _, _)) => {
-                    if fbp_count < 32 {
-                        (1u32 << fbp_count) - 1
-                    } else {
-                        u32::MAX
-                    }
-                }
+                Some(t) => t.fbp_mask,
                 None => return status::NOT_SUPPORTED,
             },
             0x16 => free_kib,
             0x1b => match topology {
-                Some((_, _, _, _, l2_size)) => l2_size,
+                Some(t) => t.l2_size,
                 None => return status::NOT_SUPPORTED,
             },
             0x22 => match topology {
-                Some((_, _, _, ltc_mask, _)) => ltc_mask.count_ones(),
+                Some(t) => t.ltc_count,
                 None => return status::NOT_SUPPORTED,
             },
             0x23 => 0x40, // page size / stride
             0x2a => 1,    // ALLOW_PAGE_RETIREMENT
             0x2b => match topology {
-                Some((_, _, _, ltc_mask, _)) => ltc_mask,
+                Some(t) => t.ltc_mask,
                 None => return status::NOT_SUPPORTED,
             },
             0x3b => 0xffff_ffff,
@@ -4347,6 +4406,14 @@ pub struct MapperLiveRange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingMapperRestore {
+    pub range: MapperLiveRange,
+    pub pin_gpu: u32,
+    pub pin_size: u64,
+    pub pin_backing: Backing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaMapRecord {
     pub client: u32,
     pub dma: u32,
@@ -4383,8 +4450,10 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     mem_mappers: Slab<MemoryMapperEntry, 0, A>,
     mem_mapper_ops: Slab<MemoryMapperOp, 0, A>,
     mapper_live_maps: Slab<MapperLiveRange, 0, A>,
+    pending_mapper_restores: Slab<PendingMapperRestore, 0, A>,
     dma_maps: Slab<DmaMapRecord, 0, A>,
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
+    rusd_poll_pending_gpus: Slab<u32, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -4416,8 +4485,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             mem_mappers: Slab::new(),
             mem_mapper_ops: Slab::new(),
             mapper_live_maps: Slab::new(),
+            pending_mapper_restores: Slab::new(),
             dma_maps: Slab::new(),
             user_shared_data_polls: Slab::new(),
+            rusd_poll_pending_gpus: Slab::new(),
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
@@ -4661,9 +4732,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .flatten()
                 .find(|entry| entry.client == client && entry.handle == va_space_handle)
                 .copied();
-            match space_entry.map(|entry| entry.space) {
-                Some(Constructed::DeviceDefault) => {}
-                Some(Constructed::New(vas)) => {
+            match space_entry.map(|entry| (entry.space_id, entry.space)) {
+                Some((space_id, Constructed::DeviceDefault)) => {
+                    let alias_dev = self.ancestor_device(client, va_space_handle);
+                    if let Some(caller_dev) = device_default {
+                        if space_id != caller_dev.default_space_id
+                            || alias_dev.is_some_and(|a| a.gpu_id != caller_dev.gpu_id)
+                        {
+                            return Err(status::INVALID_ARGUMENT);
+                        }
+                    } else if alias_dev.is_some() {
+                        return Err(status::INVALID_ARGUMENT);
+                    }
+                }
+                Some((_, Constructed::New(vas))) => {
                     if vas.externally_owned
                         || device_default.is_some_and(|d| d.default_pdb.is_some())
                     {
@@ -4672,6 +4754,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     return Ok(None);
                 }
                 None => return Err(status::OBJECT_NOT_FOUND),
+            }
+        } else if device_handle != 0 && virt_or_dma_handle != 0 {
+            if let (Some(caller_dev), Some(virt_dev)) = (
+                device_default,
+                self.ancestor_device(client, virt_or_dma_handle),
+            ) {
+                if virt_dev.gpu_id != caller_dev.gpu_id
+                    || virt_dev.default_space_id != caller_dev.default_space_id
+                {
+                    return Err(status::INVALID_ARGUMENT);
+                }
             }
         }
         Ok(device_default.and_then(|d| d.default_pdb.map(|pdb| (d.gpu_id, pdb))))
@@ -4980,10 +5073,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .find(|entry| entry.client == client && entry.handle == handle)
     }
     pub fn has_pending_mem_mapper_ops(&self) -> bool {
-        self.mem_mapper_ops.iter().flatten().any(|op| {
-            self.mem_mapper(op.client, op.mapper)
-                .is_some_and(|m| !m.b_error)
-        })
+        self.mem_mappers
+            .iter()
+            .flatten()
+            .any(|m| m.pending_error.is_some())
+            || self.mem_mapper_ops.iter().flatten().any(|op| {
+                self.mem_mapper(op.client, op.mapper)
+                    .is_some_and(|m| !m.b_error)
+            })
+            || self
+                .mapper_live_maps
+                .iter()
+                .flatten()
+                .any(|r| r.pending_cleanup)
+            || self
+                .pending_mapper_restores
+                .iter()
+                .flatten()
+                .next()
+                .is_some()
+            || self.dma_maps.iter().flatten().any(|r| r.pending_cleanup)
     }
     pub fn purge_mem_mapper_ops(&mut self, client: u32, mapper: u32) {
         for slot in self.mem_mapper_ops.iter_mut() {
@@ -5080,6 +5189,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
+    #[cfg(test)]
+    pub fn mapper_live_range_count(&self) -> usize {
+        self.mapper_live_maps.iter().flatten().count()
+    }
+
     /// Reserves a `dma_maps` slot for `(client, dma, memory, va)` before modifying page tables.
     /// Rejects any overlapping interval in the same `(gpu, space_pdb)` or `(client, dma)` unless
     /// it is an exact same-key, same-size non-cleanup remap.
@@ -5108,7 +5222,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let mut exact_match = false;
         for slot in self.dma_maps.iter().flatten() {
             if slot.size == 0 {
-                if slot.client == client && slot.dma == dma && slot.va == va {
+                if !slot.pending_cleanup
+                    && slot.client == client
+                    && slot.dma == dma
+                    && slot.va == va
+                    && slot.gpu == gpu
+                    && slot.space_pdb == space_pdb
+                {
                     exact_match = true;
                 }
                 continue;
@@ -5125,6 +5245,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     && slot.dma == dma
                     && slot.va == va
                     && slot.size == size
+                    && slot.gpu == gpu
+                    && slot.space_pdb == space_pdb
                 {
                     exact_match = true;
                 } else {
@@ -5206,7 +5328,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.client == rec.client
                         && existing.dma == rec.dma
                         && existing.va == rec.va
-                        && existing.size == rec.size;
+                        && existing.size == rec.size
+                        && existing.gpu == rec.gpu
+                        && existing.space_pdb == rec.space_pdb;
                     if !exact {
                         return Err(status::INVALID_ARGUMENT);
                     }
@@ -5218,6 +5342,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.client == rec.client
                         && existing.dma == rec.dma
                         && existing.va == rec.va
+                        && existing.gpu == rec.gpu
+                        && existing.space_pdb == rec.space_pdb
                     {
                         let prev = existing
                             .phys_backing
@@ -6025,6 +6151,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     cache: request.cache,
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
+                    shared: false,
                 },
                 p2p: 0,
                 duped: false,
@@ -6789,6 +6916,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             };
             if !matches!(m.backing, Backing::System { .. }) {
                 return status::INVALID_ARGUMENT;
+            }
+            if m.size < sem_mem.size {
+                return status::BUFFER_TOO_SMALL;
             }
             Some(m)
         };
@@ -7598,6 +7728,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.mapper_live_maps.reserve_extra(slots) {
             return false;
         }
+        if !self.classes.pending_mapper_restores.reserve_extra(slots) {
+            return false;
+        }
         if !self.classes.memory.reserve_export_pins(pins) {
             return false;
         }
@@ -7710,6 +7843,56 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_mapper_restore(
+        &mut self,
+        range: MapperLiveRange,
+        pin_gpu: u32,
+        pin_size: u64,
+        pin_backing: Backing,
+    ) -> bool {
+        if !self
+            .classes
+            .memory
+            .pin_export(range.phys_gpu, range.phys_backing)
+        {
+            return false;
+        }
+        let Some(idx) = self.classes.pending_mapper_restores.alloc_slot() else {
+            self.classes
+                .memory
+                .unpin_export(range.phys_gpu, range.phys_backing);
+            return false;
+        };
+        // Initialize fields directly through an in-place mutable borrow (with explicit black_box
+        // barriers on pin_backing/phys_backing) so LLVM performs scalar stores instead of emitting a
+        // 144-byte `memcpy` GOT relocation.
+        let slot = &mut self.classes.pending_mapper_restores.as_mut_slice()[idx];
+        *slot = Some(PendingMapperRestore {
+            range: MapperLiveRange {
+                client: core::hint::black_box(range.client),
+                h_virt: core::hint::black_box(range.h_virt),
+                gpu_id: range.gpu_id,
+                space_pdb: range.space_pdb,
+                va: range.va,
+                size: range.size,
+                phys_gpu: range.phys_gpu,
+                phys_size: range.phys_size,
+                phys_backing: core::hint::black_box(range.phys_backing),
+                phys_off_aligned: range.phys_off_aligned,
+                pte_kind: range.pte_kind,
+                read_only: range.read_only,
+                volatile: range.volatile,
+                pending_cleanup: range.pending_cleanup,
+            },
+            pin_gpu: core::hint::black_box(pin_gpu),
+            pin_size: core::hint::black_box(pin_size),
+            pin_backing: core::hint::black_box(pin_backing),
+        });
+        true
+    }
+
+    #[inline(never)]
     pub fn drain_pending_unmap_cleanups(&mut self) {
         let total = self.classes.mapper_live_maps.len();
         for idx in 0..total {
@@ -7724,6 +7907,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 || (self.engine.has_engine() && !self.engine.address_space_active(r.gpu_id))
             {
                 self.classes.mapper_live_maps[idx] = None;
+                self.unpin_and_release_backing(r.phys_gpu, r.phys_size, r.phys_backing);
+            }
+        }
+        let rtotal = self.classes.pending_mapper_restores.len();
+        for idx in 0..rtotal {
+            let Some(entry) = self.classes.pending_mapper_restores[idx] else {
+                continue;
+            };
+            let r = entry.range;
+            let st = if self.engine.has_engine() && !self.engine.address_space_active(r.gpu_id) {
+                status::OK
+            } else {
+                self.restore_mapper_live_range(r, r.va, r.va.saturating_add(r.size))
+            };
+            if st == status::OK {
+                self.classes.pending_mapper_restores[idx] = None;
+                self.unpin_and_release_backing(entry.pin_gpu, entry.pin_size, entry.pin_backing);
                 self.unpin_and_release_backing(r.phys_gpu, r.phys_size, r.phys_backing);
             }
         }
@@ -7756,6 +7956,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
         }
         union
+    }
+
+    #[inline(never)]
+    fn has_rusd_poll_pending(&self, gpu_id: u32) -> bool {
+        self.classes
+            .rusd_poll_pending_gpus
+            .iter()
+            .flatten()
+            .any(|&g| g == gpu_id)
+    }
+
+    #[inline(never)]
+    fn set_rusd_poll_pending(&mut self, gpu_id: u32) {
+        if self.has_rusd_poll_pending(gpu_id) {
+            return;
+        }
+        if let Some(slot) = self.classes.rusd_poll_pending_gpus.ensure_slot() {
+            *slot = Some(gpu_id);
+        }
+    }
+
+    #[inline(never)]
+    fn clear_rusd_poll_pending(&mut self, gpu_id: u32) {
+        for slot in self.classes.rusd_poll_pending_gpus.iter_mut() {
+            if slot.is_some_and(|g| g == gpu_id) {
+                *slot = None;
+            }
+        }
     }
 
     #[inline(never)]
@@ -7793,14 +8021,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::OBJECT_NOT_FOUND;
         };
-        if prev_mask == requested_mask {
+        let pending = self.has_rusd_poll_pending(gpu_id);
+        if prev_mask == requested_mask && !pending {
             return status::OK;
         }
         let union_mask = self.user_shared_data_poll_union(gpu_id);
         let st = self
             .engine
             .request_user_shared_data_poll(gpu_id, union_mask);
-        if st != status::OK {
+        if st == status::OK {
+            self.clear_rusd_poll_pending(gpu_id);
+        } else {
             if let Some(e) = self
                 .classes
                 .user_shared_data_polls
@@ -7810,6 +8041,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             {
                 e.polled_data_mask = prev_mask;
             }
+            self.set_rusd_poll_pending(gpu_id);
         }
         st
     }
@@ -7896,16 +8128,39 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    /// Rolls back `[va, va + dirty_len)` after a failed scatter map:
+    /// - gaps (not covered by an existing live mapping) are unmapped; failed unmaps queue an
+    ///   unmap-cleanup record for that gap;
+    /// - overlaps with pre-existing live mappings are restored; restored ranges are NOT queued
+    ///   for unmap, while failed restores queue a restore-cleanup record holding both backings.
+    ///
+    /// Returns `true` when the caller's initial pin on `new_backing` was retained for at least one
+    /// pending cleanup/restore record (so the caller must NOT unpin `new_backing`).
     #[inline(never)]
-    fn rollback_scatter_map_prefix(
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_scatter_map_range(
         &mut self,
         gpu_id: u32,
         space_pdb: u64,
         va: u64,
-        mapped_bytes: u64,
+        dirty_len: u64,
+        new_gpu: u32,
+        new_size: u64,
+        new_backing: Backing,
     ) -> bool {
-        let end_m = va.saturating_add(mapped_bytes);
+        let end_m = va.saturating_add(dirty_len);
         let mut cursor = va;
+        let mut retained = false;
+        let mut used_initial_pin = false;
+        let acquire_new_pin = |this: &mut Self, retained: &mut bool, used_init: &mut bool| {
+            *retained = true;
+            if !*used_init {
+                *used_init = true;
+                true
+            } else {
+                this.classes.memory.pin_export(new_gpu, new_backing)
+            }
+        };
         while cursor < end_m {
             let mut next_range: Option<MapperLiveRange> = None;
             for r in self.classes.mapper_live_maps.iter().flatten() {
@@ -7925,18 +8180,37 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             }
             let Some(r) = next_range else {
-                if self.unmap_range_for_pdb(gpu_id, space_pdb, cursor, end_m - cursor) != status::OK
-                {
-                    return false;
+                let gap_len = end_m - cursor;
+                if self.unmap_range_for_pdb(gpu_id, space_pdb, cursor, gap_len) != status::OK {
+                    if acquire_new_pin(self, &mut retained, &mut used_initial_pin) {
+                        let _ = self.record_pending_mapper_cleanup(
+                            gpu_id,
+                            space_pdb,
+                            cursor,
+                            gap_len,
+                            new_gpu,
+                            new_size,
+                            new_backing,
+                        );
+                    }
                 }
                 break;
             };
             if r.va > cursor {
                 let gap_end = r.va.min(end_m);
-                if self.unmap_range_for_pdb(gpu_id, space_pdb, cursor, gap_end - cursor)
-                    != status::OK
-                {
-                    return false;
+                let gap_len = gap_end - cursor;
+                if self.unmap_range_for_pdb(gpu_id, space_pdb, cursor, gap_len) != status::OK {
+                    if acquire_new_pin(self, &mut retained, &mut used_initial_pin) {
+                        let _ = self.record_pending_mapper_cleanup(
+                            gpu_id,
+                            space_pdb,
+                            cursor,
+                            gap_len,
+                            new_gpu,
+                            new_size,
+                            new_backing,
+                        );
+                    }
                 }
                 cursor = gap_end;
             }
@@ -7946,12 +8220,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 if ov_end > ov_start
                     && self.restore_mapper_live_range(r, ov_start, ov_end) != status::OK
                 {
-                    return false;
+                    let delta = ov_start - r.va;
+                    let restore_slice = MapperLiveRange {
+                        va: ov_start,
+                        size: ov_end - ov_start,
+                        phys_off_aligned: r.phys_off_aligned.saturating_add(delta),
+                        ..r
+                    };
+                    if acquire_new_pin(self, &mut retained, &mut used_initial_pin) {
+                        if !self.record_pending_mapper_restore(
+                            restore_slice,
+                            new_gpu,
+                            new_size,
+                            new_backing,
+                        ) && used_initial_pin
+                        {
+                            // Keep initial pin held (fail-closed) rather than releasing new_backing.
+                        }
+                    }
                 }
                 cursor = ov_end;
             }
         }
-        true
+        retained
     }
 
     #[inline(never)]
@@ -8050,21 +8341,49 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     && r.size != 0
                     && r.va < map_end
                     && r.va.saturating_add(r.size) > va
-            }) || self.classes.dma_maps.iter().flatten().any(|rec| {
-                rec.gpu == mapper.gpu_id
-                    && rec.space_pdb == space_pdb
-                    && rec.size != 0
-                    && rec.va < map_end
-                    && rec.va.saturating_add(rec.size) > va
-            });
+            }) || self
+                .classes
+                .pending_mapper_restores
+                .iter()
+                .flatten()
+                .any(|e| {
+                    e.range.gpu_id == mapper.gpu_id
+                        && e.range.space_pdb == space_pdb
+                        && e.range.size != 0
+                        && e.range.va < map_end
+                        && e.range.va.saturating_add(e.range.size) > va
+                })
+                || self.classes.dma_maps.iter().flatten().any(|rec| {
+                    rec.gpu == mapper.gpu_id
+                        && rec.space_pdb == space_pdb
+                        && rec.size != 0
+                        && rec.va < map_end
+                        && rec.va.saturating_add(rec.size) > va
+                });
             if overlaps_conflict {
                 return status::INVALID_ARGUMENT;
             }
             let split_count =
                 self.count_mapper_splits(mapper.gpu_id, space_pdb, va, map_len_aligned);
-            // Reserve 1 slot for the new mapping (or cleanup record) + `split_count` slots/pins
-            // before taking any backing pin or writing PTEs.
-            if !self.reserve_mapper_slots_and_pins(1 + split_count, 1 + split_count) {
+            let overlap_count = self
+                .classes
+                .mapper_live_maps
+                .iter()
+                .flatten()
+                .filter(|r| {
+                    !r.pending_cleanup
+                        && r.gpu_id == mapper.gpu_id
+                        && r.space_pdb == space_pdb
+                        && r.size != 0
+                        && r.va < map_end
+                        && r.va.saturating_add(r.size) > va
+                })
+                .count();
+            // Reserve 1 slot for the new mapping (or cleanup record) + split/overlap slots
+            // and 2 export pins per overlapped range before taking any backing pin or writing PTEs.
+            let slot_reserve = 1 + split_count + overlap_count;
+            let pin_reserve = 1 + split_count + overlap_count.saturating_mul(2);
+            if !self.reserve_mapper_slots_and_pins(slot_reserve, pin_reserve) {
                 return status::INSUFFICIENT_RESOURCES;
             }
             if !self
@@ -8231,6 +8550,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         return prep_st;
                     }
                     let mut mapped_bytes = 0u64;
+                    let mut failed_seg_len = 0u64;
                     let engine = &mut *self.engine;
                     let res = self.classes.memory.visit_video_range(
                         &phys_mem,
@@ -8253,6 +8573,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                                 mapped_bytes = mapped_bytes.saturating_add(chunk);
                                 Ok(())
                             } else {
+                                failed_seg_len = chunk.min(map_len_aligned.saturating_sub(cur));
                                 Err(st)
                             }
                         },
@@ -8260,30 +8581,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     match res {
                         Ok(()) => (status::OK, resolved_kind, read_only, volatile),
                         Err(st) => {
-                            let mut retained_recovery =
+                            let failed_unconfirmed =
                                 self.engine.take_last_map_unconfirmed(mapper.gpu_id);
-                            if mapped_bytes > 0 {
-                                let rolled_back = self.rollback_scatter_map_prefix(
+                            let dirty_len = if failed_unconfirmed {
+                                mapped_bytes
+                                    .saturating_add(failed_seg_len)
+                                    .min(map_len_aligned)
+                            } else {
+                                mapped_bytes
+                            };
+                            let retained_recovery = if dirty_len > 0 && map_len_aligned != 0 {
+                                self.rollback_scatter_map_range(
                                     mapper.gpu_id,
                                     space_pdb,
                                     va,
-                                    mapped_bytes,
-                                );
-                                if !rolled_back {
-                                    retained_recovery = true;
-                                }
-                            }
-                            if retained_recovery && map_len_aligned != 0 {
-                                let rec_span = mapped_bytes.max(0x1000).min(map_len_aligned);
-                                let _ = self.record_pending_mapper_cleanup(
-                                    mapper.gpu_id,
-                                    space_pdb,
-                                    va,
-                                    rec_span,
+                                    dirty_len,
                                     phys_mem.gpu,
                                     phys_mem.size,
                                     phys_mem.backing,
-                                );
+                                )
+                            } else {
+                                false
+                            };
+                            if retained_recovery {
                                 return st;
                             }
                             (st, resolved_kind, read_only, volatile)
@@ -8423,14 +8743,33 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return status::INVALID_ARGUMENT;
             }
             let end = va.saturating_add(unmap_len_aligned);
-            let overlaps_dma = self.classes.dma_maps.iter().flatten().any(|rec| {
-                rec.gpu == mapper.gpu_id
-                    && rec.space_pdb == space_pdb
-                    && rec.size != 0
-                    && rec.va < end
-                    && rec.va.saturating_add(rec.size) > va
-            });
-            if overlaps_dma {
+            let overlaps_pending_or_dma = self.classes.mapper_live_maps.iter().flatten().any(|r| {
+                r.pending_cleanup
+                    && r.gpu_id == mapper.gpu_id
+                    && r.space_pdb == space_pdb
+                    && r.size != 0
+                    && r.va < end
+                    && r.va.saturating_add(r.size) > va
+            }) || self
+                .classes
+                .pending_mapper_restores
+                .iter()
+                .flatten()
+                .any(|e| {
+                    e.range.gpu_id == mapper.gpu_id
+                        && e.range.space_pdb == space_pdb
+                        && e.range.size != 0
+                        && e.range.va < end
+                        && e.range.va.saturating_add(e.range.size) > va
+                })
+                || self.classes.dma_maps.iter().flatten().any(|rec| {
+                    rec.gpu == mapper.gpu_id
+                        && rec.space_pdb == space_pdb
+                        && rec.size != 0
+                        && rec.va < end
+                        && rec.va.saturating_add(rec.size) > va
+                });
+            if overlaps_pending_or_dma {
                 return status::INVALID_ARGUMENT;
             }
             let split_count = self
@@ -8998,11 +9337,58 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     0
                 };
-                let mut synth = [0u8; memory::PARAMS];
-                put(&mut synth, 0, 0x4e56_5253);
-                put(&mut synth, 24, 0x2a00_0000);
-                put(&mut synth, 64, 0x4000);
-                let st = self.system_memory(object, &mut synth);
+                let shared_rusd = self.device_above(object).and_then(|d| {
+                    self.engine
+                        .user_shared_data_backing(d.gpu_id)
+                        .map(|t| (d.gpu_id, t))
+                });
+                let st = if let Some((gpu_id, shared_tok)) = shared_rusd {
+                    if !self.classes.memory.has_room() {
+                        status::INSUFFICIENT_RESOURCES
+                    } else {
+                        let shared_backing = Backing::System {
+                            pages: shared_tok,
+                            contiguous: true,
+                            cache: 0,
+                            gpu_cacheable: false,
+                            kernel_mapped: false,
+                            shared: true,
+                        };
+                        let already_held =
+                            self.classes.memory.has_backing_ref(gpu_id, shared_backing);
+                        let ret_st = if already_held {
+                            status::OK
+                        } else {
+                            self.os.retain_shared_pages(shared_tok)
+                        };
+                        if ret_st != status::OK {
+                            ret_st
+                        } else {
+                            let rc = self.memory_entry(
+                                object,
+                                memory::Object {
+                                    client: object.client,
+                                    handle: object.handle,
+                                    gpu: gpu_id,
+                                    size: 0x4000,
+                                    backing: shared_backing,
+                                    p2p: 0,
+                                    duped: false,
+                                },
+                            );
+                            if rc != status::OK && !already_held {
+                                self.os.release_shared_pages(shared_tok);
+                            }
+                            rc
+                        }
+                    }
+                } else {
+                    let mut synth = [0u8; memory::PARAMS];
+                    put(&mut synth, 0, 0x4e56_5253);
+                    put(&mut synth, 24, 0x2a00_0000);
+                    put(&mut synth, 64, 0x4000);
+                    self.system_memory(object, &mut synth)
+                };
                 if st != status::OK {
                     return st;
                 }
@@ -9029,12 +9415,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .gpus
                     .facts_mut(gpu_id)
                     .is_some_and(|f| f.arch()[0] >= 0x170);
-                if is_rusd_arch && initial_mask != 0 {
+                if is_rusd_arch && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id)) {
                     let union_mask = self.user_shared_data_poll_union(gpu_id);
                     let poll_st = self
                         .engine
                         .request_user_shared_data_poll(gpu_id, union_mask);
-                    if poll_st != status::OK {
+                    if poll_st == status::OK {
+                        self.clear_rusd_poll_pending(gpu_id);
+                    } else if initial_mask != 0 {
+                        self.set_rusd_poll_pending(gpu_id);
                         self.remove_user_shared_data_poll(object.client, object.handle);
                         if let Some(mem) = self.classes.memory.remove(object.client, object.handle)
                         {
@@ -9044,6 +9433,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         }
                         let _ = self.classes.remove(object.client, object.handle);
                         return poll_st;
+                    } else {
+                        self.set_rusd_poll_pending(gpu_id);
                     }
                 }
                 status::OK
@@ -9201,16 +9592,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if let Some((gpu_id, prev_mask)) =
             self.remove_user_shared_data_poll(object.client, object.handle)
         {
-            if prev_mask != 0
+            if (prev_mask != 0 || self.has_rusd_poll_pending(gpu_id))
                 && self
                     .gpus
                     .facts_mut(gpu_id)
                     .is_some_and(|f| f.arch()[0] >= 0x170)
             {
                 let union_mask = self.user_shared_data_poll_union(gpu_id);
-                let _ = self
+                let st = self
                     .engine
                     .request_user_shared_data_poll(gpu_id, union_mask);
+                if st == status::OK {
+                    self.clear_rusd_poll_pending(gpu_id);
+                } else {
+                    self.set_rusd_poll_pending(gpu_id);
+                }
             }
         }
         // Tear down any RM_MAP_MEMORY_DMA mappings referencing this handle (either as the

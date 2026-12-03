@@ -10,6 +10,8 @@
 #include <linux/bitops.h>
 #include <linux/string.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -625,6 +627,51 @@ int nv_rs_pci_bar1_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar1_access(p, offset, &value, true);
+}
+int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
+{
+    if (!p || ((offset | bytes) & 3))
+        return -EINVAL;
+    if (bytes == 0)
+        return 0;
+#if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
+    return -ENODEV;
+#else
+    u64 pos = 0;
+    if (nv_rs_pci_is_removed(p))
+        return -ENODEV;
+    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+        !pci_resource_start(p->pdev, 1) ||
+        bytes > pci_resource_len(p->pdev, 1) ||
+        offset > pci_resource_len(p->pdev, 1) - bytes)
+        return -ENXIO;
+    while (pos < bytes) {
+        u64 chunk = min_t(u64, bytes - pos, 2ULL << 20);
+        resource_size_t phys = pci_resource_start(p->pdev, 1) + offset + pos;
+        void __iomem *map;
+        u64 off = 0;
+
+        if (nv_rs_pci_is_removed(p))
+            return -ENODEV;
+        map = ioremap_wc(phys, (unsigned long)chunk);
+        if (!map)
+            return -ENOMEM;
+        while (off + 8 <= chunk) {
+            writeq(0, (char __iomem *)map + off);
+            off += 8;
+        }
+        while (off + 4 <= chunk) {
+            writel(0, (char __iomem *)map + off);
+            off += 4;
+        }
+        nv_rs_pci_context_wc_flush();
+        iounmap(map);
+        pos += chunk;
+        if (pos < bytes)
+            cond_resched();
+    }
+    return 0;
+#endif
 }
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {

@@ -1185,7 +1185,11 @@ pub(crate) unsafe fn on_gsp_interleave_request(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn on_gsp_legacy_object_alloc_in<const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+fn on_gsp_legacy_object_alloc_in<
+    const C: usize,
+    const R: usize,
+    A: nv_rs_core::rmapi::slab::RmAlloc,
+>(
     node: &mut nv_rs_core::rmapi::node::ControlNode<C, R, A>,
     gpu_id: u32,
     client: u32,
@@ -1198,10 +1202,12 @@ fn on_gsp_legacy_object_alloc_in<const C: usize, const R: usize, A: nv_rs_core::
     }
     node.server.record_client_gpu(client, gpu_id);
     // Classes mirrored into `ControlNode` by `mirror_alloc`, `mirror_gsp_placeholder`,
-    // or `mirror_dup` (class == 0) right after `forward_escape_with_gpu` returns are
+    // or `mirror_dup` (`class == 0`) right after `forward_escape_with_gpu` returns are
     // inserted into both `server` and `classes` by `ControlNode` itself. Pre-inserting
-    // a raw `classes` entry here would cause `ControlNode::subdevice()` (`0x2080`) to
-    // reject the mirror with `INSUFFICIENT_RESOURCES` (`0x1a`) as a duplicate.
+    // a raw `classes` entry here would cause `ControlNode::subdevice()` (`0x2080`) or
+    // `mirror_dup` (`0x90f1` `Kind::VaSpace`) to collide with a `Kind::BinaryApi` entry.
+    // GSP-only `DUP_OBJECT` handles that `ControlNode` did not mirror are recorded right
+    // after `execute_full` via `record_gsp_dup_routing_if_unmirrored`.
     let mirrored_by_control_node = class == 0
         || matches!(
             class,
@@ -1239,6 +1245,43 @@ fn on_gsp_legacy_object_alloc_in<const C: usize, const R: usize, A: nv_rs_core::
         kind: nv_rs_core::rmapi::gpu::Kind::BinaryApi,
         gpu_id,
         instance: class,
+        cache_instance: None,
+        watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+        va_mode: 0,
+        va_plain: false,
+        dma_offset: 0,
+        dma_limit: 0,
+        default_pdb: None,
+        default_space_id: 0,
+    });
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn record_gsp_dup_routing_if_unmirrored<
+    const C: usize,
+    const R: usize,
+    A: nv_rs_core::rmapi::slab::RmAlloc,
+>(
+    node: &mut nv_rs_core::rmapi::node::ControlNode<C, R, A>,
+    gpu_id: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+) {
+    if client == 0 || object == 0 || object == client {
+        return;
+    }
+    node.server.record_client_gpu(client, gpu_id);
+    if node.server.object(client, object).is_some() || node.classes.find(client, object).is_some() {
+        return;
+    }
+    let _ = node.classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
+        client,
+        handle: object,
+        parent,
+        kind: nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+        gpu_id,
+        instance: 0,
         cache_instance: None,
         watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
         va_mode: 0,
@@ -1321,7 +1364,9 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_object_free_pending(client, object);
+            (&mut *ptr)
+                .gpu_nice
+                .mark_object_free_pending(client, object);
         }
     }
 }
@@ -1688,7 +1733,9 @@ pub(crate) unsafe fn lookup_first_subdevice(client: u32, gpu_id: u32) -> Option<
         if ptr.is_null() {
             return None;
         }
-        (&*ptr).classes.first_subdevice_for_gpu(client, Some(gpu_id))
+        (&*ptr)
+            .classes
+            .first_subdevice_for_gpu(client, Some(gpu_id))
     }
 }
 /// Commits or revokes the UVM page directory on an externally owned `0x90f1` VA space.
@@ -2318,9 +2365,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
-/// Exposes the usable VRAM range below WPR2 to `ControlNode` after GSP-RM boot.
+/// Exposes the usable VRAM range below WPR2 (and effective total VRAM after `vram_limit_mb`
+/// clamping) to `ControlNode` after GSP-RM boot.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn set_gsp_video_region(gpu_id: u32, base: u64, last: u64) {
+pub(crate) unsafe fn set_gsp_video_region(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    vram_total_bytes: u64,
+) {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() || last <= base {
@@ -2329,6 +2382,27 @@ pub(crate) unsafe fn set_gsp_video_region(gpu_id: u32, base: u64, last: u64) {
         let node = &mut *node_ptr;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            if vram_total_bytes != 0 {
+                facts.vram_total_bytes = vram_total_bytes;
+            }
+        }
+    }
+}
+
+/// Populates a GPU's board-specific FB topology in `ControlNode` after GSP-RM boot.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_gpu_gsp_fb_topology_by_id(
+    gpu_id: u32,
+    topo: nv_rs_core::rmapi::gpu::FbTopology,
+) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        let node = &mut *node_ptr;
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.fb_topology = Some(topo);
         }
     }
 }
@@ -3146,8 +3220,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 gpu_id,
                 |client, owner| {
-                    owner == Some(RETAINED_GSP_OWNER)
-                        && crate::gsp_bringup::gpu_has_client_or_dma_retained(gpu_id, client)
+                    crate::gsp_bringup::gpu_has_dma_retained(gpu_id)
+                        || (owner == Some(RETAINED_GSP_OWNER)
+                            && crate::gsp_bringup::gpu_has_client_or_dma_retained(gpu_id, client))
                 },
             );
             retry_retained_gsp_clients(node);
@@ -3762,7 +3837,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         let mut gsp_mirror_free_status: Option<u32> = None;
         #[cfg(not(nv_rs_edu_guest))]
-        let mut gsp_mirror_dup_status: Option<u32> = None;
+        let mut gsp_mirror_dup_status: Option<(u32, u32)> = None;
         #[cfg(not(nv_rs_edu_guest))]
         let mut gsp_alloc_handled_gpu: Option<u32> = None;
         #[cfg(not(nv_rs_edu_guest))]
@@ -3918,15 +3993,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                                 | 0xcb6f
                                         );
                                     if mirror_gsp_placeholder {
-                                        let client = u32::from_le_bytes([
-                                            top[0], top[1], top[2], top[3],
-                                        ]);
-                                        let parent = u32::from_le_bytes([
-                                            top[4], top[5], top[6], top[7],
-                                        ]);
-                                        let object = u32::from_le_bytes([
-                                            top[8], top[9], top[10], top[11],
-                                        ]);
+                                        let client =
+                                            u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                                        let parent =
+                                            u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                                        let object =
+                                            u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                                         let class = u32::from_le_bytes([
                                             top[12], top[13], top[14], top[15],
                                         ]);
@@ -3934,13 +4006,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                             &caller, client, parent, object, class,
                                         );
                                         if mirror_st != nv_rs_abi::NvStatus::OK {
-                                            crate::gsp_bringup::retire_or_track_remote_alloc(
-                                                handled_gpu,
-                                                client,
-                                                parent,
-                                                object,
-                                            );
-                                            let status_off = if top.len() >= 0x30 { 40 } else { 28 };
+                                            let _ =
+                                                crate::gsp_bringup::retire_or_track_remote_alloc(
+                                                    handled_gpu,
+                                                    client,
+                                                    parent,
+                                                    object,
+                                                );
+                                            let status_off =
+                                                if top.len() >= 0x30 { 40 } else { 28 };
                                             let b = mirror_st.0.to_le_bytes();
                                             top[status_off..status_off + 4].copy_from_slice(&b);
                                         }
@@ -3999,7 +4073,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                         }
                                         gsp_mirror_free_status = Some(gsp_st.0);
                                     } else if mirror_dup {
-                                        gsp_mirror_dup_status = Some(gsp_st.0);
+                                        gsp_mirror_dup_status = Some((gsp_st.0, handled_gpu));
                                     } else {
                                         return 0;
                                     }
@@ -4021,6 +4095,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::LocalOnly => {}
                         }
                     }
+                }
+            }
+            if escape == 0x29 && top.len() >= 0x10 {
+                let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                if client != 0
+                    && object == client
+                    && (&*node).server.client_owner(client).is_some()
+                    && (admin || (&*node).server.client_owned_by(client, &caller))
+                    && crate::gsp_bringup::client_retained_by_dma_session(client, |gpu_id| {
+                        (&*node).client_has_gpu_dependency(client, gpu_id)
+                    })
+                {
+                    let b = nv_rs_core::rmapi::status::STATE_IN_USE.0.to_le_bytes();
+                    top[12] = b[0];
+                    top[13] = b[1];
+                    top[14] = b[2];
+                    top[15] = b[3];
+                    return 0;
                 }
             }
             // Live PMU/MIG controls run before `execute_full`, so they get its client check
@@ -4158,7 +4251,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                     let class = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                     if local_st != 0 {
-                        crate::gsp_bringup::retire_or_track_remote_alloc(
+                        let _ = crate::gsp_bringup::retire_or_track_remote_alloc(
                             handled_gpu,
                             client,
                             parent,
@@ -4205,8 +4298,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     top[14] = b[2];
                     top[15] = b[3];
                 }
-            } else if let Some(gsp_st) = gsp_mirror_dup_status {
+            } else if let Some((gsp_st, handled_gpu)) = gsp_mirror_dup_status {
                 if top.len() >= 28 {
+                    if gsp_st == 0 {
+                        let dst_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                        let dst_parent = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                        let dst_obj = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                        record_gsp_dup_routing_if_unmirrored(
+                            &mut *node,
+                            handled_gpu,
+                            dst_client,
+                            dst_parent,
+                            dst_obj,
+                        );
+                    }
                     let b = gsp_st.to_le_bytes();
                     top[24] = b[0];
                     top[25] = b[1];
@@ -4594,11 +4699,7 @@ unsafe fn retry_retained_gsp_clients(node: *mut Node) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn close_owner_with_gsp<
-    const C: usize,
-    const R: usize,
-    A: nv_rs_core::rmapi::slab::RmAlloc,
->(
+fn close_owner_with_gsp<const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     node: &mut ControlNode<C, R, A>,
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
@@ -5024,10 +5125,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 minor,
                 |client, owner| {
-                    owner == Some(RETAINED_GSP_OWNER)
-                        && gpu_id.is_some_and(|gid| {
-                            crate::gsp_bringup::gpu_has_client_or_dma_retained(gid, client)
-                        })
+                    gpu_id.is_some_and(|gid| {
+                        crate::gsp_bringup::gpu_has_dma_retained(gid)
+                            || (owner == Some(RETAINED_GSP_OWNER)
+                                && crate::gsp_bringup::gpu_has_client_or_dma_retained(gid, client))
+                    })
                 },
             ) as i32
         };
@@ -5075,6 +5177,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_has_pending_mappers(node: *mut Node) -> bool {
     unsafe { valid(node) && (&*node).has_pending_memory_mappers() }
+}
+
+/// Returns `true` if any GSP session failed to quiesce PCI bus-mastering DMA (`dma_retained`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_any_dma_retained() -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gsp_bringup::any_dma_retained_session()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
 }
 
 /// The NV status of `NV_ESC_REGISTER_FD` for a calling file and the file its descriptor
@@ -5774,11 +5889,7 @@ mod compute_map_rollback_tests {
             Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
         }
         fn user_unmap(&mut self, _: nv_rs_core::rmapi::memory::OsToken, _: u64) {}
-        fn match_offset(
-            &mut self,
-            _: nv_rs_core::rmapi::memory::OsToken,
-            _: u64,
-        ) -> Option<u64> {
+        fn match_offset(&mut self, _: nv_rs_core::rmapi::memory::OsToken, _: u64) -> Option<u64> {
             None
         }
         fn add_context(&mut self, _: &nv_rs_core::rmapi::memory::MappingContext) -> NvStatus {
@@ -5805,12 +5916,7 @@ mod compute_map_rollback_tests {
         ) -> Result<nv_rs_core::rmapi::memory::OsToken, NvStatus> {
             Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
         }
-        fn unregister_user_pages(
-            &mut self,
-            _: u32,
-            _: nv_rs_core::rmapi::memory::OsToken,
-            _: u64,
-        ) {
+        fn unregister_user_pages(&mut self, _: u32, _: nv_rs_core::rmapi::memory::OsToken, _: u64) {
         }
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             nv_rs_core::rmapi::status::OK
@@ -5822,7 +5928,11 @@ mod compute_map_rollback_tests {
         fn unmap_video(&mut self, _: u32, _: u64) {}
     }
 
-    fn setup_two_gpu_node() -> (nv_rs_core::rmapi::node::ControlNode<8, 64, TestAlloc>, u32, u32) {
+    fn setup_two_gpu_node() -> (
+        nv_rs_core::rmapi::node::ControlNode<8, 64, TestAlloc>,
+        u32,
+        u32,
+    ) {
         use nv_rs_abi::{CardInfo, PciInfo};
         use nv_rs_core::rmapi::gpu::GpuFacts;
         use nv_rs_core::rmapi::memory::VideoRegion;
@@ -6024,8 +6134,10 @@ mod compute_map_rollback_tests {
         let owner_b = 2002u64;
         let owner_retry = 2003u64;
 
-        let c_a = alloc_client_with_device_and_sysmem(&mut node, &mut os, owner_a, 0, 0x1001, 0x3e01);
-        let c_b = alloc_client_with_device_and_sysmem(&mut node, &mut os, owner_b, 1, 0x1002, 0x3e02);
+        let c_a =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, owner_a, 0, 0x1001, 0x3e01);
+        let c_b =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, owner_b, 1, 0x1002, 0x3e02);
         let c_b_retry =
             alloc_client_with_device_and_sysmem(&mut node, &mut os, owner_retry, 1, 0x1003, 0x3e03);
         assert_eq!(os.live_toks, std::vec![1, 2, 3]);
@@ -6068,28 +6180,54 @@ mod compute_map_rollback_tests {
         let _serial = crate::gsp_bringup::TEST_SESSIONS_SERIAL.lock().unwrap();
         crate::gsp_bringup::test_clear_sessions();
 
-        let (mut node, gpu_a, _) = setup_two_gpu_node();
+        let (mut node, gpu_a, gpu_b) = setup_two_gpu_node();
         let mut os = CloseOs::default();
         let mut eng = nv_rs_core::rmapi::channel::NoEngine;
 
-        let c_keep = alloc_client_with_device_and_sysmem(&mut node, &mut os, 3001, 0, 0x1001, 0x3e01);
-        let c_free = alloc_client_with_device_and_sysmem(&mut node, &mut os, 3002, 0, 0x1002, 0x3e02);
-        assert_eq!(os.live_toks, std::vec![1, 2]);
+        let c_keep =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, 3001, 0, 0x1001, 0x3e01);
+        let c_open_on_a =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, 3002, 0, 0x1002, 0x3e02);
+        let _c_on_b =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, 3003, 1, 0x1003, 0x3e03);
+        assert_eq!(os.live_toks, std::vec![1, 2, 3]);
         assert!(node.retain_client_owner(c_keep, super::RETAINED_GSP_OWNER));
         crate::gsp_bringup::test_set_session(0, gpu_a, false, true, &[c_keep]);
 
-        let freed = node.detach_full_except(&mut os, &mut eng, gpu_a, |client, owner| {
-            owner == Some(super::RETAINED_GSP_OWNER)
-                && crate::gsp_bringup::gpu_has_client_or_dma_retained(gpu_a, client)
+        // While GPU A has `dma_retained = true`, BOTH the already-retained client (`c_keep`)
+        // AND the open-control-file client (`c_open_on_a`) reachable by GPU A must stay pinned.
+        let freed_a = node.detach_full_except(&mut os, &mut eng, gpu_a, |client, owner| {
+            crate::gsp_bringup::gpu_has_dma_retained(gpu_a)
+                || (owner == Some(super::RETAINED_GSP_OWNER)
+                    && crate::gsp_bringup::gpu_has_client_or_dma_retained(gpu_a, client))
         });
-        assert_eq!(freed, 1);
-        assert_eq!(
-            os.live_toks,
-            std::vec![1],
-            "non-retained c_free device tree + tok 2 must be freed while c_keep tok 1 stays pinned"
-        );
+        assert_eq!(freed_a, 0);
+        assert_eq!(os.live_toks, std::vec![1, 2, 3]);
         assert!(node.classes.find(c_keep, 0x1001).is_some());
-        assert!(node.classes.find(c_free, 0x1002).is_none());
+        assert!(node.classes.find(c_open_on_a, 0x1002).is_some());
+
+        // Unrelated GPU B (not dma_retained) detaches normally.
+        let freed_b = node.detach_full_except(&mut os, &mut eng, gpu_b, |client, owner| {
+            crate::gsp_bringup::gpu_has_dma_retained(gpu_b)
+                || (owner == Some(super::RETAINED_GSP_OWNER)
+                    && crate::gsp_bringup::gpu_has_client_or_dma_retained(gpu_b, client))
+        });
+        assert_eq!(freed_b, 1);
+        assert_eq!(os.live_toks, std::vec![1, 2]);
+
+        // Once GPU A quiescence is confirmed (`dma_retained = false`), detach frees `c_open_on_a`
+        // while keeping `c_keep` only if still registered on an active session, then retry reclaims
+        // `c_keep` once unregistered.
+        crate::gsp_bringup::test_set_session(0, gpu_a, true, false, &[c_keep]);
+        let freed_after = node.detach_full_except(&mut os, &mut eng, gpu_a, |client, owner| {
+            crate::gsp_bringup::gpu_has_dma_retained(gpu_a)
+                || (owner == Some(super::RETAINED_GSP_OWNER)
+                    && crate::gsp_bringup::gpu_has_client_or_dma_retained(gpu_a, client))
+        });
+        assert_eq!(freed_after, 1);
+        assert!(node.server.client_exists(c_keep));
+        assert!(node.classes.find(c_open_on_a, 0x1002).is_none());
+        assert_eq!(os.live_toks, std::vec![1]);
 
         crate::gsp_bringup::test_set_session(0, gpu_a, false, false, &[]);
         super::retry_retained_gsp_clients_in(&mut node, &mut os, &mut eng);
@@ -6199,13 +6337,65 @@ mod compute_map_rollback_tests {
             "0x2080 mirror_alloc must not fail with INSUFFICIENT_RESOURCES (0x1a)"
         );
 
-        // Unmirrored GSP-only engine objects (e.g. 0xc797) are still tracked in classes
-        // and removed by on_gsp_object_free, while mirrored 0x2080 stays until mirror_free.
+        // Unmirrored GSP-only engine objects (e.g. 0xc797) are tracked in classes,
+        // `class == 0` in `on_gsp_legacy_object_alloc_in` does not pre-insert before `mirror_dup`,
+        // and `record_gsp_dup_routing_if_unmirrored` adds routing after `execute_full` ONLY for
+        // GSP-only duplicates (preserving mirrored handles such as `0x2001`).
         super::on_gsp_legacy_object_alloc_in(&mut node, gpu_a, client, 0x1001, 0x9097, 0xc797);
         assert!(node.classes.find(client, 0x9097).is_some());
+        super::on_gsp_legacy_object_alloc_in(&mut node, gpu_a, client, 0x1001, 0x9098, 0);
+        assert!(node.classes.find(client, 0x9098).is_none());
+        super::record_gsp_dup_routing_if_unmirrored(&mut node, gpu_a, client, 0x1001, 0x9098);
+        assert_eq!(
+            node.classes.find(client, 0x9098).map(|e| e.gpu_id),
+            Some(gpu_a)
+        );
+        super::record_gsp_dup_routing_if_unmirrored(&mut node, gpu_a, client, 0x1001, 0x2001);
+        assert_eq!(
+            node.classes.find(client, 0x2001).map(|e| e.kind),
+            Some(nv_rs_core::rmapi::gpu::Kind::Subdevice)
+        );
         super::on_gsp_object_free_in(&mut node, client, 0x9097);
         assert!(node.classes.find(client, 0x9097).is_none());
+        super::on_gsp_object_free_in(&mut node, client, 0x9098);
+        assert!(node.classes.find(client, 0x9098).is_none());
         super::on_gsp_object_free_in(&mut node, client, 0x2001);
         assert!(node.classes.find(client, 0x2001).is_some());
+    }
+
+    #[test]
+    fn coderabbit_4782298533_dma_retained_blocks_explicit_root_free_without_active_session() {
+        let _serial = crate::gsp_bringup::TEST_SESSIONS_SERIAL.lock().unwrap();
+        crate::gsp_bringup::test_clear_sessions();
+
+        let (mut node, gpu_a, _gpu_b) = setup_two_gpu_node();
+        let mut os = CloseOs::default();
+        let mut eng = nv_rs_core::rmapi::channel::NoEngine;
+        let owner_a = 5001u64;
+        let c_a =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, owner_a, 0, 0x1001, 0x3e01);
+        assert_eq!(os.live_toks, std::vec![1]);
+
+        // Simulate last GSP session becoming inactive with dma_retained = true.
+        crate::gsp_bringup::test_set_session(0, gpu_a, false, true, &[]);
+        assert!(!crate::gsp_bringup::any_active_session());
+        assert!(crate::gsp_bringup::client_retained_by_dma_session(
+            c_a,
+            |gid| { node.client_has_gpu_dependency(c_a, gid) }
+        ));
+
+        // Once quiescence clears, explicit root FREE is allowed.
+        crate::gsp_bringup::test_set_session(0, gpu_a, false, false, &[]);
+        assert!(!crate::gsp_bringup::client_retained_by_dma_session(
+            c_a,
+            |gid| { node.client_has_gpu_dependency(c_a, gid) }
+        ));
+        assert_eq!(
+            super::close_owner_with_gsp(&mut node, &mut os, &mut eng, owner_a),
+            1
+        );
+        assert!(os.live_toks.is_empty());
+
+        crate::gsp_bringup::test_clear_sessions();
     }
 }

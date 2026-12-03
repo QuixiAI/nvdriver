@@ -855,6 +855,17 @@ impl LiveEngine {
         }
     }
 
+    fn rd32_checked(&self, offset: u64) -> Result<u32, NvStatus> {
+        if self.pci.is_null() {
+            return Err(status::INVALID_STATE);
+        }
+        let mut val = 0u32;
+        if unsafe { nv_rs_pci_read32(self.pci, offset, &mut val) } != 0 || val == u32::MAX {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(val)
+    }
+
     fn rd32(&self, offset: u64) -> u32 {
         let mut val = 0u32;
         if !self.pci.is_null() {
@@ -863,6 +874,16 @@ impl LiveEngine {
             }
         }
         val
+    }
+
+    fn wr32_checked(&self, offset: u64, val: u32) -> Result<(), NvStatus> {
+        if self.pci.is_null() {
+            return Err(status::INVALID_STATE);
+        }
+        if unsafe { nv_rs_pci_write32(self.pci, offset, val) } != 0 {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
     }
 
     fn wr32(&self, offset: u64, val: u32) {
@@ -1334,7 +1355,17 @@ impl LiveEngine {
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            let pte4k = self.walk_v2_pte4k(pde3, va)?;
+            let Some(pte4k) = self.walk_v2_pte4k(pde3, va) else {
+                if !old_ptes.0.as_slice().is_empty() {
+                    while let Some((addr, prev)) = old_ptes.0.pop() {
+                        self.pramin_write64(addr, prev);
+                    }
+                    if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
+                        self.last_map_unconfirmed = true;
+                    }
+                }
+                return None;
+            };
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
@@ -1354,13 +1385,11 @@ impl LiveEngine {
             }
             idx += chunk;
         }
-        self.flush_bus();
-        if self.flush_tlb_checked(pde3) != status::OK {
+        if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
             while let Some((addr, prev)) = old_ptes.0.pop() {
                 self.pramin_write64(addr, prev);
             }
-            self.flush_bus();
-            if self.flush_tlb_checked(pde3) != status::OK {
+            if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
                 self.last_map_unconfirmed = true;
             }
             return None;
@@ -1402,7 +1431,8 @@ impl LiveEngine {
     /// covering `va`, returning `None` if any intermediate table is absent.
     #[inline(never)]
     fn walk_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
-        self.walk_v2_pte4k_with_slot(pde3, va).map(|(_, pte4k)| pte4k)
+        self.walk_v2_pte4k_with_slot(pde3, va)
+            .map(|(_, pte4k)| pte4k)
     }
 
     #[inline(never)]
@@ -1475,36 +1505,37 @@ impl LiveEngine {
                     self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
                 }
                 if (chunk == 512 || self.pte4k_all_zero(pte4k))
-                    && !empty_tables
-                        .0
-                        .as_slice()
-                        .iter()
-                        .any(|&(_, t)| t == pte4k)
+                    && !empty_tables.0.as_slice().iter().any(|&(_, t)| t == pte4k)
                 {
                     let _ = empty_tables.0.push((pde0_slot, pte4k));
                 }
             }
             idx += chunk;
         }
-        self.flush_bus();
+        if !self.flush_bus_checked() {
+            return status::TIMEOUT;
+        }
         let st = self.flush_tlb_checked(pde3);
         if st != status::OK {
             return st;
         }
-        if !empty_tables.0.as_slice().is_empty() {
-            for &(pde0_slot, _) in empty_tables.0.as_slice() {
-                self.pramin_write64(pde0_slot, 0);
-            }
-            self.flush_bus();
-            if self.flush_tlb_checked(pde3) == status::OK {
-                for &(_, pte4k) in empty_tables.0.as_slice() {
-                    let _ = self.free_pt_4k.push(pte4k);
+        let empty_count = empty_tables.0.as_slice().len();
+        if empty_count > 0 {
+            let needed = self.free_pt_4k.len().saturating_add(empty_count);
+            if self.free_pt_4k.reserve_total(needed) {
+                for &(pde0_slot, _) in empty_tables.0.as_slice() {
+                    self.pramin_write64(pde0_slot, 0);
                 }
-            } else {
-                for &(pde0_slot, pte4k) in empty_tables.0.as_slice() {
-                    self.pramin_write64(pde0_slot, ((pte4k >> 12) << 8) | 2);
+                if self.flush_bus_checked() && self.flush_tlb_checked(pde3) == status::OK {
+                    for &(_, pte4k) in empty_tables.0.as_slice() {
+                        let _ = self.free_pt_4k.push(pte4k);
+                    }
+                } else {
+                    for &(pde0_slot, pte4k) in empty_tables.0.as_slice() {
+                        self.pramin_write64(pde0_slot, ((pte4k >> 12) << 8) | 2);
+                    }
+                    let _ = self.flush_bus_checked();
                 }
-                self.flush_bus();
             }
         }
         status::OK
@@ -1611,7 +1642,17 @@ impl LiveEngine {
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            let pte4k = self.walk_v2_pte4k(pde3, va)?;
+            let Some(pte4k) = self.walk_v2_pte4k(pde3, va) else {
+                if !old_ptes.0.as_slice().is_empty() {
+                    while let Some((addr, prev)) = old_ptes.0.pop() {
+                        self.pramin_write64(addr, prev);
+                    }
+                    if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
+                        self.last_map_unconfirmed = true;
+                    }
+                }
+                return None;
+            };
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
@@ -1631,13 +1672,11 @@ impl LiveEngine {
             }
             idx += chunk;
         }
-        self.flush_bus();
-        if self.flush_tlb_checked(pde3) != status::OK {
+        if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
             while let Some((addr, prev)) = old_ptes.0.pop() {
                 self.pramin_write64(addr, prev);
             }
-            self.flush_bus();
-            if self.flush_tlb_checked(pde3) != status::OK {
+            if !self.flush_bus_checked() || self.flush_tlb_checked(pde3) != status::OK {
                 self.last_map_unconfirmed = true;
             }
             return None;
@@ -2047,14 +2086,23 @@ impl LiveEngine {
         })
     }
 
-    fn flush_bus(&self) {
-        self.wr32(BUS_FLUSH_REG, 1);
+    fn flush_bus_checked(&self) -> bool {
+        if self.wr32_checked(BUS_FLUSH_REG, 1).is_err() {
+            return false;
+        }
         for _ in 0..10_000 {
-            let v = self.rd32(BUS_FLUSH_REG);
-            if v == u32::MAX || v & 1 == 0 {
-                break;
+            let Ok(v) = self.rd32_checked(BUS_FLUSH_REG) else {
+                return false;
+            };
+            if (v & 1) == 0 {
+                return true;
             }
         }
+        false
+    }
+
+    fn flush_bus(&self) {
+        let _ = self.flush_bus_checked();
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -3148,7 +3196,9 @@ impl LiveEngine {
                         return st;
                     }
                 }
-                self.flush_bus();
+                if !self.flush_bus_checked() {
+                    return status::TIMEOUT;
+                }
                 return status::OK;
             }
             EngineArchMode::Pascal(_) => {
@@ -3168,17 +3218,18 @@ impl LiveEngine {
                         return st;
                     }
                 }
-                self.flush_bus();
+                if !self.flush_bus_checked() {
+                    return status::TIMEOUT;
+                }
                 return status::OK;
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
         let mut ready = false;
         for _ in 0..10_000 {
-            let v = self.rd32(0x10_0c80);
-            if v == u32::MAX {
+            let Ok(v) = self.rd32_checked(0x10_0c80) else {
                 return status::INVALID_STATE;
-            }
+            };
             if v & 0x00ff_0000 != 0 {
                 ready = true;
                 break;
@@ -3189,15 +3240,17 @@ impl LiveEngine {
         }
         let lo = (((pdb_phys >> 12) as u32) << 4) | 0x2;
         let hi = ((pdb_phys >> 40) & 0xf_ffff) as u32;
-        self.wr32(0x10_0cb8, lo);
-        self.wr32(0x10_0cec, hi);
-        self.wr32(0x10_0cbc, 0x8000_00c3);
+        if self.wr32_checked(0x10_0cb8, lo).is_err()
+            || self.wr32_checked(0x10_0cec, hi).is_err()
+            || self.wr32_checked(0x10_0cbc, 0x8000_00c3).is_err()
+        {
+            return status::INVALID_STATE;
+        }
         let mut acked = false;
         for _ in 0..10_000 {
-            let v = self.rd32(0x10_0c80);
-            if v == u32::MAX {
+            let Ok(v) = self.rd32_checked(0x10_0c80) else {
                 return status::INVALID_STATE;
-            }
+            };
             if v & 0x8000 != 0 {
                 acked = true;
                 break;
@@ -3207,8 +3260,9 @@ impl LiveEngine {
             return status::TIMEOUT;
         }
         // GV100 requires 2 post-invalidate membars to flush HSHUB (`uvm_volta.c:73-76`, bug 1975028).
-        self.flush_bus();
-        self.flush_bus();
+        if !self.flush_bus_checked() || !self.flush_bus_checked() {
+            return status::TIMEOUT;
+        }
         status::OK
     }
 
@@ -3238,16 +3292,13 @@ impl LiveEngine {
     fn exec_legacy_mmio_checked(&self, op: MmioOp) -> Result<u32, NvStatus> {
         match op {
             MmioOp::Write32 { reg, val } => {
-                self.wr32(u64::from(reg), val);
+                self.wr32_checked(u64::from(reg), val)?;
                 Ok(0)
             }
-            MmioOp::Read32 { reg } => Ok(self.rd32(u64::from(reg))),
+            MmioOp::Read32 { reg } => self.rd32_checked(u64::from(reg)),
             MmioOp::Poll32 { reg, mask, expect } => {
                 for _ in 0..10_000 {
-                    let v = self.rd32(u64::from(reg));
-                    if v == u32::MAX {
-                        return Err(status::INVALID_STATE);
-                    }
+                    let v = self.rd32_checked(u64::from(reg))?;
                     if (v & mask) == expect {
                         return Ok(v);
                     }
@@ -3368,11 +3419,15 @@ impl LiveEngine {
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
         let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
-        let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
+        let word = self
+            .write_pascal_register(PRAMIN_WIN_REG, window)
+            .ok()
             .filter(|_| self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved))
+            .then_some(word)
+            .flatten()
     }
 
     #[inline(never)]
@@ -3507,7 +3562,8 @@ impl LiveEngine {
         let valid = flushed.is_ok()
             && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
                 == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
+            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset))
+                == Some(pdb.high.value)
             && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
             && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
             && self.pascal_bar1_tables_match(&layout, table, bytes)
@@ -3541,7 +3597,8 @@ impl LiveEngine {
         });
         let result = (|| {
             self.write_pascal_register(reg, bind)?;
-            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind) {
+            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind)
+            {
                 return Err(-5);
             }
             let invalidate = self.invalidate_pascal_bar1(table);
@@ -3629,7 +3686,7 @@ impl LiveEngine {
             && binding.ready
             && self.read_pascal_register(BAR1_BLOCK) == Some(binding.programmed_block)
             && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
-            .then_some(binding)
+        .then_some(binding)
     }
 
     pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {
@@ -4602,7 +4659,10 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(
+            self.arch_mode,
+            EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)
+        ) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -4646,7 +4706,9 @@ impl Engine for LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         if internal {
-            if self.pramin_zero_pascal_checked(address, slot_bytes).is_err()
+            if self
+                .pramin_zero_pascal_checked(address, slot_bytes)
+                .is_err()
                 || self.flush_pascal_bar1().is_err()
                 || self.pramin_read32_checked(address) != Some(0)
                 || self.pramin_read32_checked(address + slot_bytes - 4) != Some(0)
@@ -4725,10 +4787,8 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
-            || unsafe { nv_rs_os_busy_us(1) },
-        );
+        let cleared =
+            runlist_wait_loop(|| self.rd32(eng_rl_reg), || unsafe { nv_rs_os_busy_us(1) });
         if cleared {
             self.runlist_pending[rl] = [false; 2];
             status::OK
@@ -4829,7 +4889,9 @@ impl Engine for LiveEngine {
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let v1 = if self.arch_mode.is_pascal() {
-                let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
+                let Some(words) =
+                    legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout)
+                else {
                     return status::INVALID_ARGUMENT;
                 };
                 words
@@ -5266,14 +5328,22 @@ impl LiveEnginePool {
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) {
-        if self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1()) {
+        if self
+            .engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1())
+        {
             return;
         }
         let slot = self
             .engines
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
-            .or_else(|| self.engines.iter().position(|e| !e.active && !e.has_pascal_userd_bar1()));
+            .or_else(|| {
+                self.engines
+                    .iter()
+                    .position(|e| !e.active && !e.has_pascal_userd_bar1())
+            });
         if let Some(idx) = slot {
             self.engines[idx].activate(
                 gpu_id,
@@ -5303,9 +5373,14 @@ impl LiveEnginePool {
         // A failed retirement retains the binding and GPU identity, but no
         // PCI pointer. Retry only on a fresh lease and after a read-only
         // check that the old BAR1 registers have already been restored.
-        if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
+        if let Some(engine) = self
+            .engines
+            .iter_mut()
+            .find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
+        {
             engine.pci = pci;
-            let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
+            let restored =
+                engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);
@@ -5313,7 +5388,11 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
-        let engine = self.engines.iter_mut().find(|e| !e.active && !e.has_pascal_userd_bar1()).ok_or(-28)?;
+        let engine = self
+            .engines
+            .iter_mut()
+            .find(|e| !e.active && !e.has_pascal_userd_bar1())
+            .ok_or(-28)?;
         engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
 
@@ -6530,6 +6609,9 @@ impl Engine for LiveEnginePool {
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
+            None if crate::gsp_bringup::has_active_session(gpu) => {
+                crate::gsp_bringup::scrub_video_memory(gpu, offset, bytes)
+            }
             None => status::OK,
         }
     }
@@ -6717,6 +6799,10 @@ impl Engine for LiveEnginePool {
         } else {
             status::OK
         }
+    }
+
+    fn user_shared_data_backing(&self, gpu: u32) -> Option<u64> {
+        crate::gsp_bringup::user_shared_data_backing(gpu)
     }
 
     fn address_space_active(&self, gpu: u32) -> bool {

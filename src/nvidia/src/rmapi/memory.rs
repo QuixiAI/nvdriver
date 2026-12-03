@@ -1579,6 +1579,13 @@ pub trait OsMemory {
     ) -> Result<OsToken, NvStatus>;
     /// `nv_free_pages`.
     fn free_pages(&mut self, gpu: u32, pages: OsToken, count: u64, contiguous: bool, cache: u32);
+    /// Retains one RM-object reference on a driver-owned shared `OsToken` (e.g. RUSD buffer).
+    fn retain_shared_pages(&mut self, _pages: OsToken) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    /// Drops one RM-object reference on a driver-owned shared `OsToken` without marking the
+    /// underlying driver allocation as freed.
+    fn release_shared_pages(&mut self, _pages: OsToken) {}
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
     fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus>;
     /// `nv_free_kernel_mapping`.
@@ -1803,6 +1810,7 @@ pub enum Backing {
         cache: u32,
         gpu_cacheable: bool,
         kernel_mapped: bool,
+        shared: bool,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one.
@@ -2695,6 +2703,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             cache,
             gpu_cacheable,
             kernel_mapped,
+            shared,
         } => {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
@@ -2702,7 +2711,11 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if gpu_cacheable {
                 os.flush_gpu_cache(object.gpu);
             }
-            os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
+            if shared {
+                os.release_shared_pages(pages);
+            } else {
+                os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
+            }
         }
         Backing::UserPages {
             lock,
@@ -2885,6 +2898,7 @@ mod tests {
                 cache: 0,
                 gpu_cacheable: false,
                 kernel_mapped: false,
+                shared: false,
             }
         ));
     }

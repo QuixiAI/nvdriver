@@ -1871,11 +1871,11 @@ fn nvml_client_escapes_and_rm_controls() {
     assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 1);
     assert_eq!(u32::from_le_bytes(therm[40..44].try_into().unwrap()), 34);
 
-    // 0x20801303 BAR1 + CC protected memory indices
+    // 0x20801303 BAR1 + CC protected memory + BANK_SWIZZLE_ALIGNMENT indices
     let mut fb = [0u8; 1028];
     fb[0..4].copy_from_slice(&3u32.to_le_bytes());
     fb[4..8].copy_from_slice(&5u32.to_le_bytes()); // BAR1_SIZE
-    fb[12..16].copy_from_slice(&6u32.to_le_bytes()); // BAR1_AVAIL_SIZE
+    fb[12..16].copy_from_slice(&0x1du32.to_le_bytes()); // BAR1_AVAIL_SIZE
     fb[20..24].copy_from_slice(&0x30u32.to_le_bytes()); // CC protected mem
     assert_eq!(ctrl(&mut node, CMD_FB_INFO_V2, &mut fb), 0);
     assert_eq!(
@@ -1887,6 +1887,14 @@ fn nvml_client_escapes_and_rm_controls() {
         0x1ff_f800
     );
     assert_eq!(u32::from_le_bytes(fb[24..28].try_into().unwrap()), 0);
+    // Index 0x06 is BANK_SWIZZLE_ALIGNMENT, NOT BAR1_AVAIL_SIZE: unsupported without provider.
+    let mut fb_swizzle = [0u8; 1028];
+    fb_swizzle[0..4].copy_from_slice(&1u32.to_le_bytes());
+    fb_swizzle[4..8].copy_from_slice(&6u32.to_le_bytes());
+    assert_eq!(
+        ctrl(&mut node, CMD_FB_INFO_V2, &mut fb_swizzle),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 #[test]
@@ -6260,6 +6268,16 @@ fn r620_ga106_local_subdevice_controls_name_arch_and_fb_info() {
             base: 0,
             last: (12u64 << 30) - 0x2000_0001,
         });
+        facts.fb_topology = Some(crate::rmapi::gpu::FbTopology {
+            bus_width: 192,
+            ram_type: 0x11,
+            fbp_count: 3,
+            fbp_mask: 0x07,
+            ltc_count: 6,
+            ltc_mask: 0x3f,
+            l2_size: 0x30_0000,
+            bank_swizzle_alignment: Some(0x1_0000),
+        });
     }
 
     let caller = Caller {
@@ -10254,6 +10272,7 @@ fn coderabbit_r2_security_va_sem_mapper_and_dma_fixes() {
                 cache: 1,
                 gpu_cacheable: false,
                 kernel_mapped: false,
+                shared: false,
             })
         );
 
@@ -10334,6 +10353,16 @@ fn coderabbit_r3_r4_dma_sem_mapper_and_fb_fixes() {
     // 2. fb_info_v2_for_gpu_with_heap: RAM_SIZE (0x7), FBP mask (0x1a) vs LTC mask (0x2b),
     //    LTC count (0x22), and largest-free size/base (0x12/0x13) from the same scan.
     let mut facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x397d_1462, 0xa1);
+    facts.fb_topology = Some(crate::rmapi::gpu::FbTopology {
+        bus_width: 192,
+        ram_type: 0x11,
+        fbp_count: 3,
+        fbp_mask: 0x07,
+        ltc_count: 6,
+        ltc_mask: 0x3f,
+        l2_size: 0x30_0000,
+        bank_swizzle_alignment: Some(0x1_0000),
+    });
     let bars = PciBars {
         bar0: 0xf600_0000,
         bar0_size: 16 << 20,
@@ -11451,12 +11480,12 @@ fn coderabbit_r5_topology_rusd_ctxdma_nvos02_cross_gpu_and_pending_va_fixes() {
         bar2_size: 32 << 20,
     };
 
-    // 1. GA102/GA103/GA104/GA106/GA107 FB topology and unknown-GA10x NOT_SUPPORTED.
+    // 1. GA102/GA103/GA104/GA107 defaults, board-supplied GA106 (192-bit & 128-bit), and
+    //    unknown-GA10x / unprobed-GA106 NOT_SUPPORTED.
     for (boot0, exp_bus, exp_fbp, exp_ltc_cnt, exp_ltc_mask, exp_l2) in [
         (0x1720_00a1u32, 384u32, 6u32, 12u32, 0xfffu32, 0x60_0000u32),
         (0x1730_00a1, 320, 5, 10, 0x3ff, 0x50_0000),
         (0x1740_00a1, 256, 4, 8, 0xff, 0x40_0000),
-        (0x1760_00a1, 192, 3, 6, 0x3f, 0x30_0000),
         (0x1770_00a1, 128, 2, 4, 0x0f, 0x20_0000),
     ] {
         let f = GpuFacts::new(boot0, 0x2504_10de, 0x397d_1462, 0xa1);
@@ -11471,6 +11500,73 @@ fn coderabbit_r5_topology_rusd_ctxdma_nvos02_cross_gpu_and_pending_va_fixes() {
             status::OK
         );
         let rd = |i: usize| u32::from_le_bytes(fb[8 + 8 * i..12 + 8 * i].try_into().unwrap());
+        assert_eq!(
+            (rd(0), rd(1), rd(2), rd(3), rd(4)),
+            (exp_bus, exp_fbp, exp_ltc_cnt, exp_ltc_mask, exp_l2)
+        );
+    }
+    // GA106 without board topology fails closed instead of guessing 192-bit; with GSP-supplied
+    // topology it preserves 192-bit (12 GB) and 128-bit (8 GB) RTX 3060 variants accurately.
+    let mut ga106_unprobed = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x397d_1462, 0xa1);
+    let mut fb_ga106 = [0u8; 44];
+    let q106 = [0x0bu32, 0x04, 0x22, 0x2b, 0x1b];
+    fb_ga106[0..4].copy_from_slice(&(q106.len() as u32).to_le_bytes());
+    for (i, &idx) in q106.iter().enumerate() {
+        fb_ga106[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(
+        fb_info_v2_for_gpu_with_heap(&ga106_unprobed, &bars, 12u64 << 30, 0, None, &mut fb_ga106),
+        status::NOT_SUPPORTED
+    );
+    for (topo, exp_bus, exp_fbp, exp_ltc_cnt, exp_ltc_mask, exp_l2) in [
+        (
+            crate::rmapi::gpu::FbTopology {
+                bus_width: 192,
+                ram_type: 0x11,
+                fbp_count: 3,
+                fbp_mask: 0x07,
+                ltc_count: 6,
+                ltc_mask: 0x3f,
+                l2_size: 0x30_0000,
+                bank_swizzle_alignment: Some(0x1_0000),
+            },
+            192u32,
+            3u32,
+            6u32,
+            0x3fu32,
+            0x30_0000u32,
+        ),
+        (
+            crate::rmapi::gpu::FbTopology {
+                bus_width: 128,
+                ram_type: 0x11,
+                fbp_count: 2,
+                fbp_mask: 0x05,
+                ltc_count: 4,
+                ltc_mask: 0x0f,
+                l2_size: 0x20_0000,
+                bank_swizzle_alignment: Some(0x1_0000),
+            },
+            128u32,
+            2u32,
+            4u32,
+            0x0fu32,
+            0x20_0000u32,
+        ),
+    ] {
+        ga106_unprobed.fb_topology = Some(topo);
+        assert_eq!(
+            fb_info_v2_for_gpu_with_heap(
+                &ga106_unprobed,
+                &bars,
+                12u64 << 30,
+                0,
+                None,
+                &mut fb_ga106
+            ),
+            status::OK
+        );
+        let rd = |i: usize| u32::from_le_bytes(fb_ga106[8 + 8 * i..12 + 8 * i].try_into().unwrap());
         assert_eq!(
             (rd(0), rd(1), rd(2), rd(3), rd(4)),
             (exp_bus, exp_fbp, exp_ltc_cnt, exp_ltc_mask, exp_l2)
@@ -14907,4 +15003,1151 @@ fn greptile_4780919557_sem_waiter_scoped_to_client_os_event() {
         0
     );
     assert!(os.posted_files.is_empty());
+}
+
+#[test]
+fn pr363_final_review_regression_fixes() {
+    use crate::rmapi::channel::{
+        ContextBuffer, Engine, GrObject, Instance, KernelIds, NoEngine, PageDir, Phase,
+        RamfcPolicy, CONTEXT_BUFFERS, RUNQUEUES,
+    };
+    use crate::rmapi::memory::{self, Backing, MappingContext, OsMemory, OsToken, VideoRegion};
+    use nv_rs_abi::NvStatus;
+
+    struct SharedOs {
+        next_tok: u64,
+        shared_tok: u64,
+        shared_refs: u32,
+        live: Vec<OsToken>,
+        retained: Vec<OsToken>,
+        released_shared: Vec<OsToken>,
+        freed: Vec<OsToken>,
+        added_contexts: Vec<(i32, u32, OsToken, u64, u32)>,
+        fail_kernel_write: bool,
+        sem_buf: [u8; 4096],
+    }
+    impl SharedOs {
+        fn new(shared_tok: u64) -> Self {
+            Self {
+                next_tok: 10,
+                shared_tok,
+                shared_refs: 1,
+                live: Vec::new(),
+                retained: Vec::new(),
+                released_shared: Vec::new(),
+                freed: Vec::new(),
+                added_contexts: Vec::new(),
+                fail_kernel_write: false,
+                sem_buf: [0; 4096],
+            }
+        }
+    }
+    impl OsMemory for SharedOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.next_tok += 1;
+            self.live.push(self.next_tok);
+            Ok(self.next_tok)
+        }
+        fn free_pages(&mut self, _: u32, tok: OsToken, _: u64, _: bool, _: u32) {
+            self.freed.push(tok);
+            self.live.retain(|&t| t != tok);
+        }
+        fn retain_shared_pages(&mut self, pages: OsToken) -> NvStatus {
+            if pages == self.shared_tok {
+                self.shared_refs += 1;
+                self.retained.push(pages);
+                status::OK
+            } else {
+                status::INVALID_ARGUMENT
+            }
+        }
+        fn release_shared_pages(&mut self, pages: OsToken) {
+            if pages == self.shared_tok && self.shared_refs > 0 {
+                self.shared_refs -= 1;
+            }
+            self.released_shared.push(pages);
+        }
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            pages: OsToken,
+            page_index: u64,
+            offset: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x9000_0000 + pages * 0x10_0000 + page_index * 0x1000 + u64::from(offset))
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, addr: u64) -> Option<u64> {
+            Some((addr & 0xf_ffff) / 0x1000)
+        }
+        fn add_context(&mut self, ctx: &MappingContext) -> NvStatus {
+            self.added_contexts.push((
+                ctx.descriptor,
+                ctx.protection,
+                ctx.pages,
+                ctx.page_index,
+                ctx.caching,
+            ));
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+            if self.fail_kernel_write {
+                return NvStatus(0x65);
+            }
+            let off = offset as usize;
+            if off + bytes.len() <= self.sem_buf.len() {
+                self.sem_buf[off..off + bytes.len()].copy_from_slice(bytes);
+            }
+            status::OK
+        }
+        fn kernel_read(&mut self, _: u32, _: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
+            let off = offset as usize;
+            if off + bytes.len() <= self.sem_buf.len() {
+                bytes.copy_from_slice(&self.sem_buf[off..off + bytes.len()]);
+            }
+            status::OK
+        }
+    }
+
+    struct TestEng {
+        shared_rusd_tok: u64,
+        rusd_masks: Vec<u64>,
+        fail_rusd_on_call: Option<usize>,
+        rusd_calls: usize,
+        fail_map_va: Option<u64>,
+        fail_map_once_va: Option<u64>,
+        armed_fail_saw_primary: bool,
+        fail_vram_unconfirmed: bool,
+        fail_unmap: bool,
+        maps: Vec<(u64, u64, u64)>,
+        unmaps: Vec<(u64, u64, u64)>,
+    }
+    impl TestEng {
+        fn new(shared_rusd_tok: u64) -> Self {
+            Self {
+                shared_rusd_tok,
+                rusd_masks: Vec::new(),
+                fail_rusd_on_call: None,
+                rusd_calls: 0,
+                fail_map_va: None,
+                fail_map_once_va: None,
+                armed_fail_saw_primary: false,
+                fail_vram_unconfirmed: false,
+                fail_unmap: false,
+                maps: Vec::new(),
+                unmaps: Vec::new(),
+            }
+        }
+    }
+    impl Engine for TestEng {
+        fn present(&self, _: u32) -> bool {
+            true
+        }
+        fn kernel_ids(&mut self, _: u32) -> KernelIds {
+            NoEngine.kernel_ids(0)
+        }
+        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn ramfc_policy(&mut self, g: u32) -> RamfcPolicy {
+            NoEngine.ramfc_policy(g)
+        }
+        fn timestamp(&mut self, g: u32) -> [u32; 2] {
+            NoEngine.timestamp(g)
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            Some(0x1000)
+        }
+        fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+            Ok([0x200_0000, 0x201_0000])
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
+            Ok(Instance {
+                address: 0x300_0000,
+                aperture: crate::mmu::ramin::Aperture::Video,
+            })
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
+        fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> NvStatus {
+            status::OK
+        }
+        fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
+        fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> NvStatus {
+            status::OK
+        }
+        fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn instance_flush(&mut self, _: u32, _: Instance) {}
+        fn instance_modify(&mut self, _: u32, _: Instance, _: u32, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+            status::OK
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+            status::OK
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
+            NoEngine.timeslice_fields(0, 0)
+        }
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+            status::OK
+        }
+        fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
+            status::OK
+        }
+        fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [ContextBuffer; CONTEXT_BUFFERS],
+        ) -> Result<usize, NvStatus> {
+            Ok(0)
+        }
+        fn user_shared_data_backing(&self, _: u32) -> Option<u64> {
+            (self.shared_rusd_tok != 0).then_some(self.shared_rusd_tok)
+        }
+        fn request_user_shared_data_poll(&mut self, _: u32, polled_data_mask: u64) -> NvStatus {
+            self.rusd_calls += 1;
+            if self.fail_rusd_on_call == Some(self.rusd_calls) {
+                return NvStatus(0x65);
+            }
+            self.rusd_masks.push(polled_data_mask);
+            status::OK
+        }
+        fn map_space_vram_with_flags(
+            &mut self,
+            _: u32,
+            pdb: u64,
+            va: u64,
+            _: u64,
+            size: u64,
+            _: u8,
+            _: bool,
+            _: bool,
+        ) -> NvStatus {
+            if self.fail_map_va == Some(va) {
+                self.armed_fail_saw_primary = true;
+                return NvStatus(0x65);
+            }
+            if self.armed_fail_saw_primary && self.fail_map_once_va == Some(va) {
+                self.fail_map_once_va = None;
+                return NvStatus(0x65);
+            }
+            self.maps.push((pdb, va, size));
+            status::OK
+        }
+        fn unmap_space(&mut self, _: u32, pdb: u64, va: u64, size: u64) -> NvStatus {
+            if self.fail_unmap {
+                return NvStatus(0x65);
+            }
+            self.unmaps.push((pdb, va, size));
+            status::OK
+        }
+        fn take_last_map_unconfirmed(&mut self, _: u32) -> bool {
+            let v = self.fail_vram_unconfirmed;
+            self.fail_vram_unconfirmed = false;
+            v
+        }
+    }
+
+    let mut node: Node = ControlNode::new();
+    let mut gpu = v100(0);
+    let mut facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x397d_1462, 0xa1);
+    facts.bars = Some(PciBars {
+        bar0: 0xf600_0000,
+        bar0_size: 16 << 20,
+        bar1: 0x40_0000_0000,
+        bar1_size: 256 << 20,
+        bar2: 0x44_0000_0000,
+        bar2_size: 32 << 20,
+    });
+    facts.fb_topology = Some(crate::rmapi::gpu::FbTopology {
+        bus_width: 192,
+        ram_type: 0x11,
+        fbp_count: 3,
+        fbp_mask: 0x07,
+        ltc_count: 6,
+        ltc_mask: 0x3f,
+        l2_size: 0x30_0000,
+        bank_swizzle_alignment: Some(0x1_0000),
+    });
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: 0x0bff_ffff, // ~192 MiB heap inside a 256 MiB small clamp
+    });
+    facts.vram_total_bytes = 256 << 20;
+    gpu.facts = Some(facts);
+    let gpu_id = gpu.card.gpu_id;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let who = caller(1, true, 1);
+    let cl = root(&mut node, &who);
+    let mut os = SharedOs::new(777);
+    let mut eng = TestEng::new(777);
+
+    fn exec(
+        node: &mut Node,
+        os: &mut SharedOs,
+        eng: &mut TestEng,
+        who: Caller,
+        esc: u32,
+        top: &mut [u8],
+        p: &mut [u8],
+    ) -> u32 {
+        if esc == escape::RM_ALLOC && top.len() >= 48 && !p.is_empty() {
+            top[32..36].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let mut w = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                os,
+                eng,
+                &Call {
+                    caller: who,
+                    escape: esc,
+                    control_node: esc != escape::RM_ALLOC_MEMORY,
+                },
+                top,
+                p,
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        let off = crate::rmapi::node::status_offset(esc, top.len()).unwrap();
+        word(top, off)
+    }
+
+    // Alloc dev0 (0x1001), dev1 (0x1002), sub0 (0x2001).
+    let mut dev_p = [0u8; 56];
+    for dev in [0x1001u32, 0x1002u32] {
+        let mut t = [0u8; 0x30];
+        t[0..4].copy_from_slice(&cl.to_le_bytes());
+        t[4..8].copy_from_slice(&cl.to_le_bytes());
+        t[8..12].copy_from_slice(&dev.to_le_bytes());
+        t[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+        t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        assert_eq!(
+            exec(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_ALLOC,
+                &mut t,
+                &mut dev_p
+            ),
+            0
+        );
+        assert_eq!(
+            node.classes.set_device_default_directory(
+                cl,
+                dev,
+                Some(PageDir {
+                    address: if dev == 0x1001 { 0x10_0000 } else { 0x20_0000 },
+                    entries: 512,
+                    sysmem: false,
+                })
+            ),
+            status::OK
+        );
+    }
+    let mut sub_t = [0u8; 0x30];
+    sub_t[0..4].copy_from_slice(&cl.to_le_bytes());
+    sub_t[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    sub_t[8..12].copy_from_slice(&0x2001u32.to_le_bytes());
+    sub_t[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    sub_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut sub_t,
+            &mut [0u8; 4]
+        ),
+        0
+    );
+
+    // 1. alloc_local_user uses vram_total_bytes (256 MiB - 1) under small VRAM clamp.
+    let mut nvos02 = [0u8; 56];
+    nvos02[0..4].copy_from_slice(&cl.to_le_bytes());
+    nvos02[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    nvos02[8..12].copy_from_slice(&0x4001u32.to_le_bytes());
+    nvos02[12..16].copy_from_slice(&0x40u32.to_le_bytes());
+    nvos02[16..20].copy_from_slice(&(1u32 << 16).to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC_MEMORY,
+            &mut nvos02,
+            &mut []
+        ),
+        0
+    );
+    let limit = u64::from_le_bytes(nvos02[32..40].try_into().unwrap());
+    assert_eq!(limit, (256 << 20) - 1);
+
+    // 2. CLASS_USER_SHARED_DATA retains GSP shared RUSD token, maps read-only, and releases shared.
+    let mut rusd_t = [0u8; 0x30];
+    rusd_t[0..4].copy_from_slice(&cl.to_le_bytes());
+    rusd_t[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    rusd_t[8..12].copy_from_slice(&0xde01u32.to_le_bytes());
+    rusd_t[12..16].copy_from_slice(&memory::CLASS_USER_SHARED_DATA.to_le_bytes());
+    rusd_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut rusd_p = 0x1u64.to_le_bytes();
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut rusd_t,
+            &mut rusd_p
+        ),
+        0
+    );
+    assert_eq!(os.retained, std::vec![777]);
+    assert!(os.live.is_empty());
+    // Write-only RM_MAP_MEMORY on 0xde rejected; RW request clamped to read-only (protection=1).
+    let mut map_rusd = [0u8; 0x38];
+    map_rusd[0..4].copy_from_slice(&cl.to_le_bytes());
+    map_rusd[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    map_rusd[8..12].copy_from_slice(&0xde01u32.to_le_bytes());
+    map_rusd[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+    map_rusd[44..48].copy_from_slice(&2u32.to_le_bytes()); // write-only -> INVALID_FLAGS
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_MAP_MEMORY,
+            &mut map_rusd,
+            &mut []
+        ),
+        status::INVALID_FLAGS.0
+    );
+    map_rusd[44..48].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_MAP_MEMORY,
+            &mut map_rusd,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(os.added_contexts.last().unwrap().1, 1);
+
+    // 3. rusd_poll_pending_gpus: second subscriber sets mask=2 (union=3), then free fails FW -> pending!
+    let mut rusd2_t = rusd_t;
+    rusd2_t[8..12].copy_from_slice(&0xde02u32.to_le_bytes());
+    let mut rusd2_p = 0x2u64.to_le_bytes();
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut rusd2_t,
+            &mut rusd2_p
+        ),
+        0
+    );
+    assert_eq!(eng.rusd_masks, std::vec![1, 3]);
+    eng.fail_rusd_on_call = Some(3); // fail when freeing 0xde02
+    let mut free_r2 = [0u8; 0x10];
+    free_r2[0..4].copy_from_slice(&cl.to_le_bytes());
+    free_r2[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    free_r2[8..12].copy_from_slice(&0xde02u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_FREE,
+            &mut free_r2,
+            &mut []
+        ),
+        0
+    );
+    // Subscriber 0xde01 requests UNCHANGED mask=1: must retry FW (not skip) and clear pending!
+    let mut poll_t = [0u8; 0x20];
+    poll_t[0..4].copy_from_slice(&cl.to_le_bytes());
+    poll_t[4..8].copy_from_slice(&0xde01u32.to_le_bytes());
+    poll_t[8..12].copy_from_slice(&0x00de_0001u32.to_le_bytes());
+    poll_t[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+    poll_t[24..28].copy_from_slice(&8u32.to_le_bytes());
+    let mut poll_p = 0x1u64.to_le_bytes();
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut poll_t,
+            &mut poll_p
+        ),
+        0
+    );
+    assert_eq!(eng.rusd_masks, std::vec![1, 3, 1]);
+    // Free 0xde01 -> release_shared_pages called, NOT free_pages.
+    let mut free_r1 = free_r2;
+    free_r1[8..12].copy_from_slice(&0xde01u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_FREE,
+            &mut free_r1,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(os.released_shared, std::vec![777]);
+    assert_eq!(os.shared_refs, 1);
+    assert!(os.freed.is_empty());
+
+    // 4. semaphore_surface rejects max_mem smaller than sem_mem with BUFFER_TOO_SMALL.
+    let mut sys8k = [0u8; 128];
+    sys8k[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    sys8k[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+    sys8k[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+    let mut sys4k = sys8k;
+    sys4k[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+    for (h, p) in [(0x3e01u32, &mut sys8k), (0x3e02u32, &mut sys4k)] {
+        let mut t = [0u8; 0x30];
+        t[0..4].copy_from_slice(&cl.to_le_bytes());
+        t[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+        t[8..12].copy_from_slice(&h.to_le_bytes());
+        t[12..16].copy_from_slice(&0x3eu32.to_le_bytes());
+        t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        assert_eq!(
+            exec(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_ALLOC,
+                &mut t,
+                p
+            ),
+            0
+        );
+    }
+    let mut sem_t = [0u8; 0x30];
+    sem_t[0..4].copy_from_slice(&cl.to_le_bytes());
+    sem_t[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    sem_t[8..12].copy_from_slice(&0xda01u32.to_le_bytes());
+    sem_t[12..16].copy_from_slice(&0xdau32.to_le_bytes());
+    sem_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut sem_p = [0u8; 16];
+    sem_p[0..4].copy_from_slice(&0x3e01u32.to_le_bytes());
+    sem_p[4..8].copy_from_slice(&0x3e02u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut sem_t,
+            &mut sem_p
+        ),
+        status::BUFFER_TOO_SMALL.0
+    );
+
+    // 5. reserve_dma_map rejects same-(client, dma, va, size) remap with different space_pdb.
+    node.classes
+        .reserve_dma_map(cl, 0x7001, 0x3e01, gpu_id, 0x10_0000, 0x2000_0000, 0x1000)
+        .unwrap();
+    node.classes
+        .record_dma_map(DmaMapRecord {
+            client: cl,
+            dma: 0x7001,
+            memory: 0x3e01,
+            resolved_mem: 0x3e01,
+            gpu: gpu_id,
+            space_pdb: 0x10_0000,
+            va: 0x2000_0000,
+            size: 0x1000,
+            phys_gpu: gpu_id,
+            phys_size: 0x2000,
+            phys_backing: Some(Backing::System {
+                pages: 11,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            }),
+            pending_cleanup: false,
+        })
+        .unwrap();
+    assert_eq!(
+        node.classes
+            .reserve_dma_map(cl, 0x7001, 0x3e01, gpu_id, 0x20_0000, 0x2000_0000, 0x1000),
+        Err(status::INVALID_ARGUMENT)
+    );
+
+    // 6. Fixed-VA DMA mapping rejecting SplitVAS and kernel-ctx reserved ranges on GSP-RM.
+    let mut dma_t = [0u8; 0x30];
+    dma_t[0..4].copy_from_slice(&cl.to_le_bytes());
+    dma_t[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    dma_t[8..12].copy_from_slice(&0x7002u32.to_le_bytes());
+    dma_t[12..16].copy_from_slice(&0x70u32.to_le_bytes());
+    dma_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut dma_t,
+            &mut [0u8; 24]
+        ),
+        0
+    );
+    for bad_va in [0x1_0000_0000u64, 0x00f0_0000_0000u64] {
+        let mut mdma = [0u8; 0x40];
+        mdma[0..4].copy_from_slice(&cl.to_le_bytes());
+        mdma[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+        mdma[8..12].copy_from_slice(&0x7002u32.to_le_bytes());
+        mdma[12..16].copy_from_slice(&0x3e02u32.to_le_bytes());
+        mdma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        mdma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // FIXED
+        mdma[0x30..0x38].copy_from_slice(&bad_va.to_le_bytes());
+        assert_eq!(
+            exec(&mut node, &mut os, &mut eng, who, 0x57, &mut mdma, &mut []),
+            status::INVALID_ARGUMENT.0
+        );
+    }
+
+    // 7. Cross-device DeviceDefault alias rejected in mapper + virt.
+    let mut vas_t = [0u8; 0x30];
+    vas_t[0..4].copy_from_slice(&cl.to_le_bytes());
+    vas_t[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    vas_t[8..12].copy_from_slice(&0x9001u32.to_le_bytes());
+    vas_t[12..16].copy_from_slice(&0x90f1u32.to_le_bytes());
+    vas_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut vas_p = [0u8; 56];
+    vas_p[0..4].copy_from_slice(&3u32.to_le_bytes()); // DEVICE_DEFAULT index
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut vas_t,
+            &mut vas_p
+        ),
+        0
+    );
+    assert_eq!(
+        node.classes
+            .resolve_space_page_dir_checked_with_gpu(cl, 0x9001, 0x1002, 0),
+        Err(status::INVALID_ARGUMENT)
+    );
+
+    // 8. has_pending_mem_mapper_ops stays true while pending_error delivery fails.
+    sem_p[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut sem_t,
+            &mut sem_p
+        ),
+        0
+    );
+    let mut mm_t = [0u8; 0x30];
+    mm_t[0..4].copy_from_slice(&cl.to_le_bytes());
+    mm_t[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    mm_t[8..12].copy_from_slice(&0xfe01u32.to_le_bytes());
+    mm_t[12..16].copy_from_slice(&0xfeu32.to_le_bytes());
+    mm_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut mm_p = [0u8; 24];
+    mm_p[0..4].copy_from_slice(&0xda01u32.to_le_bytes());
+    mm_p[4..8].copy_from_slice(&64u32.to_le_bytes());
+    mm_p[8..12].copy_from_slice(&0x3e01u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut mm_t,
+            &mut mm_p
+        ),
+        0
+    );
+    os.fail_kernel_write = true;
+    let mut sub_ops = std::vec![0u8; 229392];
+    sub_ops[0..4].copy_from_slice(&2u32.to_le_bytes());
+    sub_ops[8..12].copy_from_slice(&3u32.to_le_bytes()); // WAIT sem idx 0 == 1
+    sub_ops[24..32].copy_from_slice(&1u64.to_le_bytes());
+    sub_ops[8 + 56..12 + 56].copy_from_slice(&1u32.to_le_bytes()); // queued MAP with bad h_virt -> async pending_error
+    sub_ops[8 + 56 + 8..8 + 56 + 12].copy_from_slice(&0xdeadu32.to_le_bytes());
+    sub_ops[8 + 56 + 40..8 + 56 + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut mm_ctrl = [0u8; 0x20];
+    mm_ctrl[0..4].copy_from_slice(&cl.to_le_bytes());
+    mm_ctrl[4..8].copy_from_slice(&0xfe01u32.to_le_bytes());
+    mm_ctrl[8..12].copy_from_slice(&0x00fe_0101u32.to_le_bytes());
+    mm_ctrl[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+    mm_ctrl[24..28].copy_from_slice(&(sub_ops.len() as u32).to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut mm_ctrl,
+            &mut sub_ops
+        ),
+        0
+    );
+    os.sem_buf[0..8].copy_from_slice(&1u64.to_le_bytes());
+    assert!(node.drain_memory_mappers(&mut os, &mut eng));
+    assert!(node.has_pending_memory_mappers());
+    os.fail_kernel_write = false;
+    assert!(!node.drain_memory_mappers(&mut os, &mut eng));
+    assert!(!node.has_pending_memory_mappers());
+
+    // 9. Scatter rollback preserves restored live prefix and queues full failed segment for cleanup.
+    let c2 = root(&mut node, &who);
+    let mut dev_t2 = [0u8; 0x30];
+    dev_t2[0..4].copy_from_slice(&c2.to_le_bytes());
+    dev_t2[4..8].copy_from_slice(&c2.to_le_bytes());
+    dev_t2[8..12].copy_from_slice(&0x1001u32.to_le_bytes());
+    dev_t2[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev_t2[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut dev_t2,
+            &mut dev_p
+        ),
+        0
+    );
+    assert_eq!(
+        node.classes.set_device_default_directory(
+            c2,
+            0x1001,
+            Some(PageDir {
+                address: 0x30_0000,
+                entries: 512,
+                sysmem: false,
+            })
+        ),
+        status::OK
+    );
+    let mut sub_t2 = [0u8; 0x30];
+    sub_t2[0..4].copy_from_slice(&c2.to_le_bytes());
+    sub_t2[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    sub_t2[8..12].copy_from_slice(&0x2001u32.to_le_bytes());
+    sub_t2[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    sub_t2[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut sub_t2,
+            &mut [0u8; 4]
+        ),
+        0
+    );
+    let mut sem_t2 = [0u8; 0x30];
+    sem_t2[0..4].copy_from_slice(&c2.to_le_bytes());
+    sem_t2[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    sem_t2[8..12].copy_from_slice(&0xda02u32.to_le_bytes());
+    sem_t2[12..16].copy_from_slice(&0xdau32.to_le_bytes());
+    sem_t2[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut sys2_t = [0u8; 0x30];
+    sys2_t[0..4].copy_from_slice(&c2.to_le_bytes());
+    sys2_t[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    sys2_t[8..12].copy_from_slice(&0x3e03u32.to_le_bytes());
+    sys2_t[12..16].copy_from_slice(&0x3eu32.to_le_bytes());
+    sys2_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut sys2_t,
+            &mut sys4k
+        ),
+        0
+    );
+    let mut sem2_p = [0u8; 16];
+    sem2_p[0..4].copy_from_slice(&0x3e03u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut sem_t2,
+            &mut sem2_p
+        ),
+        0
+    );
+    let mut mm_t2 = [0u8; 0x30];
+    mm_t2[0..4].copy_from_slice(&c2.to_le_bytes());
+    mm_t2[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    mm_t2[8..12].copy_from_slice(&0xfe02u32.to_le_bytes());
+    mm_t2[12..16].copy_from_slice(&0xfeu32.to_le_bytes());
+    mm_t2[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut mm_p2 = [0u8; 24];
+    mm_p2[0..4].copy_from_slice(&0xda02u32.to_le_bytes());
+    mm_p2[4..8].copy_from_slice(&64u32.to_le_bytes());
+    mm_p2[8..12].copy_from_slice(&0x3e03u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut mm_t2,
+            &mut mm_p2
+        ),
+        0
+    );
+
+    let mut virt_t = [0u8; 0x30];
+    virt_t[0..4].copy_from_slice(&c2.to_le_bytes());
+    virt_t[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    virt_t[8..12].copy_from_slice(&0x5001u32.to_le_bytes());
+    virt_t[12..16].copy_from_slice(&0x50a0u32.to_le_bytes());
+    virt_t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut virt_p = [0u8; 128];
+    virt_p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    virt_p[8..12].copy_from_slice(&(0x8_0000u32 | 0x400u32).to_le_bytes());
+    virt_p[24..28].copy_from_slice(&(1u32 << 23).to_le_bytes());
+    virt_p[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut virt_t,
+            &mut virt_p
+        ),
+        0
+    );
+    let virt_base = u64::from_le_bytes(virt_p[80..88].try_into().unwrap());
+
+    fn memory_video_block(size: u64, physicality: u32) -> [u8; 128] {
+        let mut p = [0u8; 128];
+        p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+        p[24..28].copy_from_slice(&((physicality << 27) | (1 << 23)).to_le_bytes());
+        p[64..72].copy_from_slice(&size.to_le_bytes());
+        p
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_vid(
+        node: &mut Node,
+        os: &mut SharedOs,
+        eng: &mut TestEng,
+        who: Caller,
+        cl: u32,
+        h: u32,
+        sz: u64,
+        physicality: u32,
+    ) -> u32 {
+        let mut blk = memory_video_block(sz, physicality);
+        let mut t = [0u8; 0x30];
+        t[0..4].copy_from_slice(&cl.to_le_bytes());
+        t[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+        t[8..12].copy_from_slice(&h.to_le_bytes());
+        t[12..16].copy_from_slice(&0x40u32.to_le_bytes());
+        t[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        exec(node, os, eng, who, escape::RM_ALLOC, &mut t, &mut blk)
+    }
+
+    assert_eq!(
+        alloc_vid(&mut node, &mut os, &mut eng, who, c2, 0x4010, 0x1_0000, 2),
+        0
+    );
+    assert_eq!(
+        alloc_vid(&mut node, &mut os, &mut eng, who, c2, 0x4011, 0x1_0000, 2),
+        0
+    );
+    assert_eq!(
+        alloc_vid(&mut node, &mut os, &mut eng, who, c2, 0x4012, 0x1_0000, 2),
+        0
+    );
+    // Occupy the remainder of the 192 MiB heap so freeing 0x4010 and 0x4012 leaves only two 64 KiB holes.
+    assert_eq!(
+        alloc_vid(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            c2,
+            0x4015,
+            0x0bfd_0000,
+            2
+        ),
+        0
+    );
+    for fh in [0x4010u32, 0x4012u32] {
+        let mut ft = [0u8; 0x10];
+        ft[0..4].copy_from_slice(&c2.to_le_bytes());
+        ft[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+        ft[8..12].copy_from_slice(&fh.to_le_bytes());
+        assert_eq!(
+            exec(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut ft,
+                &mut []
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        alloc_vid(&mut node, &mut os, &mut eng, who, c2, 0x4013, 0x2_0000, 3),
+        0
+    );
+    let mut ft_fill = [0u8; 0x10];
+    ft_fill[0..4].copy_from_slice(&c2.to_le_bytes());
+    ft_fill[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    ft_fill[8..12].copy_from_slice(&0x4015u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_FREE,
+            &mut ft_fill,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_vid(&mut node, &mut os, &mut eng, who, c2, 0x4014, 0x1_0000, 2),
+        0
+    );
+
+    // Map live 64 KiB (0x4014) at [virt_base, virt_base + 0x1_0000).
+    let mut mm_ops = std::vec![0u8; 229392];
+    mm_ops[0..4].copy_from_slice(&1u32.to_le_bytes());
+    mm_ops[8..12].copy_from_slice(&1u32.to_le_bytes()); // MAP
+    mm_ops[16..20].copy_from_slice(&0x5001u32.to_le_bytes());
+    mm_ops[32..36].copy_from_slice(&0x4014u32.to_le_bytes());
+    mm_ops[48..56].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    let mut mm_ctrl2 = [0u8; 0x20];
+    mm_ctrl2[0..4].copy_from_slice(&c2.to_le_bytes());
+    mm_ctrl2[4..8].copy_from_slice(&0xfe02u32.to_le_bytes());
+    mm_ctrl2[8..12].copy_from_slice(&0x00fe_0101u32.to_le_bytes());
+    mm_ctrl2[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+    mm_ctrl2[24..28].copy_from_slice(&(mm_ops.len() as u32).to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut mm_ctrl2,
+            &mut mm_ops
+        ),
+        0
+    );
+
+    // Scatter map [virt_base, virt_base + 0x2_0000): segment 0 replaces live prefix, segment 1
+    // at `virt_base + 0x1_0000` fails with unconfirmed rollback while segment 0 restores 0x4014.
+    eng.fail_map_va = Some(virt_base + 0x1_0000);
+    eng.fail_vram_unconfirmed = true;
+    eng.fail_unmap = true;
+    eng.unmaps.clear();
+    mm_ops[32..36].copy_from_slice(&0x4013u32.to_le_bytes());
+    mm_ops[48..56].copy_from_slice(&0x2_0000u64.to_le_bytes());
+    assert_ne!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut mm_ctrl2,
+            &mut mm_ops
+        ),
+        0
+    );
+    assert!(node.has_pending_memory_mappers());
+    eng.fail_map_va = None;
+    eng.fail_unmap = false;
+    eng.unmaps.clear();
+    assert!(!node.drain_memory_mappers(&mut os, &mut eng));
+    assert_eq!(
+        eng.unmaps,
+        std::vec![(0x30_0000, virt_base + 0x1_0000, 0x1_0000)]
+    );
+    assert_eq!(node.classes.mapper_live_range_count(), 1);
+
+    // 10. Failed restore on live prefix records PendingMapperRestore and drains cleanly later.
+    let mut mm_t3 = [0u8; 0x30];
+    mm_t3[0..4].copy_from_slice(&c2.to_le_bytes());
+    mm_t3[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    mm_t3[8..12].copy_from_slice(&0xfe03u32.to_le_bytes());
+    mm_t3[12..16].copy_from_slice(&0xfeu32.to_le_bytes());
+    mm_t3[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut mm_p3 = [0u8; 24];
+    mm_p3[0..4].copy_from_slice(&0xda02u32.to_le_bytes());
+    mm_p3[4..8].copy_from_slice(&64u32.to_le_bytes());
+    mm_p3[8..12].copy_from_slice(&0x3e03u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut mm_t3,
+            &mut mm_p3
+        ),
+        0
+    );
+
+    eng.armed_fail_saw_primary = false;
+    eng.fail_map_va = Some(virt_base + 0x1_0000);
+    eng.fail_map_once_va = Some(virt_base);
+    eng.maps.clear();
+    let mut mm_ctrl3 = mm_ctrl2;
+    mm_ctrl3[4..8].copy_from_slice(&0xfe03u32.to_le_bytes());
+    assert_ne!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut mm_ctrl3,
+            &mut mm_ops
+        ),
+        0
+    );
+    assert!(node.has_pending_memory_mappers());
+    eng.fail_map_va = None;
+    assert!(!node.drain_memory_mappers(&mut os, &mut eng));
+    assert!(eng
+        .maps
+        .iter()
+        .any(|&(_, va, sz)| va == virt_base && sz == 0x1_0000));
 }

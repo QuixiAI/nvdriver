@@ -225,6 +225,43 @@ impl AllocLedger {
         }
     }
 
+    /// Drops one reference for `token` without marking it `freed`. If `users` reaches 0
+    /// (for example after `mark_freed_and_put` already marked `freed = true`), removes the
+    /// slot and returns `destroy = true` with its C pointer.
+    pub fn put_token(&mut self, slots: &mut [Option<AllocRecord>], token: u64) -> ReleaseResult {
+        if token == 0 {
+            return ReleaseResult {
+                ptr: 0,
+                destroy: false,
+            };
+        }
+        for slot in slots.iter_mut() {
+            let Some(rec) = slot else {
+                continue;
+            };
+            if rec.token != token {
+                continue;
+            }
+            let ptr = rec.ptr;
+            if rec.users <= 1 {
+                let count = rec.count;
+                let user_pinned = rec.user_pinned;
+                *slot = None;
+                self.account_remove(count, user_pinned);
+                return ReleaseResult { ptr, destroy: true };
+            }
+            rec.users -= 1;
+            return ReleaseResult {
+                ptr,
+                destroy: false,
+            };
+        }
+        ReleaseResult {
+            ptr: 0,
+            destroy: false,
+        }
+    }
+
     /// Drops one file-context reference for `ptr`. Returns `true` iff `users` reached 0
     /// and the caller must destroy `ptr`.
     pub fn put_ptr(&mut self, slots: &mut [Option<AllocRecord>], ptr: usize) -> bool {

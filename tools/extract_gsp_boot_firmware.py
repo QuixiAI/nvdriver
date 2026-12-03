@@ -237,31 +237,88 @@ def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
         return struct.unpack_from("<IIQQQQIIQQ", blob, e_shoff + idx * e_shentsize)
 
     shstr_off = sh(e_shstrndx)[4]
-    secs: dict[int, tuple[str, int, int]] = {}
+    # (name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_entsize)
+    secs: dict[int, tuple[str, int, int, int, int, int, int, int]] = {}
     for idx in range(e_shnum):
         s = sh(idx)
         end = blob.index(b"\0", shstr_off + s[0])
-        secs[idx] = (blob[shstr_off + s[0] : end].decode("ascii", "replace"), s[4], s[5])
+        secs[idx] = (
+            blob[shstr_off + s[0] : end].decode("ascii", "replace"),
+            s[1],
+            s[3],
+            s[4],
+            s[5],
+            s[6],
+            s[7],
+            s[9],
+        )
 
-    sym_entry = next((v for v in secs.values() if v[0] == ".symtab"), None)
+    sym_idx = next((i for i, v in secs.items() if v[0] == ".symtab"), None)
     str_entry = next((v for v in secs.values() if v[0] == ".strtab"), None)
-    if sym_entry is None or str_entry is None:
+    if sym_idx is None or str_entry is None:
         raise SystemExit("input object lacks .symtab/.strtab (must be unstripped open nv-kernel.o_binary)")
 
-    _, sym_off, sym_sz = sym_entry
-    _, str_off, _ = str_entry
+    _, _, _, sym_off, sym_sz, sym_link, _, sym_entsz = secs[sym_idx]
+    str_off = secs[sym_link][3] if sym_link in secs else str_entry[3]
+    stride = sym_entsz or 24
+
+    sym_table: list[tuple[str, int, int, int]] = []
+    loc_to_name: dict[tuple[int, int], str] = {}
+    pvt_table: tuple[int, int, int] | None = None
     out: dict[str, bytes] = {}
-    for off in range(sym_off, sym_off + sym_sz, 24):
+
+    for off in range(sym_off, sym_off + sym_sz, stride):
         st_name, _info, _other, st_shndx, st_val, st_size = struct.unpack_from("<IBBHQQ", blob, off)
-        if st_name == 0 or st_shndx not in secs:
+        name = ""
+        if st_name != 0:
+            end = blob.index(b"\0", str_off + st_name)
+            name = blob[str_off + st_name : end].decode("ascii", "replace")
+        sym_table.append((name, st_shndx, st_val, st_size))
+        if not name or st_shndx not in secs:
             continue
-        end = blob.index(b"\0", str_off + st_name)
-        name = blob[str_off + st_name : end].decode("ascii", "replace")
+        if name == "g_bindata_pvt":
+            pvt_table = (st_shndx, st_val, st_size)
         if (name.startswith("kgspBinArchive") or name.startswith("ksec2BinArchive")) and (
             name.endswith("_data") or name.endswith("_storage_pvt")
         ):
-            _, sec_off, _ = secs[st_shndx]
-            out[name] = blob[sec_off + st_val : sec_off + st_val + st_size]
+            _, _, _, sec_off, sec_sz, _, _, _ = secs[st_shndx]
+            if st_val <= sec_sz and st_val + st_size <= sec_sz:
+                out[name] = blob[sec_off + st_val : sec_off + st_val + st_size]
+            if name.endswith("_data"):
+                loc_to_name[(st_shndx, st_val)] = name
+
+    # NVIDIA 580/620 store per-payload metadata in `BINDATA_STORAGE_PVT g_bindata_pvt[]`
+    # (`sizeof == 24`: u32 actualSize, u32 compressedSize, u64 pData, u32 flags, u32 relOffset)
+    # where `pData` at offset +8 carries a relocation to the corresponding `*_data` symbol.
+    if pvt_table is not None:
+        pvt_shndx, pvt_val, pvt_size = pvt_table
+        _, _, _, pvt_sec_off, pvt_sec_sz, _, _, _ = secs[pvt_shndx]
+        pvt_end = min(pvt_val + pvt_size, pvt_sec_sz)
+        for sec_info in secs.values():
+            _, sh_type, _, r_off, r_sz, _, r_info_sec, r_entsize = sec_info
+            if sh_type != 4 or r_info_sec != pvt_shndx:  # SHT_RELA
+                continue
+            r_stride = r_entsize or 24
+            for off in range(r_off, r_off + r_sz, r_stride):
+                r_offset, r_info, r_addend = struct.unpack_from("<QQq", blob, off)
+                if r_offset < pvt_val + 8 or r_offset + 16 > pvt_end:
+                    continue
+                if (r_offset - pvt_val) % 24 != 8:
+                    continue
+                sym_i = r_info >> 32
+                if sym_i >= len(sym_table):
+                    continue
+                s_name, s_shndx, s_val, _ = sym_table[sym_i]
+                target_name = None
+                if s_name.endswith("_data") and r_addend == 0 and s_name in out:
+                    target_name = s_name
+                elif s_shndx in secs:
+                    target_name = loc_to_name.get((s_shndx, s_val + r_addend))
+                if target_name and target_name.endswith("_data"):
+                    stor_name = target_name[:-5] + "_storage_pvt"
+                    if stor_name not in out:
+                        entry_off = pvt_sec_off + (r_offset - 8)
+                        out[stor_name] = blob[entry_off : entry_off + 24]
     return out
 
 
@@ -307,7 +364,13 @@ def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -
     bl_desc_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data"
     bl_img_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_IMAGE_data"
     if bl_desc_sym in syms and bl_img_sym in syms:
-        sections.append((30, syms[bl_desc_sym]))
+        bl_desc_stor = bl_desc_sym[:-5] + "_storage_pvt"
+        bl_desc = (
+            _decode_object_symbol(syms, bl_desc_sym, "UCODE_DESC")
+            if bl_desc_stor in syms
+            else syms[bl_desc_sym]
+        )
+        sections.append((30, bl_desc))
         sections.append((31, _decode_object_symbol(syms, bl_img_sym, "UCODE_IMAGE")))
 
     digest = hashlib.sha256(blob).digest()

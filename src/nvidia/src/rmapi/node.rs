@@ -1064,6 +1064,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             offset = 0;
             length = object.size;
         }
+        let is_user_shared_data = self
+            .server
+            .object(client, handle)
+            .is_some_and(|o| o.class == memory::CLASS_USER_SHARED_DATA);
+        let flags = if is_user_shared_data {
+            if (flags & 3) == 2 {
+                return status::INVALID_FLAGS;
+            }
+            (flags & !3) | 1
+        } else {
+            flags
+        };
         if let Err(status) = memory::map_range(object.size, offset, length) {
             return status;
         }
@@ -1411,6 +1423,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(out_va) = va_aligned.checked_add(pte_adjust) else {
             return status::INVALID_ARGUMENT;
         };
+        if virt_range.is_none()
+            && map_len_aligned != 0
+            && self.gpus.facts_mut(gpu).is_some_and(|f| f.is_gsp_rm())
+        {
+            let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
+            if va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
+                return status::INVALID_ARGUMENT;
+            }
+            let externally_owned = va_space_handle != 0
+                && self
+                    .classes
+                    .space(client, va_space_handle)
+                    .is_some_and(|s| s.externally_owned);
+            if !externally_owned
+                && va_aligned <= 0x0000_00fe_ffff_ffff
+                && va_end_incl >= 0x0000_00f0_0000_0000
+            {
+                return status::INVALID_ARGUMENT;
+            }
+        }
         if map_len_aligned != 0 {
             if matches!(backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
                 && self
@@ -2195,9 +2227,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(bars) = gpu.bars else {
             return status::NOT_SUPPORTED;
         };
-        let usable_vram = gpu
-            .video
-            .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+        let usable_vram = if gpu.vram_total_bytes != 0 {
+            gpu.vram_total_bytes
+        } else {
+            gpu.video
+                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000))
+        };
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
         set_word(&mut fb_params, 4, 0x08); // TOTAL_RAM_SIZE_KB

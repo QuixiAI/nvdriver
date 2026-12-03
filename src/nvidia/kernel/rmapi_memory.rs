@@ -32,6 +32,8 @@ unsafe extern "C" {
         token: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_free_pages(token: u64);
+    fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
+    fn nv_rs_rmapi_os_release_retained(token: u64);
     fn nv_rs_rmapi_os_lock_user_pages(
         address: u64,
         count: u64,
@@ -90,9 +92,20 @@ unsafe extern "C" {
     ) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_unmap_pascal_userd(cookie: u64);
-    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
-        -> u32;
-    fn nv_rs_rmapi_os_kernel_read(token: u64, offset: u64, bytes: *mut u8, length: usize) -> u32;
+    fn nv_rs_rmapi_os_kernel_write(
+        gpu_id: u32,
+        token: u64,
+        offset: u64,
+        bytes: *const u8,
+        length: usize,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_read(
+        gpu_id: u32,
+        token: u64,
+        offset: u64,
+        bytes: *mut u8,
+        length: usize,
+    ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
@@ -131,6 +144,12 @@ impl OsMemory for KernelOs {
     fn free_pages(&mut self, _gpu: u32, pages: OsToken, _: u64, _: bool, _: u32) {
         // SAFETY: tokens are looked up, not dereferenced; node mutex held.
         unsafe { nv_rs_rmapi_os_free_pages(pages) }
+    }
+    fn retain_shared_pages(&mut self, pages: OsToken) -> NvStatus {
+        NvStatus(unsafe { nv_rs_rmapi_os_retain_pages(pages) })
+    }
+    fn release_shared_pages(&mut self, pages: OsToken) {
+        unsafe { nv_rs_rmapi_os_release_retained(pages) }
     }
     /// A kernel mapping of the whole allocation (the page's own address for one page,
     /// `vmap` for more).
@@ -245,6 +264,14 @@ impl OsMemory for KernelOs {
             return Err(status::NOT_SUPPORTED);
         }
         #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_bringup::bar1_identity_len(gpu) != 0
+            && offset
+                .checked_add(length)
+                .is_none_or(|end| end > crate::gsp_bringup::bar1_identity_len(gpu))
+        {
+            return Err(status::NOT_SUPPORTED);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         let bar1_offset = offset
             .checked_add(super::bar1_identity_base(gpu))
             .ok_or(status::INVALID_ADDRESS)?;
@@ -276,7 +303,8 @@ impl OsMemory for KernelOs {
         owner: u64,
         block: u32,
     ) -> Result<(u64, u64), NvStatus> {
-        let offset = super::pascal_userd_offset(gpu, address, length, block).ok_or(status::INVALID_ADDRESS)?;
+        let offset = super::pascal_userd_offset(gpu, address, length, block)
+            .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
         let mut cookie = 0;
         // The RM node mutex protects the engine and caller's owner token.
@@ -341,18 +369,14 @@ impl OsMemory for KernelOs {
         }
     }
     fn unmap_register(&mut self, _: u32, _: u64) {}
-    fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
-        NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
-    }
-    fn kernel_read(
-        &mut self,
-        _gpu: u32,
-        pages: OsToken,
-        offset: u64,
-        bytes: &mut [u8],
-    ) -> NvStatus {
+    fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe {
-            nv_rs_rmapi_os_kernel_read(pages, offset, bytes.as_mut_ptr(), bytes.len())
+            nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len())
+        })
+    }
+    fn kernel_read(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
+        NvStatus(unsafe {
+            nv_rs_rmapi_os_kernel_read(gpu, pages, offset, bytes.as_mut_ptr(), bytes.len())
         })
     }
     fn page_dma(&mut self, gpu: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
@@ -451,6 +475,17 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_mark_freed_and_put(
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
     let res = ledger.mark_freed_and_put(slots.as_mut_slice(), token);
+    if !out_ptr.is_null() {
+        unsafe { *out_ptr = res.ptr as *mut c_void };
+    }
+    res.destroy
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_put_token(token: u64, out_ptr: *mut *mut c_void) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    let res = ledger.put_token(slots.as_mut_slice(), token);
     if !out_ptr.is_null() {
         unsafe { *out_ptr = res.ptr as *mut c_void };
     }
