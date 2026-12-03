@@ -522,3 +522,44 @@ formality.
 Teardown again raised `41430076=1` + `414300ff dead0007`; GPU1 was left
 unbound (no stock rebind), the fork module removed cleanly. Cold power off
 required. Dmesg: `/home/master/.cache/driver-qa/dmesg-20261203-voltprobe.log`.
+
+## 2026-12-03 handler REA: the constructors are driver-side; the client list posts
+
+Dumping all 38 callers of the PMU submit (`_nv052461rm`, `0x6b75c60`) shows the
+only VOLT-unit senders are:
+
+| function | command |
+|---|---|
+| `_nv012207rm` | BOARDOBJGRP_SET (0x14 bytes, class at +0x10) |
+| `_nv060702rm` | VOLT_LOAD (0x10 bytes, `0e 00 03`) |
+| `_nv060974rm` | VOLT_SET_VOLTAGE (0xd8 bytes) |
+| `_nv060973rm`, `_nv052614rm` | rail query/dump helpers |
+
+The constructors (`_nv060704rm`, `_nv060971rm`, `_nv060941rm`, `_nv060945rm`,
+`_nv060977rm`) call **no submit**. They build driver-side objects: `_nv016595rm`
+returns `obj+0x170`, `_nv016570rm`/`_nv016569rm`/`_nv016571rm` are element
+accessors (`0x38`/`0x0c`/`0x40` strides), `_nv017916rm` installs the vtable
+handlers, `_nv017924rm`/`_nv017913rm` allocate the 0x100-byte client object,
+and `_nv017931rm` stores `{slots, surface_offset, fb_bytes}` into the group
+struct plus the function byte at `obj+0xa2`. `_nv017933rm` resolves the group
+pointer as `object_base + group+4` (the `0x1e4b50`/`0x1e5360`/`0x1e5770` super-
+surface offsets).
+
+`_nv060941rm` (device) then runs `_nv052999rm` over the VBIOS rail table
+(`rail+0x2c0`); `_nv060971rm` does the same for each rail. `_nv052999rm` builds
+a command-list node (`_nv042687rm`, `+0x18` table, `+8` count, `+0xc` index,
+`_nv017887rm`/`_nv017889rm` bitmaps, `_nv017882rm` AND) whose commands are
+executed by the client loop `_nv053004rm` through the client vtable. So the
+PMU-facing VFE/THERM state is created by **the client list**, after the
+driver-side object exists. Our direct BOARDOBJGRP/GET bypasses that; the PMU
+VOLT handler dereferences the absent VFE/THERM state and takes the EXCI 0x11
+exception.
+
+Port order, now backed by the handler set:
+1. driver-side OBJVOLT object + vtables (`_nv017916rm` handler table is the
+   reference), `+0x152` gate;
+2. `_nv052999rm` command list from the `rail+0x2c0` VBIOS table (the VFE
+   var/equ entries `VfeLayout` already parses);
+3. `_nv053004rm` client loop over the `PMU+0x18d8` list (next pointer `+0x88`,
+   vtable `+0x68`);
+4. only then the VOLT groups, LOAD and SET (the existing writers).
