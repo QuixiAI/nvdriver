@@ -269,6 +269,23 @@ pub const MAX_SURFACE_DIM_PX: u32 = 32768;
 /// Stock 580.178.04 `NvKmsSurfaceMemoryFormatMax` (`NvKmsSurfaceMemoryFormatRF16GF16BF16XF16 = 35`).
 pub const MAX_SURFACE_FORMAT: u32 = 35;
 
+/// Returns `(plane_count, bytes_per_pixel_plane0)` for stock 580.178.04
+/// `enum NvKmsSurfaceMemoryFormat` (`nvkms-format.h:53-92`).
+pub const fn format_plane_count_and_bpp(format: u32) -> Option<(u8, u8)> {
+    match format {
+        0 => Some((1, 1)),            // I8
+        1..=3 => Some((1, 2)),        // A1R5G5B5, X1R5G5B5, R5G6B5
+        4..=9 => Some((1, 4)),        // A8R8G8B8 .. X8B8G8R8
+        10 | 11 | 35 => Some((1, 8)), // RF16GF16BF16AF16, R16G16B16A16, RF16GF16BF16XF16
+        12 => Some((1, 16)),          // RF32GF32BF32AF32
+        13 | 14 => Some((1, 2)),      // Y8_U8__Y8_V8_N422, U8_Y8__V8_Y8_N422
+        15..=20 => Some((2, 1)),      // 8-bit YUV semi-planar (2 planes)
+        21..=32 => Some((2, 2)),      // 10/12-bit YUV semi-planar (2 planes)
+        33 | 34 => Some((3, 1)),      // 8-bit YUV planar (3 planes)
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SurfaceEntry {
     in_use: bool,
@@ -432,8 +449,16 @@ impl SurfaceRegistry {
         if width == 0 || width > MAX_SURFACE_DIM_PX || height == 0 || height > MAX_SURFACE_DIM_PX {
             return Err(EINVAL);
         }
-        if layout > 1 || format > MAX_SURFACE_FORMAT {
+        if layout > 1 {
             return Err(EINVAL);
+        }
+        let (plane_count, bpp) = match format_plane_count_and_bpp(format) {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        // Only single-plane surface registration is wired; reject multi-plane formats explicitly.
+        if plane_count != 1 {
+            return Err(EOPNOTSUPP);
         }
         if plane0_size == 0 || (plane0_offset & 1023) != 0 || plane0_offset >= plane0_size {
             return Err(EINVAL);
@@ -441,7 +466,7 @@ impl SurfaceRegistry {
         if plane0_pitch == 0 || (layout == 1 && (plane0_pitch & 255) != 0) {
             return Err(EINVAL);
         }
-        // Validate complete plane extent against plane0_size (checked, layout-aware).
+        // Validate pixel row fits byte pitch and complete plane extent fits plane0_size.
         let row_bytes = if layout == 1 {
             u64::from(plane0_pitch)
         } else {
@@ -450,6 +475,13 @@ impl SurfaceRegistry {
                 None => return Err(EINVAL),
             }
         };
+        let min_row_bytes = match u64::from(width).checked_mul(u64::from(bpp)) {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        if row_bytes < min_row_bytes {
+            return Err(EINVAL);
+        }
         let plane_bytes = match row_bytes.checked_mul(u64::from(height)) {
             Some(v) => v,
             None => return Err(EINVAL),
@@ -978,12 +1010,22 @@ mod tests {
             reg.register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1, 4),
             Err(EINVAL)
         );
-        // Valid pitch (16384 B) and block-linear (4*64*256 = 65536 B + 1024 offset) registrations
+        // Multi-plane format 19 (Y8___U8V8_N420) must be rejected until multi-plane is wired
+        assert_eq!(
+            reg.register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 19),
+            Err(EOPNOTSUPP)
+        );
+        // Width 256 * 4 Bpp = 1024 B/row; pitch=4 blocks (256 B) is too narrow -> must fail
+        assert_eq!(
+            reg.register(1, 10, 0, true, 4, 1024, 4, 66560, 256, 256, 0, 4),
+            Err(EINVAL)
+        );
+        // Valid pitch (256 B/row * 64 = 16384 B) and block-linear (16 blocks = 1024 B/row * 256 + 1024)
         let h1 = reg
             .register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4)
             .expect("valid pitch surface");
         let h2 = reg
-            .register(1, 10, 0, true, 4, 1024, 4, 66560, 256, 256, 0, 4)
+            .register(1, 10, 0, true, 4, 1024, 16, 263168, 256, 256, 0, 4)
             .expect("valid block-linear surface");
         assert_ne!(h1, 0);
         assert_ne!(h2, h1);
