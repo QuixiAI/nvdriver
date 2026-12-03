@@ -636,3 +636,44 @@ does not identify the selected host allocation branch or the bytes
 behind DMA addresses. A stock callback observation at
 `_nv052623rm` / `_nv052634rm` / `_nv052625rm` can resolve the selected
 descriptor, aperture, size, PMU VA, and timing relative to START.
+
+### Stage 18 reset and residency checkpoint
+
+Use the existing same-owner signed ACR + `pmu-prepare-fbq` opt-in.
+Under the same private lease and register lock, the bound-PMU leaf
+now emits three passive samples. `4c470400` identifies each sample:
+
+- `1` after admission, just before any reset by the bind leaf.
+- `2` after verified reset assertion, deassertion and scrub completion,
+  before MMU/instance bind. `3` denotes the branch without a local reset.
+- `4` after exact instance and stopped-state readback. The existing
+  stage-18 result still requires the final held-WPR and owner checks.
+
+`4c470401..406` are raw CPUCTL, SCTL, BOOTVEC, DMACTL, ENGINE_RESET and
+INSTANCE in that order. `4c470407` is the validity bitmap, bit zero
+for CPUCTL. Failed reads, all ones and BAD encodings clear their bit
+and emit all ones in the value slot. A failure during reset cannot
+emit point 2. A missing or unreadable sample provides no evidence for
+START. The snapshot adds no writes, and the bind and retained-scratch
+cleanup policy are the same in both observed and unobserved modes.
+
+The [Falcon register map](https://github.com/envytools/envytools/blob/master/rnndb/falcon.xml#L347-L401)
+documents SCTL as security mode and IMEMC as the physical block
+selector. The tag register is tied to the selected block. No verified
+read-only GP104 selector or authenticated image digest is available
+here. Even observing the expected tag would establish a mapping
+attribute, not image identity. A retained BOOTVEC after reset would
+likewise establish register retention only. Nouveau's
+[reset code](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/falcon/gm200.c#L126-L141)
+waits for memory scrubbing. This checkpoint does not sample IMEM data,
+alter the selector, issue debug commands, write START, or acknowledge
+FBQ INIT. A future start candidate needs a verified signed PMU load
+in the post-reset epoch or target-specific proof of authenticated
+residency through a reset-free bind, plus arguments built from owned
+mappings.
+
+[PR #358 at 38e29d9](https://github.com/QuixiAI/nvdriver/blob/38e29d9fef9b89203b972c561431a4137b97424e/src/nvidia/kernel/gp107_firmware.rs#L791-L805)
+selects an alternate start doorbell for the staged secure Falcon and
+drives graphics bootstrap through its SEC2 provider. That sequence
+does not provide an IMEM residency check for the private GP104 PMU
+after this bind's reset.

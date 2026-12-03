@@ -570,22 +570,34 @@ fn bind_private_pmu(
     if prepare_fbq {
         note(pci, 0x4c47_03c0, 2);
     }
-    let instance =
-        gp104_pmu_bind::bind(io, place, |us| unsafe { nv_rs_os_busy_us(us) }).map_err(|error| {
-            note(pci, 0x4c47_03b3, error.stage as u32);
-            note(pci, 0x4c47_03b4, error.status.0);
-            if error.status == nv_rs_core::gpu::pmu_ls_start::TIMEOUT {
-                -110
-            } else {
-                -5
-            }
-        })?;
+    let mut observe = |point: gp104_pmu_bind::ResidencyPoint, sample: gp104_pmu_bind::ResidencySample| {
+        note(pci, 0x4c47_0400, point as u32);
+        for (index, value) in sample.values.into_iter().enumerate() {
+            note(pci, 0x4c47_0401 + index as u32, value);
+        }
+        note(pci, 0x4c47_0407, sample.valid);
+    };
+    let instance = gp104_pmu_bind::bind(
+        io,
+        place,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+        if prepare_fbq { Some(&mut observe) } else { None },
+    )
+    .map_err(|error| {
+        note(pci, 0x4c47_03b3, error.stage as u32);
+        note(pci, 0x4c47_03b4, error.status.0);
+        if error.status == nv_rs_core::gpu::pmu_ls_start::TIMEOUT {
+            -110
+        } else {
+            -5
+        }
+    })?;
     io.verify_hold()?;
     gpu_registry::commit_private(io.key, io.lease, || pending.instance = Some(instance))?;
     note(pci, 0x4c47_03b5, instance);
     note(pci, 0x4c47_03b0, 3);
     if prepare_fbq {
-        // Missing the GP104 start ABI, keep the PMU stopped and cursors untouched.
+        // The checkpoint does not authenticate IMEM or authorize START.
         note(pci, 0x4c47_03c0, 3);
     }
     Ok(())

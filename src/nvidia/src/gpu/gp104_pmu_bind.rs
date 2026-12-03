@@ -298,6 +298,46 @@ fn bind_idle(
     Err(pmu::TIMEOUT)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ResidencyPoint {
+    Admitted = 1,
+    ResetVerified = 2,
+    NoLocalReset = 3,
+    Bound = 4,
+}
+
+/// Passive observations only. Neither control state nor a boot vector is
+/// evidence of authenticated code at that vector. Do not select an IMEM port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidencySample {
+    pub valid: u32,
+    pub values: [u32; 6],
+}
+
+impl ResidencySample {
+    fn read(io: &mut impl RegisterIo) -> Self {
+        let mut sample = Self { valid: 0, values: [u32::MAX; 6] };
+        for (index, register) in [
+            pmu::CPUCTL,
+            pmu::PMU_BASE + 0x240, // Falcon SCTL
+            pmu::BOOTVEC,
+            pmu::DMACTL,
+            pmu::ENGINE_RESET,
+            pmu::INSTANCE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Ok(value) = read(io, register) {
+                sample.valid |= 1 << index;
+                sample.values[index] = value;
+            }
+        }
+        sample
+    }
+}
+
 /// The caller must retain the scratch before any MMIO write, including a
 /// failed reset, flush or partial bind. Quiescence and the owner/POST/WPR
 /// proofs must span this call. No recovery or release is implied on failure.
@@ -305,16 +345,29 @@ pub fn bind(
     io: &mut impl RegisterIo,
     placement: Placement,
     mut delay: impl FnMut(u32),
+    mut observe: Option<&mut dyn FnMut(ResidencyPoint, ResidencySample)>,
 ) -> Result<u32, Failure> {
     let mut stage = Stage::Admission;
     let result = (|| {
         let control = admission(io)?;
         let allow_reset_state = control == CPUCTL_RESET_STATE;
-        if control != flcn::CPUCTL_HALTED {
+        let reset_required = control != flcn::CPUCTL_HALTED;
+        if let Some(observer) = observe.as_mut() {
+            observer(ResidencyPoint::Admitted, ResidencySample::read(io));
+        }
+        if reset_required {
             stage = Stage::Reset;
             reset(io, &mut delay, allow_reset_state)?;
         } else {
             stopped(io, false)?;
+        }
+        if let Some(observer) = observe.as_mut() {
+            let point = if reset_required {
+                ResidencyPoint::ResetVerified
+            } else {
+                ResidencyPoint::NoLocalReset
+            };
+            observer(point, ResidencySample::read(io));
         }
         unbound(io)?;
         stage = Stage::Flush;
@@ -334,6 +387,9 @@ pub fn bind(
                 && read(io, pmu::DEBUG1)? & 0x1_0000 != 0,
         )?;
         stopped(io, allow_reset_state)?;
+        if let Some(observer) = observe {
+            observer(ResidencyPoint::Bound, ResidencySample::read(io));
+        }
         Ok(word)
     })();
     result.map_err(|status| Failure { stage, status })
