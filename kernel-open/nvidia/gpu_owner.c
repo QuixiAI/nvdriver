@@ -232,6 +232,81 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
+/*
+ * Every GV100 HBM2 session outcome other than a verified unlock, which the two functions above
+ * report. outcome is HbmOutcome and fault_kind is HbmSurveyFaultKind from hbm_clock.rs; the
+ * fault triple is only meaningful for a failed survey. current_khz is 0 when the live clock is
+ * unknown.
+ */
+void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
+                                 u32 fault_kind, u32 fault_fbpa, u32 fault_value)
+{
+    char fault[80];
+    u32 mhz = current_khz / 1000, mhz_tenth = (current_khz % 1000) / 100;
+
+    switch (outcome) {
+    case 0:
+        pr_info("nvidia_rs: GV100 HBM2 clock: left at %u.%u MHz (v100_hbm_ndiv=0)\n",
+                mhz, mhz_tenth);
+        break;
+    case 1:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied, PLL is not at a stock coefficient; left at %u.%u MHz\n",
+                requested_ndiv, mhz, mhz_tenth);
+        break;
+    case 2:
+        pr_info("nvidia_rs: GV100 HBM2 clock: already at %u.%u MHz, v100_hbm_ndiv=%u needs no change\n",
+                mhz, mhz_tenth, requested_ndiv);
+        break;
+    case 4:
+        switch (fault_kind) {
+        case 1:
+            scnprintf(fault, sizeof(fault), "PMC_BOOT_0 read 0x%08x, not GV100", fault_value);
+            break;
+        case 2:
+            scnprintf(fault, sizeof(fault), "FBPA %u PLL config unreadable (0x%08x)",
+                      fault_fbpa, fault_value);
+            break;
+        case 3:
+            scnprintf(fault, sizeof(fault), "FBPA %u PLL coefficient unreadable (0x%08x)",
+                      fault_fbpa, fault_value);
+            break;
+        case 4:
+            scnprintf(fault, sizeof(fault), "FBPA %u PLL not locked (config 0x%08x)",
+                      fault_fbpa, fault_value);
+            break;
+        case 5:
+            scnprintf(fault, sizeof(fault), "FBPA %u PLL coefficient 0x%08x differs from FBPA 0",
+                      fault_fbpa, fault_value);
+            break;
+        default:
+            scnprintf(fault, sizeof(fault), "unknown fault %u", fault_kind);
+            break;
+        }
+        if (requested_ndiv)
+            pr_warn("nvidia_rs: GV100 HBM2 clock: survey failed (%s); clock not touched, v100_hbm_ndiv=%u ignored until the next bring-up\n",
+                    fault, requested_ndiv);
+        else
+            pr_info("nvidia_rs: GV100 HBM2 clock: survey failed (%s); clock not touched, v100_hbm_ndiv writes are ignored until the next bring-up\n",
+                    fault);
+        break;
+    case 5:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u did not lock or read back; rolled back to %u.%u MHz, further changes ignored until the next bring-up\n",
+                requested_ndiv, mhz, mhz_tenth);
+        break;
+    case 6:
+        pr_err("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u failed and the rollback could not be verified; live HBM2 clock unknown, further changes ignored until the next bring-up\n",
+               requested_ndiv);
+        break;
+    case 7:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier survey or lock failure disabled HBM2 clock changes until the next bring-up\n",
+                requested_ndiv);
+        break;
+    default:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",
+                outcome, requested_ndiv);
+        break;
+    }
+}
 static unsigned int v100_p0_gpc_ndiv = 190;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");

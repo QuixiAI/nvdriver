@@ -95,6 +95,14 @@ unsafe extern "C" {
         lock_us: u32,
         reason_mask: u32,
     );
+    fn nv_rs_hbm_clock_outcome_log(
+        outcome: u32,
+        requested_ndiv: u32,
+        current_khz: u32,
+        fault_kind: u32,
+        fault_fbpa: u32,
+        fault_value: u32,
+    );
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
@@ -2651,6 +2659,13 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             lock_us,
                                         );
                                     }
+                                } else {
+                                    // Every other start outcome used to be silent (#399).
+                                    log_hbm_outcome(
+                                        &hbm_session,
+                                        hbm_session.outcome(init_hbm_st, init_hbm_snap.ndiv),
+                                        init_hbm_snap.ndiv,
+                                    );
                                 }
                                 let mut hbm_write_tracker =
                                     nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(
@@ -2790,6 +2805,29 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         None
                                     };
                                     live_mclk_khz = hbm_session.current_khz;
+                                    // A live step that did not end in a verified new clock, and a
+                                    // sysfs write dropped by a write-inhibited session, are logged
+                                    // instead of vanishing (#399).
+                                    match step_status {
+                                        Some(
+                                            nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+                                                ..
+                                            },
+                                        ) => {}
+                                        Some(st) => log_hbm_outcome(
+                                            &hbm_session,
+                                            hbm_session.outcome(st, cur_hbm_snap.ndiv),
+                                            cur_hbm_snap.ndiv,
+                                        ),
+                                        None if user_wrote_hbm && hbm_session.write_inhibited() => {
+                                            log_hbm_outcome(
+                                                &hbm_session,
+                                                nv_rs_core::gpu::hbm_clock::HbmOutcome::WriteInhibited,
+                                                cur_hbm_snap.ndiv,
+                                            )
+                                        }
+                                        None => {}
+                                    }
                                     if let Some(
                                         nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
                                             from,
@@ -3512,6 +3550,29 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
     }
     io.parts.notes.note(NOTE_CLEANUP, *field!(io, cleanup));
     complete
+}
+
+/// Logs a GV100 HBM2 session outcome other than a verified unlock (which has its own lines).
+#[cfg(not(nv_rs_edu_guest))]
+fn log_hbm_outcome(
+    session: &nv_rs_core::gpu::hbm_clock::HbmSession,
+    outcome: nv_rs_core::gpu::hbm_clock::HbmOutcome,
+    requested_ndiv: u8,
+) {
+    let (kind, fbpa, value) = match session.survey_fault {
+        Some(fault) => (fault.kind as u32, u32::from(fault.fbpa), fault.value),
+        None => (0, 0, 0),
+    };
+    unsafe {
+        nv_rs_hbm_clock_outcome_log(
+            outcome as u32,
+            u32::from(requested_ndiv),
+            session.current_khz,
+            kind,
+            fbpa,
+            value,
+        );
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
