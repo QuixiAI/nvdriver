@@ -1145,3 +1145,27 @@ NVIDIA 580.178.04 without reboot.
 
 Module SHA-256 `113175599a240f42a4a0e72f0985319622c4c865862bb84fb560f21b52ca2c3a`.
 Serial SHA-256 `dac725aca8b7d6dab18026b6beacb2021347a412dbd1cc1826873c5995f27480`.
+
+### Physical GP100 signature selector
+
+The same-owner GP100 guest used the read-only `signature-only`
+checkpoint after the private 16 GiB handoff. Both samples returned
+`0x00000002` from PMU DEBUG at BAR0 `0x10ac08`. The debug bit was
+clear, which selects the production signature (record `0x3d`).
+PMC_ENABLE was `0x02002121`, CPUCTL `0x20`, and DMACTL `0x80`.
+This mode performed zero ACR firmware writes and returned
+`signature-only selector-verified` with guest exit zero.
+
+The address follows the GP100 PMU backend in Nouveau v6.8 and
+matches nvdriver's existing checked firmware-signature reader.
+This physical result supplies the selector evidence at the
+stage where the earlier signed-only probe returned `-EIO`.
+The actual ACR load and new WPR are separate checkpoints.
+
+The tested module came from `b6c14fb`, SHA-256
+`d3910a05a8ae88ca51cef73ae658538f005335ceae66ab5c55e550290112b130`.
+The serial log SHA-256 was
+`0193f77c87127e3d66ec94f569ea7e0d61de5767d54fb25a7b41913ebc81ac3b`.
+The module passed static verification. Staging and verdict tests
+passed 20 P100 and 39 P104 cases. Both cards returned to NVIDIA
+580.178.04 without reboot.
