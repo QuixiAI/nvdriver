@@ -292,3 +292,42 @@ Teardown logged `414300ff dead0007`; module removed, GPU1 left unbound,
 stock not rebound, no warm reboot. Cold power off required.
 
 Evidence: `/home/master/.cache/driver-qa/volt-window-20261203b/`.
+
+## 2026-12-03 online check (China first) and the no-halt refinement
+
+Sources checked:
+
+- Upstream `QuixiAI/nvdriver` issue **#353** (the full 7-comment thread). Comment 6
+  (`Scottcjn`, V100-SXM2-32GB on a PCIe adapter) reports the PMU was running
+  (CPUCTL `0x60`) before the post and halted (`0x50`) after; after the halt CUDA
+  still ran and **a normal reboot brought stock back, no cold power-off**. Comment 2
+  (this host) records the opposite: stock rebind failed until a cold power off.
+  Comment 7 (`lotteryxp`) measures the 1290 path at -9% prefill vs stock.
+- Upstream commits after 2026-12-02 (`23db150`, `f595d3b`, `afd40e8`, `a995d84`,
+  ...) are Pascal P100/P104, VFIO harness, RMAPI caps and first-open verdict work.
+  None touch OBJVOLT, the INIT client loop, or the halt handler.
+- Chinese coverage: `aprilzz.com` (2026-12-01) states the requirement plainly:
+  above 1290 MHz needs `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) raised from
+  the VBIOS boot voltage and the full PMU **VFE + THERM + CLK + VOLT** prerequisite
+  bring-up; until then the driver caps. HotRepo and the media pieces repeat the
+  same limitation. The Chinese VBIOS work (`scvxzf1/v100-vbios-research`,
+  `duggasco/CMP100-210`) is a different path (devinit/PRI, no PMU VOLT).
+- `QuixiAI/nvdriver` forks created 2026-12-03 are empty mirrors (same 71 MB tree,
+  no divergence); no Chinese fork carries an OBJVOLT/INIT client-loop port.
+- NVIDIA China forum (2024): V100 `nvidia-smi -r` on stock 535-560 caused hard
+  reboots / "hardware not recognised"; 535.54.03 was the last clean reset path.
+  Another reason not to use FLR/GPU reset as the recovery on this board.
+
+Refinement from this window's log: the first Perf group timed out **without a halt
+dump**. `504d0062` is `NOTE_EVENTS` (0), and `504d0063`/`504d0064`/`504d0066`
+(the `halted()` dump) are absent. So the Perf group did not trap the PMU at PC
+`0x560` the way the VOLT group did in #353. The synchronous `execute_with_scratch`
+wait inside `init_done` deadlocks against the PMU's INIT gate: the PMU will not
+service the LPQ until the init handshake completes, and the driver is blocking
+inside that handshake waiting for the reply. The ACR unload then cannot run
+(`414300ff dead0007`) because the init was torn down mid-flight.
+
+Design consequence for the port: the group posts must be **batched through the
+`_nv053004rm` INIT command list** (write the command memory/list, ring, return),
+not synchronous LPQ round-trips from `init_done`. That also matches the OEM
+client loop: `_nv053004rm(..., 0x2d)` returns before the client vtable +68 walk.
