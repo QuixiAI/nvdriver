@@ -1782,36 +1782,51 @@ fn run_legacy_acr_hs_falcon(
     let app_code_off = rd32(&scratch.meta, 20) as usize;
     let app_code_sz = rd32(&scratch.meta, 24) as usize;
 
-    // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
+    let gp100 = chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
+    if gp100
+        && [(os_code_off, os_code_sz), (app_code_off, app_code_sz), (os_data_off, os_data_sz)]
+            .iter()
+            .any(|&(off, len)| (off | len) & 3 != 0 || off > img_len || len > img_len - off)
+    {
+        return Err(-22);
+    }
+
+    // Patch the HS signature selected by the Falcon's debug-mode bit.
+    let mut signature_patched = false;
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
-            let is_debug = (scp_ctl & (1 << 20)) != 0;
-            let sig_rec = if is_debug {
-                pack.tagged(sig_bundle, 0x39)
-                    .or_else(|| pack.tagged(sig_bundle, 0x3d))
+            let scp_ctl = guard.read(falcon_base + 0x1008);
+            let scp_ctl = if gp100 {
+                scp_ctl.and_then(gp100_acr_readback)?
             } else {
-                pack.tagged(sig_bundle, 0x3d)
-                    .or_else(|| pack.tagged(sig_bundle, 0x39))
+                scp_ctl.unwrap_or(0)
+            };
+            let (tag, fallback) = if (scp_ctl & (1 << 20)) != 0 { (0x39, 0x3d) } else { (0x3d, 0x39) };
+            let sig_rec = pack.tagged(sig_bundle, tag);
+            let sig_rec = if gp100 {
+                sig_rec
+            } else {
+                sig_rec.or_else(|| pack.tagged(sig_bundle, fallback))
             };
             if let Some(sig) = sig_rec {
-                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
-                    for i in 0..16 {
-                        scratch.image[patch_loc + i] = sig.stored[i];
-                    }
+                if sig.stored.len() >= 16
+                    && patch_loc.checked_add(16).is_some_and(|end| end <= img_len)
+                {
+                    scratch.image[patch_loc..patch_loc + 16].copy_from_slice(&sig.stored[..16]);
+                    signature_patched = true;
                 }
             }
         }
     }
+    if gp100 && !signature_patched {
+        return Err(-22);
+    }
 
-    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
-    for _ in 0..10_000 {
-        let dma = guard.read(falcon_base + 0x10c)?;
-        if (dma & 0x6) == 0 {
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(1) };
+    // Wait for Falcon IMEM/DMEM scrubbing idle (DMACTL bits 2:1).
+    let scrubbed = poll_legacy_acr(guard, falcon_base + 0x10c, 0x6, 0, 10_000, gp100)?;
+    if gp100 && !scrubbed {
+        return Err(-110);
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
@@ -1856,14 +1871,43 @@ fn run_legacy_acr_hs_falcon(
     guard.write(falcon_base + 0x040, 0)?;
     guard.write(falcon_base + 0x104, 0)?;
     guard.write(falcon_base + 0x100, 0x2)?;
-    for _ in 0..200_000 {
-        let cpuctl = guard.read(falcon_base + 0x100)?;
-        if (cpuctl & 0x10) != 0 {
-            break;
+    let halted = poll_legacy_acr(guard, falcon_base + 0x100, 0x10, 0x10, 200_000, gp100)?;
+    if gp100 && !halted {
+        return Err(-110);
+    }
+    let mailbox = guard.read(falcon_base + 0x040);
+    if gp100 {
+        mailbox.and_then(gp100_acr_readback)
+    } else {
+        mailbox
+    }
+}
+
+fn gp100_acr_readback(value: u32) -> Result<u32, i32> {
+    if value == u32::MAX || value >> 20 == 0xbad {
+        Err(-5)
+    } else {
+        Ok(value)
+    }
+}
+
+fn poll_legacy_acr(
+    guard: &mut LockedGpuRegisters,
+    reg: u32,
+    mask: u32,
+    expected: u32,
+    attempts: usize,
+    gp100: bool,
+) -> Result<bool, i32> {
+    for _ in 0..attempts {
+        let value = guard.read(reg)?;
+        let value = if gp100 { gp100_acr_readback(value)? } else { value };
+        if (value & mask) == expected {
+            return Ok(true);
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    guard.read(falcon_base + 0x040)
+    Ok(false)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
