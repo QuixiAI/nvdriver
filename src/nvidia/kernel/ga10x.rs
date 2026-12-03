@@ -877,6 +877,12 @@ fn publish_facts(gpu_id: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_hwmon_poll(gpu_id: u32) {
     if !is_ga10x(gpu_id) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            unsafe { nv_rs_rmapi_node_lock() };
+            crate::rmapi_node::poll_legacy_hwmon_locked(gpu_id);
+            unsafe { nv_rs_rmapi_node_unlock() };
+        }
         return;
     }
     unsafe { nv_rs_rmapi_node_lock() };
