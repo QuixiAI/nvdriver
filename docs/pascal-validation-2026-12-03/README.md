@@ -1435,3 +1435,46 @@ P100 serial SHA-256:
 `6a5258c4bf728bb26418256590ac330afa3a655a03758752f61cd107e0636f2f`.
 P104 serial SHA-256:
 `2ab5be32e76490ffa331f19bec2f88c905631653cd5c350cf0c86a102927d924`.
+
+### Physical capacity checkpoints before public runtime
+
+On the exact `7ec91bb5` module used above, the hardware isolation
+probes accessed capacity through the private DEVINIT path. P100
+`handoff-only` accepted live POST `2`, CSTATUS `0x209`, and
+16 GiB at the pre-ACR checkpoint. The verifier observed DMA absent
+and runtime blocked. P104 `stage-only` reached stage 5 with POST
+`2`, CSTATUS `0x208`, and PCI quiet. These results establish a
+difference in initialization state on the same module. They do
+not establish how the public owner can reach or retain that state.
+
+P100 serial SHA-256:
+`4b8e1609aff128b42eedddc711decdf0d76db192aff07bccced585e8a9b0bd2d`.
+P104 serial SHA-256:
+`6a5edfeb32ec99e9f7aae90c3dbd8aeed2f51d507b7cb595b4067131cafd15ef`.
+
+### Sync 41f02168 and physical repeat
+
+Merge `0e73e27f` brings in upstream #388 (system-memory scatterlist
+DMA, UC/WC mappings, and allocation lifetime tracking). In the
+PCI adapter conflict the merge retains local resource ownership
+bookkeeping and the upstream maximum DMA segment setup. In the
+Rust link rule it adds all six upstream references and retains
+the branch's checked UVM allocation entry and Pascal references.
+
+The build passed 1,476 workspace tests with 156 ignored, module
+static checks, 77/77 UVM bridge CRC comparisons, and QEMU EDU
+with and without its emulated IOMMU. Both result gate tests passed.
+
+The exact module was retested on each physical card via VFIO with
+NVIDIA 580.178.04 userspace. Both passed enumeration, then logged
+late CSTATUS zero, no BAR1 USERD binding and `RM_ALLOC 0xc06f = 0x56`.
+Both failed context retention with CUDA 801 before a transfer
+or inference. Both returned to NVIDIA 580.178.04 without host
+reboot and the Nextcloud service remained active.
+
+Module SHA-256:
+`1ef776f43c0352674385345cfd8a17cb33319be8a3b1786313d962307345fab4`.
+P100 serial SHA-256:
+`8c9f81ba823dde7e6c314d6e70befdb28508b423258a95eea322f234e3fe4dc9`.
+P104 serial SHA-256:
+`3a2529e3888952194e87b457b9d7104b2b64fcb04ee101c3edcab17031203800`.
