@@ -63,6 +63,7 @@ int nv_rs_gp104_probe_hold(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *,
 int nv_rs_gp104_probe_abort_clean(struct nv_rs_gp104_probe_owner *);
 int nv_rs_gp104_probe_devinit(struct nv_rs_gp104_probe_owner *);
 int nv_rs_gp104_probe_confirm_post(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *);
+int nv_rs_gp104_probe_confirm_post_after_acr(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *);
 int nv_rs_gp104_probe_publish(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *);
 int nv_rs_gp104_probe_activate(struct nv_rs_gp104_probe_owner *, struct nv_rs_pci *);
 

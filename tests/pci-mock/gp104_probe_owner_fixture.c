@@ -234,6 +234,27 @@ int main(void)
           f.dev.exclusive_bar0 && !f.dev.master && !f.visible && !f.active);
     discard_mock_device(&f);
 
+    start_with_ops(&f, &post_only, true);
+    posted(&f);
+    f.post.mailbox = 0;
+    CHECK(nv_rs_gp104_probe_confirm_post_after_acr(&f.owner, f.owner.pci) == 0);
+    CHECK(f.owner.phase == NV_RS_GP104_PROBE_POSTED);
+    CHECK(nv_rs_gp104_probe_confirm_post(&f.owner, f.owner.pci) == -EIO);
+    discard_mock_device(&f);
+
+    for (unsigned int fault = 0; fault < 2; fault++) {
+        start_with_ops(&f, &post_only, true);
+        posted(&f);
+        f.post.mailbox = 0;
+        if (fault)
+            f.post.cstatus = 0;
+        else
+            f.post.pci_quiet = false;
+        CHECK(nv_rs_gp104_probe_confirm_post_after_acr(&f.owner, f.owner.pci) == -EIO);
+        CHECK(f.owner.phase == NV_RS_GP104_PROBE_QUARANTINED);
+        discard_mock_device(&f);
+    }
+
     start(&f);
     CHECK(nv_rs_gp104_probe_abort_clean(&f.owner) == 0);
     CHECK(f.owner.phase == NV_RS_GP104_PROBE_REFUSED && !f.owner.pci);

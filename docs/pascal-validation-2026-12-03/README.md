@@ -899,3 +899,28 @@ therefore not reached on hardware. The existing full-aperture
 digest remains the admission gate for this run.
 
 Both boards returned to NVIDIA 580.178.04 without a host reboot.
+
+### SEC2 buffer fix and post-ACR handoff
+
+The production preparation regression reproduced the failure with a
+`0x4300`-byte CPU image buffer. The decoder uses another `0x300`
+bytes for temporary signature and metadata handling. Increasing
+the CPU allocation to `0x4600` keeps the staged VRAM image at
+`0x4300`. The real-pack test covers both fuse paths.
+
+The physical `signed-only` retry on module SHA-256
+`aa13ef2e6bfaadbd807cf2197dbce81d80847508940fd03e19a7903cb7fa14ee`
+passed stage 11. The verifier confirmed WPR1
+`[0x1fcd00000, 0x1fcde0000)`. In the next PMU-preparation run,
+the old POST gate rejected a zero mailbox after SEC2, although
+POST and CSTATUS were still valid. The new post-ACR check retains
+PCI quiet, POST and the exact capacity and leaves the original
+DEVINIT mailbox as separate historical evidence. The owner
+fixture passed 798 checks, including invalid capacity, missing
+PCI quiescence and the original DEVINIT mailbox requirement.
+
+A further physical retry reached the stopped-PMU admission gate
+(`stage=17`, `rc=-16`, WPR retained). No FBQ snapshot or bind
+was confirmed. On a refusal, the new read-only notes
+`4c4703e0` through `4c4703e7` report the PMU status and admission
+registers. Both GPUs returned to NVIDIA 580.178.04 in place.

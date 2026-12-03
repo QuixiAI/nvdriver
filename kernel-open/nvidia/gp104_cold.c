@@ -365,6 +365,7 @@ struct gp104_same_owner {
     struct gp104_cold io;
     struct gp104_cold_outcome outcome;
     struct nv_rs_gp104_post_evidence last_post;
+    u32 devinit_mailbox;
     bool post_sampled;
     enum gp104_probe_checkpoint checkpoint;
     u8 *rom;
@@ -457,9 +458,10 @@ static int same_owner_observe_post(void *opaque, struct nv_rs_pci *pci,
 {
     struct gp104_same_owner *s = opaque;
     struct gp104_cold *io = &s->io;
+    bool first_post = s->checkpoint == GP104_EXECUTE;
     int error;
 
-    if (s->checkpoint == GP104_EXECUTE)
+    if (first_post)
         if (s->checkpoint == GP104_EXECUTE)
         s->checkpoint = GP104_POST_READBACK;
     error = pci_snapshot(io->pdev, true);
@@ -471,6 +473,8 @@ static int same_owner_observe_post(void *opaque, struct nv_rs_pci *pci,
     sample->mailbox = readl(io->bar0 + GP104_MAILBOX);
     sample->pci_quiet = !pci_snapshot(io->pdev, true);
     s->last_post = *sample;
+    if (first_post)
+        s->devinit_mailbox = sample->mailbox;
     s->post_sampled = true;
     return 0;
 }
@@ -592,7 +596,7 @@ static int same_owner_after_signed(struct gp104_same_owner *s, struct nv_rs_pci 
         s->checkpoint = GP104_PRIVATE_PMU_BIND;
     else
         s->checkpoint = mode ? GP104_PRIVATE_PMU_PREFLIGHT : GP104_PRIVATE_FECS_REJECTED;
-    error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
+    error = nv_rs_gp104_probe_confirm_post_after_acr(&s->owner, pci);
     if (!error)
         error = nv_rs_gpu_owner_probe_gp104_fecs(s->private_gpu, pci, s->acr_hold, mode);
     pci_error = pci_snapshot(pdev, true);
@@ -682,7 +686,7 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
              s->checkpoint, error, s->owner.phase, s->io.phase, s->io.consumed,
              s->outcome.error, s->io.transport_error, s->io.last_write_reg,
              s->outcome.fb_raw, s->post_sampled, s->last_post.pci_quiet,
-             s->last_post.post, s->last_post.cstatus, s->last_post.mailbox,
+             s->last_post.post, s->last_post.cstatus, s->devinit_mailbox,
              (unsigned long long)s->generation,
              (s->checkpoint == GP104_PRIVATE_ACR_HELD ||
               s->checkpoint == GP104_PRIVATE_FECS_REPLIED ||

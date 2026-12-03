@@ -56,7 +56,8 @@ static int quarantine(struct nv_rs_gp104_probe_owner *owner, int error)
     return error;
 }
 
-static int verify_post(struct nv_rs_gp104_probe_owner *owner, bool devinit_complete)
+static int verify_post(struct nv_rs_gp104_probe_owner *owner,
+                       bool devinit_complete, bool require_quiet)
 {
     struct nv_rs_gp104_post_evidence sample = {0};
     int error;
@@ -71,8 +72,10 @@ static int verify_post(struct nv_rs_gp104_probe_owner *owner, bool devinit_compl
     if (sample.boot0 != GP104_P104_BOOT0 || sample.post != GP104_POSTED ||
         sample.cstatus != GP104_P104_POSTED_FB)
         return -EIO;
+    if (require_quiet && !sample.pci_quiet)
+        return -EIO;
     if (devinit_complete &&
-        (!sample.pci_quiet || sample.mailbox == ~0u ||
+        (sample.mailbox == ~0u ||
          (sample.mailbox >> 20) == 0xbad ||
          !(sample.mailbox & GP104_DEVINIT_DONE)))
         return -EIO;
@@ -107,7 +110,7 @@ int nv_rs_gp104_probe_devinit(struct nv_rs_gp104_probe_owner *owner)
     owner->phase = NV_RS_GP104_PROBE_WRITE_POSSIBLE;
     error = owner->ops->execute(owner->context, owner->pci);
     if (!error)
-        error = verify_post(owner, true);
+        error = verify_post(owner, true, true);
     if (error)
         return quarantine(owner, error);
 
@@ -124,7 +127,23 @@ int nv_rs_gp104_probe_confirm_post(struct nv_rs_gp104_probe_owner *owner,
         return -EBUSY;
     if (owner->pci != pci)
         return -EXDEV;
-    error = verify_post(owner, true);
+    error = verify_post(owner, true, true);
+    return error ? quarantine(owner, error) : 0;
+}
+
+/* The board is still POSTed, but the successful SEC2 transaction may
+ * have changed the PMU mailbox. Keep the PCI quiet and capacity gates.
+ */
+int nv_rs_gp104_probe_confirm_post_after_acr(struct nv_rs_gp104_probe_owner *owner,
+                                            struct nv_rs_pci *pci)
+{
+    int error;
+
+    if (owner->phase != NV_RS_GP104_PROBE_POSTED)
+        return -EBUSY;
+    if (owner->pci != pci)
+        return -EXDEV;
+    error = verify_post(owner, false, true);
     return error ? quarantine(owner, error) : 0;
 }
 
@@ -168,7 +187,7 @@ int nv_rs_gp104_probe_activate(struct nv_rs_gp104_probe_owner *owner,
                    !runtime.scratch_owned || !runtime.fecs_ready))
         error = -EIO;
     if (!error)
-        error = verify_post(owner, false);
+        error = verify_post(owner, false, false);
     if (error)
         return quarantine(owner, error);
 

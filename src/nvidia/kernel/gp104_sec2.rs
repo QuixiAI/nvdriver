@@ -501,7 +501,26 @@ fn bind_private_pmu(
         return Err(-22);
     }
     let place = gp104_pmu_bind::Placement::from_reservation(hold.binding.range).ok_or(-22)?;
-    gp104_pmu_bind::inspect(io).map_err(|_| -16)?;
+    if let Err(status) = gp104_pmu_bind::inspect(io) {
+        use nv_rs_core::gpu::pmu_ls_start as pmu;
+
+        note(pci, 0x4c47_03e0, status.0);
+        for (index, register) in [
+            pmu::REG_10A050,
+            pmu::PMU_BASE + 0x54,
+            pmu::INSTANCE,
+            pmu::PMU_BASE + 0x08,
+            pmu::CPUCTL,
+            pmu::IDLESTATE,
+            pmu::DMACTL,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            note(pci, 0x4c47_03e1 + index as u32, io.regs.read(register).unwrap_or(u32::MAX));
+        }
+        return Err(-16);
+    }
     let tables = place.tables();
     let fbq = place.fbq();
     let span = Range {
