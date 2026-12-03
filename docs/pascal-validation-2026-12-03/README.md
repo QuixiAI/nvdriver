@@ -1121,3 +1121,27 @@ candidate `fde5c60cf0f911c3ba017497f02d8d97c25fb3c0699a6107e87451f17df1f86d`.
 Kernel log SHA-256:
 control `c37691f6c8a573fe826f7270fb57815daff96a325c2d24ad2ec03a97ef9919f6`,
 candidate `87863be883a76bdc4d19caa7ee7e55d99b8cfb47d4c08041a44cad220c03bb73`.
+
+### Physical GP104 stock PMU handshake through the instance write
+
+The P104 VFIO run on `168bcb9` preserved CPUCTL `0x50`, SCTL
+`0x7021`, BOOTVEC `0x5e00`, and the protected WPR. The first
+refusal was `StockAfterInstance` (substage 11), with local status
+`0x40` and terminal stage 19/errno `-5`.
+
+The module wrote INSTANCE `0x401fcaf1` and read `0xc01fcaf1` back,
+a difference of bit 31. IRQ status was `0x8`. BIND_DONE read zero
+and BIND_STATE read `0x008ed03d`, the same phase-5 value observed
+before ACK on stock 580.178.04. The request contained the expected
+`0x401fcaf1` and the attached register was zero. The owner and
+security state still matched. The stricter readback check rejected
+the changed INSTANCE word before ACK. A final instance and
+completion readback are still required.
+
+Module static verification and all 77 UVM CRC matches passed on the
+integrated source. The guest suite passed 39 tests. The isolated
+source passed 1,402 core library tests. Both boards returned to
+NVIDIA 580.178.04 without reboot.
+
+Module SHA-256 `113175599a240f42a4a0e72f0985319622c4c865862bb84fb560f21b52ca2c3a`.
+Serial SHA-256 `dac725aca8b7d6dab18026b6beacb2021347a412dbd1cc1826873c5995f27480`.
