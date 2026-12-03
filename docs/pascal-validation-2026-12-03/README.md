@@ -456,3 +456,23 @@ profile. The guest was staged with module SHA-256
 77800d621919ded939844baf4d007dfd24da7f345f741c493d025e4556534d58.
 No physical PMU startup, FECS response or CUDA run was measured for this
 revision.
+
+## GP104 retained PMU binding outside WPR
+
+The pmu-bind-only guest verifies a PMU instance retained under the same
+PCI owner as signed SEC2 and WPR. RAMIN and tables occupy
+[0x1fcaf1000, 0x1fcaf8000), and the rounded FBQ mapping occupies
+[0x1fcaf8000, 0x1fcd00000). Both are inside the private scratch and the
+FBQ ends at the beginning of WPR. Stage 16 requires the fresh
+instance 0x401fcaf1 and the preceding staging and readback records.
+The PMU remains stopped. The missing GP104 LSF v2 start arguments and
+fresh INIT still gate further use of the queue.
+
+Linux 7.0.0-44: 1347 Rust tests passed (154 ignored), 55 Pascal guest
+tests passed and the signed-archive PMU test passed separately. The
+module static and UVM bridge checks passed, including 77/77 stock
+CRCs. QEMU without PCI passthrough rejected three incomplete or
+conflicting modes and reached PCI selection with the complete mode.
+The guest was prepared with module SHA-256
+e3aeb484bde8c64e229d5e1c3aabdb866489b2188a4313cc8125de80eb1bcebc.
+This revision has no physical GP104 bind, INIT or CUDA result.
