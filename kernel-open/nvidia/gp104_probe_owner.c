@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT
+/* Pre-publication lifecycle for the ordinary GP104 PCI lease. */
+#ifndef NV_RS_PCI_HOST_FIXTURE
+#include <linux/errno.h>
+#endif
+#include "gp104_probe_owner.h"
+
+/* Match the existing dedicated diagnostic and this board's stock VFIO readback. */
+#define GP104_P104_BOOT0 0x134000a1u
+#define GP104_P104_POSTED_FB 0x208u
+#define GP104_POSTED 2u
+#define GP104_DEVINIT_DONE 0x2000u
+
+int nv_rs_gp104_probe_hold(struct nv_rs_gp104_probe_owner *owner,
+                         struct nv_rs_pci *pci,
+                         const struct nv_rs_gp104_probe_ops *ops, void *context)
+{
+    if (owner->phase != NV_RS_GP104_PROBE_EMPTY)
+        return -EBUSY;
+    if (!ops || !ops->observe_cold || !ops->execute || !ops->observe_post ||
+        !ops->publish || !ops->withdraw || !ops->observe_runtime || !ops->activate)
+        return -EINVAL;
+    if (nv_rs_pci_is_removed(pci))
+        return -ENODEV;
+
+    owner->pci = pci;
+    owner->ops = ops;
+    owner->context = context;
+    owner->phase = NV_RS_GP104_PROBE_HELD;
+    return 0;
+}
+
+int nv_rs_gp104_probe_abort_clean(struct nv_rs_gp104_probe_owner *owner)
+{
+    struct nv_rs_pci *pci = owner->pci;
+
+    if (owner->phase != NV_RS_GP104_PROBE_HELD)
+        return -EBUSY;
+    owner->phase = NV_RS_GP104_PROBE_REFUSED;
+    owner->pci = NULL;
+    nv_rs_pci_mark_removed(pci);
+    nv_rs_pci_put(pci);
+    return 0;
+}
+
+static int quarantine(struct nv_rs_gp104_probe_owner *owner, int error)
+{
+    enum nv_rs_gp104_probe_phase previous = owner->phase;
+
+    owner->phase = NV_RS_GP104_PROBE_QUARANTINED;
+    if (previous == NV_RS_GP104_PROBE_PUBLISHING ||
+        previous == NV_RS_GP104_PROBE_PUBLISHED ||
+        previous == NV_RS_GP104_PROBE_ACTIVATING)
+        owner->ops->withdraw(owner->context, owner->pci);
+    return error;
+}
+
+static int verify_post(struct nv_rs_gp104_probe_owner *owner, bool devinit_complete)
+{
+    struct nv_rs_gp104_post_evidence sample = {0};
+    int error;
+
+    if (nv_rs_pci_is_removed(owner->pci))
+        return -ENODEV;
+    error = owner->ops->observe_post(owner->context, owner->pci, &sample);
+    if (error)
+        return error;
+    if (nv_rs_pci_is_removed(owner->pci))
+        return -ENODEV;
+    if (sample.boot0 != GP104_P104_BOOT0 || sample.post != GP104_POSTED ||
+        sample.cstatus != GP104_P104_POSTED_FB)
+        return -EIO;
+    if (devinit_complete &&
+        (!sample.pci_quiet || sample.mailbox == ~0u ||
+         (sample.mailbox >> 20) == 0xbad ||
+         !(sample.mailbox & GP104_DEVINIT_DONE)))
+        return -EIO;
+    return 0;
+}
+
+int nv_rs_gp104_probe_devinit(struct nv_rs_gp104_probe_owner *owner)
+{
+    struct nv_rs_gp104_cold_evidence cold = {0};
+    int error;
+
+    if (owner->phase != NV_RS_GP104_PROBE_HELD)
+        return -EBUSY;
+    if (nv_rs_pci_is_removed(owner->pci))
+        error = -ENODEV;
+    else
+        error = owner->ops->observe_cold(owner->context, owner->pci, &cold);
+    if (!error && (!cold.board_matches || !cold.rom_matches || !cold.pci_quiet ||
+                   !cold.pmu_cold || cold.boot0 != GP104_P104_BOOT0 ||
+                   cold.post || cold.cstatus))
+        error = -EIO;
+    if (!error && nv_rs_pci_is_removed(owner->pci))
+        error = -ENODEV;
+    if (error) {
+        nv_rs_gp104_probe_abort_clean(owner);
+        return error;
+    }
+
+    /* Even an error on the first write can leave a partly changed device. */
+    owner->phase = NV_RS_GP104_PROBE_WRITE_POSSIBLE;
+    error = owner->ops->execute(owner->context, owner->pci);
+    if (!error)
+        error = verify_post(owner, true);
+    if (error)
+        return quarantine(owner, error);
+
+    owner->phase = NV_RS_GP104_PROBE_POSTED;
+    return 0;
+}
+
+int nv_rs_gp104_probe_publish(struct nv_rs_gp104_probe_owner *owner,
+                            struct nv_rs_pci *pci)
+{
+    int error;
+
+    if (owner->phase != NV_RS_GP104_PROBE_POSTED)
+        return -EBUSY;
+    if (owner->pci != pci)
+        return -EXDEV;
+    /* A second independent sample must still match before visibility. */
+    error = verify_post(owner, true);
+    if (error)
+        return quarantine(owner, error);
+
+    owner->phase = NV_RS_GP104_PROBE_PUBLISHING;
+    error = owner->ops->publish(owner->context, owner->pci);
+    if (!error && nv_rs_pci_is_removed(owner->pci))
+        error = -ENODEV;
+    if (error)
+        return quarantine(owner, error);
+    owner->phase = NV_RS_GP104_PROBE_PUBLISHED;
+    return 0;
+}
+
+int nv_rs_gp104_probe_activate(struct nv_rs_gp104_probe_owner *owner,
+                             struct nv_rs_pci *pci)
+{
+    struct nv_rs_gp104_runtime_evidence runtime = {0};
+    int error;
+
+    if (owner->phase != NV_RS_GP104_PROBE_PUBLISHED)
+        return -EBUSY;
+    if (owner->pci != pci)
+        return -EXDEV;
+
+    if (nv_rs_pci_is_removed(owner->pci))
+        return quarantine(owner, -ENODEV);
+    error = owner->ops->observe_runtime(owner->context, owner->pci, &runtime);
+    if (!error && (!runtime.wpr_matches || !runtime.acr_halted ||
+                   !runtime.scratch_owned || !runtime.fecs_ready))
+        error = -EIO;
+    if (!error)
+        error = verify_post(owner, false);
+    if (error)
+        return quarantine(owner, error);
+
+    owner->phase = NV_RS_GP104_PROBE_ACTIVATING;
+    error = owner->ops->activate(owner->context, owner->pci);
+    if (!error && nv_rs_pci_is_removed(owner->pci))
+        error = -ENODEV;
+    if (error)
+        return quarantine(owner, error);
+    owner->phase = NV_RS_GP104_PROBE_ACTIVE;
+    return 0;
+}

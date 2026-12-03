@@ -433,18 +433,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
+pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys_checked(
     va_space: u64,
     length: u64,
     page_phys_list: *const u64,
     page_count: u64,
     gpu_va_out: *mut u64,
     alloc_info: *mut UvmGpuAllocInfo,
+    retain_backing: *mut bool,
 ) -> u32 {
     unsafe {
-        if gpu_va_out.is_null() || alloc_info.is_null() {
+        if gpu_va_out.is_null() || alloc_info.is_null() || retain_backing.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        *retain_backing = false;
         if page_count > 0 && page_phys_list.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
@@ -454,6 +456,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
         };
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let previous_alloc_info = *alloc_info;
         match iface.memory_alloc_sys(va_space, length, &mut *alloc_info) {
             Ok(va) => {
                 if !page_phys_list.is_null() && page_count_usize > 0 {
@@ -461,8 +464,27 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
                             let pages =
                                 core::slice::from_raw_parts(page_phys_list, page_count_usize);
-                            let _ =
-                                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages);
+                            use crate::rmapi_engine::UvmPageMapError;
+
+                            if let Err(error) =
+                                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages)
+                            {
+                                *alloc_info = previous_alloc_info;
+                                if matches!(error, UvmPageMapError::BackingMayBeMapped(_)) {
+                                    // Keep the private allocation record until VA space
+                                    // teardown. The bridge keeps its backing even then.
+                                    *retain_backing = true;
+                                } else {
+                                    iface.memory_free(va_space, va);
+                                }
+                                return match error {
+                                    UvmPageMapError::Unavailable => nv_rs_core::uvm::status::INVALID_STATE.0,
+                                    UvmPageMapError::NoMemory => 0x51,
+                                    UvmPageMapError::GpuLost => 0x0f,
+                                    UvmPageMapError::BackingMayBeMapped(status)
+                                    | UvmPageMapError::Rejected(status) => status.0,
+                                };
+                            }
                         }
                     }
                 }

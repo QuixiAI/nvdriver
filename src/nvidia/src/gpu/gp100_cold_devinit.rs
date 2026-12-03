@@ -121,8 +121,21 @@ fn validate_app(app: PmuApplication<'_>, expected: u8) -> Result<(), PlanError> 
 fn validate(plan: &LoadPlan<'_>) -> Result<(), PlanError> {
     validate_app(plan.devinit, DEVINIT_TYPE)?;
     validate_app(plan.pre_os, PRE_OS_TYPE)?;
-    validate_region(plan.tables)?;
-    validate_region(plan.scripts)?;
+    validate_upload(plan.tables, plan.tables_upload)?;
+    validate_upload(plan.scripts, plan.scripts_upload)?;
+    Ok(())
+}
+
+fn validate_upload(exact: Region<'_>, upload: Region<'_>) -> Result<(), PlanError> {
+    if upload.bytes.is_empty()
+        || upload.bytes.len() & 3 != 0
+        || upload.logical != exact.logical
+        || upload.physical != exact.physical
+        || upload.bytes.len() != (exact.bytes.len() + 3) & !3
+        || !upload.bytes.starts_with(exact.bytes)
+    {
+        return Err(PlanError::DestinationOverflow);
+    }
     Ok(())
 }
 
@@ -238,14 +251,14 @@ pub fn run<T: Transport>(
         transport,
         Phase::DevinitArguments,
         tables,
-        plan.tables.bytes,
+        plan.tables_upload.bytes,
     )?;
     let scripts = argument_destination(transport, plan.devinit, 0x10)?;
     load_dmem(
         transport,
         Phase::DevinitArguments,
         scripts,
-        plan.scripts.bytes,
+        plan.scripts_upload.bytes,
     )?;
 
     transport.phase(Phase::DevinitExecute);

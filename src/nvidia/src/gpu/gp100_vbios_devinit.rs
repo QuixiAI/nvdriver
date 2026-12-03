@@ -49,7 +49,11 @@ pub struct LoadPlan<'a> {
     pub pre_os: PmuApplication<'a>,
     pub devinit: PmuApplication<'a>,
     pub tables: Region<'a>,
+    /// DWORD-rounded ROM bytes consumed by Nouveau `pmu_data` for `tables`.
+    pub tables_upload: Region<'a>,
     pub scripts: Region<'a>,
+    /// DWORD-rounded ROM bytes consumed by Nouveau `pmu_data` for `scripts`.
+    pub scripts_upload: Region<'a>,
 }
 
 fn slice(bytes: &[u8], at: usize, len: usize) -> Result<&[u8], Error> {
@@ -292,6 +296,16 @@ pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
     if tables_len == 0 || scripts_len == 0 {
         return Err(Error::BadInitData);
     }
+    let tables = map.region(tables_at, tables_len)?;
+    let scripts = map.region(scripts_at, scripts_len)?;
+    let tables_upload = map.region(
+        tables_at,
+        tables_len.checked_add(3).ok_or(Error::Truncated)? & !3,
+    )?;
+    let scripts_upload = map.region(
+        scripts_at,
+        scripts_len.checked_add(3).ok_or(Error::Truncated)? & !3,
+    )?;
     Ok(LoadPlan {
         legacy_bytes: map.legacy,
         efi_bytes: map.efi,
@@ -300,8 +314,10 @@ pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
         pmu_table: table,
         pre_os: pre_os.ok_or(Error::MissingApplication)?,
         devinit: devinit.ok_or(Error::MissingApplication)?,
-        tables: map.region(tables_at, tables_len)?,
-        scripts: map.region(scripts_at, scripts_len)?,
+        tables,
+        tables_upload,
+        scripts,
+        scripts_upload,
     })
 }
 

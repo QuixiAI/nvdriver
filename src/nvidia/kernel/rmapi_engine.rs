@@ -442,6 +442,20 @@ struct PascalUserdBar1 {
 }
 
 /// Live hardware state of one initialized GPU behind the RM API node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlbInvalidateError {
+    BusLost,
+    NoAck,
+}
+
+pub(crate) enum UvmPageMapError {
+    Unavailable,
+    NoMemory,
+    GpuLost,
+    BackingMayBeMapped(NvStatus),
+    Rejected(NvStatus),
+}
+
 pub struct LiveEngine {
     pub active: bool,
     pub gpu_id: u32,
@@ -484,6 +498,7 @@ pub struct LiveEngine {
     pub used_runlists: u32,
     pascal_tlb_before_submit: Option<(u32, u32)>,
     first_pascal_submit_recorded: bool,
+    uvm_page_map_poisoned: Option<NvStatus>,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
@@ -562,6 +577,7 @@ impl LiveEngine {
             used_runlists: 0,
             pascal_tlb_before_submit: None,
             first_pascal_submit_recorded: false,
+            uvm_page_map_poisoned: None,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
@@ -1115,15 +1131,21 @@ impl LiveEngine {
     /// Maps an arbitrary list of 4 KiB sysmem physical page addresses (`page_phys`)
     /// into a UVM VA space's `pde0` and invalidates the GV100 MMU TLB for `pde3`.
     #[inline(never)]
-    pub fn uvm_map_pages(
+    pub(crate) fn uvm_map_pages(
         &mut self,
         pde3: u64,
         pde0: u64,
         va_base: u64,
         page_phys: &[u64],
-    ) -> Option<()> {
+    ) -> Result<(), UvmPageMapError> {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 || page_phys.is_empty() {
-            return None;
+            return Err(UvmPageMapError::Unavailable);
+        }
+        if let Some(error) = self.uvm_page_map_poisoned {
+            return Err(UvmPageMapError::Rejected(error));
+        }
+        if self.read_pascal_register(0x10_0c80).is_none() {
+            return Err(UvmPageMapError::GpuLost);
         }
         // PTE flags: VALID=1 | SYS_COH=2<<1 | VOL=1<<3 = 0x0d.
         let pte_flags: u64 = 0x0d;
@@ -1140,7 +1162,13 @@ impl LiveEngine {
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
+                let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
+                    if mapped != 0 {
+                        self.uvm_page_map_poisoned = Some(status::NO_MEMORY);
+                        return Err(UvmPageMapError::BackingMayBeMapped(status::NO_MEMORY));
+                    }
+                    return Err(UvmPageMapError::NoMemory);
+                };
                 self.pramin_zero(page, 0x1000);
                 self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
                 page
@@ -1151,9 +1179,15 @@ impl LiveEngine {
             }
             mapped += chunk;
         }
-        self.flush_bus();
-        self.flush_tlb(pde3);
-        Some(())
+        if let Err(error) = self.flush_bus_checked(true).and_then(|()| self.invalidate_tlb(pde3, true)) {
+            let status = match error {
+                TlbInvalidateError::BusLost => NvStatus(0x0f), // NV_ERR_GPU_IS_LOST
+                TlbInvalidateError::NoAck => NvStatus(0x65), // NV_ERR_TIMEOUT
+            };
+            self.uvm_page_map_poisoned = Some(status);
+            return Err(UvmPageMapError::BackingMayBeMapped(status));
+        }
+        Ok(())
     }
 
     /// Lazily allocates the GV100 MMU v2 `PDE3` root page directory for the RM-managed
@@ -1790,6 +1824,7 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.pascal_tlb_before_submit = None;
         self.first_pascal_submit_recorded = false;
+        self.uvm_page_map_poisoned = None;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
@@ -2761,8 +2796,31 @@ impl LiveEngine {
     /// - Volta (`GV100`): existing exact GV100 sequence (unchanged).
     #[inline(never)]
     pub fn flush_tlb(&mut self, pdb_phys: u64) {
+        let _ = self.invalidate_tlb(pdb_phys, false);
+    }
+
+    fn flush_bus_checked(&self, require_ack: bool) -> Result<(), TlbInvalidateError> {
+        self.write_pascal_register(BUS_FLUSH_REG, 1)
+            .map_err(|_| TlbInvalidateError::BusLost)?;
+        for _ in 0..10_000 {
+            let value = self.read_invalidate_register(BUS_FLUSH_REG)?;
+            if value & 1 == 0 {
+                return Ok(());
+            }
+        }
+        if require_ack { Err(TlbInvalidateError::NoAck) } else { Ok(()) }
+    }
+
+    fn read_invalidate_register(&self, reg: u64) -> Result<u32, TlbInvalidateError> {
+        self.read_pci_checked(reg)
+            .filter(|&value| value != u32::MAX)
+            .ok_or(TlbInvalidateError::BusLost)
+    }
+
+    #[inline(never)]
+    fn invalidate_tlb(&mut self, pdb_phys: u64, require_ack: bool) -> Result<(), TlbInvalidateError> {
         if !self.active || pdb_phys == 0 {
-            return;
+            return Ok(());
         }
         let pdb_in_vram = pdb_phys >= self.vram_floor
             && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
@@ -2779,10 +2837,9 @@ impl LiveEngine {
                     ack_type: 1,
                 });
                 for op in ops {
-                    self.exec_legacy_mmio(op);
+                    self.exec_invalidate_mmio(op, require_ack)?;
                 }
-                self.flush_bus();
-                return;
+                return self.flush_bus_checked(require_ack);
             }
             EngineArchMode::Pascal(_) => {
                 let ops =
@@ -2809,33 +2866,67 @@ impl LiveEngine {
                             0x4c47_7902 // Poll exhausted.
                         };
                         self.pascal_tlb_before_submit = Some((note, value));
+                        Self::invalidate_poll_result(value, readable, mask, expect, require_ack)?;
                     } else {
-                        self.exec_legacy_mmio(op);
+                        self.exec_invalidate_mmio(op, require_ack)?;
                     }
                 }
-                self.flush_bus();
-                return;
+                return self.flush_bus_checked(require_ack);
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
-        for _ in 0..10_000 {
-            if self.rd32(0x10_0c80) & 0x00ff_0000 != 0 {
-                break;
-            }
-        }
+        self.wait_invalidate_bits(0x00ff_0000, require_ack)?;
         let lo = (((pdb_phys >> 12) as u32) << 4) | 0x2;
         let hi = ((pdb_phys >> 40) & 0xf_ffff) as u32;
-        self.wr32(0x10_0cb8, lo);
-        self.wr32(0x10_0cec, hi);
-        self.wr32(0x10_0cbc, 0x8000_00c3);
+        self.write_pascal_register(0x10_0cb8, lo).map_err(|_| TlbInvalidateError::BusLost)?;
+        self.write_pascal_register(0x10_0cec, hi).map_err(|_| TlbInvalidateError::BusLost)?;
+        self.write_pascal_register(0x10_0cbc, 0x8000_00c3).map_err(|_| TlbInvalidateError::BusLost)?;
+        self.wait_invalidate_bits(0x8000, require_ack)?;
+        // GV100 requires 2 post-invalidate membars to flush HSHUB (`uvm_volta.c:73-76`, bug 1975028).
+        self.flush_bus_checked(require_ack)?;
+        self.flush_bus_checked(require_ack)
+    }
+
+    fn exec_invalidate_mmio(&self, op: MmioOp, require_ack: bool) -> Result<(), TlbInvalidateError> {
+        match op {
+            MmioOp::Write32 { reg, val } => self
+                .write_pascal_register(u64::from(reg), val)
+                .map_err(|_| TlbInvalidateError::BusLost),
+            MmioOp::Poll32 { reg, mask, expect } => {
+                let (value, readable) = self.poll_legacy_mmio(reg, mask, expect);
+                Self::invalidate_poll_result(value, readable, mask, expect, require_ack)
+            }
+            MmioOp::Read32 { reg } => self.read_invalidate_register(u64::from(reg)).map(|_| ()),
+        }
+    }
+
+    fn invalidate_poll_result(
+        value: u32,
+        readable: bool,
+        mask: u32,
+        expect: u32,
+        require_ack: bool,
+    ) -> Result<(), TlbInvalidateError> {
+        if !readable || value == u32::MAX || (require_ack && value >> 20 == 0xbad) {
+            Err(TlbInvalidateError::BusLost)
+        } else if require_ack && (value & mask) != expect {
+            Err(TlbInvalidateError::NoAck)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wait_invalidate_bits(&self, mask: u32, require_ack: bool) -> Result<(), TlbInvalidateError> {
         for _ in 0..10_000 {
-            if self.rd32(0x10_0c80) & 0x8000 != 0 {
-                break;
+            let value = self.read_invalidate_register(0x10_0c80)?;
+            if require_ack && value >> 20 == 0xbad {
+                return Err(TlbInvalidateError::BusLost);
+            }
+            if value & mask != 0 {
+                return Ok(());
             }
         }
-        // GV100 requires 2 post-invalidate membars to flush HSHUB (`uvm_volta.c:73-76`, bug 1975028).
-        self.flush_bus();
-        self.flush_bus();
+        if require_ack { Err(TlbInvalidateError::NoAck) } else { Ok(()) }
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.
@@ -2860,7 +2951,7 @@ impl LiveEngine {
             value = 0;
             readable = !self.pci.is_null()
                 && unsafe { nv_rs_pci_read32(self.pci, u64::from(reg), &mut value) } == 0;
-            if (value & mask) == expect {
+            if !readable || value == u32::MAX || (value & mask) == expect {
                 break;
             }
         }
@@ -3326,6 +3417,7 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.pascal_tlb_before_submit = None;
         self.first_pascal_submit_recorded = false;
+        self.uvm_page_map_poisoned = None;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {

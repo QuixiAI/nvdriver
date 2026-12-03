@@ -2227,10 +2227,11 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     pde0: u64,
     va_base: u64,
     page_phys: &[u64],
-) -> Option<()> {
+) -> Result<(), super::rmapi_engine::UvmPageMapError> {
     unsafe {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
+            .by_gpu_mut(gpu_id)
+            .ok_or(super::rmapi_engine::UvmPageMapError::Unavailable)?
             .uvm_map_pages(pde3, pde0, va_base, page_phys)
     }
 }
@@ -2242,8 +2243,8 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     _pde0: u64,
     _va_base: u64,
     _page_phys: &[u64],
-) -> Option<()> {
-    None
+) -> Result<(), super::rmapi_engine::UvmPageMapError> {
+    Err(super::rmapi_engine::UvmPageMapError::Unavailable)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
