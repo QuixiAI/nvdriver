@@ -279,7 +279,6 @@ impl VbiosVoltConfig {
             if !(1..=5).contains(&entry[0]) {
                 continue;
             }
-            let d0 = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
             let d1 = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
             let d2 = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
             let d3 = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
@@ -333,11 +332,7 @@ pub fn write_volt_device_pwm_entry(
     };
     put(0x0c, config.min_uv); // vb+0x878
     put(0x10, config.max_uv); // vb+0x87c
-    let step = if config.pwm_period == 0 {
-        0
-    } else {
-        config.range_uv / config.pwm_period
-    };
+    let step = config.range_uv.checked_div(config.pwm_period).unwrap_or(0);
     put(0x14, step); // vb+0x900
     put(0x18, 0); // vb+0x904
     put(0x1c, config.pwm_period); // vb+0x908
