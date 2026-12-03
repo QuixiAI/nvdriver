@@ -26,6 +26,19 @@ pub enum Error {
     Changed,
 }
 
+/// Select the packed GP100 HS signature from the authoritative PMU debug fuse.
+/// The caller deliberately gets no fallback tag: a failed register read is a
+/// hard error before any firmware upload or Falcon start.
+pub fn signed_acr_tag<B: RegisterIo>(io: &mut B) -> Result<u32, NvStatus> {
+    let mut tap = SelectorTap { io, raw: None };
+    let debug = firmware_signature::read_debug_fuse(&mut tap)?;
+    let raw = tap.raw.ok_or(NvStatus(5))?;
+    if !sane(raw) {
+        return Err(NvStatus(5));
+    }
+    Ok(if debug { 0x39 } else { 0x3d })
+}
+
 struct SelectorTap<'a, B> {
     io: &'a mut B,
     raw: Option<u32>,
@@ -121,6 +134,64 @@ mod tests {
     fn debug_selector_uses_bit_twenty() {
         let mut io = fake(1 << 20);
         assert_eq!(capture_pair(&mut io).unwrap().debug_signature, 1);
+        assert_eq!(io.writes, 0);
+    }
+
+    #[test]
+    fn signed_acr_tag_uses_verified_gp100_register_without_fallback() {
+        struct Selector { value: u32, reads: usize, writes: usize }
+        impl RegisterIo for Selector {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                assert_eq!(offset, PMU_DEBUG);
+                self.reads += 1;
+                Ok(self.value)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        let mut production = Selector { value: 0x2, reads: 0, writes: 0 };
+        assert_eq!(signed_acr_tag(&mut production), Ok(0x3d));
+        assert_eq!(production.reads, 1);
+        assert_eq!(production.writes, 0);
+
+        let mut debug = Selector { value: 1 << 20, reads: 0, writes: 0 };
+        assert_eq!(signed_acr_tag(&mut debug), Ok(0x39));
+        assert_eq!(debug.reads, 1);
+        assert_eq!(debug.writes, 0);
+    }
+
+    #[test]
+    fn signed_acr_tag_propagates_selector_read_failure() {
+        struct Failed;
+        impl RegisterIo for Failed {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                assert_eq!(offset, PMU_DEBUG);
+                Err(NvStatus(5))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                panic!("selector proof must not write")
+            }
+        }
+        assert_eq!(signed_acr_tag(&mut Failed), Err(NvStatus(5)));
+    }
+
+    #[test]
+    fn signed_acr_tag_rejects_bad_selector_without_fallback() {
+        struct Bad { writes: usize }
+        impl RegisterIo for Bad {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                assert_eq!(offset, PMU_DEBUG);
+                Ok(0xbadf_3000)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        let mut io = Bad { writes: 0 };
+        assert_eq!(signed_acr_tag(&mut io), Err(NvStatus(5)));
         assert_eq!(io.writes, 0);
     }
 

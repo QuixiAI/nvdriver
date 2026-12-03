@@ -1810,13 +1810,14 @@ fn run_legacy_acr_hs_falcon_staged(
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let scp_ctl = guard.read(falcon_base + 0x1008);
-            let scp_ctl = if gp100 {
-                scp_ctl.and_then(gp100_acr_readback)?
+            let (tag, fallback) = if gp100 {
+                let tag = nv_rs_core::gpu::gp100_signature_selector::signed_acr_tag(guard)
+                    .map_err(|_| -5)?;
+                (tag, if tag == 0x39 { 0x3d } else { 0x39 })
             } else {
-                scp_ctl.unwrap_or(0)
+                let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
+                if (scp_ctl & (1 << 20)) != 0 { (0x39, 0x3d) } else { (0x3d, 0x39) }
             };
-            let (tag, fallback) = if (scp_ctl & (1 << 20)) != 0 { (0x39, 0x3d) } else { (0x3d, 0x39) };
             let sig_rec = pack.tagged(sig_bundle, tag);
             let sig_rec = if gp100 {
                 sig_rec
