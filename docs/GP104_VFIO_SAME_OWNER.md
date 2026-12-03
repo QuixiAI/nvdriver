@@ -177,8 +177,9 @@ means the lease was retained. Runtime admission is reported separately.
 | 2 | Cold snapshot, ROM or inspect refused; lease quarantined |
 | 3 | DEVINIT provider failed; use phase, consumed, core_error, io and last_write |
 | 4 | Independent POST/mailbox/CSTATUS readback failed; lease quarantined |
-| 5 | POST/mailbox and raw CSTATUS 0x208 confirmed twice; WPR/ACR/FECS gate is unavailable, rc=-EOPNOTSUPP |
+| 5 | POST/mailbox and raw CSTATUS 0x208 confirmed; private generation verified; scratch unavailable, rc=-EOPNOTSUPP |
 | 6 | AER or remove made the retained lease inaccessible |
+| 7 | Private GPU preparation or generation verification failed after POST |
 
 The branch stops before the existing scratch/WPR path even at stage 5.
 The P104 scratch transaction, verified ACR/FECS continuation and
@@ -238,8 +239,8 @@ permits the caller to release the restored scratch transaction.
 The allocator reservation remains the caller's responsibility.
 The production PRAMIN backend still has no verified GP104 detach
 callback, and the same-owner PCI probe has no live signed ACR
-load/retire transport or registered scratch lease. Its existing
-POST-only stage 5 remains in effect. The ACR stage numbers above
+load/retire transport or registered scratch lease. Stage 5 now records
+verified POST and the private generation. The ACR stage numbers above
 come from the offline gate and are a separate namespace.
 The gate neither asks for FECS nor grants runtime admission.
 

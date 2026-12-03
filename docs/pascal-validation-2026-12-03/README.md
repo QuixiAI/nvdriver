@@ -305,3 +305,20 @@ archival replay and the GP100 owner and PIO suites (16 and 13 tests).
 The kernel module and UVM bridge checks passed. The main module SHA-256
 was `3265b28db485c6858102002ffce9943450a6afe550823c35c133e7bc61cabdea`.
 No physical GPU run was performed for this update.
+
+## GP104 private ownership checkpoint
+
+The diagnostic keeps a private GPU generation on the same BAR0 lease after
+verified POST, with bus mastering disabled. The guest verifier now accepts
+stage 5 only with a nonzero generation, an explicit unregistered scratch
+result and a blocked runtime. Public RM/UVM lookup cannot see the private
+generation. The guest image was staged for the exact module, with SHA-256
+971c71ea8b7de2fc92480261f121d5f1509090fa895948dd889c43aba7dc08ab.
+
+On Linux 7.0.0-44: 1335 Rust tests passed (152 ignored in the standard run),
+14 private-registry fixture tests and 26 guest tests passed, and the archive
+replay with the 12-record pack passed separately. The module static check
+and the UVM bridge check passed, with 77/77 stock CRC matches. The guest
+image was not booted on a physical GPU for this revision. A reservation
+shared by the engine, RM and UVM allocators is still required before
+starting signed SEC2 and testing FECS on this private generation.
