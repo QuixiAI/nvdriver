@@ -67,9 +67,9 @@ impl Group {
 /// 17-19 is posted by `runtime_pmu_volt_init_and_scale` after this list.
 pub const PERF_PMGR_SEQUENCE: [Group; 9] = [
     Group::new(UNIT_PERF, 0x1c, 0x001d_1130, 0x10, 0x420),
-    Group::new(UNIT_PERF, 0x1c, 0x001c_0200, 0x10, 0x420),
-    Group::new(UNIT_PERF, 0x1b, 0x001a_23b0, 0x40, 0x110),
-    Group::new(UNIT_PERF, 0x19, 0x0015_a2a0, 0x30, 0x1e0),
+    Group::new(UNIT_PERF, 0x1b, 0x001c_0200, 0x10, 0x110),
+    Group::new(UNIT_PERF, 0x19, 0x001a_23b0, 0x40, 0x1e0),
+    Group::new(UNIT_PERF, 0x1a, 0x0015_a2a0, 0x30, 0x110),
     Group::new(pmu_pmgr::UNIT_PMGR, 0x2a, 0x0001_b6e0, 0x10, 0x10),
     Group::new(
         pmu_pmgr::UNIT_PMGR,
@@ -134,9 +134,26 @@ mod tests {
         assert_eq!(PERF_PMGR_SEQUENCE[0].unit, UNIT_PERF);
         assert_eq!(PERF_PMGR_SEQUENCE[0].class_id, 0x1c);
         assert_eq!(PERF_PMGR_SEQUENCE[0].surface, 0x001d_1130);
+        assert_eq!(PERF_PMGR_SEQUENCE[1].class_id, 0x1b);
         assert_eq!(PERF_PMGR_SEQUENCE[1].surface, 0x001c_0200);
-        assert_eq!(PERF_PMGR_SEQUENCE[2].class_id, 0x1b);
-        assert_eq!(PERF_PMGR_SEQUENCE[3].class_id, 0x19);
+        assert_eq!(PERF_PMGR_SEQUENCE[2].class_id, 0x19);
+        assert_eq!(PERF_PMGR_SEQUENCE[2].surface, 0x001a_23b0);
+        assert_eq!(PERF_PMGR_SEQUENCE[3].class_id, 0x1a);
+        assert_eq!(PERF_PMGR_SEQUENCE[3].surface, 0x0015_a2a0);
+        // The recorded stock stream is the source of truth; the legacy
+        // scaffold must not drift from the VBIOS-built tables.
+        for (index, group) in PERF_PMGR_SEQUENCE.iter().enumerate() {
+            assert_eq!(
+                group.class_id,
+                crate::gpu::gv100_pmu_tables::GROUPS[index].class,
+                "class {index}"
+            );
+            assert_eq!(
+                group.surface,
+                crate::gpu::gv100_pmu_tables::GROUPS[index].surface,
+                "surface {index}"
+            );
+        }
         assert_eq!(PERF_PMGR_SEQUENCE[4].unit, pmu_pmgr::UNIT_PMGR);
         assert_eq!(PERF_PMGR_SEQUENCE[4].class_id, 0x2a);
         assert_eq!(PERF_PMGR_SEQUENCE[5].class_id, pmu_pmgr::CLASS_PWR_EQUATION);
