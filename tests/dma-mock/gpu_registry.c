@@ -1,5 +1,9 @@
 #define nv_rs_pci_is_removed mock_pci_is_removed
+#define nv_rs_pci_read32 mock_pci_read32
+#define nv_rs_pci_write32 mock_pci_write32
 #include "ffi.c"
+#undef nv_rs_pci_read32
+#undef nv_rs_pci_write32
 #undef nv_rs_pci_is_removed
 static pthread_mutex_t registry_lock=PTHREAD_MUTEX_INITIALIZER;
 unsigned long nv_rs_gpu_registry_lock(void)

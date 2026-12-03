@@ -45,6 +45,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "gpu_bridge.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
@@ -3237,10 +3238,15 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .revision = pdev->revision, .boot0 = boot0,
     };
     struct nv_rs_rmapi_gpu_node *node;
+    u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
     int minor, result;
     if (!nv_rs_rmapi_state)
         return -ENODEV;
     mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_gpu_registry_private_p104(gpu_id)) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        return -EBUSY;
+    }
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
     if (minor >= NV_RS_RMAPI_MAX_GPUS || (minor >= 0 && nv_rs_rmapi_gpu_nodes[minor].live)) {
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
@@ -3264,7 +3270,6 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     node->minor_index = minor;
     {
         unsigned long flags;
-        u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
         node->generation = nv_rs_gpu_slot_activate((u32)minor, gpu_id,
                                                    gpu.bar0, gpu.bar0_size,
                                                    gpu.bar1, gpu.bar1_size);

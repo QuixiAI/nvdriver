@@ -1,22 +1,50 @@
 #![allow(dead_code)]
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
+#[path = "../../src/nvidia/kernel/gp104_preflight.rs"]
+mod gp104_preflight;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
 #[path = "../../src/nvidia/kernel/gpu_registry.rs"]
 mod registry;
-// This fixture has no allocator or UVM. An unexpected call from a
-// private slot into either backend is a test failure.
-mod gp104_preflight {
-    pub fn registered_range(_: u64) -> Option<nv_rs_core::mmu::vram::Range> {
-        panic!("registry fixture has no GP104 allocator")
+use registry as gpu_registry;
+
+mod rmapi_node {
+    pub unsafe fn gp104_private_rm_clean(_: u32) -> bool {
+        super::ISSUERS.load(super::Ordering::Acquire) & 1 == 0
+    }
+
+    pub unsafe fn gp104_scratch_rm_clean(_: u32) -> Result<(), i32> {
+        panic!("private fixture must not require a published RM row")
+    }
+
+    pub unsafe fn gp104_preflight_pci_id(_: u32) -> Result<u32, i32> {
+        panic!("private fixture must not use a public PCI ID source")
+    }
+}
+
+mod uvm_node {
+    pub unsafe fn gp104_scratch_vm_clean(_: u32) -> bool {
+        super::ISSUERS.load(super::Ordering::Acquire) & 2 == 0
     }
 }
 
 mod uvm_interface_ffi {
     pub fn retire_gp104_scratch(_: nv_rs_core::uvm::interface_dispatch::PmaOwner) {
-        panic!("registry fixture has no UVM descriptor")
+        panic!("registry fixture has no published UVM descriptor")
     }
+
+    pub unsafe fn gp104_scratch_pma_clean(_: u32) -> bool {
+        super::ISSUERS.load(super::Ordering::Acquire) & 4 == 0
+    }
+}
+
+mod adapter_start {
+    pub fn effective_vram_limit_mb(_: *mut super::c_void) -> u32 {
+        super::LIMIT_MB.load(super::Ordering::Acquire) as u32
+    }
+
+    pub fn report_pascal_register(_: &mut super::gpu::LockedGpuRegisters, _: u32, _: u32, _: u32) {}
 }
 
 use core::{ffi::c_void, mem::MaybeUninit, ptr};
@@ -32,6 +60,77 @@ unsafe extern "C" {
     fn fixture_pci_remove(pci: *mut c_void);
     fn fixture_dma_users(pci: *mut c_void) -> u32;
 }
+static ISSUERS: AtomicUsize = AtomicUsize::new(0);
+static LIMIT_MB: AtomicUsize = AtomicUsize::new(0);
+const WPR: u64 = nv_rs_core::gpu::acr_wpr_region::INDEXED_REGISTER as u64;
+const POST: u64 = nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+const CSTATUS: u64 = nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE as u64;
+
+struct Registers {
+    selector: u32,
+    select_count: u32,
+    fail_restore: bool,
+}
+static REGISTERS: Mutex<Registers> = Mutex::new(Registers {
+    selector: 0,
+    select_count: 0,
+    fail_restore: false,
+});
+
+unsafe extern "C" {
+    fn mock_pci_read32(pci: *mut c_void, offset: u64, out: *mut u32) -> i32;
+    fn mock_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, out: *mut u32) -> i32 {
+    let value = match offset {
+        POST => nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT,
+        CSTATUS => 0x208, // exact P104 post-DEVINIT measurement
+        WPR => REGISTERS.lock().unwrap().selector,
+        _ => return unsafe { mock_pci_read32(pci, offset, out) },
+    };
+    unsafe { out.write(value) };
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32 {
+    if offset != WPR {
+        return unsafe { mock_pci_write32(pci, offset, value) };
+    }
+    let mut regs = REGISTERS.lock().unwrap();
+    regs.select_count += 1;
+    if regs.fail_restore && value == 0 {
+        return -5;
+    }
+    regs.selector = value;
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_gp104_scratch_preflight_mb() -> u32 {
+    16
+}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_gp104_scratch_confirmed_fb_mb() -> u32 {
+    8192
+}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_rmapi_node_lock() {}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_rmapi_node_unlock() {}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_uvm_preflight_lock() {}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_uvm_preflight_unlock() {}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_rm_api_lock() {}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_rm_api_unlock() {}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_bringup_note(_: *mut c_void, _: u32, _: u32) {}
+
 struct Cleanup {
     gpu: *mut MaybeUninit<gpu::KernelGpu>,
     pci: *mut c_void,
@@ -105,7 +204,11 @@ impl Prepared {
                 0
             );
             assert_eq!(
-                gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 7, 26, 3, 5, 0),
+                if private {
+                    gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 3, 0, 0, 0)
+                } else {
+                    gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 7, 26, 3, 5, 0)
+                },
                 0
             );
             Self {
@@ -458,4 +561,98 @@ fn private_retirement_rejects_new_leases_and_drains_an_in_flight_lease() {
     worker.join().unwrap();
     assert_eq!(private.destroyed.load(Ordering::SeqCst), 1);
     assert_eq!(unsafe { fixture_module_pins() }, 0);
+}
+
+#[test]
+fn private_reserve_proves_empty_issuers_and_requires_the_real_cap() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut p = Prepared::new_kind(true);
+    assert_eq!(p.reserve_private(), 0);
+    assert!(registry::nv_rs_gpu_registry_private_p104(0x300));
+    assert!(!registry::nv_rs_gpu_registry_private_p104(0x400));
+    *REGISTERS.lock().unwrap() = Registers {
+        selector: 0,
+        select_count: 0,
+        fail_restore: false,
+    };
+    let reserve = || unsafe { gp104_preflight::nv_rs_gp104_reserve_private(p.pci, &p.key, 0x208) };
+    for issuer in [1, 2, 4] {
+        ISSUERS.store(issuer, Ordering::Release);
+        assert_eq!(reserve(), -16);
+    }
+    assert_eq!(REGISTERS.lock().unwrap().select_count, 0);
+    ISSUERS.store(0, Ordering::Release);
+    assert_eq!(
+        unsafe { gp104_preflight::nv_rs_gp104_reserve_private(p.pci, &p.key, 0x209) },
+        -5,
+    );
+    assert_eq!(REGISTERS.lock().unwrap().select_count, 0);
+    // 8 GiB with the legacy top guard and 16 MiB scratch.
+    LIMIT_MB.store(8129, Ordering::Release);
+    assert_eq!(reserve(), -22);
+    let lease = unsafe { registry::acquire_private(p.key, p.pci) }.unwrap();
+    assert_eq!(lease.gp104_scratch_preflight().load(Ordering::Acquire), 0);
+    assert_eq!(REGISTERS.lock().unwrap().selector, 0);
+    LIMIT_MB.store(8128, Ordering::Release);
+    assert_eq!(reserve(), 0);
+    let span =
+        gp104_preflight::registered_range(lease.gp104_scratch_preflight().load(Ordering::Acquire))
+            .unwrap();
+    assert_eq!((span.start >> 20, span.end >> 20), (8128, 8144));
+    assert_eq!(reserve(), -16);
+    assert!(registry::keys().iter().all(Option::is_none));
+    assert!(
+        registry::live_gp104_reservation(nv_rs_core::uvm::interface_dispatch::PmaOwner {
+            slot: p.key.index(),
+            generation: p.key.generation(),
+        })
+        .is_none()
+    );
+    drop(lease);
+    p.remove();
+    assert!(!registry::nv_rs_gpu_registry_private_p104(0x300));
+}
+
+#[test]
+fn private_reserve_quarantines_an_unconfirmed_selector_restore() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    ISSUERS.store(0, Ordering::Release);
+    LIMIT_MB.store(8128, Ordering::Release);
+    *REGISTERS.lock().unwrap() = Registers {
+        selector: 0,
+        select_count: 0,
+        fail_restore: true,
+    };
+    let mut p = Prepared::new_kind(true);
+    assert_eq!(p.reserve_private(), 0);
+    let reserve = || unsafe { gp104_preflight::nv_rs_gp104_reserve_private(p.pci, &p.key, 0x208) };
+    assert_eq!(reserve(), -5);
+    let lease = unsafe { registry::acquire_private(p.key, p.pci) }.unwrap();
+    assert_eq!(
+        lease.gp104_scratch_preflight().load(Ordering::Acquire),
+        u64::MAX
+    );
+    let writes = REGISTERS.lock().unwrap().select_count;
+    assert_eq!(reserve(), -5);
+    assert_eq!(REGISTERS.lock().unwrap().select_count, writes);
+    drop(lease);
+    p.remove();
+}
+
+#[test]
+fn retired_private_generation_cannot_commit_reservation_metadata() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut p = Prepared::new_kind(true);
+    assert_eq!(p.reserve_private(), 0);
+    let key = p.key;
+    let lease = unsafe { registry::acquire_private(key, p.pci) }.unwrap();
+    p.remove();
+    let mut next = Prepared::new_kind(true);
+    assert_eq!(next.reserve_private(), 0);
+    assert_eq!(next.key.index(), key.index());
+    assert_eq!(
+        registry::commit_private(key, &lease, || panic!("stale commit")),
+        Err(-19)
+    );
+    drop(lease);
 }

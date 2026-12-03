@@ -122,6 +122,10 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
 ) {
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::gpu_registry::nv_rs_gpu_registry_private_p104(gpu_id) {
+        return;
+    }
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.gpu_id = gpu_id;

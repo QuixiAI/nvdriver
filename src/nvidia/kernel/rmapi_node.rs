@@ -1991,16 +1991,30 @@ pub(crate) unsafe fn gp104_scratch_rm_clean(gpu: u32) -> Result<(), i32> {
     }
 }
 
+/// No engine, including a retained BAR1 retirement, or inventory row
+/// may precede the private owner. Caller holds the RM node mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_private_rm_clean(gpu: u32) -> bool {
+    unsafe {
+        RMAPI_NODE_PTR.as_ref().is_none_or(|node| {
+            node.gpus.facts(gpu).is_none()
+                && !node.classes.has_bound_objects(gpu)
+                && node.classes.memory.video_extent(gpu, 0).is_none()
+        }) && !(&*ptr::addr_of!(LIVE_ENGINES)).owns_legacy_resources(gpu)
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
-    pci: *mut core::ffi::c_void,
+    lease: &crate::gpu::GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
 ) -> Result<(), i32> {
+    let pci = lease.pci_token();
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2014,6 +2028,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
             return Err(-19);
+        }
+        if crate::gpu_registry::nv_rs_gpu_registry_private_p104(gpu_id) {
+            return Err(-16);
+        }
+        // A reservation requires the generation-bearing GP104 descriptor.
+        // Never let the unguarded legacy publisher inherit it.
+        if lease.gp104_scratch_preflight().load(core::sync::atomic::Ordering::Acquire) != 0 {
+            return Err(-95);
         }
         let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes

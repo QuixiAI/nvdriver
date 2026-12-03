@@ -317,12 +317,13 @@ does not enable PCI bus mastering. The normal legacy hardware path
 enables bus mastering in adapter_start.rs, before taking its register
 operation guard. That path is unreachable from this checkpoint.
 
-A successful checkpoint logs stage 5, rc=-EOPNOTSUPP,
-private_generation=<nonzero>, acr=scratch-unregistered and
-runtime=blocked. Stage 7 reports the actual errno if private preparation
-or lookup fails after verified POST. The same-owner mode retains the
-original PCI lease under its existing quarantine policy. The dedicated
-inspect/run-once path uses its original driver.
+With gp104_scratch_preflight_mb unset, a successful owner checkpoint
+logs stage 5, rc=-EOPNOTSUPP, private_generation=<nonzero>,
+acr=scratch-unregistered and runtime=blocked. Stage 7 reports the
+actual errno if private preparation or lookup fails after verified
+POST. The same-owner mode retains the original PCI lease under its
+existing quarantine policy. The dedicated inspect/run-once path uses
+its original driver.
 
 The registry assigns a generation under the normal registry lock.
 Only private lookup with that generation and the exact PCI pointer can
@@ -335,19 +336,57 @@ leases defer private GPU destruction. The original PCI reference is
 retained independently. Surprise PCI loss blocks private lookup even
 before normal remove retires the generation.
 
-## Remaining scratch admission
+## Private scratch reservation and runtime handoff
 
-gp104_preflight::with_clean_owner currently requires an initialized
-RMAPI_NODE_PTR and a GPU facts row, then checks the engine/RM, UVM VM
-and PMA state under their normal locks. At the private checkpoint there
-is intentionally no RM node or GPU row. Therefore the preflight cannot
-mint a scratch reservation, and all SEC2/FECS writes and activation
-remain gated. The next step is to carry one reservation from a private
-admission transaction to the actual LiveEngine, RM VideoRegion and UVM
-PMA issuers. All three must enforce the same excluded interval for this
-generation before any handoff. A CPU owner, a measured VRAM byte count
-or an empty public slot alone cannot authorize VRAM writes. The GP104
-SEC2 table build, flush and bind transport is a separate dependency.
+The same-owner diagnostic can now commit the existing reservation
+record on the private GPU. It uses gp104_scratch_preflight_mb,
+gp104_scratch_confirmed_fb_mb and the existing read-only
+vram_limit_mb_map (or vram_limit_mb) ceiling. The parameters must be
+explicitly configured for the experiment. No allocator, PMA descriptor
+or GPU inventory row is created by the reservation.
+
+Before sampling and again at commit, the actual RM/engine, UVM VM and
+PMA registries must have no prior issuer for this GPU ID. This includes
+an engine retaining a failed BAR1 retirement. A private entry fences
+RM GPU add, legacy engine activation, UVM page-tree creation and the
+legacy PMA descriptor publisher. The specialized GP104 PMA publisher
+requires a public key and cannot see the private range. The existing
+RM node and UVM lock ordering is retained. The final metadata store
+under the registry lock also verifies generation, exact PCI token,
+GPU storage identity and removal state.
+
+CSTATUS must equal the preceding verified POST observation and
+independently confirmed VRAM size. Readbacks bracket the WPR selector
+sequence with POST/CSTATUS. Both WPR regions are sampled twice and the
+original indexed word must read back after restoring its selector.
+A failed selector restore marks the private reservation record as
+quarantined. There are no new writes to scratch VRAM or the WPR
+bounds. A missing, too large or fallback-sized configured limit
+cannot produce a reservation. The exclusion check uses the real
+legacy_vram_window that supplies LiveEngine's downward cursor and
+the RM VideoRegion upper bound. PMA allocation is bounded by the
+same limit through the descriptor's fb_size_bytes. PMA pin requires
+a descriptor carrying the same live owner binding. Stage 8 reports
+the admission errno. Stage 9 reports acr=scratch-private and
+rc=-EOPNOTSUPP with runtime still blocked. Notes 0x4c470360 and
+0x4c470361 give the accepted interval in MiB, with an exclusive end.
+
+Stage 9 is a private reservation with all three issuers fenced.
+The live allocator handoff is a separate stage. LiveEngine::activate_legacy
+writes BAR1 USERD and clears VRAM while constructing the engine.
+RM VideoRegion currently lives in the public GPU facts row.
+The existing legacy publisher builds a GV100-style UVM descriptor
+and carries no GP104 owner binding. The legacy runtime entry now
+rejects a lease with any reservation state before it can take that
+path. To complete handoff, the verified runtime needs a GP104
+descriptor for the existing register_gp104_scratch publisher,
+a same-generation publication transition, and an owner/capacity
+transaction covering the engine, RM VideoRegion and UVM PMA. It
+must retain the single reservation record on KernelGpu and reuse
+the immutable ceiling. It may release the private fence only as
+those issuers are made reachable at the accepted generation.
+The signed SEC2 and FECS transports remain separate, before ordinary
+activation.
 
 The archived firmware replay also requires SEC2 bootloader bundle
 0x011401d8 tags 0x23 and 0x12. The installed 10-record 580.178.04

@@ -152,15 +152,26 @@ pub unsafe fn acquire(key: Key) -> Result<GpuLease, i32> {
         GpuLease::acquire_pinned(slot.gpu)
     }
 }
-/// # Safety
-/// Same context requirements as acquire. The caller holds the originating
-/// PCI lease. This capability grants a private CPU owner, with no DMA context
-/// or scratch allocation proof.
-pub(crate) unsafe fn acquire_private(key: Key, pci: *mut c_void) -> Result<GpuLease, i32> {
+/// The exact private P104 is an issuance fence, even before scratch
+/// planning. Public registration must not manufacture a competing inventory.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nv_rs_gpu_registry_private_p104(gpu_id: u32) -> bool {
+    // GPU_ID encoding of 0000:03:00.0, whose full BDF is checked on reserve.
+    if gpu_id != 0x300 {
+        return false;
+    }
+    let mut lock = Locked::acquire();
+    lock.state()
+        .slots
+        .iter()
+        .any(|slot| !slot.published && !slot.gpu.is_null())
+}
+
+fn private_slot(lock: &mut Locked, key: Key, pci: *mut c_void) -> Result<&Slot, i32> {
     if !key.valid() || pci.is_null() {
         return Err(-22);
     }
-    let mut lock = Locked::acquire();
     let slot = &lock.state().slots[key.index as usize];
     if slot.gpu.is_null() || slot.published || slot.generation != key.generation {
         return Err(-19);
@@ -168,12 +179,34 @@ pub(crate) unsafe fn acquire_private(key: Key, pci: *mut c_void) -> Result<GpuLe
     if slot.pci != pci {
         return Err(-18);
     }
-    unsafe {
-        if nv_rs_pci_is_removed(pci) {
-            return Err(-19);
-        }
-        GpuLease::acquire_pinned(slot.gpu)
+    // A matching slot pins the trusted PCI object; this is a read of removal state.
+    if unsafe { nv_rs_pci_is_removed(pci) } {
+        return Err(-19);
     }
+    Ok(slot)
+}
+
+/// # Safety
+/// Same context requirements as acquire. The caller holds the originating
+/// PCI lease. This capability grants a private CPU owner, with no DMA context.
+pub(crate) unsafe fn acquire_private(key: Key, pci: *mut c_void) -> Result<GpuLease, i32> {
+    let mut lock = Locked::acquire();
+    let slot = private_slot(&mut lock, key, pci)?;
+    unsafe { GpuLease::acquire_pinned(slot.gpu) }
+}
+
+/// Commit metadata while serialized against private generation retirement.
+/// commit must only store metadata and must not acquire locks or perform I/O.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn commit_private(key: Key, lease: &GpuLease, commit: impl FnOnce()) -> Result<(), i32> {
+    let mut lock = Locked::acquire();
+    let slot = private_slot(&mut lock, key, lease.pci_token())?;
+    if !lease.matches_storage(slot.gpu) {
+        return Err(-19);
+    }
+    lease.identity()?;
+    commit();
+    Ok(())
 }
 
 /// # Safety
@@ -237,6 +270,14 @@ unsafe fn register(gpu: *mut KernelGpu, pci: *mut c_void, out: *mut Key, publish
         }
         if lease.is_private() == published {
             return -95;
+        }
+        if !published {
+            let Ok(id) = lease.pci_identity() else {
+                return -19;
+            };
+            if (id.domain, id.bus, id.slot, id.function, id.is_virtfn) != (0, 3, 0, 0, false) {
+                return -19;
+            }
         }
         let mut lock = Locked::acquire();
         if !published && nv_rs_pci_is_removed(pci) {

@@ -987,6 +987,14 @@ int nv_rs_gpu_owner_check_private(struct nv_rs_gpu_owner *owner,
     return error;
 }
 
+int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *owner, struct nv_rs_pci *pci,
+        u32 posted_cstatus)
+{
+    if (!owner || !owner->private_owner || owner->pci != pci)
+        return -EINVAL;
+    return nv_rs_gp104_reserve_private(pci, &owner->key, posted_cstatus);
+}
+
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner)
 {
     return owner && !owner->private_owner ? owner->gpu : NULL;

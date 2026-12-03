@@ -2583,7 +2583,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             crate::rmapi_node::activate_legacy_runtime(
-                pci,
+                lease,
                 profile,
                 main_ctx_size,
                 vram_bytes,

@@ -321,6 +321,8 @@ enum gp104_probe_checkpoint {
     GP104_SCRATCH_UNREGISTERED = 5,
     GP104_PCI_LOST = 6,
     GP104_PRIVATE_OWNER = 7,
+    GP104_PRIVATE_SCRATCH_REJECTED = 8,
+    GP104_PRIVATE_SCRATCH_RESERVED = 9,
 };
 
 struct gp104_same_owner {
@@ -522,10 +524,16 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
             s->checkpoint = GP104_PRIVATE_OWNER;
             error = same_owner_prepare_gpu(s, pdev, pci);
             if (!error) {
-                /* A generation is insufficient to exclude scratch from all
-                 * three issuers. Leave the allocator and runtime gates closed. */
                 s->checkpoint = GP104_SCRATCH_UNREGISTERED;
                 error = -EOPNOTSUPP;
+                if (nv_rs_gp104_scratch_preflight_mb()) {
+                    s->checkpoint = GP104_PRIVATE_SCRATCH_REJECTED;
+                    error = nv_rs_gpu_owner_reserve_gp104(s->private_gpu, pci, s->last_post.cstatus);
+                    if (!error) {
+                        s->checkpoint = GP104_PRIVATE_SCRATCH_RESERVED;
+                        error = -EOPNOTSUPP;
+                    }
+                }
             }
         }
     }
@@ -538,7 +546,9 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
              s->outcome.fb_raw, s->post_sampled, s->last_post.pci_quiet,
              s->last_post.post, s->last_post.cstatus, s->last_post.mailbox,
              (unsigned long long)s->generation,
-             s->checkpoint == GP104_SCRATCH_UNREGISTERED ?
+             s->checkpoint == GP104_PRIVATE_SCRATCH_RESERVED ? "scratch-private" :
+             (s->checkpoint == GP104_SCRATCH_UNREGISTERED ||
+              s->checkpoint == GP104_PRIVATE_SCRATCH_REJECTED) ?
              "scratch-unregistered" : "not-attempted");
     kvfree(s->rom);
     s->rom = NULL;

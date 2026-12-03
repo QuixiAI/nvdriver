@@ -14,7 +14,10 @@ use nv_rs_core::{
     mmu::vram::{legacy_vram_window, read_vram_bytes_for_family, LOCAL_MEMORY_RANGE},
 };
 
-use crate::gpu::{GpuLease, LockedGpuRegisters};
+use crate::{
+    gpu::{GpuLease, LockedGpuRegisters},
+    gpu_registry::{self, Key},
+};
 
 const BUSY: u64 = 1;
 const QUARANTINED: u64 = u64::MAX;
@@ -118,10 +121,16 @@ pub(crate) fn maybe_run(lease: &GpuLease) -> Option<Result<(), i32>> {
 
 /// Use the node locks in their normal RM-node-before-UVM order. No GPU
 /// operation lock is acquired here. The two UVM lock domains are sequential.
-fn with_clean_owner<T>(gpu: u32, action: impl FnOnce() -> T) -> Result<T, i32> {
+fn with_clean_owner<T>(gpu: u32, private: bool, action: impl FnOnce() -> T) -> Result<T, i32> {
     unsafe { nv_rs_rmapi_node_lock() };
     let result = (|| {
-        unsafe { crate::rmapi_node::gp104_scratch_rm_clean(gpu)? };
+        if private {
+            if !unsafe { crate::rmapi_node::gp104_private_rm_clean(gpu) } {
+                return Err(-16);
+            }
+        } else {
+            unsafe { crate::rmapi_node::gp104_scratch_rm_clean(gpu)? };
+        }
         unsafe { nv_rs_uvm_preflight_lock() };
         let vm_clean = unsafe { crate::uvm_node::gp104_scratch_vm_clean(gpu) };
         unsafe { nv_rs_uvm_preflight_unlock() };
@@ -143,9 +152,76 @@ fn with_clean_owner<T>(gpu: u32, action: impl FnOnce() -> T) -> Result<T, i32> {
 
 fn run(lease: &GpuLease, gpu: u32, count: u32) -> Result<(), i32> {
     let claim = Claim::start(lease.gp104_scratch_preflight())?;
-    let pci_id = with_clean_owner(gpu, || unsafe {
+    let pci_id = with_clean_owner(gpu, false, || unsafe {
         crate::rmapi_node::gp104_preflight_pci_id(gpu)
     })??;
+    let plan = sample_plan(lease, &claim, pci_id, count, None)?;
+    check_issuer_limit(
+        plan,
+        crate::adapter_start::effective_vram_limit_mb(lease.pci_token()),
+    )?;
+    with_clean_owner(gpu, false, || {
+        lease.identity()?;
+        claim.register(plan);
+        Ok::<(), i32>(())
+    })??;
+    log_range(lease, plan);
+    Ok(())
+}
+
+/// # Safety
+/// Called after same-owner POST confirmation and a quiescent PCI sample.
+/// key and pci are live, trusted probe storage; caller pins the original PCI lease.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_reserve_private(
+    pci: *mut c_void,
+    key: *const Key,
+    posted_cstatus: u32,
+) -> i32 {
+    if key.is_null() || !key.is_aligned() {
+        return -22;
+    }
+    let key = unsafe { key.read() };
+    let count = unsafe { nv_rs_gp104_scratch_preflight_mb() };
+    if count == 0 {
+        return -95;
+    }
+    let result = reserve_private(pci, key, count, posted_cstatus);
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_RESULT,
+            result.as_ref().err().copied().unwrap_or(0) as u32,
+        );
+    }
+    result.map_or_else(|error| error, |()| 0)
+}
+
+fn reserve_private(pci: *mut c_void, key: Key, count: u32, posted_cstatus: u32) -> Result<(), i32> {
+    let lease = unsafe { gpu_registry::acquire_private(key, pci)? };
+    let gpu = lease.pci_identity()?.gpu_id();
+    let claim = Claim::start(lease.gp104_scratch_preflight())?;
+    with_clean_owner(gpu, true, || ())?;
+    let plan = sample_plan(&lease, &claim, TARGET_PCI_ID, count, Some(posted_cstatus))?;
+    // These module parameters are read-only after insertion. The legacy
+    // engine and VideoRegion use legacy_vram_window of this same cap;
+    // the PMA allocator uses the descriptor's capped fb_size_bytes.
+    check_issuer_limit(plan, crate::adapter_start::effective_vram_limit_mb(pci))?;
+    with_clean_owner(gpu, true, || {
+        gpu_registry::commit_private(key, &lease, || claim.register(plan))
+    })??;
+    log_range(&lease, plan);
+    Ok(())
+}
+
+fn sample_plan(
+    lease: &GpuLease,
+    claim: &Claim<'_>,
+    pci_id: u32,
+    count: u32,
+    posted_cstatus: Option<u32>,
+) -> Result<Plan, i32> {
+    use nv_rs_core::gpu::vbios_devinit::{DEVINIT_COMPLETED_BIT, REG_DEVINIT_COMPLETED};
     if pci_id != TARGET_PCI_ID {
         return Err(-19);
     }
@@ -158,7 +234,7 @@ fn run(lease: &GpuLease, gpu: u32, count: u32) -> Result<(), i32> {
     let boot = lease.boot()?.boot0;
     crate::adapter_start::report_pascal_register(
         &mut guard,
-        nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
+        REG_DEVINIT_COMPLETED,
         0x4c47_0386,
         0x4c47_0387,
     );
@@ -166,6 +242,11 @@ fn run(lease: &GpuLease, gpu: u32, count: u32) -> Result<(), i32> {
     // SAFETY: the retained lease pins the PCI object through the diagnostic.
     unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_CSTATUS, raw_cstatus) };
     let cstatus = checked_word(raw_cstatus)?;
+    if let Some(posted) = posted_cstatus {
+        if posted != cstatus || guard.read(REG_DEVINIT_COMPLETED)? != DEVINIT_COMPLETED_BIT {
+            return Err(-5);
+        }
+    }
     if read_vram_bytes_for_family(ArchFamily::Pascal, |_| Some(cstatus)) != Some(confirmed) {
         return Err(-22);
     }
@@ -179,7 +260,9 @@ fn run(lease: &GpuLease, gpu: u32, count: u32) -> Result<(), i32> {
             return Err(error.errno);
         }
     };
-    if guard.read(LOCAL_MEMORY_RANGE)? != cstatus {
+    if guard.read(LOCAL_MEMORY_RANGE)? != cstatus
+        || (posted_cstatus.is_some() && guard.read(REG_DEVINIT_COMPLETED)? != DEVINIT_COMPLETED_BIT)
+    {
         return Err(-5);
     }
     drop(guard);
@@ -189,11 +272,12 @@ fn run(lease: &GpuLease, gpu: u32, count: u32) -> Result<(), i32> {
         unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_WPR_BASE + index as u32, word) };
     }
 
-    let plan = Plan::from_snapshot(pci_id, boot, cstatus, 0, count, wpr).map_err(|_| -22)?;
-    let limit_mb = crate::adapter_start::effective_vram_limit_mb(lease.pci_token());
-    // An explicit ceiling must already be configured for this publication
-    // path. Reject the small-value legacy fallback, and check all three
-    // consumer bounds from the configured ceiling rather than from the plan.
+    Plan::from_snapshot(pci_id, boot, cstatus, 0, count, wpr).map_err(|_| -22)
+}
+
+fn check_issuer_limit(plan: Plan, limit_mb: u32) -> Result<(), i32> {
+    // Reject the legacy fallback and validate all three actual consumer
+    // boundaries from the configured ceiling rather than from the plan.
     if !(256..=plan.limit_mb()).contains(&limit_mb) {
         return Err(-22);
     }
@@ -206,18 +290,16 @@ fn run(lease: &GpuLease, gpu: u32, count: u32) -> Result<(), i32> {
     }) {
         return Err(-22);
     }
-    with_clean_owner(gpu, || {
-        lease.identity()?;
-        claim.register(plan);
-        Ok::<(), i32>(())
-    })??;
+    Ok(())
+}
+
+fn log_range(lease: &GpuLease, plan: Plan) {
     unsafe {
         let span = plan.scratch();
         let pci = lease.pci_token();
         nv_rs_bringup_note(pci, NOTE_START_MIB, (span.start / MIB) as u32);
         nv_rs_bringup_note(pci, NOTE_END_MIB, (span.end / MIB) as u32);
     }
-    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -265,7 +347,7 @@ fn read_stable_wpr(io: &mut impl WprIo) -> Result<[u32; 4], WprFailure> {
     .map_err(|errno| WprFailure {
         errno,
         restore: None,
-    })? & 15;
+    })?;
     let sampled = (|| {
         let mut words = [0; 4];
         for (index, word) in words.iter_mut().enumerate() {
@@ -278,7 +360,9 @@ fn read_stable_wpr(io: &mut impl WprIo) -> Result<[u32; 4], WprFailure> {
         }
         Ok(words)
     })();
-    let restore = read_wpr_word(io, saved).err();
+    let restore = read_wpr_word(io, saved & 15)
+        .and_then(|word| if word == saved { Ok(()) } else { Err(-5) })
+        .err();
     match (sampled, restore) {
         (Ok(words), None) => Ok(words),
         (Err(errno), restore) => Err(WprFailure { errno, restore }),

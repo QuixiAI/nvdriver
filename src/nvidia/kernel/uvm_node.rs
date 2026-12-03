@@ -490,6 +490,10 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
 }
 
 fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::gpu_registry::nv_rs_gpu_registry_private_p104(gpu_id) {
+        return None;
+    }
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
         return Some(&mut trees.as_mut_slice()[pos]);

@@ -17,6 +17,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, 
 /* Same PCI reference transfer as create, with no DMA context or public key. */
 int nv_rs_gpu_owner_create_private(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
 int nv_rs_gpu_owner_check_private(struct nv_rs_gpu_owner *, struct nv_rs_pci *, u64 *generation);
+int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *, struct nv_rs_pci *, u32 posted_cstatus);
+u32 nv_rs_gp104_scratch_preflight_mb(void);
 /* Exclusive probe owns a newly published owner through registration. */
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
 /* Process context only; retires the prepared registry key, then may sleep
