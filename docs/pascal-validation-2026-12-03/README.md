@@ -1267,3 +1267,24 @@ Serial SHA-256:
 
 Both physical cards returned to NVIDIA 580.178.04 without a host reboot.
 Neither result establishes model inference under nvdriver.
+
+### Physical P104 phase-5 IDLESTATE retry
+
+The isolated `01c40da` change accepts the measured `0x81` only
+when the same validation proves the fresh phase-5 state, the
+matching pending instance and request, the context IRQ, and
+that no context is yet attached or complete.
+
+On the same physical P104, `pmu-prepare-fbq` passed the
+prior pre-ACK refusal, completed the bind, and reached retained
+FBQ (stage 18, phase 17). The guest reported `retained-fbq` and
+exited zero. The retained-stop path left WPR held, with POST
+`0x2`, CSTATUS `0x208`, and mailbox `0x40007007`. PMU
+initialization remained unconfirmed and the driver reported
+runtime blocked. This run did not attempt CUDA. Both cards
+returned to NVIDIA 580.178.04 without a host reboot.
+
+Module SHA-256:
+`c389406e7610a3096712a75e183d083d46f3979c96edf39716ef943ffdef155d`.
+Serial SHA-256:
+`77b002522658c49fb593239e8e4bd1e923e9807702a7bee0a3502180f603df16`.
