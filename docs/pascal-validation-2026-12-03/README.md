@@ -205,3 +205,35 @@ The module extracted from each prepared P104 guest archive matched it.
 The P104 signed DEVINIT attempt and CUDA context creation on nvdriver
 remain open hardware checks, along with nvdriver model inference on both
 cards. Both cards were restored to NVIDIA after the comparison.
+
+## Ownership checks and runtime guest acceptance
+
+Source `94dea8b0` preserves the tested tree at `735aab79`.
+
+- GP100 Falcon PIO was replayed against the full ROM from the test card
+  through a simulated transport. The test covers the DWORD-rounded
+  DEVINIT tables and scripts, both PMU resets, the DEVINIT wait and
+  PRE_OS submission. Twelve parser and transport tests passed.
+- The GP104 mock PCI fixture passed 672 checks for retaining the same
+  owner across DEVINIT and preventing runtime admission after a failed
+  write or unverified readback. The normal probe does not yet invoke it.
+- A UVM system-memory page-list map now reports an unacknowledged
+  invalidate or BAR0 loss to its caller. If page tables may already
+  reference backing memory, the driver keeps that backing and withholds
+  the GPU virtual address. Other mapping paths remain outside this
+  change.
+- The runtime guest records CUDA context and memory checks plus
+  text generation in one serial result. Both guest profiles booted
+  without PCI passthrough and reported the missing device. The host
+  checker rejected both even though QEMU exited successfully. Ten
+  runtime and serial tests passed, including replay of both stock
+  model captures.
+
+The native source at `b00f97fe` passed 1,323 Rust tests with 151 ignored.
+The module and UVM bridge built for 7.0.0-44-generic. The bridge matched
+all 77 checked symbol CRCs for NVIDIA 580.178.04. The main module SHA-256
+was `2294d20a6d0f34ba13c4d3247e2a757d66b7970fbe8526e92412c1f7f424b72d`.
+The guest tooling added above does not change module sources.
+
+Physical POST, CUDA context creation and model inference with this
+nvdriver build remain to be tested on both Pascal cards.
