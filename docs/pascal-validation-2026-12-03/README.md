@@ -1191,3 +1191,39 @@ static checks. Module SHA-256:
 `bb6ce55a7c647cee8633c822cab75f1cae679ab4847dad72e254958ddac142e7`.
 Serial SHA-256:
 `e0179100567d7b376ba17c4c4d103d2dd2bd35ddfb82a5b9d93931701af1ea5d`.
+
+### Physical GP100 ACR retry with the verified signature selector
+
+With driver source `5f375697`, P100 again passed the private 16 GiB
+handoff. The signature selector correction moved the failure from
+signature selection to substage `0x107`, waiting for Falcon HALTED
+after the firmware upload and START MMIO writes. The result was
+`-ETIMEDOUT`. The final registers were CPUCTL `0x20`, DMACTL
+`0x80`, mailbox0 `0x300`, mailbox1 zero, and WPR1 selectors
+`0x1ffffe02/0x3`. These match the values recorded before firmware
+upload on the earlier attempt. Firmware execution and new WPR
+ownership remain unconfirmed.
+
+The isolated module passed static verification. Its SHA-256 was
+`40379e75dc1504f7bf4559c80a674cb69e5c6e114c781d20c4d6cc7738a161e3`.
+Serial SHA-256
+`47cbc4c8b96bf5c73e45989580a55ead82d0eb8042cef6300ccc148d09707cf5`.
+
+### Physical GP104 wait for a coherent PMU bind request
+
+With driver source `8b24abd`, the stopped PMU test passed the prior
+substage-11 guard and reached `StockBeforeAck` (13), returning
+status `0x40` and terminal stage 19/errno `-5`. The later snapshot
+reported BIND_DONE zero, BIND_STATE `0x008ed03d`, pending INSTANCE
+`0xc01fcaf1`, owned request `0x401fcaf1`, no attachment, and IRQ
+`0x8`. IDLESTATE was `1`. The protected tuple still matched. The
+substage marks the validation immediately before ACK. The values
+from the failing reads were not captured in that build.
+
+The isolated source passed 1,406 core library tests and module
+static checks. Module SHA-256
+`0f4efd9e2db5b1e9bcb6d7fa6fd9423a8008faa4726d05064dd12c6914351e5f`.
+Serial SHA-256
+`75e80089c4ac8981e47f1be946db9a6e9f66f337df8ac21bcceaa40da308abbd`.
+After each isolated VFIO run, both cards returned to NVIDIA
+580.178.04 without a host reboot.
