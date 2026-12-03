@@ -273,6 +273,13 @@ static bool volt_groups = 0;
 module_param(volt_groups, bool, 0444);
 MODULE_PARM_DESC(volt_groups, "Opt-in: post the R1 VOLT BOARDOBJ_GRP_CMD groups from the post-FECS path (default: 0). The OEM posts them inside the INIT client loop after the OBJVOLT object exists; posting them early halts the PMU.");
 bool nv_rs_volt_groups(void) { return volt_groups; }
+/* Opt-in: post the Perf/Pmgr INIT group surfaces (commands 1-9) in OEM order
+ * before the OBJVOLT groups. The entry writers are not ported yet; the
+ * scaffold establishes the ordering. Default 0. */
+static bool init_groups = 0;
+module_param(init_groups, bool, 0444);
+MODULE_PARM_DESC(init_groups, "Opt-in: post the Perf/Pmgr INIT group surfaces in OEM order before VOLT (default: 0)");
+bool nv_rs_init_groups(void) { return init_groups; }
 /* Opt-in for the OEM's early VOLT timing: the three groups are posted
  * immediately after PMU INIT, before SEC2/FECS, instead of after FECS.
  * Requires volt_groups=1. Default 0 keeps the current post-FECS path. */

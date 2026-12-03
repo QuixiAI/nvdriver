@@ -69,7 +69,7 @@ use nv_rs_core::{
         firmware_unpack::{self, Workspace},
         gr_fecs_start as fecs, gr_level, intr_table, level_guard, nvdec_hs_inputs as constructed,
         nvdec_hs_run as flcn, pmgr_i2c, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service, pmu_level,
-        pmu_ls_start, pmu_pmgr, pmu_surface_size, pmu_unload, pmu_volt,
+        pmu_init_groups, pmu_ls_start, pmu_pmgr, pmu_surface_size, pmu_unload, pmu_volt,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -100,6 +100,7 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_volt_groups() -> bool;
     fn nv_rs_volt_early() -> bool;
+    fn nv_rs_init_groups() -> bool;
     fn nv_rs_volt_skip_log(gpu_id: u32, target_uv: u32);
     fn nv_rs_voyager_stock_turbo() -> u32;
     fn nv_rs_vid_priv_log(gpu_id: u32, mask: u32, locked: u32);
@@ -502,6 +503,9 @@ struct Persist {
     /// RPCs so kernel stack frames stay strictly <= 1,024 bytes.
     pmgr_rpc_buf: [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
     volt_rpc_buf: [u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE],
+    /// Header staging for the Perf/Pmgr INIT group posts (up to 0x110 bytes),
+    /// kept in persistent storage so the level's stack frame stays bounded.
+    init_hdr_buf: [u8; nv_rs_core::gpu::pmu_init_groups::MAX_HEADER],
     /// The INIT hook's VOLT result, carried out of `receive_init` for the
     /// post-INIT boost/restore decisions.
     volt_raised: bool,
@@ -557,6 +561,10 @@ impl Persist {
             let volt_ptr = (&raw mut (*place).volt_rpc_buf) as *mut u8;
             for i in 0..pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE {
                 core::ptr::write_volatile(volt_ptr.add(i), 0);
+            }
+            let header_ptr = (&raw mut (*place).init_hdr_buf) as *mut u8;
+            for i in 0..nv_rs_core::gpu::pmu_init_groups::MAX_HEADER {
+                core::ptr::write_volatile(header_ptr.add(i), 0);
             }
         }
     }
@@ -1346,16 +1354,24 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         #[cfg(not(nv_rs_edu_guest))]
         {
             let target = unsafe { nv_rs_v100_p0_volt_uv() };
+            let groups = unsafe { nv_rs_volt_groups() };
+            let init_groups_on = unsafe { nv_rs_init_groups() };
             if target != 0
                 && unsafe { nv_rs_runtime_engines() }
-                && unsafe { nv_rs_volt_groups() }
+                && (groups || init_groups_on)
             {
-                let target = pmu_volt::clamp_safe_volt_uv(target);
-                let (raised, live) =
-                    runtime_pmu_volt_init_and_scale(self, transport, target);
-                *field!(self, volt_raised) = raised;
-                *field!(self, live_volt_uv) = live;
-                *field!(self, volt_attempted) = true;
+                let mut failed = 0;
+                if init_groups_on {
+                    failed = runtime_pmu_init_groups(self, transport);
+                }
+                if failed == 0 && groups {
+                    let target = pmu_volt::clamp_safe_volt_uv(target);
+                    let (raised, live) =
+                        runtime_pmu_volt_init_and_scale(self, transport, target);
+                    *field!(self, volt_raised) = raised;
+                    *field!(self, live_volt_uv) = live;
+                    *field!(self, volt_attempted) = true;
+                }
             }
         }
         let _ = transport;
@@ -3891,6 +3907,65 @@ fn runtime_pmu_pmgr_poll(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         return Some(ch0);
     }
     None
+}
+
+/// Post commands 1-9 of the OEM INIT client list: the Perf and Pmgr group
+/// surfaces in order. The entry writers are not ported yet, so the groups
+/// carry the empty object mask; the post exists to establish the ordering
+/// before OBJVOLT. `0x56` is the OEM's skip status.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_init_groups(
+    io: &mut PmuIo<'_, '_>,
+    transport: &mut pmu_fbq::Transport,
+) -> u32 {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    for (index, group) in pmu_init_groups::PERF_PMGR_SEQUENCE.iter().enumerate() {
+        let header_len = {
+            let buf = field!(io, init_hdr_buf);
+            pmu_init_groups::write_header(group, buf)
+        };
+        let header = field!(io, init_hdr_buf).as_ptr();
+        let written = io.surface_at(group.surface, header_len).and_then(|at| {
+            io.bar2_bytes(at, header_len, |byte| unsafe { *header.add(byte) })
+        });
+        if written.is_err() {
+            unsafe {
+                nv_rs_cmd_step_log(
+                    gpu_id,
+                    u32::from(group.unit),
+                    0,
+                    index as u32,
+                    0xffff,
+                );
+            }
+            return 1;
+        }
+        let mut rpc = pmu_init_groups::build_set_rpc(group);
+        let status = match transport.execute_with_scratch_data(
+            io,
+            pmu_fbq::Queue::Low,
+            &mut rpc,
+            None,
+            0,
+        ) {
+            Ok(status) => status.0,
+            Err(status) => 0x80 | (status.0 & 0x7f),
+        };
+        if status != 0 && status != 0x56 {
+            unsafe {
+                nv_rs_cmd_step_log(
+                    gpu_id,
+                    u32::from(group.unit),
+                    0,
+                    index as u32,
+                    status,
+                );
+            }
+            return 1;
+        }
+    }
+    0
 }
 
 #[cfg(not(nv_rs_edu_guest))]

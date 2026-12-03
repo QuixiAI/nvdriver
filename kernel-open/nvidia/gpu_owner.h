@@ -56,6 +56,7 @@ void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after,
                           u32 period);
 bool nv_rs_volt_groups(void);
+bool nv_rs_init_groups(void);
 bool nv_rs_volt_early(void);
 u32 nv_rs_voyager_stock_turbo(void);
 void nv_rs_vid_priv_log(u32 gpu_id, u32 mask, u32 locked);
