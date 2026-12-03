@@ -1043,3 +1043,29 @@ The serial log SHA-256 was
 The module static check and UVM bridge passed on the integrated
 revision, including all 77 reference CRCs. The isolated observer
 source passed 59 focused and 1,391 total core library tests.
+
+### Physical GP100 private signed ACR attempt
+
+The physical P100 used the signed-only guest harness from
+`15afc51` and the isolated driver module from `1823118`.
+The private handoff again confirmed 16 GiB, POST `0x2` and CSTATUS
+`0x209`. The new ACR checkpoint then reached the checked firmware
+signature selector and returned `-EIO` at note `4c470390=0x103`.
+The stage's only `-EIO` operation is the checked read of the PMU
+Falcon signature-mode register at BAR0 `0x10b008`. The raw value
+was not logged. The other sampled values were CPUCTL `0x20`,
+DMACTL `0x80`, mailbox0 `0x300`, mailbox1 `0x0`, and WPR1 selector
+words `0x1ffffe02/0x3`.
+
+The diagnostic stopped before Falcon memory upload, START or HALT
+polling. This is a distinct failure from a timeout waiting for HALT
+on the older warm path. No new GP100 WPR establishment or CUDA
+operation was observed. Both GPUs returned to NVIDIA 580.178.04
+without a host reboot.
+
+The tested module SHA-256 was
+`28de549a39fff1489cb32f9dc183a7d9dc1f313fa035e43556582cf5ba45b119`.
+The serial log SHA-256 was
+`81b043b629db56b40c1282731a22d1bad4146587e6596a2106a96636edc4aecf`.
+The module static check passed. The signed-only guest harness passed
+19 P100 tests and the common staging path passed 37 P104 tests.
