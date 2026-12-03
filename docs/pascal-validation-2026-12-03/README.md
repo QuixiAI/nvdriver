@@ -924,3 +924,17 @@ A further physical retry reached the stopped-PMU admission gate
 was confirmed. On a refusal, the new read-only notes
 `4c4703e0` through `4c4703e7` report the PMU status and admission
 registers. Both GPUs returned to NVIDIA 580.178.04 in place.
+
+### Physical PMU admission registers
+
+The instrumented `pmu-prepare-fbq` retry used module SHA-256
+`620dcb8058614bafe57a906cfbea06b94dcf713042c3359a161afb71812a1cae`.
+It reproduced `stage=17`, `rc=-16` after WPR was held. On that
+run the unbound PMU registers `0x10a050/0x10a054/0x10a480` and
+IRQ status `0x10a008` were zero. IDLESTATE was zero, DMACTL
+read `0x1`, and CPUCTL read `0x50`. The current admission
+accepts only CPUCTL `0x10` or `0x20`, so it refused before any
+FBQ staging. The cold stock trace had also recorded `0x50`
+before its later PMU start. This is a comparison point for the
+next reset/stop proof. It does not establish that the current
+driver can safely start the PMU with those values.
