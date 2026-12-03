@@ -992,3 +992,24 @@ The serial log SHA-256 was
 The GP100 source build passed its module static check, 18 focused
 Rust tests, 24 Python tests, and all 1,384 nv-rs-core tests
 with 155 ignored.
+
+### GP100 private pre-ACR handoff on physical hardware
+
+The isolated `533cc6b` run passed `handoff-only private-prepared`
+with guest exit 0. The completed DEVINIT checkpoint now permits
+the separate private handoff. Its two FBPA snapshots agreed with
+the CSTATUS decoder on 17,179,869,184 bytes (16 GiB).
+The kernel then logged POST `0x2`, CSTATUS `0x209`, and no DMA.
+The pre-ACR firmware checkpoint returned 10 records, a 12,288-byte
+image, 36 metadata bytes and signature mask `0x3`.
+
+The test intentionally left runtime blocked. It did not start ACR,
+create a CUDA context, transfer CUDA data, or run inference. The
+host reopened both GPUs under NVIDIA 580.178.04 without reboot.
+
+The tested module SHA-256 was
+`96289955fe8f4aa7ddae83fee6dbfba733349412c42e17adafe8c005319ffa24`.
+The serial log SHA-256 was
+`7b505e2aef012c02ce82c20ad48b9a66043d15b94b35aa47dc7c05bc9eb2f85f`.
+The module passed static verification. The host regression fixture
+passed ten admission checks and the guest harness passed 16 tests.
