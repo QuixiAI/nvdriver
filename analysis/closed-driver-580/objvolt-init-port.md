@@ -360,3 +360,23 @@ INIT machinery:
 
 Conclusion: the next port is the client list + the five OBJVOLT
 constructors and `+0x152`, not another queue, timing, or element change.
+
+## 2026-12-03 constructor map (cmdlist-dump.txt)
+
+`_nv060700rm` is a pure gate: `+0x152 == 0` returns 0; otherwise it
+checks `+0x180`, `+0x158`/`+0x20` and `+0x420`, calls their vtable
+functions, then `_nv053004rm`. It does not build entries.
+
+| Constructor | Object | What it builds |
+|---|---|---|
+| `_nv060704rm` | - | `_nv051981rm` (small prerequisite) |
+| `_nv060971rm` | - | the large VBIOS/ASIC table constructor |
+| `_nv060941rm` | `+0x180` VOLT device | class `0x13`, unit `0x0e`, `_nv017931rm(0x10, obj+0xa8, 0x40, 0x810)`; reads `+0x160`/`+0x17a` ASIC data |
+| `_nv060945rm` | `+0x420` VOLT rail | class `0x14`, unit `0x0e`, `_nv017931rm(0x10, obj+0xa8, 0x20, 0x410)` plus `(0x10, obj+0xc0, 0x60, 0xc10)`; reads `+0x400`/`+0x41a`/`+0x6a0` |
+| `_nv060977rm` | fifth | checks `rm+0x2120` `+0x9ed`/`+0x9ee`; binds `rm+0x1e08` via `_nv060874rm` into `+0x6a8` |
+
+`_nv060808rm` sets `+0x152 = 1` only after all five return 0. The port
+therefore needs the ASIC tables/object graph (`_nv000275rm`,
+`_nv000276rm`, `_nv018024rm`, `_nv060874rm`), not just a flag. The
+direct group posts in `runtime_pmu_volt_init_and_scale` bypass that
+state, which is why the PMU halts instead of evaluating the payload.
