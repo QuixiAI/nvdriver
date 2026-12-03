@@ -203,6 +203,16 @@ fn copy_out_region_matches_the_recorded_stock_span() {
     );
 }
 
+/// The copy-out header names the same device table as the SET group, so its
+/// slot count is the same mask-derived value: 8 on the reference card (mask
+/// 0x83), 16 for the PCIe board (mask 0x83ff). A mismatch is a copy-out
+/// shape the PMU rejects (PC 0xc1dc on this board).
+#[test]
+fn copy_out_header_slots_follow_the_highest_device_bit() {
+    assert_eq!(copy_out_byte(0x83, 7, 4), 8);
+    assert_eq!(copy_out_byte(0x83ff, 7, 4), 16);
+}
+
 #[test]
 fn pwr_device_header_slots_follow_the_highest_device_bit() {
     // Reference card: one type-2 at bit 7 -> 8, the old hard-coded value.

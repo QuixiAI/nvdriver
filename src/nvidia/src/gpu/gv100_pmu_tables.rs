@@ -1104,8 +1104,10 @@ pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
 }
 
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header
-/// `01 ff 28 00`, slots 8 ([O], as the SET group), mask; at 0xc10 (after 32 status
-/// slots of 0x60) the sub-group header `01 ff ff 00`, count, mask 0; zero elsewhere.
+/// `01 ff 28 00`, then the same mask-derived slot count the SET group carries
+/// ([`pwr_device_slots`]; 8 on the reference card, 16 for a mask through bit 15),
+/// mask; at 0xc10 (after 32 status slots of 0x60) the sub-group header
+/// `01 ff ff 00`, count, mask 0; zero elsewhere.
 pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
     const SUB: usize = 0x10 + 32 * 0x60;
     let m = mask.to_le_bytes();
@@ -1114,7 +1116,7 @@ pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
         0 | SUB => 0x01,
         1 => 0xff,
         2 => COPY_OUT.class,
-        4 => 8,
+        4 => pwr_device_slots(mask) as u8,
         8..=11 => m[i - 8],
         _ if i == SUB + 1 || i == SUB + 2 => 0xff,
         _ if i == SUB + 4 || i == SUB + 5 => c[i - SUB - 4],
