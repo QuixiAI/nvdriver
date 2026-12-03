@@ -66,6 +66,18 @@ extern int nv_rs_drm_validate_semsurf_fence_wait(u8 modeset_enabled, s32 fd, u64
                                                  u64 post_wait_value, u32 ctx_type);
 extern int nv_rs_drm_validate_semsurf_fence_attach(u8 modeset_enabled, u8 target_present,
                                                    u32 ctx_type);
+extern int nv_rs_drm_validate_gem_import_nvkms(u8 modeset_enabled, u64 mem_size,
+                                               u64 nvkms_params_ptr, u64 nvkms_params_size,
+                                               u64 page_size, u64 *out_aligned_size);
+extern int nv_rs_drm_validate_gem_export_nvkms(u8 modeset_enabled, u32 pad, u32 obj_type,
+                                               u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_gem_export_dmabuf(u8 modeset_enabled, u32 pad, u32 obj_type,
+                                                u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_prime_fence_ctx_create(u8 modeset_enabled, u32 index, u64 size,
+                                                     u64 import_ptr, u64 import_size,
+                                                     u64 event_ptr, u64 event_size);
+extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad,
+                                                     u8 target_present, u32 ctx_type);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
@@ -105,3 +117,8 @@ EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_ctx_create);
 EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_create);
 EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_wait);
 EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_attach);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_import_nvkms);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_nvkms);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_dmabuf);
+EXPORT_SYMBOL(nv_rs_drm_validate_prime_fence_ctx_create);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_prime_fence_attach);

@@ -1022,3 +1022,116 @@ pub extern "C" fn nv_rs_drm_validate_semsurf_fence_attach(
         Err(err) => err,
     }
 }
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_import_nvkms(
+    modeset_enabled: u8,
+    mem_size: u64,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+    page_size: u64,
+    out_aligned_size: *mut u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_import_nvkms_with_page_size(
+        modeset_enabled != 0,
+        mem_size,
+        nvkms_params_ptr,
+        nvkms_params_size,
+        page_size,
+    ) {
+        Ok(aligned) => {
+            if !out_aligned_size.is_null() {
+                unsafe { *out_aligned_size = aligned };
+            }
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_NVKMS_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_export_nvkms(
+    modeset_enabled: u8,
+    pad: u32,
+    obj_type: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_export_nvkms(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(obj_type),
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_export_dmabuf(
+    modeset_enabled: u8,
+    pad: u32,
+    obj_type: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_export_dmabuf(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(obj_type),
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_PRIME_FENCE_CONTEXT_CREATE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_prime_fence_ctx_create(
+    modeset_enabled: u8,
+    index: u32,
+    size: u64,
+    import_ptr: u64,
+    import_size: u64,
+    event_ptr: u64,
+    event_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_prime_fence_ctx_create_with_index(
+        modeset_enabled != 0,
+        index,
+        size,
+        import_ptr,
+        import_size,
+        event_ptr,
+        event_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_PRIME_FENCE_ATTACH`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
+    modeset_enabled: u8,
+    pad: u32,
+    target_present: u8,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_prime_fence_attach(
+        modeset_enabled != 0,
+        pad,
+        target_present != 0,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
