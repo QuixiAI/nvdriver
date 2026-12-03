@@ -44,8 +44,8 @@ exit handlers use synchronous writes. The recorder also uses synchronous writes 
 or filesystem cannot use the ring.
 This setting applies to trace output. CUDA and RM/UVM calls use their existing interfaces.
 Recordings can contain process data. The capture script stages files privately and publishes a new
-trace only after a nonempty capture succeeds. Failed and timed-out captures leave the previous trace
-available and stop replay before baseline updates. Read-only replay may compare a recorded
+trace only after a nonempty capture succeeds. Failed and timed-out captures leave the previous trace and its logs
+available and preserve attempt logs under a separate `NAME.failed.*` directory and stop replay before baseline updates. Read-only replay may compare a recorded
 `nvidia-smi` workload that returns an ordinary nonzero status. Launch failures, signals, timeouts,
 empty captures, and CUDA round-trip or cleanup failures stop replay before comparison. The timeout
 defaults to 20 seconds. Set `NV_CAPTURE_TIMEOUT` or its older alias `CAPTURE_TIMEOUT` to override it.

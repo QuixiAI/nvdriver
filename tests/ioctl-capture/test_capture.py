@@ -112,12 +112,22 @@ class CaptureTests(unittest.TestCase):
                                         env=env, timeout=10, capture_output=True)
             self.assertEqual(incomplete.returncode, 1, incomplete.stderr)
             self.assertTrue(trace.is_symlink())
-            subprocess.run(command + ['printf "{}\\n" > "$NV_CAPTURE_OUT"'],
+            subprocess.run(command + ['printf "{}\\n" > "$NV_CAPTURE_OUT"; echo retained'],
                            env=env, timeout=10, check=True, capture_output=True)
             self.assertFalse(trace.is_symlink())
             self.assertEqual(trace.read_text(), "{}\n")
             self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
             self.assertEqual(sentinel.read_text(), "previous file\n")
+            rejected = subprocess.run(command + ['echo replacement; echo error >&2; exit 7'],
+                                      env=env, timeout=10, capture_output=True)
+            self.assertEqual(rejected.returncode, 7, rejected.stderr)
+            self.assertEqual((captures / "sample.stdout").read_text(), "retained\n")
+            self.assertEqual((captures / "sample.stderr").read_text(), "")
+            failed_logs = list(captures.glob("sample.failed.*/stderr"))
+            self.assertEqual(len(failed_logs), 3)
+            self.assertIn("error\n", [path.read_text() for path in failed_logs])
+            self.assertTrue(any(str(path).endswith(rejected.stderr.decode().strip().split(" and ")[-1].rstrip(")"))
+                                for path in failed_logs))
             self.assertEqual(list(captures.glob(".capture.*")), [])
 
 

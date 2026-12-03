@@ -114,19 +114,27 @@ run)
     echo "exit=$status records=$records"
     grep -aqF 'NV_CAPTURE_ERROR:' "$build/stderr"
     trace_status=$?
+    result=$status
+    case "$status" in
+        124|125|126|127) ;;
+        *)
+            if [ "$status" -lt 128 ] && [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = 1 ] && [ "$records" -gt 0 ]; then
+                result=0
+            fi
+            ;;
+    esac
+    if [ "$result" -eq 0 ] && { [ "$records" -eq 0 ] || [ "$trace_status" -ne 1 ]; }; then
+        result=1
+    fi
+    if [ "$result" -ne 0 ]; then
+        failed=$(mktemp -d "$out.failed.XXXXXXXX") || exit 2
+        mv -fT -- "$build/stdout" "$failed/stdout" || exit 2
+        mv -fT -- "$build/stderr" "$failed/stderr" || exit 2
+        echo "capture failed: $name (see $failed/stdout and $failed/stderr)" >&2
+        exit "$result"
+    fi
     mv -fT -- "$build/stdout" "$out.stdout" || exit 2
     mv -fT -- "$build/stderr" "$out.stderr" || exit 2
-    case "$status" in
-        124|125|126|127) echo "capture launch or timeout failure (exit=$status)" >&2; exit "$status" ;;
-    esac
-    [ "$status" -lt 128 ] || exit "$status"
-    if [ "$status" -ne 0 ] && { [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" != 1 ] || [ "$records" -eq 0 ]; }; then
-        exit "$status"
-    fi
-    if [ "$records" -eq 0 ] || [ "$trace_status" -ne 1 ]; then
-        echo "capture incomplete: $name (see $out.stderr)" >&2
-        exit 1
-    fi
     mv -fT -- "$trace" "$out.jsonl" || exit 2
     ;;
 restore)
