@@ -808,3 +808,40 @@ other than 2. The magic/build handshake is not the gate: it was present
 (waited 0) and the build record was read.
 
 Cold power cycle required again (`414300ff dead0007`).
+
+## Old-driver REA (first Linux / first Windows), 2026-12-03
+
+All from NVIDIA's own archive over HTTPS; each `.run` passed its embedded
+`--check` (md5/checksums), so the files are unmodified.
+
+| artifact | source | sha256 |
+|---|---|---|
+| Linux 384.81 (Tesla, first Volta branch) | `us.download.nvidia.com/tesla/384.81/` | `13defb76...` |
+| Linux 470.256.02 (last pre-580 branch) | `download.nvidia.com/XFree86/.../470.256.02/` | `d6451862...` |
+| Windows 411.82 (Tesla) | `us.download.nvidia.com/tesla/411.82/` | `f9c2d433...` |
+
+Both Linux objects are `not stripped` (36,086 and 41,397 `_nv...rm`
+symbols) and carry the 384/411-era RM.
+
+Findings:
+
+- 384.81 has the **same PMU handshake** as 580: the `0xa7c66ad2` build
+  magic at surface `0x10610` (`_nv007305rm` reads it, `_nv007296rm` is the
+  message/queue dispatcher), the `0x207a00` surface size immediate, and
+  the four PMGR group offsets (`0x203b0`, `0x1bcf0`, `0x132b0`, `0x1b0d0`).
+- 384.81 has **none** of the 580 VOLT registrations (`0x1e4b50`,
+  `0x1e5360`, `0x1e5770`, `0x1e6da0`, `0x1e6190`). 470.256.02 likewise
+  lacks all five and the `0x207a00` size. The 580 OBJVOLT group layout is
+  specific to the 580 PMU ucode generation, not a longstanding ABI.
+- Windows 411.82 `nvlddmkm.sys` (extracted from the signed installer,
+  `7z t` clean) also carries `0xa7c66ad2` but not the 580 offsets. Its
+  CodeView PDB (`d9250f06db4e43068fd6ccdb7a9d635e`, age 1,
+  `...\r400_00\...\nvlddmkm.pdb`) is not on the Microsoft symbol server
+  (404), and the image is stripped of RM names.
+
+So the older host code cannot supply a transplantable VOLT sequence: the
+group layout moved with the ucode. The 580 constructor REA remains the
+source. The actionable difference is the **nine Perf/PMGR groups stock
+posts before VOLT** (PR #405's VBIOS-built tables): our windows posted
+VOLT without them, and the PMU's VOLT handler may need that state. Next:
+port the PR #405 generator, post the nine groups in OEM order, then VOLT.
