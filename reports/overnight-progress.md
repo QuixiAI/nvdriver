@@ -56,6 +56,15 @@ Done today:
   Cool3reeze for their non-zero fields.
 - Class map secondaries annotated as inferred.
 
+## 23:15 UTC — stock ramp step
+
+- The VFIO #259 first SET is 737,500 uV from 718,750, i.e. an **18,750 uV**
+  step (3 x the 6,250 uV VBIOS step), and three SETs reach 768,750.
+- `MAX_VOLT_STEP_UV` changed 25,000 -> 18,750; the ramp now emits exactly
+  the stock three SETs. Tests pin 737,500/756,250/768,750.
+- Raw-ROM `Bit 'P'` slots are packed, not u32 pointers; recorded as a
+  negative in `therm-clock-init.md`.
+
 ## Next
 
 1. Locate THERM func 3 / CLK func 0x0b via a generic helper (or trace).

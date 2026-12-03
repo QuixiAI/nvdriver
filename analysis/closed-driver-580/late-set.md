@@ -41,6 +41,11 @@ post-SEC2/FECS
 the R1 path runs SET-only; it is set when INIT failed, which keeps the
 SET closed on a PMU that did not get the groups.
 
+The ramp step is **18,750 uV** (three 6,250 uV VBIOS steps), not the old
+25 mV cap. The VFIO trace's first SET (#259) is 737,500 uV from a
+718,750 uV boot, and three SETs reach 768,750 uV — exactly the stock
+#259-#261 sequence. `MAX_VOLT_STEP_UV` now encodes that step.
+
 ## Window16/17
 
 Window16 (late SET, sanity off): `window16.sh` in

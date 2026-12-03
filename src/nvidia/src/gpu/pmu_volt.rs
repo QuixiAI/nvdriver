@@ -81,7 +81,11 @@ pub const BOOT_VOLT_UV: u32 = vid_duty_to_uv(BOOT_VID_DUTY, BOOT_VID_PERIOD);
 /// Never request below the boot point: the rail is already there.
 pub const MIN_SAFE_VOLT_UV: u32 = BOOT_VOLT_UV;
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
-pub const MAX_VOLT_STEP_UV: u32 = 25_000; // 25 mV max step per RPC
+/// Stock's ramp advances three 6,250 uV VBIOS steps per RPC = 18,750 uV.
+/// The 580.178.04 VFIO trace's first SET (#259) is 737,500 uV from a
+/// 718,750 uV boot, exactly one 18,750 uV step; three steps reach
+/// 768,750 uV. 25 mV was a local safety cap, not the stock ramp.
+pub const MAX_VOLT_STEP_UV: u32 = 18_750;
 
 /// `NV2080_CTRL_VOLT_VOLT_POLICY_CLIENT_PERF_CORE_VF_SEQ` (`0x01`).
 pub const VOLT_CLIENT_PERF_CORE_VF_SEQ: u8 = 0x01;
@@ -668,7 +672,16 @@ mod tests {
     }
 
     #[test]
-    fn voltage_stepping_respects_25mv_cap() {
+    fn voltage_stepping_matches_the_stock_ramp() {
+        // VFIO #259: 718,750 -> 737,500 uV, then two more 18,750 uV steps
+        // (stock sends three SETs for the 768,750 uV P0 point).
+        assert_eq!(BOOT_VOLT_UV, 718_750);
+        let s1 = next_volt_step_uv(BOOT_VOLT_UV, 768_750);
+        let s2 = next_volt_step_uv(s1, 768_750);
+        let s3 = next_volt_step_uv(s2, 768_750);
+        assert_eq!((s1, s2, s3), (737_500, 756_250, 768_750));
+        assert_eq!(next_volt_step_uv(s3, 768_750), 768_750);
+
         let mut cur = BOOT_VOLT_UV;
         let target = target_volt_uv_for_ndiv(190);
         let mut steps = 0;
@@ -678,7 +691,7 @@ mod tests {
             cur = next;
             steps += 1;
         }
-        assert_eq!(steps, 3); // 718.75 -> 743.75 -> 768.75 -> 793.75 mV
+        assert_eq!(steps, 4); // 718.75 -> 737.5 -> 756.25 -> 775 -> 793.75 mV
     }
 
     #[test]
