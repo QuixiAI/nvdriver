@@ -58,18 +58,19 @@ Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkS
 
 ### Zero-CUDA Direct RMAPI Single-GPU & Multi-GPU Inference ([`llm-asm-ga100`](https://github.com/darkmaniac7/llm-asm-ga100))
 
-`nvidia_rs.ko` also drives bare-metal RMAPI/UVM ioctl engines with zero `libcuda.so`, zero `cuBLAS`, zero `NCCL`, and zero `libc`. Paired with the GA100 (`sm_80`, `QMDV02_04`) single-GPU and multi-GPU TP2/TP4/TP8 port ([`darkmaniac7/llm-asm-ga100`](https://github.com/darkmaniac7/llm-asm-ga100), upstream [PR #109](https://github.com/alesha-pro/llm.asm/pull/109), `508 KiB` static x86-64 ELF with unified R615/R580 channel-alloc fallback, zero-I2F pure-ALU conversion, fused decode, and 32-CTA prefill / fused AllReduce+RMSNorm+Q8_1 multi-GPU kernels) running `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`):
+`nvidia_rs.ko` also drives bare-metal RMAPI/UVM ioctl engines with zero `libcuda.so`, zero `cuBLAS`, zero `NCCL`, and zero `libc`. Paired with the GA100 (`sm_80`, `QMDV02_04`) single-GPU and multi-GPU TP2/TP4/TP8 Turbo-v3 engine ([`darkmaniac7/llm-asm-ga100`](https://github.com/darkmaniac7/llm-asm-ga100), upstream [PR #109](https://github.com/alesha-pro/llm.asm/pull/109), `539 KiB` static x86-64 ELF with unified R615/R580 channel-alloc fallback, auto-NUMA Dual-Socket 64 MiB hierarchical AllReduce, Push-Only BAR1 P2P Mesh with mixed-GPU guard, and `49 KiB` multi-GPU OpenAI HTTP/SSE server) running `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`):
 
 | GPU & Configuration | `pp512` Prefill | `tg64` / `tg128` Decode | vs CUDA `llama-bench` |
 |---|---:|---:|---|
 | **CMP 170HX 48GB** (`1140 / 1215 MHz`), **`nvidia_rs.ko` (`gsp_abi=580`) + `llm.asm`** | **`5,251.3 tok/s`** | **`285.5 tok/s`** (`tg128`) | **`+26.7%` / `1.87x`** (`152.4` stock) |
 | **TP1 NVIDIA A100 80GB PCIe** (`128 SMs`, stock `1410 / 1512 MHz`), `llm.asm` | **`7,316.6 tok/s`** | **`302.8` / `298.1 tok/s`** | **`+27.1%` / `1.96x`** (`154.1` `llama-bench`) |
 | **TP1 CMP 170HX 80GB** (`126 SMs`, `+250` GPC VF OC), `llm.asm` | **`7,905.5 tok/s`** | **`356.4` / `353.0 tok/s`** | **`+38.4%` / `2.22x`** (`160.9` `llama-bench`) |
-| **TP2 A100 80GB PCIe** (NUMA0, `--ar-bf16`), `llm.asm` | `3,698.7 tok/s` | **`349.6` / `342.3 tok/s`** | **`2.29x`** (`152.7` `-sm layer`) |
-| **TP2 CMP 170HX PHB** (NUMA1, `--ar-bf16`, `+250` OC), `llm.asm` | `5,118.5 tok/s` | **`402.2` / `395.4 tok/s`** | **`2.63x`** |
-| **TP4 CMP 170HX** (NUMA1, `--ar-bf16`), `llm.asm` | `2,648.7 tok/s` | **`381.7` / `374.7 tok/s`** | **`2.98x`** (`128.3` `-sm layer`) |
-| **TP4 Mixed 2x A100 + 2x CMP** (Socket 0, `--ar-bf16`), `llm.asm` | `2,731.4 tok/s` | **`368.1` / `360.2 tok/s`** | coherent sysmem |
-| **TP8 ALL 8 GA100 (`640 GiB`, `984 SMs`, `--ar-bf16`)**, `llm.asm` | `713.8 tok/s` | **`303.1` / `297.7 tok/s`** | **`2.32x`** (`130.5` `-sm layer`) |
+| **TP2 A100 80GB PCIe** (auto-NUMA sysmem, `--ar-bf16`), `llm.asm` | **`5,248.8 tok/s`** | **`342.7` / `336.6 tok/s`** | **`2.24x`** (`152.7` `-sm layer`) |
+| **TP2 CMP 170HX PHB** (Push-Only `--p2p --ar-bf16`, stock), `llm.asm` | **`6,427.8 tok/s`** | **`376.8` / `380.0 tok/s`** (`383.5` FP32) | **`2.47x`** (beats TP1 CMP prefill!) |
+| **TP2 CMP 170HX PHB** (Push-Only `--p2p --ar-bf16`, `+250` OC), `llm.asm` | **`6,487.0 tok/s`** | **`407.1` (FP32) / `417.2 tok/s`** | **`2.70x`** |
+| **TP4 CMP 170HX** (Owner-CTA auto-NUMA sysmem, `--ar-bf16`, stock / `+250` OC), `llm.asm` | **`5,016.7` / `5,030.7 tok/s`** | **`367.6` / `403.3 tok/s`** (`tg128`) | **`2.87x` / `3.14x`** (`128.3` `-sm layer`) |
+| **TP4 Mixed 2x A100 + 2x CMP** (Socket 0, `--p2p` guard -> sysmem, `--ar-bf16`), `llm.asm` | **`4,967.8 tok/s`** | **`359.5` / `358.8 tok/s`** | mixed-GPU safe fallback |
+| **TP8 ALL 8 GA100 (`640 GiB`, `984 SMs`, Dual-NUMA Hier, `--ar-bf16`)**, `llm.asm` | **`4,586.9 tok/s`** | **`294.5` / `300.2 tok/s`** | **`2.30x`** (`130.5` `-sm layer`) |
 
 - **8-Card GA100 (`640 GiB`, `984 SMs`) P2P, NCCL & Flashed A100 80GB PCIe Hardware ECC Findings:**
   - **Flashed A100 80GB PCIe (128 / 124 SMs):** BAR0 registers confirm native `OPT_ECC_EN=1`, `OPT_SS_DP=0`, and `FBPA_BCAST ECC_CTRL=0x41` across all `12/12` FBPAs, `79.28 GiB` CUDA usable VRAM, `128 GiB` BAR1, and 8-slice MIG; simultaneous 6-pattern stress verified **`1,824 GiB` (`1.78 TiB`)** across both A100s at `1,446 GB/s/card` with **`0` mismatches and `0/0` volatile & aggregate ECC errors**. Stock A100 (`1410 MHz`, `324.69 TF` BF16, `467.50 TOPS` INT8, `22.82 TF` FP64-TC) beats `+300 MHz` OC CMP 170HX (`294.81 TF` BF16, `391.71 TOPS` INT8, EDPp-clamped at `~185 W`) by `+10%` to `+21%` on Tensor Core GEMMs, while CMP wins HBM2e bandwidth (`2,007.1 GB/s` vs `1,691.3 GB/s`).
