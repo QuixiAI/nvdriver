@@ -674,3 +674,18 @@ All 1367 Rust tests passed. Module compilation, the static gate
 and the UVM bridge passed with 77/77 stock CRCs. The two normal-runtime
 guests were prepared with module SHA-256 3e91f5821aee5d17916443dec75576e272796119a0d25a4ac6f75c179fa35a59.
 No physical GPU was switched for this verification.
+
+## QuixiAI master synchronization through e8998a8
+
+Both upstream merges are included. PR 427 supplies the channel-map reply
+flags and GP102 ChID 0 handling. The integration keeps the GP100/GP104
+owned BAR1 requirement and our default-reply regression test. PR 387
+indexes UVM page-table children by directory slot. Our GP104 private
+scratch admission checks remain in the integrated UVM node.
+
+The final build passed 1371 Rust tests, including the UVM directory tests,
+and the kernel static and UVM bridge gates with 77/77 stock CRCs.
+Seven first-open fixtures and six table-generator fixtures passed.
+The guest RMAPI C test passed compilation with warnings treated as
+errors. Both normal-runtime images were prepared using module
+SHA-256 a97ced7f84ab7d1f98d92b3c03e9329b67bf766ebbfe3cd0ea01793a9ce6b825. This round did not switch physical GPUs.
