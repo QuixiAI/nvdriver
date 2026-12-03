@@ -250,3 +250,21 @@ init state is at command 1, so it never services the VOLT RPC (timeout 0x65)
 and the teardown halts. The next port is the command list/scheduler: post the
 Pmgr 6-9 group surfaces (class IDs and surfaces known) in order before VOLT,
 then the Perf 1-4 groups, all inside the INIT handshake. No queue change.
+
+## 2026-12-03: Perf/Pmgr INIT scaffold
+
+`gpu::pmu_init_groups` now models commands 1-9 in OEM order: Perf 1-4
+(unit `0x13`, classes `0x1c/0x1c/0x1b/0x19`, surfaces
+`0x1d1130/0x1c0200/0x1a23b0/0x15a2a0`), command 5 (Pmgr class `0x2a`,
+surface `0x1b6e0`) and Pmgr 6-9 (classes `0x26..0x29`, surfaces
+`0x1b0d0/0x132b0/0x203b0/0x1bcf0`). `init_groups=1` (new opt-in, default 0)
+makes `init_done` write their E32 headers to the super-surfaces and post the
+`BOARDOBJ_GRP_CMD` RPCs on the LPQ in order, before the existing OBJVOLT
+post. The entries are still empty; the VBIOS-driven entry writers are the
+next REA.
+
+Window plan: `dmesg -w` from before the first open, `init_groups=1` (with
+`v100_p0_volt_uv=768750`), read the first `CMDSTEP`: status 0 or 0x56 means
+the order is accepted/skipped; 0x1f or a timeout means the PMU still does
+not service the queue at command 1. Add `volt_groups=1` only after the
+first result. Module `cc45c65287e991ddb38969fc58e3f8204728526df0e5eb48288ff0f6032e2778`.
