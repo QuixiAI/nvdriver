@@ -58,6 +58,7 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    bool owns_resources;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     atomic_t pm_resuming;
 #endif
@@ -65,12 +66,14 @@ struct nv_rs_pci {
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
-    pci_clear_master(p->pdev);
-    if (p->bar2) pci_iounmap(p->pdev, p->bar2);
-    if (p->bar1) pci_iounmap(p->pdev, p->bar1);
-    pci_iounmap(p->pdev, p->bar0);
-    pci_release_region(p->pdev, 0);
-    pci_disable_device(p->pdev);
+    if (p->owns_resources) {
+        pci_clear_master(p->pdev);
+        if (p->bar2) pci_iounmap(p->pdev, p->bar2);
+        if (p->bar1) pci_iounmap(p->pdev, p->bar1);
+        pci_iounmap(p->pdev, p->bar0);
+        pci_release_region(p->pdev, 0);
+        pci_disable_device(p->pdev);
+    }
     pci_dev_put(p->pdev);
     kfree(p);
 }
@@ -281,6 +284,7 @@ static int nv_rs_pci_open_impl(struct pci_dev *pdev, struct nv_rs_pci **out,
     error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
     if (error) goto fail_mapping;
     p->dma_bits = 32;
+    p->owns_resources = true;
     mutex_init(&p->access);
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
@@ -309,6 +313,31 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 int nv_rs_pci_open_gp104_probe(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
     return nv_rs_pci_open_impl(pdev, out, true);
+}
+
+int nv_rs_pci_borrow_bar0(struct pci_dev *pdev, void *bar0, u64 length,
+                          struct nv_rs_pci **out)
+{
+    struct nv_rs_pci *p;
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (!pdev || !bar0 || length < 0x0093c000 || !pdev->driver ||
+        strcmp(pdev->driver->name, "nvidia_rs_gp100_cold"))
+        return -EPERM;
+    p = kzalloc(sizeof(*p), GFP_KERNEL);
+    if (!p) return -ENOMEM;
+    p->pdev = pci_dev_get(pdev);
+    p->bar0 = bar0;
+    p->length = length;
+    mutex_init(&p->access);
+    raw_spin_lock_init(&p->timer_irq);
+    raw_spin_lock_init(&p->fifo_irq);
+    raw_spin_lock_init(&p->fifo_context_irq);
+    raw_spin_lock_init(&p->pmu_mutex_irq);
+    raw_spin_lock_init(&p->pmu_dmem_irq);
+    kref_init(&p->refs);
+    *out = p;
+    return 0;
 }
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *p, unsigned int bits)
 {

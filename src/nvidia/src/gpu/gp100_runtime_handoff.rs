@@ -47,6 +47,53 @@ pub enum Error {
     CapacityMismatch,
 }
 
+pub fn capture(
+    owner_cookie: u64,
+    pci_cookie: u64,
+    mut read32: impl FnMut(u32) -> Option<u32>,
+) -> Result<Snapshot, Error> {
+    let boot0 = read32(0).ok_or(Error::SnapshotMismatch)?;
+    let post_status = read32(0x0002_240c).ok_or(Error::SnapshotMismatch)?;
+    let cstatus = read32(0x0010_0ce0).ok_or(Error::SnapshotMismatch)?;
+    let mut records = [(
+        core::hint::black_box(0u32),
+        core::hint::black_box(0u32),
+    ); vram::GP100_FBPA_SNAPSHOT_MAX_RECORDS];
+    let mut raw = vram::Gp100FbpaSnapshot::new(&mut records);
+    vram::capture_gp100_fbpa_snapshot(&mut raw, &mut read32);
+    if !raw.complete() || raw.records().len() != 29 {
+        return Err(Error::Geometry);
+    }
+    let records = raw.records();
+    if records[0].1 & 0x1f != GP100_FBPS
+        || records[2].1 & 0x1f != 2
+        || records[3].1 & 0x1f != GP100_FBPAS_PER_FBP
+    {
+        return Err(Error::Geometry);
+    }
+    let mut amounts = [0u32; GP100_FBPAS];
+    for (index, amount) in amounts.iter_mut().enumerate() {
+        let expected = 0x0090_020c + index as u32 * 0x4000;
+        let (register, value) = records[13 + index];
+        if register != expected {
+            return Err(Error::Geometry);
+        }
+        *amount = value & 0x000f_ffff;
+    }
+    Ok(Snapshot {
+        owner_cookie,
+        pci_cookie,
+        boot0,
+        post_status,
+        cstatus,
+        fbp_count: records[0].1 & 0x1f,
+        fbpa_per_fbp: records[3].1 & 0x1f,
+        fbp_disable_mask: records[1].1,
+        fbpa_disable_mask: records[4].1,
+        fbpa_amount_mb: amounts,
+    })
+}
+
 fn same_snapshot(first: &Snapshot, second: &Snapshot) -> bool {
     first.owner_cookie == second.owner_cookie
         && first.pci_cookie == second.pci_cookie
@@ -78,8 +125,11 @@ pub fn validate_pair(first: &Snapshot, second: &Snapshot) -> Result<CapacityEvid
     if first.boot0 != GP100_BOOT0 {
         return Err(Error::Boot);
     }
-    if first.post_status & 2 == 0 {
+    if sentinel(first.post_status) || first.post_status & 2 == 0 {
         return Err(Error::Post);
+    }
+    if sentinel(first.cstatus) {
+        return Err(Error::Cstatus);
     }
     if first.fbp_count != GP100_FBPS || first.fbpa_per_fbp != GP100_FBPAS_PER_FBP {
         return Err(Error::Geometry);
@@ -171,6 +221,14 @@ mod tests {
                 ..good
             },
             Snapshot {
+                post_status: 0xffff_ffff,
+                ..good
+            },
+            Snapshot {
+                post_status: 0xbadf_3002,
+                ..good
+            },
+            Snapshot {
                 owner_cookie: 0,
                 ..good
             },
@@ -193,5 +251,26 @@ mod tests {
         let mut changed = good;
         changed.fbpa_amount_mb[15] = 0x200;
         assert_eq!(validate_pair(&good, &changed), Err(Error::SnapshotMismatch));
+    }
+
+    #[test]
+    fn captures_the_verified_gp100_topology_protocol() {
+        let captured = capture(0x11, 0x22, |register| match register {
+            0 => Some(GP100_BOOT0),
+            0x0002_240c => Some(2),
+            0x0010_0ce0 => Some(0x209),
+            0x0002_2438 => Some(8),
+            0x0002_1d38 | 0x0002_1c14 => Some(0),
+            0x0002_2450 | 0x0002_2458 => Some(2),
+            0x0002_1d70..=0x0002_1d8c if (register - 0x0002_1d70) % 4 == 0 => Some(1),
+            0x0090_020c..=0x0093_c20c if (register - 0x0090_020c) % 0x4000 == 0 => {
+                Some(0x400)
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(validate_pair(&captured, &captured).unwrap().bytes, 16 << 30);
+        assert_eq!(captured.owner_cookie, 0x11);
+        assert_eq!(captured.pci_cookie, 0x22);
     }
 }

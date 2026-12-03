@@ -211,7 +211,7 @@ static int __init nvidia_rs_init(void)
 {
     int status;
 
-    if (!nv_rs_gp104_same_owner_options_valid() ||
+    if (!nv_rs_gp100_cold_options_valid() || !nv_rs_gp104_same_owner_options_valid() ||
         nv_rs_gp104_cold_enabled() + nv_rs_gp104_same_owner_enabled() +
         nv_rs_gp100_cold_enabled() > 1)
         return -EINVAL;

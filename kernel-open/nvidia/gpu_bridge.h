@@ -7,6 +7,11 @@ struct nv_rs_probe_info {
     u32 boot0, boot1, boot42;
 };
 struct nv_rs_pci;
+struct nv_rs_gp100_handoff_snapshot {
+    u64 owner_cookie, pci_cookie;
+    u32 boot0, post_status, cstatus, fbp_count, fbpa_per_fbp;
+    u32 fbp_disable_mask, fbpa_disable_mask, fbpa_amount_mb[16];
+};
 struct nv_rs_gpu_key { u32 index,reserved; u64 generation; };
 /* Internal prepared-instance key; neither a CUDA GPU_ID nor readiness. Driver
  * base remains owned until retire has unpublished it before final release. */
@@ -44,6 +49,12 @@ int nv_rs_gpu_prepare_owned(struct nv_rs_pci *, const struct nv_rs_probe_info *,
 int nv_rs_gpu_prepare_private_owned(struct nv_rs_pci *, const struct nv_rs_probe_info *,
         void *storage, void *owner, void (*destroy)(void *), void (*retry)(void *),
         int (*lock)(void *), void (*unlock)(void *));
+int nv_rs_gp100_capture_handoff_snapshot(void *, int (*)(void *,u32,u32 *),
+        u64,u64,struct nv_rs_gp100_handoff_snapshot *);
+int nv_rs_gpu_prepare_private_gp100_handoff(struct nv_rs_pci *,
+        const struct nv_rs_probe_info *,void *,u64,
+        const struct nv_rs_gp100_handoff_snapshot *,
+        const struct nv_rs_gp100_handoff_snapshot *,u64 *);
 int nv_rs_gpu_close(void *storage);
 /* Exclusive successful probe only, before registry publication/lease exposure.
  * flags bit0 is Linux is_virtfn; other bits and truncated PCI fields rejected. */

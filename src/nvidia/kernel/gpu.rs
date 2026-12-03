@@ -849,8 +849,11 @@ impl KernelGpu {
 
     unsafe fn prepare_inner(pci: *mut c_void, info: ProbeInfo, private_owner: bool) -> Result<Self, i32> {
         if private_owner
-            && (info.vendor, info.device, info.subvendor, info.subdevice, info.boot0)
-                != (0x10de, 0x1b87, 0x10de, 0x1237, 0x1340_00a1)
+            && !matches!(
+                (info.vendor, info.device, info.subvendor, info.subdevice, info.boot0),
+                (0x10de, 0x1b87, 0x10de, 0x1237, 0x1340_00a1)
+                    | (0x10de, 0x15f8, 0x10de, 0x118f, 0x1300_00a1)
+            )
         {
             return Err(-19);
         }
@@ -1003,6 +1006,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp100_handoff_vram),
+                self.gp100_handoff_vram,
             );
             #[cfg(not(nv_rs_edu_guest))]
             ptr::write(
@@ -1176,82 +1183,70 @@ unsafe fn prepare_owned(
 
 static GP100_HANDOFF_OWNER: AtomicU64 = AtomicU64::new(0);
 
-/// Prepare the normal managed owner from the already-retained GP100 cold
-/// owner. This creates CPU/DMA bookkeeping but performs no MMIO reset. The
-/// caller must pass the same owner and PCI tokens encoded in both snapshots.
-/// A successful return consumes the caller's uninitialized `storage` exactly
-/// like `nv_rs_gpu_prepare_owned`; ACR/FECS/PFIFO remain uninitialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_prepare_owned_gp100_handoff(
+pub unsafe extern "C" fn nv_rs_gp100_capture_handoff_snapshot(
+    context: *mut c_void,
+    read32: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32>,
+    owner_cookie: u64,
+    pci_cookie: u64,
+    output: *mut nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
+) -> i32 {
+    unsafe {
+        let Some(read32) = read32 else { return -22 };
+        if context.is_null() || output.is_null() || owner_cookie == 0 || pci_cookie == 0 {
+            return -22;
+        }
+        match nv_rs_core::gpu::gp100_runtime_handoff::capture(
+            owner_cookie,
+            pci_cookie,
+            |register| {
+                let mut value = 0u32;
+                (read32(context, register, &mut value) == 0).then_some(value)
+            },
+        ) {
+            Ok(snapshot) => {
+                ptr::write(output, snapshot);
+                0
+            }
+            Err(_) => -5,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_prepare_private_gp100_handoff(
     pci: *mut c_void,
     info: *const ProbeInfo,
     storage: *mut KernelGpu,
-    owner: *mut c_void,
-    destroy: Option<unsafe extern "C" fn(*mut c_void)>,
-    retry: Option<unsafe extern "C" fn(*mut c_void)>,
-    lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
-    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    owner_cookie: u64,
     first: *const nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
     second: *const nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
     admitted_bytes: *mut u64,
 ) -> i32 {
     unsafe {
-        if !valid(info)
-            || !valid(storage)
-            || !valid(first)
-            || !valid(second)
-            || !valid(admitted_bytes)
-            || owner.is_null()
-            || pci.is_null()
-        {
+        if !valid(info) || !valid(storage) || !valid(first) || !valid(second)
+            || admitted_bytes.is_null() || pci.is_null() || owner_cookie == 0 {
             return -22;
         }
-        let (Some(destroy), Some(retry)) = (destroy, retry) else {
-            return -22;
-        };
-        let operation = match (lock, unlock) {
-            (Some(lock), Some(unlock)) => Some(Operation { lock, unlock }),
-            (None, None) => None,
-            _ => return -22,
-        };
         let probe = ptr::read(info);
-        if probe.vendor != 0x10de
-            || probe.device != 0x15f8
-            || probe.subvendor != 0x10de
-            || probe.subdevice != 0x118f
-            || probe.boot0 != nv_rs_core::gpu::gp100_runtime_handoff::GP100_BOOT0
-        {
+        if probe.vendor != 0x10de || probe.device != 0x15f8
+            || probe.subvendor != 0x10de || probe.subdevice != 0x118f
+            || probe.boot0 != nv_rs_core::gpu::gp100_runtime_handoff::GP100_BOOT0 {
             return -19;
         }
-        let evidence =
-            match nv_rs_core::gpu::gp100_runtime_handoff::validate_pair(&*first, &*second) {
-                Ok(evidence) => evidence,
-                Err(_) => return -5,
-            };
-        if evidence.owner_cookie != owner as usize as u64
-            || evidence.pci_cookie != pci as usize as u64
-        {
+        let evidence = match nv_rs_core::gpu::gp100_runtime_handoff::validate_pair(&*first, &*second) {
+            Ok(evidence) => evidence,
+            Err(_) => return -5,
+        };
+        if evidence.owner_cookie != owner_cookie || evidence.pci_cookie != pci as usize as u64 {
             return -18;
         }
-        // Consume this module-lifetime transfer before constructing managed
-        // state.  A failed construction remains consumed: retrying against an
-        // owner whose exact teardown state is unknown would not be fail-closed.
-        if GP100_HANDOFF_OWNER
-            .compare_exchange(0, evidence.owner_cookie, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if GP100_HANDOFF_OWNER.compare_exchange(0, owner_cookie, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return -16;
         }
-        match KernelGpu::prepare(pci, probe) {
-            Ok(mut gpu) => {
-                gpu.cleanup = Some(Cleanup {
-                    owner,
-                    destroy,
-                    retry,
-                    operation,
-                });
-                gpu.gp100_handoff_vram
-                    .store(evidence.bytes, Ordering::Release);
+        match KernelGpu::prepare_inner(pci, probe, true) {
+            Ok(gpu) => {
+                gpu.gp100_handoff_vram.store(evidence.bytes, Ordering::Release);
                 ptr::write(admitted_bytes, evidence.bytes);
                 gpu.write_into(storage);
                 0
@@ -1260,6 +1255,7 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned_gp100_handoff(
         }
     }
 }
+
 /// # Safety
 /// Storage is live through a base reference or lease; caller serializes legacy
 /// base close with first lookup. Managed owner storage always returns Busy and

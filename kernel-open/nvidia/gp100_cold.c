@@ -16,6 +16,9 @@
 #include <asm/cpufeature.h>
 #endif
 #include "gp100_cold.h"
+#include "gp100_cold_bounds.h"
+#include "gpu_bridge.h"
+#include "pci_adapter.h"
 
 #define GP100_DRIVER "nvidia_rs_gp100_cold"
 #define GP100_VFIO_BDF "0000:01:00.0"
@@ -45,6 +48,7 @@ static atomic_t epoch_consumed = ATOMIC_INIT(0);
 struct gp100_cold {
     struct pci_dev *pdev;
     void __iomem *bar0;
+    resource_size_t bar0_length;
     ktime_t deadline;
     u32 phase;
     u32 last_read_reg;
@@ -56,6 +60,20 @@ struct gp100_cold {
     bool consumed;
     const u8 *rom;
     u8 rom_digest[SHA256_DIGEST_SIZE];
+};
+
+
+static bool gp100_vfio_prepare_private;
+module_param(gp100_vfio_prepare_private, bool, 0400);
+MODULE_PARM_DESC(gp100_vfio_prepare_private, "Prepare a private GP100 owner after verified DEVINIT");
+
+struct gp100_cold_device {
+    struct pci_dev *pdev;
+    void __iomem *bar0;
+    resource_size_t mapped_bytes;
+    struct nv_rs_pci *pci;
+    void *gpu;
+    bool prepared;
 };
 
 struct gp100_cold_outcome {
@@ -360,11 +378,84 @@ static int read_board_rom(struct gp100_cold *ctx, u8 *rom, u8 *second)
     return 0;
 }
 
+static int gp100_handoff_read(void *opaque, u32 offset, u32 *value)
+{
+    struct gp100_cold *ctx = opaque;
+    if (!ctx || !value || !GP100_BAR0_COVERS(ctx->bar0_length, offset) ||
+        pci_snapshot(ctx->pdev))
+        return -EIO;
+    *value = readl(ctx->bar0 + offset);
+    return sane_mmio(*value) ? 0 : -EIO;
+}
+
+static int prepare_private_handoff(struct gp100_cold_device *cold,
+                                   struct gp100_cold *ctx, u64 *bytes)
+{
+    struct nv_rs_gp100_handoff_snapshot first = {}, second = {};
+    struct nv_rs_probe_info info = {};
+    struct nv_rs_pci *pci = NULL;
+    void *gpu = NULL;
+    int error;
+
+    if (!cold || cold->prepared || cold->pci || cold->gpu)
+        return -EBUSY;
+    error = pci_snapshot(cold->pdev);
+    if (error)
+        return error;
+    error = nv_rs_pci_borrow_bar0(cold->pdev, cold->bar0,
+                                  cold->mapped_bytes, &pci);
+    if (error)
+        return error;
+    error = nv_rs_gp100_capture_handoff_snapshot(ctx, gp100_handoff_read,
+            (u64)(uintptr_t)cold, (u64)(uintptr_t)pci, &first);
+    if (!error)
+        error = nv_rs_gp100_capture_handoff_snapshot(ctx, gp100_handoff_read,
+                (u64)(uintptr_t)cold, (u64)(uintptr_t)pci, &second);
+    if (error)
+        goto out_pci;
+    info.vendor = cold->pdev->vendor;
+    info.device = cold->pdev->device;
+    info.subvendor = cold->pdev->subsystem_vendor;
+    info.subdevice = cold->pdev->subsystem_device;
+    info.boot0 = readl(cold->bar0);
+    info.boot1 = readl(cold->bar0 + 4);
+    info.boot42 = readl(cold->bar0 + 0xa00);
+    if (!sane_mmio(info.boot0) || !sane_mmio(info.boot1) ||
+        !sane_mmio(info.boot42)) {
+        error = -EIO;
+        goto out_pci;
+    }
+    if (nv_rs_gpu_state_align() > ARCH_KMALLOC_MINALIGN ||
+        nv_rs_gpu_state_size() > 65536) {
+        error = -EINVAL;
+        goto out_pci;
+    }
+    gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
+    if (!gpu) {
+        error = -ENOMEM;
+        goto out_pci;
+    }
+    error = nv_rs_gpu_prepare_private_gp100_handoff(pci, &info, gpu,
+            (u64)(uintptr_t)cold, &first, &second, bytes);
+    if (error)
+        goto out_gpu;
+    cold->pci = pci;
+    cold->gpu = gpu;
+    cold->prepared = true;
+    return 0;
+out_gpu:
+    kfree(gpu);
+out_pci:
+    nv_rs_pci_put(pci);
+    return error;
+}
+
 static ssize_t gp100_cold_devinit_store(struct device *dev,
                                       struct device_attribute *attr,
                                       const char *buf, size_t count)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
+    struct gp100_cold_device *cold;
     struct gp100_cold_outcome outcome = {};
     struct gp100_cold ctx = { .pdev = pdev };
     const char *stage = "device-lock";
@@ -390,7 +481,9 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
     }
 
     stage = "owner";
-    ctx.bar0 = pci_get_drvdata(pdev);
+    cold = pci_get_drvdata(pdev);
+    ctx.bar0 = cold ? cold->bar0 : NULL;
+    ctx.bar0_length = cold ? cold->mapped_bytes : 0;
     if (!ctx.bar0 || atomic_read(&epoch_consumed)) {
         result = -EBUSY;
         goto out_unlock;
@@ -434,10 +527,18 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
         result = ctx.transport_error;
     else if (outcome.error)
         result = -EIO;
-    else if (ctx.run && !outcome.memory_ready) {
-        dev_err(dev, "cold DEVINIT: POST observed but CSTATUS %08x differs from measured %08x\n",
-                outcome.cstatus, GP100_POSTED_FB);
+    else if (ctx.run && !outcome.memory_ready)
         result = -EUCLEAN;
+    else if (ctx.run && gp100_vfio_prepare_private) {
+        u64 bytes = 0;
+        result = prepare_private_handoff(cold, &ctx, &bytes);
+        if (!result) {
+            dev_info(dev, "cold DEVINIT handoff: bytes=%llu runtime=blocked\n",
+                     bytes);
+            result = count;
+        } else
+            dev_err(dev, "cold DEVINIT handoff: errno=%zd runtime=blocked\n",
+                    result);
     } else
         result = count;
 out_scratch:
@@ -458,6 +559,9 @@ static DEVICE_ATTR_WO(gp100_cold_devinit);
 static int gp100_cold_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     const char *stage = "identity";
+    struct gp100_cold_device *cold;
+    size_t mapped_bytes = gp100_vfio_prepare_private ?
+        GP100_BAR0_MAPPED_BYTES : GP100_PROM + GP100_ROM_SIZE;
     void __iomem *bar0;
     int error;
 
@@ -467,15 +571,22 @@ static int gp100_cold_probe(struct pci_dev *pdev, const struct pci_device_id *id
     }
     stage = "bar0-resource";
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
-        pci_resource_len(pdev, 0) < GP100_PROM + GP100_ROM_SIZE) {
+        pci_resource_len(pdev, 0) < mapped_bytes) {
         error = -ENXIO;
         goto refuse;
     }
 
+    stage = "owner-allocation";
+    cold = kzalloc(sizeof(*cold), GFP_KERNEL);
+    if (!cold) {
+        error = -ENOMEM;
+        goto refuse;
+    }
+    cold->pdev = pdev;
     stage = "enable-memory";
     error = pci_enable_device_mem(pdev);
     if (error)
-        goto refuse;
+        goto free_cold;
     stage = "pci-snapshot";
     error = pci_snapshot(pdev);
     if (error)
@@ -485,14 +596,16 @@ static int gp100_cold_probe(struct pci_dev *pdev, const struct pci_device_id *id
     if (error)
         goto disable;
     stage = "bar0-map";
-    bar0 = pci_iomap_range(pdev, 0, 0, GP100_PROM + GP100_ROM_SIZE);
+    bar0 = pci_iomap_range(pdev, 0, 0, mapped_bytes);
     if (!bar0) {
         error = -ENOMEM;
         goto release;
     }
 
     pm_runtime_get_noresume(&pdev->dev);
-    pci_set_drvdata(pdev, bar0);
+    cold->bar0 = bar0;
+    cold->mapped_bytes = mapped_bytes;
+    pci_set_drvdata(pdev, cold);
     stage = "sysfs";
     error = device_create_file(&pdev->dev, &dev_attr_gp100_cold_devinit);
     if (!error)
@@ -505,6 +618,8 @@ release:
     pci_release_selected_regions(pdev, BIT(0));
 disable:
     pci_disable_device(pdev);
+free_cold:
+    kfree(cold);
 refuse:
     dev_info(&pdev->dev, "cold DEVINIT probe refusal: stage=%s errno=%d\n", stage, error);
     return error;
@@ -512,14 +627,24 @@ refuse:
 
 static void gp100_cold_remove(struct pci_dev *pdev)
 {
-    void __iomem *bar0 = pci_get_drvdata(pdev);
+    struct gp100_cold_device *cold = pci_get_drvdata(pdev);
+    void __iomem *bar0 = cold ? cold->bar0 : NULL;
 
     device_remove_file(&pdev->dev, &dev_attr_gp100_cold_devinit);
+    if (cold && cold->prepared) {
+        if (nv_rs_gpu_close(cold->gpu)) {
+            dev_err(&pdev->dev, "cold DEVINIT: private handoff close failed; retaining owner\n");
+            return;
+        }
+        kfree(cold->gpu);
+        nv_rs_pci_put(cold->pci);
+    }
     pci_set_drvdata(pdev, NULL);
     pci_iounmap(pdev, bar0);
     pci_release_selected_regions(pdev, BIT(0));
     pci_disable_device(pdev);
     pm_runtime_put_noidle(&pdev->dev);
+    kfree(cold);
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -556,6 +681,11 @@ static struct pci_driver gp100_cold_driver = {
 bool nv_rs_gp100_cold_enabled(void)
 {
     return gp100_vfio_target[0] != '\0';
+}
+
+bool nv_rs_gp100_cold_options_valid(void)
+{
+    return !gp100_vfio_prepare_private || nv_rs_gp100_cold_enabled();
 }
 
 int nv_rs_gp100_cold_register(void)
