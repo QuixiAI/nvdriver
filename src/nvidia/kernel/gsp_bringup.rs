@@ -5056,7 +5056,11 @@ fn apply_channel_preempt_mode_sysmem(
     bool,
 ) {
     use nv_rs_core::gpu_nice::ChannelModeWriteResult;
-    if subdevice_handle == 0 || channel_handle == 0 {
+    // R620 `gsp_bringup` does not yet allocate/bind GFXP preemption context buffers
+    // (`NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND`); issuing bare `0x2080_1210` GFXP_SET on a
+    // multi-subcontext (`0x9067`) Vulkan TSG's 3D subchannel causes R620 GSP-RM to reject a
+    // sibling compute (`0xc7c0`) allocation with `NV_ERR_INVALID_OBJECT` (`0x31`).
+    if session.abi == GspAbiVersion::R620 || subdevice_handle == 0 || channel_handle == 0 {
         return (None, None, false);
     }
     let mut compute_res = None;
@@ -7349,6 +7353,13 @@ fn forward_alloc_escape(
                     Some(&session.subdevices),
                 )
             } {
+                if session.abi == GspAbiVersion::R620 {
+                    unsafe {
+                        crate::rmapi_node::on_gsp_tsg_channel_preempt_supported(
+                            client, object, false,
+                        );
+                    }
+                }
                 let (sched_outcome, _, _) = apply_tsg_policy_sysmem(
                     session, host, ws, client, object, &policy, true, false, false,
                 );
@@ -7435,7 +7446,7 @@ fn forward_alloc_escape(
                     Some(&session.subdevices),
                 )
             } {
-                if subdev != 0 && chan == parent {
+                if session.abi != GspAbiVersion::R620 && subdev != 0 && chan == parent {
                     let cur = unsafe {
                         crate::rmapi_node::on_gsp_channel_preempt_state(client, chan)
                     };

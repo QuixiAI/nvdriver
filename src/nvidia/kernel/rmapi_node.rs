@@ -808,6 +808,26 @@ pub(crate) unsafe fn on_gsp_tsg_alloc(
     }
 }
 
+/// Records whether `(client, tsg_handle)` supports per-channel `0x2080_1210` preemption writes.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_tsg_channel_preempt_supported(
+    client: u32,
+    tsg_handle: u32,
+    supported: bool,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .gpu_nice
+                .set_tsg_channel_preempt_supported(client, tsg_handle, supported);
+        }
+    }
+}
+
 /// Confirms an allocation-time scheduling apply on `(client, tsg_handle)`.
 ///
 /// # Safety
@@ -1165,7 +1185,8 @@ pub(crate) unsafe fn on_gsp_interleave_request(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_legacy_object_alloc(
+fn on_gsp_legacy_object_alloc_in<const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    node: &mut nv_rs_core::rmapi::node::ControlNode<C, R, A>,
     gpu_id: u32,
     client: u32,
     parent: u32,
@@ -1175,41 +1196,87 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     if client == 0 || object == 0 || object == client {
         return;
     }
+    node.server.record_client_gpu(client, gpu_id);
+    // Classes mirrored into `ControlNode` by `mirror_alloc`, `mirror_gsp_placeholder`,
+    // or `mirror_dup` (class == 0) right after `forward_escape_with_gpu` returns are
+    // inserted into both `server` and `classes` by `ControlNode` itself. Pre-inserting
+    // a raw `classes` entry here would cause `ControlNode::subdevice()` (`0x2080`) to
+    // reject the mirror with `INSUFFICIENT_RESOURCES` (`0x1a`) as a duplicate.
+    let mirrored_by_control_node = class == 0
+        || matches!(
+            class,
+            0x80 | 0x2080
+                | 0x90f1
+                | 0xc361
+                | 0xc461
+                | 0xc561
+                | 0xc661
+                | 0xc761
+                | 0x90e6
+                | 0xde
+                | 0xa06c
+                | 0x9067
+                | 0xc36f
+                | 0xc46f
+                | 0xc56f
+                | 0xc76f
+                | 0xc86f
+                | 0xc96f
+                | 0xca6f
+                | 0xcb6f
+        )
+        || (matches!(class, 0x05 | 0x79) && node.server.object(client, parent).is_some());
+    if mirrored_by_control_node
+        || node.server.object(client, object).is_some()
+        || node.classes.find(client, object).is_some()
+    {
+        return;
+    }
+    let _ = node.classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
+        client,
+        handle: object,
+        parent,
+        kind: nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+        gpu_id,
+        instance: class,
+        cache_instance: None,
+        watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+        va_mode: 0,
+        va_plain: false,
+        dma_offset: 0,
+        dma_limit: 0,
+        default_pdb: None,
+        default_space_id: 0,
+    });
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_legacy_object_alloc(
+    gpu_id: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return;
+        if !ptr.is_null() {
+            on_gsp_legacy_object_alloc_in(&mut *ptr, gpu_id, client, parent, object, class);
         }
-        (&mut *ptr).server.record_client_gpu(client, gpu_id);
-        if (&*ptr).classes.find(client, object).is_some() {
-            return;
-        }
-        let kind = match class {
-            0x0080 => nv_rs_core::rmapi::gpu::Kind::Device,
-            0x2080 => nv_rs_core::rmapi::gpu::Kind::Subdevice,
-            _ => nv_rs_core::rmapi::gpu::Kind::BinaryApi,
-        };
-        let instance = if class == 0x0080 || class == 0x2080 {
-            0
-        } else {
-            class
-        };
-        let _ = (&mut *ptr).classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
-            client,
-            handle: object,
-            parent,
-            kind,
-            gpu_id,
-            instance,
-            cache_instance: None,
-            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
-            va_mode: 0,
-            va_plain: false,
-            dma_offset: 0,
-            dma_limit: 0,
-            default_pdb: None,
-            default_space_id: 0,
-        });
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn on_gsp_object_free_in<const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    node: &mut nv_rs_core::rmapi::node::ControlNode<C, R, A>,
+    client: u32,
+    object: u32,
+) {
+    node.gpu_nice.remove_object(client, object);
+    // Only remove unmirrored legacy placeholder entries directly; objects owned by
+    // `ControlNode.server` are torn down cleanly by `mirror_free` -> `execute_full`.
+    if node.server.object(client, object).is_none() {
+        let _ = node.classes.remove_entry(client, object);
     }
 }
 
@@ -1218,8 +1285,7 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_object(client, object);
-            let _ = (&mut *ptr).classes.remove_entry(client, object);
+            on_gsp_object_free_in(&mut *ptr, client, object);
         }
     }
 }
@@ -6031,5 +6097,115 @@ mod compute_map_rollback_tests {
         assert!(os.live_toks.is_empty());
 
         crate::gsp_bringup::test_clear_sessions();
+    }
+
+    #[test]
+    fn on_gsp_legacy_object_alloc_and_free_do_not_collide_with_mirrored_0x80_0x2080() {
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+
+        let (mut node, gpu_a, _) = setup_two_gpu_node();
+        let mut os = CloseOs::default();
+        let mut eng = nv_rs_core::rmapi::channel::NoEngine;
+        let who = Caller {
+            owner: 4001,
+            pid: 4001,
+            admin: true,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let mut top = [0u8; 48];
+        top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+        let mut w = UserWrites::new();
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller: who,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        let client = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+        assert_ne!(client, 0);
+
+        // Simulate GSP-RM forwarding 0x80 and 0x2080 before ControlNode's mirror_alloc runs.
+        super::on_gsp_legacy_object_alloc_in(&mut node, gpu_a, client, client, 0x1001, 0x0080);
+        let mut dev_p = [0u8; 56];
+        let mut dev_top = [0u8; 48];
+        dev_top[0..4].copy_from_slice(&client.to_le_bytes());
+        dev_top[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_top[8..12].copy_from_slice(&0x1001u32.to_le_bytes());
+        dev_top[12..16].copy_from_slice(&0x0080u32.to_le_bytes());
+        dev_top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        dev_top[24..28].copy_from_slice(&(dev_p.len() as u32).to_le_bytes());
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller: who,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut dev_top,
+                &mut dev_p,
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes([dev_top[40], dev_top[41], dev_top[42], dev_top[43]]),
+            0
+        );
+
+        super::on_gsp_legacy_object_alloc_in(&mut node, gpu_a, client, 0x1001, 0x2001, 0x2080);
+        let mut sub_p = [0u8; 4];
+        let mut sub_top = [0u8; 48];
+        sub_top[0..4].copy_from_slice(&client.to_le_bytes());
+        sub_top[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+        sub_top[8..12].copy_from_slice(&0x2001u32.to_le_bytes());
+        sub_top[12..16].copy_from_slice(&0x2080u32.to_le_bytes());
+        sub_top[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+        sub_top[24..28].copy_from_slice(&(sub_p.len() as u32).to_le_bytes());
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller: who,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut sub_top,
+                &mut sub_p,
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes([sub_top[40], sub_top[41], sub_top[42], sub_top[43]]),
+            0,
+            "0x2080 mirror_alloc must not fail with INSUFFICIENT_RESOURCES (0x1a)"
+        );
+
+        // Unmirrored GSP-only engine objects (e.g. 0xc797) are still tracked in classes
+        // and removed by on_gsp_object_free, while mirrored 0x2080 stays until mirror_free.
+        super::on_gsp_legacy_object_alloc_in(&mut node, gpu_a, client, 0x1001, 0x9097, 0xc797);
+        assert!(node.classes.find(client, 0x9097).is_some());
+        super::on_gsp_object_free_in(&mut node, client, 0x9097);
+        assert!(node.classes.find(client, 0x9097).is_none());
+        super::on_gsp_object_free_in(&mut node, client, 0x2001);
+        assert!(node.classes.find(client, 0x2001).is_some());
     }
 }
