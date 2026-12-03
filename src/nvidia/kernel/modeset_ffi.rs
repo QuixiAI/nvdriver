@@ -1025,7 +1025,7 @@ pub extern "C" fn nv_rs_drm_validate_semsurf_fence_attach(
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_drm_validate_gem_import_nvkms(
+pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_nvkms(
     modeset_enabled: u8,
     mem_size: u64,
     nvkms_params_ptr: u64,
