@@ -816,9 +816,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         rust_dead = nv_rs_pci_boot_dead_err(owner->pci);
         /* B1 + Problem #8: Latch C-side boot_dead on Hopper+/FSP COT (where a failed
          * boot leaves FSP/GSP in an unknown state until FLR) or when Rust already
-         * latched boot_dead/needs_flr (e.g. GA100 H1 DMA leak). Pre-Hopper transient
-         * errors (ENOMEM, firmware load) remain retryable without unbind or rmmod. */
-        if (owner->hopper_plus || rust_dead) {
+         * latched boot_dead/needs_flr (e.g. GA100 H1 DMA leak). Missing firmware
+         * (-ENOENT before boot DMA or FSP launch) and pre-Hopper transient errors
+         * remain retryable without FLR, unbind, or rmmod. */
+        if ((owner->hopper_plus && err != -ENOENT) || rust_dead) {
             owner->boot_dead = true;
             owner->boot_dead_err = rust_dead ? rust_dead :
                 ((err == -ENODEV || err == -EBUSY) ? err : -EIO);

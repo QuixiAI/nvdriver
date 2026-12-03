@@ -8,9 +8,8 @@ if [[ -z "${STOCK580}" || ! -d "${STOCK580}/src/common/sdk/nvidia/inc" ]]; then
   exit 2
 fi
 BINDATA_DIR="${REPO_ROOT}/src/nvidia/src/gpu/fsp_cot_gb202"
-TMP_DIR="/tmp/bw_fsp_abi_oracle_$$"
-mkdir -p "${TMP_DIR}"
-trap "rm -rf \"${TMP_DIR}\"" EXIT
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bw_fsp_abi_oracle.XXXXXX")"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 cc -std=c11 -Wall -Wextra -Werror -c \
   -isystem "${STOCK580}/src/common/sdk/nvidia/inc" \

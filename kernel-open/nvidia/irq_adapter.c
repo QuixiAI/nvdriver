@@ -27,7 +27,7 @@ struct nv_rs_irq {
     struct nv_rs_irq_ops ops;
     void *context;
     unsigned int count, mode;
-    bool armed, lines_enabled, pin_module;
+    bool armed, lines_enabled, pin_module, mask_pending;
     struct nv_rs_irq_vector vectors[];
 };
 static irqreturn_t nv_rs_irq_top(int number, void *cookie)
@@ -280,7 +280,9 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
     /* IRQ handlers must be armed before a source can interrupt on unmask. */
     smp_store_release(&owner->armed, true);
     error = owner->ops.unmask(owner->context);
-    if (error) {
+    if (!error) {
+        owner->mask_pending = false;
+    } else {
         int mask_error = owner->ops.mask(owner->context);
         if (mask_error && !nv_rs_pci_is_removed(owner->pci)) {
             /* Hardware may still interrupt: retain enabled live handlers. */
@@ -300,10 +302,10 @@ int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
     unsigned int i;
     int error = 0;
-    bool was_armed;
+    bool need_mask;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
-    was_armed = owner->armed;
+    need_mask = owner->armed || owner->mask_pending;
     if (owner->armed && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
         if (error) goto done;
@@ -316,8 +318,14 @@ int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
     for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
     /* A threaded handler that passed its "quiescing" check just before the first mask may
      * have re-enabled a source. No handler can run now: mask again for a clean tree. */
-    if (was_armed && !nv_rs_pci_is_removed(owner->pci))
-        (void)owner->ops.mask(owner->context);
+    if (need_mask) {
+        if (nv_rs_pci_is_removed(owner->pci)) {
+            owner->mask_pending = false;
+        } else {
+            error = owner->ops.mask(owner->context);
+            owner->mask_pending = (error != 0);
+        }
+    }
 done:
     mutex_unlock(&owner->transition);
     return error;

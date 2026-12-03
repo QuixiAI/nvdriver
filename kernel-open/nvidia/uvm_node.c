@@ -887,6 +887,8 @@ int nv_rs_uvm_alloc_managed_2m(u64 *phys_out, void **cpu_pages_out)
 
     if (!phys_out || !cpu_pages_out)
         return -EINVAL;
+    if (PAGE_SIZE != 4096)
+        return -EOPNOTSUPP;
     p = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY, 9);
     if (!p)
         return -ENOMEM;
@@ -904,14 +906,16 @@ u32 nv_rs_uvm_alloc_managed_pages(void **cpu_pages_out, u32 count)
     struct page *batch[64];
     u32 done = 0;
 
-    if (!cpu_pages_out || !count)
+    if (!cpu_pages_out || !count || PAGE_SIZE != 4096)
         return 0;
     while (done < count) {
         u32 want = min_t(u32, count - done, (u32)ARRAY_SIZE(batch));
         u32 have = 0;
         u32 k;
         memset(batch, 0, want * sizeof(batch[0]));
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+        have = (u32)alloc_pages_bulk(GFP_KERNEL | __GFP_ZERO, want, batch);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
         have = (u32)alloc_pages_bulk_array(GFP_KERNEL | __GFP_ZERO, want, batch);
 #endif
         while (have < want) {
@@ -959,6 +963,8 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 addr, void *const *cpu_pages, u32 
 
     if (!vma || !cpu_pages)
         return -EINVAL;
+    if (PAGE_SIZE != 4096)
+        return -EOPNOTSUPP;
     if (!count)
         return 0;
     while (done < count) {

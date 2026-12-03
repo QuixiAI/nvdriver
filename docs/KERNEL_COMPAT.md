@@ -14,9 +14,12 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 | Symbol | Boundary | Site |
 |---|---|---|
+| `HK_FLAG_*` -> `HK_TYPE_*` (`housekeeping_cpu`) | **5.18** | `rmapi_node.c` (`nv_rs_fb_bg_cpu_isolated`) |
 | `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** | `rmapi_node.c` ×4, `uvm_node.c` ×1 |
+| `cpu_is_isolated()` added | **6.4** | `rmapi_node.c` (`nv_rs_fb_bg_cpu_isolated`) |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | **6.10** | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` string literal (`"DMA_BUF"`) | **6.13** | `dmabuf_p2p.c` |
+| `alloc_pages_bulk_array[_node]` -> `alloc_pages_bulk[_node]` | **6.14** | `rmapi_node.c`, `uvm_node.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.

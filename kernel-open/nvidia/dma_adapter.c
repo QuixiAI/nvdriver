@@ -360,6 +360,7 @@ void *nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_ba
 
 #ifndef NV_RS_DMA_HOST_FIXTURE
 struct nv_rs_dma_radix3 {
+    struct device *device;
     u64 total_pages;
     u64 data_bytes;
     struct page **pages;
@@ -392,11 +393,13 @@ int nv_rs_dma_radix3_alloc(struct nv_rs_dma_context *ctx, const void *src, u64 b
 
     r3 = kzalloc(sizeof(*r3), GFP_KERNEL);
     if (!r3) return -ENOMEM;
+    r3->device = get_device(ctx->device);
     r3->pages = kvcalloc((size_t)total_pages, sizeof(struct page *), GFP_KERNEL);
     r3->dmas = kvcalloc((size_t)total_pages, sizeof(dma_addr_t), GFP_KERNEL);
     if (!r3->pages || !r3->dmas) {
         kvfree(r3->pages);
         kvfree(r3->dmas);
+        put_device(r3->device);
         kfree(r3);
         return -ENOMEM;
     }
@@ -467,24 +470,28 @@ fail:
     }
     kvfree(r3->pages);
     kvfree(r3->dmas);
+    put_device(r3->device);
     kfree(r3);
     return err;
 }
 
 void nv_rs_dma_radix3_free(struct nv_rs_dma_context *ctx, struct nv_rs_dma_radix3 *r3)
 {
+    struct device *dev;
     u64 i;
     if (!r3) return;
-    if (ctx && r3->pages && r3->dmas) {
+    dev = r3->device ? r3->device : (ctx ? ctx->device : NULL);
+    if (dev && r3->pages && r3->dmas) {
         for (i = 0; i < r3->total_pages; ++i) {
             if (r3->pages[i]) {
-                dma_unmap_page(ctx->device, r3->dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+                dma_unmap_page(dev, r3->dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
                 __free_page(r3->pages[i]);
             }
         }
     }
     kvfree(r3->pages);
     kvfree(r3->dmas);
+    put_device(r3->device);
     kfree(r3);
 }
 #endif

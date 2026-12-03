@@ -310,11 +310,10 @@ impl LinuxDma {
         })
     }
 
-    /// Releases a `Radix3Buffer` allocated from `self`.
+    /// Releases a `Radix3Buffer` through its recorded allocating device.
     pub fn free_radix3(&mut self, buf: Radix3Buffer) {
-        if let Ok(ctx) = self.context() {
-            unsafe { nv_rs_dma_radix3_free(ctx, buf.handle.as_ptr()) };
-        }
+        let ctx = self.context().unwrap_or(core::ptr::null_mut());
+        unsafe { nv_rs_dma_radix3_free(ctx, buf.handle.as_ptr()) };
     }
 }
 

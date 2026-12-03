@@ -1533,11 +1533,19 @@ static u32 nv_rs_rmapi_os_alloc_pages_impl(u64 count, u64 page, bool contiguous,
     while (have < count) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
         unsigned long want = (unsigned long)min_t(u64, count - have, 65536ULL);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+        unsigned long got = (node >= 0 && node < MAX_NUMNODES && node_online(node))
+            ? alloc_pages_bulk_node(GFP_KERNEL | __GFP_ZERO, node, want,
+                                    &alloc->pages[have])
+            : alloc_pages_bulk(GFP_KERNEL | __GFP_ZERO, want,
+                               &alloc->pages[have]);
+#else
         unsigned long got = (node >= 0 && node < MAX_NUMNODES && node_online(node))
             ? alloc_pages_bulk_array_node(GFP_KERNEL | __GFP_ZERO, node, want,
                                           &alloc->pages[have])
             : alloc_pages_bulk_array(GFP_KERNEL | __GFP_ZERO, want,
                                      &alloc->pages[have]);
+#endif
         if (got > 0) {
             have += got;
             continue;
@@ -2387,7 +2395,17 @@ void nv_rs_fb_bg_queue(u32 slot, u32 delay_us)
  * out of HK_TYPE_TICK, which cpu_is_isolated reads, but harmless. */
 static bool nv_rs_fb_bg_cpu_isolated(int cpu)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
     return !housekeeping_cpu(cpu, HK_TYPE_WQ) || cpu_is_isolated(cpu);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)
+    return !housekeeping_cpu(cpu, HK_TYPE_WQ) ||
+           !housekeeping_cpu(cpu, HK_TYPE_DOMAIN) ||
+           !housekeeping_cpu(cpu, HK_TYPE_TICK);
+#else
+    return !housekeeping_cpu(cpu, HK_FLAG_WQ) ||
+           !housekeeping_cpu(cpu, HK_FLAG_DOMAIN) ||
+           !housekeeping_cpu(cpu, HK_FLAG_TICK);
+#endif
 }
 
 /* cpufreq cpuinfo.max_freq of `cpu` in kHz, or 0 when cpufreq has no policy for it. */

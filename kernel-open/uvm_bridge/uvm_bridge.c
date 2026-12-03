@@ -318,7 +318,6 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 static bool bridge_on_bar0_unmap(void __iomem *bar0)
 {
 	u64 target = (u64)(uintptr_t)bar0;
-	bool matched = false;
 	bool still_registered = false;
 	bool any_left = false;
 	int k, wait_ms;
@@ -347,31 +346,29 @@ static bool bridge_on_bar0_unmap(void __iomem *bar0)
 			if (g_bridge_gpus[k].registered)
 				still_registered = true;
 			g_bridge_gpus[k].bar0_vaddr = 0;
-			matched = true;
 		}
 		if (g_bridge_gpus[k].registered && g_bridge_gpus[k].bar0_vaddr != 0)
 			any_left = true;
 	}
-	if (matched && !any_left)
+	if (!any_left)
 		atomic_set(&g_pbdma_poll_active, 0);
 	mutex_unlock(&g_bridge_lock);
 
-	if (matched) {
-		cancel_delayed_work_sync(&g_pbdma_work);
-		mutex_lock(&g_bridge_lock);
-		any_left = false;
-		for (k = 0; k < MAX_BRIDGE_GPUS; k++) {
-			if (g_bridge_gpus[k].registered && g_bridge_gpus[k].bar0_vaddr != 0) {
-				any_left = true;
-				break;
-			}
+	/* Drain any in-flight poll worker even if final unregister already cleared bar0_vaddr. */
+	cancel_delayed_work_sync(&g_pbdma_work);
+	mutex_lock(&g_bridge_lock);
+	any_left = false;
+	for (k = 0; k < MAX_BRIDGE_GPUS; k++) {
+		if (g_bridge_gpus[k].registered && g_bridge_gpus[k].bar0_vaddr != 0) {
+			any_left = true;
+			break;
 		}
-		if (any_left) {
-			atomic_set(&g_pbdma_poll_active, 1);
-			schedule_delayed_work(&g_pbdma_work, 1);
-		}
-		mutex_unlock(&g_bridge_lock);
 	}
+	if (any_left) {
+		atomic_set(&g_pbdma_poll_active, 1);
+		schedule_delayed_work(&g_pbdma_work, 1);
+	}
+	mutex_unlock(&g_bridge_lock);
 
 	if (still_registered) {
 		pr_err("uvm_bridge: GV100 GPU still registered in UVM during BAR0 detach; refusing unmap\n");

@@ -7,8 +7,8 @@ struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
 void nv_rs_pci_irq_inc(struct nv_rs_pci*p){(void)p;}
 void nv_rs_pci_irq_dec(struct nv_rs_pci*p){(void)p;}
-struct ctx {int mask_error,unmask_error,top_result,masks,unmasks,tops,threads;};
-static int mask(void*x){struct ctx*c=x;c->masks++;return c->mask_error;}
+struct ctx {int mask_error,mask_fail_call,unmask_error,top_result,masks,unmasks,tops,threads;};
+static int mask(void*x){struct ctx*c=x;c->masks++;if(c->mask_fail_call&&c->masks==c->mask_fail_call)return c->mask_error;return c->mask_fail_call?0:c->mask_error;}
 static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);return c->unmask_error;}
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
@@ -466,6 +466,28 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  }
  tests++;
 
+ /* Test 28: final post-sync mask failure propagates error and retries until masked. */
  reset();
- return tests == 27 ? 0 : 1;
+ {
+     struct ctx c28;
+     memset(&c28, 0, sizeof(c28));
+     c28.mask_error = -EIO;
+     /* 1=prepare, 2=pre-sync mask, 3=post-sync mask (fails), 4=retry mask (succeeds) */
+     c28.mask_fail_call = 3;
+     choose_mode = PCI_IRQ_MSI;
+     vector_result = 1;
+     assert(!nv_rs_irq_prepare_driver_pci(&pci, 1, 0, true, true, &ops, &c28, &irq));
+     assert(c28.masks == 1);
+     assert(!nv_rs_irq_arm(irq));
+     assert(nv_rs_irq_close(irq) == -EIO);
+     assert(requested_handlers == 1);
+     assert(c28.masks == 3);
+     assert(!nv_rs_irq_close(irq));
+     assert(requested_handlers == 0);
+     assert(c28.masks == 4);
+ }
+ tests++;
+
+ reset();
+ return tests == 28 ? 0 : 1;
 }
