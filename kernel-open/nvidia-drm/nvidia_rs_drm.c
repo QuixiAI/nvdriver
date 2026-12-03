@@ -164,6 +164,40 @@ static const struct vm_operations_struct nv_rs_drm_gem_vm_ops = {
     .close = drm_gem_vm_close,
 };
 
+static inline void nv_rs_drm_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_set_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_set(vma, flags);
+#elif defined(RHEL_RELEASE_CODE) && defined(RHEL_RELEASE_VERSION)
+#if RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 3)
+    vm_flags_set(vma, flags);
+#else
+    vma->vm_flags |= flags;
+#endif
+#else
+    vma->vm_flags |= flags;
+#endif
+}
+
+static inline void nv_rs_drm_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_clear_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_clear(vma, flags);
+#elif defined(RHEL_RELEASE_CODE) && defined(RHEL_RELEASE_VERSION)
+#if RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 3)
+    vm_flags_clear(vma, flags);
+#else
+    vma->vm_flags &= ~flags;
+#endif
+#else
+    vma->vm_flags &= ~flags;
+#endif
+}
+
 static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
@@ -181,13 +215,8 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
             npages > nv_gem->pages_count - pgoff)
             return -EINVAL;
         vma->vm_ops = &nv_rs_drm_gem_vm_ops;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_clear(vma, VM_PFNMAP);
-        vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-        vma->vm_flags &= ~VM_PFNMAP;
-        vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+        nv_rs_drm_vm_flags_clear(vma, VM_PFNMAP);
+        nv_rs_drm_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
         for (i = 0; i < npages; i++) {
             int ret = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT),
                                      nv_gem->pages[pgoff + i]);
@@ -218,13 +247,8 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
             return -EINVAL;
         }
         vma->vm_ops = &nv_rs_drm_gem_vm_ops;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_clear(vma, VM_PFNMAP);
-        vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-        vma->vm_flags &= ~VM_PFNMAP;
-        vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+        nv_rs_drm_vm_flags_clear(vma, VM_PFNMAP);
+        nv_rs_drm_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
         for (i = 0; i < npages; i++) {
             ret = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT),
                                  nv_gem->pages[pgoff + i]);
