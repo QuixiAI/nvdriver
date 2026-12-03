@@ -31,6 +31,7 @@ FIELDS = {
     "UVM_UNREGISTER_GPU": ("gpu_uuid", "rmStatus"),
     "UVM_CREATE_RANGE_GROUP": ("rangeGroupId", "rmStatus"),
     "UVM_DESTROY_RANGE_GROUP": ("rangeGroupId", "rmStatus"),
+    "UVM_SET_RANGE_GROUP": ("rangeGroupId", "requestedBase", "length", "rmStatus"),
     "UVM_REGISTER_GPU_VASPACE": ("gpuUuid", "rmCtrlFd", "hClient", "hVaSpace", "rmStatus"),
     "UVM_UNREGISTER_GPU_VASPACE": ("gpuUuid", "rmStatus"),
     "UVM_REGISTER_CHANNEL": ("gpuUuid", "rmCtrlFd", "hClient", "hChannel", "base", "length",

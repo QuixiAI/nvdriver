@@ -56,6 +56,7 @@ DEFAULT_CTL_NODE = "/dev/nvidia-rs-rmapi-ctl"
 DEFAULT_UVM_NODE = "/dev/nvidia-rs-uvm"
 MODPROBE = "/usr/bin/nvidia-modprobe"
 PARAMS_PATH = "/proc/driver/nvidia/params"
+VERSION_PATH = "/proc/driver/nvidia/version"
 MODULES = ("nvidia", "nvidia_uvm")
 # The four keys libcuda's parser (0x4455e0) reads; used only when the host has
 # no params file to copy the full key list from.
@@ -138,6 +139,7 @@ class HostFacts:
     modprobe_exists: bool
     strace_path: Optional[str]
     env: Dict[str, str]
+    version_text: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -215,6 +217,7 @@ def gather_host_facts(config: Config) -> HostFacts:
     return HostFacts(
         nodes={path: stat_node(path) for path in paths},
         params_text=read_text(PARAMS_PATH),
+        version_text=read_text(VERSION_PATH),
         proc_driver_nvidia_exists=os.path.isdir("/proc/driver/nvidia"),
         proc_driver_entries=list_dir("/proc/driver"),
         module_initstate=initstate,
@@ -414,6 +417,9 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
         "host file missing: only the four keys libcuda reads"
     steps.append(_file(os.path.join(proc_nvidia, "params"), render_params(facts.params_text),
                        0o444, "params with ModifyDeviceFiles: 0 (key list %s)" % host_note))
+    if facts.version_text is not None and "nvdriver" in facts.version_text:
+        steps.append(_file(os.path.join(proc_nvidia, "version"), facts.version_text,
+                           0o444, "preserve nvdriver /proc/driver/nvidia/version"))
     steps.append(_mkdir(os.path.join(proc_nvidia, "gpus")))
     for minor, bdf in sorted(config.bdfs.items()):
         path = os.path.join(proc_nvidia, "gpus", bdf)
