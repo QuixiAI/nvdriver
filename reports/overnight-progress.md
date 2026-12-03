@@ -47,9 +47,18 @@ Done today:
   `7b55cb60b9e7d918003ff009c72424f0129d3bf6424d4135025033b31f988b05`.
 - Still missing: THERM func 3 (#23), CLK func 0x0b (#258).
 
+## 22:05 UTC — builder sweep
+
+- THERM funcs 6/0xa/4/0xb/2/5 and CLK func 0xa are confirmed builders.
+- THERM func 3 (#23) and CLK func 0xb (#258) are not constant-header
+  RPCs: no `0x1403`/`0x0d0b` builder exists in the object. They are
+  likely built by a generic helper with unit/func arguments. Ask
+  Cool3reeze for their non-zero fields.
+- Class map secondaries annotated as inferred.
+
 ## Next
 
-1. Locate THERM func 3 / CLK func 0x0b builders.
+1. Locate THERM func 3 / CLK func 0x0b via a generic helper (or trace).
 2. Annotate the remaining copy-out class-map entries as inferred.
 3. Keep the gate green; refresh the backup at 05:30.
 4. Morning #136 update.

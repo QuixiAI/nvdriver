@@ -107,3 +107,12 @@
 00abef87 _nv046691rm+0xf7 unit=1e class=37 surface=28d5b0 size=2050 slots=10
 00ac07b5 _nv046601rm+0x115 unit=1e class=38 surface=28f600 size=2010 slots=20
 00ac1846 _nv046567rm+0x106 unit=1e class=39 surface=291610 size=25f0 slots=80
+
+# Inferred secondaries (class/unit from the constructor's primary group)
+# _nv019994rm+0x290  -> unit 0x0d class 0x06  (copy-out; sibling of +0x15d)
+# _nv020410rm+0x2c6  -> unit 0x0d class 0x08  (copy-out; sibling of +0x17e)
+# _nv053437rm+0x22f  -> unit 0x18 class 0x27  (copy-out; sibling of +0x116)
+# _nv053485rm+0x25f  -> unit 0x18 class 0x29  (copy-out; sibling of +0x106)
+# _nv050921rm/925rm  -> unit 0x13 class 0x1c  (called from _nv050910rm; PERF copy-out)
+# _nv049982rm/983rm  -> unit 0x1c class 0x2e/0x2f (called from _nv049981rm)
+# _nv019989rm+0xc1   -> unit 0x0d class 0x0a  (CLK family; unit not stored locally)
