@@ -70,6 +70,7 @@ pub mod gp104_acr_gate;
 pub mod gp104_devinit;
 pub mod gp104_scratch;
 pub mod gp104_sec2_bound;
+pub mod gp104_fecs;
 pub mod gp104_top_reservation;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;

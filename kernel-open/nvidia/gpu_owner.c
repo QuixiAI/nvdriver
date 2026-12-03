@@ -1004,6 +1004,14 @@ int nv_rs_gpu_owner_bootstrap_gp104(struct nv_rs_gpu_owner *owner, struct nv_rs_
                                          wpr->data, wpr->size, retained);
 }
 
+int nv_rs_gpu_owner_probe_gp104_fecs(struct nv_rs_gpu_owner *owner,
+        struct nv_rs_pci *pci, void *retained)
+{
+    if (!owner || !owner->private_owner || owner->pci != pci || !retained)
+        return -EINVAL;
+    return nv_rs_gp104_probe_private_fecs(pci, &owner->key, retained);
+}
+
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner)
 {
     return owner && !owner->private_owner ? owner->gpu : NULL;

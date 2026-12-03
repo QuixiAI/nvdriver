@@ -178,6 +178,10 @@ fn stable_wpr<Owner>(
     if words != stage.io(io.wpr())? {
         return Err(stage.fail(Cause::WprUnstable));
     }
+    decode_wpr(words).map_err(|cause| stage.fail(cause))
+}
+
+fn decode_wpr(words: [u32; 4]) -> Result<[Option<Range>; 2], Cause> {
     let mut regions = [None; 2];
     for (index, pair) in words.chunks_exact(2).enumerate() {
         let selector = 2 + index as u32 * 2;
@@ -185,7 +189,7 @@ fn stable_wpr<Owner>(
             || pair[1] & 15 != selector + 1
             || pair.iter().any(|&word| !sane_word(word))
         {
-            return Err(stage.fail(Cause::WprInvalid));
+            return Err(Cause::WprInvalid);
         }
         // Same address encoding as acr_wpr_region::read_region. A reversed
         // interval is disabled; zero LO alone does not establish that.
@@ -194,12 +198,17 @@ fn stable_wpr<Owner>(
         if start <= high {
             let end = high + WPR_GRANULE;
             if end > usable_bytes(CSTATUS) {
-                return Err(stage.fail(Cause::WprInvalid));
+                return Err(Cause::WprInvalid);
             }
             regions[index] = Some(Range { start, end });
         }
     }
     Ok(regions)
+}
+
+/// Revalidate protection using a fresh, transport-verified WPR sample.
+pub fn matches_held_wpr(words: [u32; 4], accepted: AcceptedLoad) -> bool {
+    decode_wpr(words) == Ok([Some(accepted.wpr), None])
 }
 
 fn check_owner<Owner, S: DerefMut<Target = [u32]>>(

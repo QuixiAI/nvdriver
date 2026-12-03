@@ -92,7 +92,7 @@ pub(crate) unsafe fn register_gp104_scratch(
         generation: key.generation(),
     })
     .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-    if acr.pma_binding(lease) != Some(reservation) {
+    if !acr.has_verified_fecs() || acr.pma_binding(lease) != Some(reservation) {
         return Err(NV_ERR_INVALID_OBJECT_HANDLE);
     }
     let iface = unsafe { iface_mut() };

@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_os_busy_us(us: u32);
+    fn nv_rs_os_sleep_us(us: u32);
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
 
@@ -83,9 +84,15 @@ pub(crate) struct Retained {
     scratch: Scratch<GpuLease, Words>,
     binding: PmaScratchReservation,
     accepted: Option<AcceptedLoad>,
+    fecs_attempted: bool,
+    fecs_context_bytes: Option<u32>,
 }
 
 impl Retained {
+    pub(crate) fn has_verified_fecs(&self) -> bool {
+        self.fecs_context_bytes.is_some()
+    }
+
     pub(crate) fn pma_binding(&self, lease: &GpuLease) -> Option<PmaScratchReservation> {
         let accepted = self.accepted?;
         let root = self.binding.range;
@@ -365,6 +372,8 @@ fn retain_and_load(
             scratch,
             binding,
             accepted: None,
+            fecs_attempted: false,
+            fecs_context_bytes: None,
         });
     }
     *out = raw.as_ptr().cast();
@@ -397,6 +406,127 @@ fn retain_and_load(
     note(pci, 0x4c47_0394, (accepted.wpr.start >> 12) as u32);
     note(pci, 0x4c47_0395, (accepted.wpr.end >> 12) as u32);
     Ok(())
+}
+
+struct FecsIo<'a> {
+    regs: &'a mut crate::gpu::LockedGpuRegisters,
+    lease: &'a GpuLease,
+    key: Key,
+    binding: PmaScratchReservation,
+    accepted: AcceptedLoad,
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for FecsIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        nv_rs_core::gpu::registers::RegisterIo::read32(self.regs, offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        nv_rs_core::gpu::registers::RegisterIo::write32(self.regs, offset, value)
+    }
+}
+
+impl nv_rs_core::gpu::gp104_fecs::HeldIo for FecsIo<'_> {
+    fn verify_hold(&mut self) -> Result<(), i32> {
+        if gpu_registry::private_gp104_reservation(self.key, self.lease)? != self.binding {
+            return Err(-19);
+        }
+        let regs = &mut *self.regs;
+        if regs.read(0)? != self.lease.boot()?.boot0
+            || regs.read(REG_DEVINIT_COMPLETED)? != 2
+            || regs.read(LOCAL_MEMORY_RANGE)? != 0x208
+            || regs.read(0x87100)? != self.accepted.sec2.cpuctl
+            || regs.read(0x87054)? != self.accepted.sec2.instance
+        {
+            return Err(-5);
+        }
+        if !gate::matches_held_wpr(private_wpr(regs)?, self.accepted) {
+            return Err(-5);
+        }
+        // WPR selector reads may have raced PCI removal after the first check.
+        gpu_registry::commit_private(self.key, self.lease, || {})
+    }
+}
+
+/// # Safety
+/// Caller serializes the private probe and provides the original retained
+/// ACR object. Restoration, publication and module removal are excluded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
+    pci: *mut c_void,
+    key: *const Key,
+    hold: *mut Retained,
+) -> i32 {
+    if key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
+        return -22;
+    }
+    let key = unsafe { key.read() };
+    let result = (|| {
+        let lease = unsafe { gpu_registry::acquire_private(key, pci)? };
+        let hold = unsafe { &mut *hold };
+        if hold.fecs_attempted {
+            return Err(-16);
+        }
+        let accepted = hold.accepted.ok_or(-95)?;
+        if hold.scratch.phase() != nv_rs_core::gpu::gp104_scratch::Phase::Protected
+            || hold.pma_binding(&lease) != Some(hold.binding)
+        {
+            return Err(-19);
+        }
+        let mut regs = unsafe { lease.lock_register_io()? };
+        let mut io = FecsIo {
+            regs: &mut regs,
+            lease: &lease,
+            key,
+            binding: hold.binding,
+            accepted,
+        };
+        hold.fecs_attempted = true;
+        match nv_rs_core::gpu::gp104_fecs::discover(&mut io, || unsafe { nv_rs_os_sleep_us(2000) })
+        {
+            Ok(receipt) => {
+                gpu_registry::commit_private(key, &lease, || {
+                    hold.fecs_context_bytes = Some(receipt.main_context_bytes);
+                })?;
+                note(pci, 0x4c47_0397, receipt.main_context_bytes);
+                Ok(())
+            }
+            Err(error) => Err(fecs_error(pci, error)),
+        }
+    })();
+    result.map_or_else(|error| error, |()| 0)
+}
+
+fn fecs_error(pci: *mut c_void, error: nv_rs_core::gpu::gp104_fecs::Failure) -> i32 {
+    use nv_rs_core::gpu::gp104_fecs::Failure::*;
+    let (stage, errno) = match error {
+        HoldBefore(err) => (1, err),
+        State(state) => {
+            note(pci, 0x4c47_0398, state.fecs_control);
+            note(pci, 0x4c47_0399, state.gpccs_control);
+            note(pci, 0x4c47_039a, state.mailbox);
+            (2, -95)
+        }
+        Frontend => (3, -95),
+        Register(offset, status) => {
+            note(pci, 0x4c47_0398, offset);
+            note(pci, 0x4c47_0399, status.0);
+            (4, -5)
+        }
+        Unavailable(offset, value) => {
+            note(pci, 0x4c47_0398, offset);
+            note(pci, 0x4c47_0399, value);
+            (5, -5)
+        }
+        Reply(value) => {
+            note(pci, 0x4c47_039a, value);
+            (6, -5)
+        }
+        Timeout => (7, -110),
+        HoldAfter(err) => (8, err),
+    };
+    note(pci, 0x4c47_0396, stage);
+    errno
 }
 
 /// # Safety

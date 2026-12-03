@@ -44,6 +44,10 @@ static bool gp104_same_owner_signed_acr;
 module_param(gp104_same_owner_signed_acr, bool, 0400);
 MODULE_PARM_DESC(gp104_same_owner_signed_acr, "P104 same-owner signed SEC2 and retained WPR; no FECS or runtime");
 
+static bool gp104_same_owner_fecs_probe;
+module_param(gp104_same_owner_fecs_probe, bool, 0400);
+MODULE_PARM_DESC(gp104_same_owner_fecs_probe, "P104 private FECS size query after verified ACR on an already-running FECS");
+
 static const u8 board_digest[SHA256_DIGEST_SIZE] = {
     0xd7, 0x12, 0x9f, 0x46, 0xb2, 0x1c, 0x6c, 0x1b,
     0x38, 0x7a, 0x6b, 0xde, 0xac, 0x35, 0x15, 0xd3,
@@ -330,6 +334,8 @@ enum gp104_probe_checkpoint {
     GP104_PRIVATE_SCRATCH_RESERVED = 9,
     GP104_PRIVATE_ACR_REJECTED = 10,
     GP104_PRIVATE_ACR_HELD = 11,
+    GP104_PRIVATE_FECS_REJECTED = 12,
+    GP104_PRIVATE_FECS_REPLIED = 13,
 };
 
 struct gp104_same_owner {
@@ -604,6 +610,21 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
                                 if (!error) {
                                     s->checkpoint = GP104_PRIVATE_ACR_HELD;
                                     error = -EOPNOTSUPP;
+                                    if (gp104_same_owner_fecs_probe) {
+                                        s->checkpoint = GP104_PRIVATE_FECS_REJECTED;
+                                        error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
+                                        if (!error)
+                                            error = nv_rs_gpu_owner_probe_gp104_fecs(
+                                                s->private_gpu, pci, s->acr_hold);
+                                        if (!error) {
+                                            error = pci_snapshot(pdev, true);
+                                            s->last_post.pci_quiet = !error;
+                                        }
+                                        if (!error) {
+                                            s->checkpoint = GP104_PRIVATE_FECS_REPLIED;
+                                            error = -EOPNOTSUPP;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -621,7 +642,9 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
              s->outcome.fb_raw, s->post_sampled, s->last_post.pci_quiet,
              s->last_post.post, s->last_post.cstatus, s->last_post.mailbox,
              (unsigned long long)s->generation,
-             s->checkpoint == GP104_PRIVATE_ACR_HELD ? "wpr-held" :
+             (s->checkpoint == GP104_PRIVATE_ACR_HELD ||
+              s->checkpoint == GP104_PRIVATE_FECS_REPLIED) ? "wpr-held" :
+             s->checkpoint == GP104_PRIVATE_FECS_REJECTED ? "retained" :
              s->checkpoint == GP104_PRIVATE_ACR_REJECTED ?
              (s->acr_hold ? "retained-error" : "not-started") :
              s->checkpoint == GP104_PRIVATE_SCRATCH_RESERVED ? "scratch-private" :
