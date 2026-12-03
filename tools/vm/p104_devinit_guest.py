@@ -144,6 +144,8 @@ def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=Fa
     if not match:
         if fecs:
             emit_fecs_notes(messages, markers[0], records[0][0])
+        if pmu:
+            emit_pmu_notes(messages, markers[0], records[0][0])
         raise AttemptUnconfirmed("terminal record did not confirm the requested checkpoint")
     stage, errno, write, mailbox, generation, scratch = match.groups()
     expected = ("11", "wpr-held") if signed else (
@@ -210,6 +212,13 @@ def validate_fecs_size(messages, marker, wpr_seen, terminal):
     if any(message.startswith(prefix) for message in messages[marker + 1:terminal]):
         raise AttemptUnconfirmed("FECS reply conflicts with a recorded failure")
     print(f"P104_SAME_OWNER_FECS context_bytes={size}", flush=True)
+
+
+def emit_pmu_notes(messages, marker, terminal):
+    pattern = re.compile(rf"nvidia_rs {re.escape(BDF)}: bringup note 4c4703a[0-9] [0-9a-f]{{8}}")
+    for message in messages[marker + 1:terminal]:
+        if pattern.fullmatch(message):
+            print(f"P104_SAME_OWNER_PMU_LOG {message}", flush=True)
 
 
 def validate_pmu_snapshot(messages, marker, wpr_seen, terminal, errno):
