@@ -91,7 +91,7 @@ fn gp104_fecs_does_not_send_to_a_halted_unavailable_or_busy_engine() {
     assert!(io.writes.is_empty());
     io.initial_mailbox = READY;
     io.frontend_busy = true;
-    assert_eq!(discover(&mut io, || {}), Err(Failure::Frontend));
+    assert_eq!(discover(&mut io, || {}), Err(Failure::Frontend(FECS_HOST_PENDING, 1)));
     assert!(io.writes.is_empty());
 }
 

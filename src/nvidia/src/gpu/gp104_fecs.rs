@@ -41,7 +41,7 @@ pub enum Failure {
     HoldBefore(i32),
     HoldAfter(i32),
     State(State),
-    Frontend,
+    Frontend(u32, u32),
     Register(u32, NvStatus),
     Unavailable(u32, u32),
     Reply(u32),
@@ -64,12 +64,21 @@ fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, Failure> {
 }
 
 fn frontend_idle(io: &mut impl RegisterIo) -> Result<(), Failure> {
-    if read(io, FECS_BOOTVEC)? != P104_BOOTVEC
-        || read(io, FECS_CURRENT_CONTEXT)? & VALID_CONTEXT != 0
-        || read(io, FECS_HOST_PENDING)? != 0
-        || read(io, GR_STATUS)? != 0
-    {
-        return Err(Failure::Frontend);
+    expect_register(io, FECS_BOOTVEC, u32::MAX, P104_BOOTVEC)?;
+    expect_register(io, FECS_CURRENT_CONTEXT, VALID_CONTEXT, 0)?;
+    expect_register(io, FECS_HOST_PENDING, u32::MAX, 0)?;
+    expect_register(io, GR_STATUS, u32::MAX, 0)
+}
+
+fn expect_register(
+    io: &mut impl RegisterIo,
+    offset: u32,
+    mask: u32,
+    expected: u32,
+) -> Result<(), Failure> {
+    let value = read(io, offset)?;
+    if value & mask != expected {
+        return Err(Failure::Frontend(offset, value));
     }
     Ok(())
 }
@@ -91,11 +100,8 @@ pub fn discover(io: &mut impl HeldIo, mut wait: impl FnMut()) -> Result<Receipt,
 
     let result = (|| {
         let receipt = query(io, &mut wait)?;
-        if read(io, FECS_CPUCTL)? != state.fecs_control
-            || read(io, GPCCS_CPUCTL)? != state.gpccs_control
-        {
-            return Err(Failure::Frontend);
-        }
+        expect_register(io, FECS_CPUCTL, u32::MAX, state.fecs_control)?;
+        expect_register(io, GPCCS_CPUCTL, u32::MAX, state.gpccs_control)?;
         frontend_idle(io)?;
         Ok(receipt)
     })();

@@ -507,7 +507,11 @@ fn fecs_error(pci: *mut c_void, error: nv_rs_core::gpu::gp104_fecs::Failure) -> 
             note(pci, 0x4c47_039a, state.mailbox);
             (2, -95)
         }
-        Frontend => (3, -95),
+        Frontend(offset, value) => {
+            note(pci, 0x4c47_0398, offset);
+            note(pci, 0x4c47_0399, value);
+            (3, -95)
+        }
         Register(offset, status) => {
             note(pci, 0x4c47_0398, offset);
             note(pci, 0x4c47_0399, status.0);
