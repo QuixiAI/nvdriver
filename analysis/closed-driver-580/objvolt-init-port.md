@@ -433,3 +433,28 @@ The driver currently writes only the primary surfaces; the secondary
 rail/policy writers are the first missing code. Until they exist the
 `+0x152` gate stays closed (`pmu_objvolt::evaluate(...).constructed ==
 false`) and `volt_groups=0` remains the default.
+
+## 2026-12-03 rail constructor/writer confirmation
+
+`_nv060968rm` (Ghidra `0x6b3a6b0`) is the rail object that the five-step
+list's `0x945` policy constructor follows:
+
+- unit `obj+0xa0 = 0x0e`, class `+3 = 0x12`;
+- `_nv017931rm(0x20, obj+0xa8, 0x50, 0xa20)` -> primary rail, surface
+  `0x1e5770`; on failure the caller logs exactly `0x1e5770`;
+- `_nv017931rm(0x10, obj+0xc0, 0x60, 0xc10)` -> secondary rail;
+- vtable `PTR__nv016646rm`, callbacks `_nv016640rm`/`_nv016641rm` on the
+  VBIOS object's `+0x30/+0x48`.
+
+`_nv060766rm` fills the primary rail entry: `+4` dword from VBIOS
+`+0x20`, `+8/+0xa/+0xc/+0x12/+0x14/+0x18` u16 from `+0x24..+0x34`,
+`+0xe/+0xf/+0x10/+0x16/+0x1a` bytes from `+0x2a..+0x2c`, `+0x28` dword
+from `+0x84`, `+0x32/+0x33` from `+0x88/+0x89`, and the three equation
+indices at `+0x1c/+0x20/+0x24`. `_nv060764rm` adds `+0x40` u16 from
+`+0x108`, `+0x42` byte from `+0x10a`, and `+0x38/+0x3c`.
+
+So the primary constants are OEM-correct; the secondary `0x60` surface
+is a distinct buffer that no current code writes. The `+0x152` gate is
+the object/vtable state, and the post is `_nv053004rm` invoking those
+callbacks. The next code is the secondary rail/policy writers plus the
+client callback path, not a change to the primaries.
