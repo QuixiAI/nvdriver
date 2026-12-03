@@ -172,6 +172,9 @@ fn actual_rust_backend_links_actual_c_adapter() {
     assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "../offline/gp104_preflight_disabled.rs"]
+mod gp104_preflight;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 #[allow(dead_code)]
 mod kernel_gpu;
