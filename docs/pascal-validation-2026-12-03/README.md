@@ -429,3 +429,30 @@ the PCI check and returned ENODEV, as expected. None left the module
 loaded. This configuration-guard run used module SHA-256
 a3308ef0d4d6f4f8d52b0963cb31209a2f3605a13539f19fbc22e96e3f9165db.
 The module static and UVM bridge checks passed again.
+
+## GP104 PMU FBQ observation and offline protocol
+
+The pmu-only guest observes the PMU control register, hardware
+configuration and six queue cursors after signed SEC2 and verified WPR.
+It requires fresh evidence for all eight registers and checks the
+terminal status against their values. It reports whether the sample
+matches the stock register shape while leaving the transport unconfirmed.
+The PMU observation and FECS query options are mutually exclusive.
+
+Replay of the stock 580.178.04 command path for GP104 selects LPQ
+(queue 1) for WPR registration and the FECS/GPCCS bootstrap requests.
+The test transport demonstrates that a successful registration reply
+permits the subsequent requests. A refusal stops the sequence.
+The production PMU still needs an owned RAMIN and FBQ mapping, verified
+LS start arguments and a fresh INIT message. The earlier bind's RAMIN
+address overlaps this candidate's protected WPR and cannot be reused.
+
+Linux 7.0.0-44: 1344 Rust tests passed (154 ignored), 54 Pascal guest
+tests passed, and the exact-archive SEC2 and PMU protocol tests passed
+separately. Module static checks and the UVM bridge passed, including
+77/77 stock CRCs. QEMU without GPU passthrough rejected two invalid
+option combinations and reached PCI selection with the complete PMU
+profile. The guest was staged with module SHA-256
+77800d621919ded939844baf4d007dfd24da7f345f741c493d025e4556534d58.
+No physical PMU startup, FECS response or CUDA run was measured for this
+revision.
