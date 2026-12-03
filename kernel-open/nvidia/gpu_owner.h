@@ -21,7 +21,7 @@ int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *, struct nv_rs_pci *, 
 struct firmware;
 int nv_rs_gpu_owner_bootstrap_gp104(struct nv_rs_gpu_owner *, struct nv_rs_pci *,
         const struct firmware *, const struct firmware *, void **);
-int nv_rs_gpu_owner_probe_gp104_fecs(struct nv_rs_gpu_owner *, struct nv_rs_pci *, void *, bool);
+int nv_rs_gpu_owner_probe_gp104_fecs(struct nv_rs_gpu_owner *, struct nv_rs_pci *, void *, unsigned int);
 u32 nv_rs_gp104_scratch_preflight_mb(void);
 /* Exclusive probe owns a newly published owner through registration. */
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);

@@ -72,6 +72,7 @@ pub mod gp104_scratch;
 pub mod gp104_sec2_bound;
 pub mod gp104_fecs;
 pub mod gp104_pmu;
+pub mod gp104_pmu_bind;
 pub mod gp104_top_reservation;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;

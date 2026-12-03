@@ -4,7 +4,7 @@
 use crate::{
     adapter_start::effective_vram_limit_mb,
     gp104_preflight::{check_issuer_limit, private_wpr},
-    gp104_scratch_io::Gp104ScratchIo,
+    gp104_scratch_io::{Gp104ScratchIo, SelectorFault},
     gpu::GpuLease,
     gpu_registry::{self, Key},
 };
@@ -19,7 +19,7 @@ use nv_rs_core::{
         firmware_pack::Pack,
         firmware_unpack::Workspace,
         gp104_acr_gate::{self as gate, AcceptedLoad, Admission, Layout, Sec2},
-        gp104_pmu,
+        gp104_pmu, gp104_pmu_bind,
         gp104_scratch::{Scratch, ScratchIo},
         gp104_sec2_bound::{self as sec2, PreparedHs, CAPTURE_LAYOUT},
         gp104_top_reservation::{AllocationBounds, Plan, TARGET_PCI_ID},
@@ -86,8 +86,18 @@ pub(crate) struct Retained {
     binding: PmaScratchReservation,
     accepted: Option<AcceptedLoad>,
     pmu_input: Option<gp104_pmu::Firmware>,
+    pmu: Option<PmuHold>,
     fecs_attempted: bool,
     fecs_context_bytes: Option<u32>,
+}
+
+// The parent retains the full private allocator exclusion. This inner
+// Scratch holds only the seven original pages that the bind may overwrite.
+struct PmuHold {
+    _placement: gp104_pmu_bind::Placement,
+    tables: Option<Scratch<GpuLease, Words>>,
+    instance: Option<u32>,
+    selector_fault: Option<SelectorFault>,
 }
 
 impl Retained {
@@ -385,6 +395,7 @@ fn retain_and_load(
             binding,
             accepted: None,
             pmu_input,
+            pmu: None,
             fecs_attempted: false,
             fecs_context_bytes: None,
         });
@@ -461,6 +472,74 @@ impl nv_rs_core::gpu::gp104_fecs::HeldIo for FecsIo<'_> {
     }
 }
 
+#[inline(never)]
+fn bind_private_pmu(io: &mut FecsIo<'_>, hold: &mut Retained) -> Result<(), i32> {
+    use nv_rs_core::gpu::gp104_fecs::HeldIo;
+
+    let pci = io.lease.pci_token();
+    if hold.pmu.is_some() {
+        return Err(-16);
+    }
+    io.verify_hold()?;
+    if hold.pmu_input.is_none() {
+        return Err(-22);
+    }
+    let place = gp104_pmu_bind::Placement::from_reservation(hold.binding.range).ok_or(-22)?;
+    gp104_pmu_bind::inspect(io).map_err(|_| -16)?;
+    let tables = place.tables();
+    let mut image = Words::new(span_words(tables))?;
+    place.compose(&mut image).map_err(|_| -22)?;
+    let snapshot = Words::new(span_words(tables))?;
+    let owner = io.lease.try_clone()?;
+    let mut scratch_io = unsafe {
+        Gp104ScratchIo::attach(
+            io.lease,
+            io.regs,
+            tables.start..tables.end,
+            FRAMEBUFFER,
+            None,
+        )?
+    };
+
+    // PRAMIN snapshot reads also change and restore its selector. Remember
+    // the attempt before opening that window and keep any unresolved fault.
+    let pending = hold.pmu.insert(PmuHold {
+        _placement: place,
+        tables: None,
+        instance: None,
+        selector_fault: None,
+    });
+    note(pci, 0x4c47_03b1, (tables.start >> 12) as u32);
+    note(pci, 0x4c47_03b2, (place.fbq().start >> 12) as u32);
+    note(pci, 0x4c47_03b0, 1);
+    let captured = Scratch::capture(tables.start, owner, &mut scratch_io, snapshot);
+    pending.selector_fault = scratch_io.selector_fault();
+    let captured = captured.map_err(|_| -5)?;
+    let staged = pending
+        .tables
+        .insert(captured)
+        .stage(&mut scratch_io, &image);
+    pending.selector_fault = scratch_io.selector_fault();
+    staged.map_err(|_| -5)?;
+    io.verify_hold()?;
+    note(pci, 0x4c47_03b0, 2);
+    let instance =
+        gp104_pmu_bind::bind(io, place, |us| unsafe { nv_rs_os_busy_us(us) }).map_err(|error| {
+            note(pci, 0x4c47_03b3, error.stage as u32);
+            note(pci, 0x4c47_03b4, error.status.0);
+            if error.status == nv_rs_core::gpu::pmu_ls_start::TIMEOUT {
+                -110
+            } else {
+                -5
+            }
+        })?;
+    io.verify_hold()?;
+    gpu_registry::commit_private(io.key, io.lease, || pending.instance = Some(instance))?;
+    note(pci, 0x4c47_03b5, instance);
+    note(pci, 0x4c47_03b0, 3);
+    Ok(())
+}
+
 // Observation only: the SEC2 hold does not establish a PMU FBQ binding.
 // Even an already-running PMU and plausible cursors cannot authorize INIT ACK.
 fn pmu_preflight(io: &mut FecsIo<'_>, pci: *mut c_void, signed_input: bool) -> Result<(), i32> {
@@ -515,9 +594,9 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
     pci: *mut c_void,
     key: *const Key,
     hold: *mut Retained,
-    inspect_pmu: bool,
+    mode: u32,
 ) -> i32 {
-    if key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
+    if mode > 2 || key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
         return -22;
     }
     let key = unsafe { key.read() };
@@ -541,8 +620,11 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
             binding: hold.binding,
             accepted,
         };
-        if inspect_pmu {
-            return pmu_preflight(&mut io, pci, hold.pmu_input.is_some());
+        match mode {
+            2 => return bind_private_pmu(&mut io, hold),
+            1 => return pmu_preflight(&mut io, pci, hold.pmu_input.is_some()),
+            _ if hold.pmu.is_some() => return Err(-16),
+            _ => {}
         }
         hold.fecs_attempted = true;
         match nv_rs_core::gpu::gp104_fecs::discover(&mut io, || unsafe { nv_rs_os_sleep_us(2000) })
