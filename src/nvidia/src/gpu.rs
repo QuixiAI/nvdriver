@@ -156,6 +156,7 @@ pub mod pmu_reset;
 pub mod pmu_sequence;
 pub mod pmu_surface_size;
 pub mod pmu_task_stack;
+pub mod pmu_therm_clk;
 pub mod pmu_unload;
 pub mod pmu_volt;
 pub mod pmu_wait;
