@@ -92,10 +92,11 @@ pub(crate) struct Retained {
 }
 
 // The parent retains the full private allocator exclusion. This inner
-// Scratch holds only the seven original pages that the bind may overwrite.
+// Scratch holds every original page this mode may overwrite, including the
+// primary FBQ when the separate preparation option is set.
 struct PmuHold {
     _placement: gp104_pmu_bind::Placement,
-    tables: Option<Scratch<GpuLease, Words>>,
+    backing: Option<Scratch<GpuLease, Words>>,
     instance: Option<u32>,
     selector_fault: Option<SelectorFault>,
 }
@@ -473,7 +474,11 @@ impl nv_rs_core::gpu::gp104_fecs::HeldIo for FecsIo<'_> {
 }
 
 #[inline(never)]
-fn bind_private_pmu(io: &mut FecsIo<'_>, hold: &mut Retained) -> Result<(), i32> {
+fn bind_private_pmu(
+    io: &mut FecsIo<'_>,
+    hold: &mut Retained,
+    prepare_fbq: bool,
+) -> Result<(), i32> {
     use nv_rs_core::gpu::gp104_fecs::HeldIo;
 
     let pci = io.lease.pci_token();
@@ -487,42 +492,54 @@ fn bind_private_pmu(io: &mut FecsIo<'_>, hold: &mut Retained) -> Result<(), i32>
     let place = gp104_pmu_bind::Placement::from_reservation(hold.binding.range).ok_or(-22)?;
     gp104_pmu_bind::inspect(io).map_err(|_| -16)?;
     let tables = place.tables();
-    let mut image = Words::new(span_words(tables))?;
-    place.compose(&mut image).map_err(|_| -22)?;
-    let snapshot = Words::new(span_words(tables))?;
+    let fbq = place.fbq();
+    let span = Range {
+        start: tables.start,
+        end: if prepare_fbq { fbq.end } else { tables.end },
+    };
+    let mut image = Words::new(span_words(span))?;
+    let (table_words, surface_words) = image.split_at_mut(span_words(tables));
+    place.compose(table_words).map_err(|_| -22)?;
+    if prepare_fbq {
+        place.compose_primary_fbq(surface_words).map_err(|_| -22)?;
+    }
+    let snapshot = Words::new(span_words(span))?;
     let owner = io.lease.try_clone()?;
     let mut scratch_io = unsafe {
-        Gp104ScratchIo::attach(
-            io.lease,
-            io.regs,
-            tables.start..tables.end,
-            FRAMEBUFFER,
-            None,
-        )?
+        Gp104ScratchIo::attach(io.lease, io.regs, span.start..span.end, FRAMEBUFFER, None)?
     };
 
     // PRAMIN snapshot reads also change and restore its selector. Remember
     // the attempt before opening that window and keep any unresolved fault.
     let pending = hold.pmu.insert(PmuHold {
         _placement: place,
-        tables: None,
+        backing: None,
         instance: None,
         selector_fault: None,
     });
     note(pci, 0x4c47_03b1, (tables.start >> 12) as u32);
     note(pci, 0x4c47_03b2, (place.fbq().start >> 12) as u32);
     note(pci, 0x4c47_03b0, 1);
-    let captured = Scratch::capture(tables.start, owner, &mut scratch_io, snapshot);
+    if prepare_fbq {
+        note(pci, 0x4c47_03c0, 1);
+    }
+    let captured = Scratch::capture(span.start, owner, &mut scratch_io, snapshot);
     pending.selector_fault = scratch_io.selector_fault();
     let captured = captured.map_err(|_| -5)?;
     let staged = pending
-        .tables
+        .backing
         .insert(captured)
         .stage(&mut scratch_io, &image);
     pending.selector_fault = scratch_io.selector_fault();
-    staged.map_err(|_| -5)?;
+    staged.map_err(|error| match error {
+        nv_rs_core::gpu::gp104_scratch::Error::Io(err) => err,
+        _ => -5,
+    })?;
     io.verify_hold()?;
     note(pci, 0x4c47_03b0, 2);
+    if prepare_fbq {
+        note(pci, 0x4c47_03c0, 2);
+    }
     let instance =
         gp104_pmu_bind::bind(io, place, |us| unsafe { nv_rs_os_busy_us(us) }).map_err(|error| {
             note(pci, 0x4c47_03b3, error.stage as u32);
@@ -537,6 +554,10 @@ fn bind_private_pmu(io: &mut FecsIo<'_>, hold: &mut Retained) -> Result<(), i32>
     gpu_registry::commit_private(io.key, io.lease, || pending.instance = Some(instance))?;
     note(pci, 0x4c47_03b5, instance);
     note(pci, 0x4c47_03b0, 3);
+    if prepare_fbq {
+        // Missing the GP104 start ABI, keep the PMU stopped and cursors untouched.
+        note(pci, 0x4c47_03c0, 3);
+    }
     Ok(())
 }
 
@@ -596,7 +617,7 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
     hold: *mut Retained,
     mode: u32,
 ) -> i32 {
-    if mode > 2 || key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
+    if mode > 3 || key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
         return -22;
     }
     let key = unsafe { key.read() };
@@ -621,7 +642,7 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
             accepted,
         };
         match mode {
-            2 => return bind_private_pmu(&mut io, hold),
+            2 | 3 => return bind_private_pmu(&mut io, hold, mode == 3),
             1 => return pmu_preflight(&mut io, pci, hold.pmu_input.is_some()),
             _ if hold.pmu.is_some() => return Err(-16),
             _ => {}

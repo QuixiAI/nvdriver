@@ -73,6 +73,23 @@ impl Placement {
         }
     }
 
+    /// Prepare the primary FBQ only. _nv052584rm uses the framebuffer
+    /// address from the memory descriptor, not the PMU virtual address.
+    /// The page rounding is private padding, outside the firmware length.
+    pub fn compose_primary_fbq(self, words: &mut [u32]) -> Result<(), NvStatus> {
+        if words.len() as u64 != FBQ_MAPPED / 4 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        for word in &mut *words {
+            *word = core::hint::black_box(0);
+        }
+        let offset = pmu_bar2::SURFACE_ADDRESS_OFFSET as usize / 4;
+        let address = self.fbq().start;
+        words[offset] = address as u32;
+        words[offset + 1] = (address >> 32) as u32;
+        Ok(())
+    }
+
     pub const fn root(self) -> u64 {
         self.start + PAGE
     }

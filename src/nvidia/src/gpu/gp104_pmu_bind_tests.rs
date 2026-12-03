@@ -77,6 +77,24 @@ fn placement_and_all_mapped_pages_exclude_the_exact_sec2_layout() {
     }
 }
 
+#[test]
+fn primary_surface_uses_the_physical_self_pointer_and_clears_all_queue_pages() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    let mut words = vec![0xfeed_face; FBQ_MAPPED as usize / 4];
+    let last = words.len() - 1;
+    assert_eq!(
+        place.compose_primary_fbq(&mut words[..last]),
+        Err(NvStatus::INVALID_ARGUMENT),
+    );
+    assert!(words.iter().all(|word| *word == 0xfeed_face));
+    place.compose_primary_fbq(&mut words).unwrap();
+    let expected_at = 0x10600 / 4;
+    assert_eq!(&words[expected_at..expected_at + 2], &[0xfcaf_8000, 1]);
+    assert!(words[..expected_at].iter().all(|word| *word == 0));
+    assert!(words[expected_at + 2..].iter().all(|word| *word == 0));
+    assert_ne!(u64::from(words[expected_at]), pmu_bar2::VA_START);
+}
+
 struct Device {
     regs: BTreeMap<u32, u32>,
     writes: Vec<(u32, u32)>,

@@ -541,3 +541,51 @@ cannot provide the GP104 argument image. Recover the GP104 caller
 that provides the LSF v2 light-secure start, its argument bytes and
 transfer-index programming before enabling INIT and FBQ traffic.
 The bind does not write BOOTVEC, DMEM arguments or CPUCTL start.
+
+
+## Primary FBQ preparation before cold PMU INIT
+
+`gp104_same_owner_pmu_prepare_fbq=1` selects a separate mode of the same
+private bind. It is exclusive with bind-only, PMU preflight, and the FECS
+query, and inherits both PCI quiescence snapshots. The mode keeps the
+existing placement and snapshots the seven table pages and all 520 mapped
+FBQ pages in the same Scratch transaction before its first VRAM write.
+The prepared primary FBQ is zeroed, including its private last-page
+padding, with its little-endian framebuffer address at `+0x10600`.
+The firmware-visible size stays `0x207a00`. The readback includes the
+entire staged span. On error the transaction and owner remain retained.
+Bind-only continues to stage the seven table pages.
+
+Stock 580.178.04 selector `0x1f` sets `PMU+0x58c=1` in `_nv052502rm`.
+The queue selector therefore uses `_nv052416rm` (FBQ). `_nv052179rm`
+returns `0x207a00` for both size outputs. Those size outputs do not
+establish that a single mapping supplies both surfaces. Stock common
+surface helper `_nv052584rm` writes the two words obtained from the
+memory descriptor to `+0x10600` and `+0x10604`, then requests a 16-byte
+flush at `+0x10600`. This is placement and header evidence, not a
+capture of the initial GP104 DMEM contents.
+
+A stock instruction replay with fixture descriptor address
+`0x1fcaf8000` and a CPU mapping wrote `0080affc01000000` at
+`+0x10600`, preserved the following eight bytes, and called the
+flush adapter with `(0x10600, 0x10, 0)`. The fixture supplies the
+descriptor and CPU mapping; the header stores and flush arguments
+come from the original instructions.
+
+The constructor's `PMU+0x3f0` selects `_nv052150rm` and the original
+instructions return `0x56`. An offline `_nv016743rm` request for Falcon
+0 also returns `0x56` without reaching the PMU or SEC2 submit hooks,
+even with emulated ready and registered WPR inputs. The stock
+`_nv051860rm+0x50a` dispatch to `_nv043191rm` for Falcon 0 is guarded
+by `F_PMU+0x3a7!=0` and `F_PMU+0x650==1`. The constructor replay
+yields `0` and `1` respectively. Neither result identifies the live
+cold launch path. The GP107 #358 reference calls `pmu_ls_start::load`,
+uses its board's BOOTVEC/OS values and programs DMEM before CPU start.
+The GP104 provider does not import these inputs. It leaves the
+second-surface setup, actual GP104 PMU LS start/transfer arguments,
+and fresh INIT acknowledgement gated on further evidence.
+
+The checkpoint is 17 during preparation and 18 after verified bind
+and a successful post-operation PCI snapshot. `4c4703c0` distinguishes
+snapshot start (1), primary FBQ and table readback (2), and stopped
+retained binding (3). The final result is still `-EOPNOTSUPP`.
