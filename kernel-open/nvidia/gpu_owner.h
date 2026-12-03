@@ -44,6 +44,7 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
 u32 nv_rs_v100_hbm_ndiv_gen(void);
 u32 nv_rs_gp10x_mclk_p0(void);
 u32 nv_rs_gp10x_mclk_p0_gen(void);
+u32 nv_rs_gp10x_fan_pmu(void);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
