@@ -331,3 +331,32 @@ Design consequence for the port: the group posts must be **batched through the
 `_nv053004rm` INIT command list** (write the command memory/list, ring, return),
 not synchronous LPQ round-trips from `init_done`. That also matches the OEM
 client loop: `_nv053004rm(..., 0x2d)` returns before the client vtable +68 walk.
+
+## 2026-12-03 command-list REA and the halt clear
+
+Ghidra dump `analysis/ghidra-gv100/cmdlist-dump.txt` resolves the OEM
+INIT machinery:
+
+- `_nv053004rm` is **host-side init bookkeeping**, not a PMU queue: it
+  tests/sets bits in a 0x40-command bitmap (`_nv017901rm` tests,
+  `_nv017897rm` sets) while walking a chunk list with the
+  `_nv042699rm`/`_nv042700rm`/`_nv042710rm`/`_nv042693rm` iterator.
+  The iterator nodes carry a `+8` next pointer and a `+0x14` offset; the
+  command payloads are the chunk buffers.
+- `_nv051824rm` calls `_nv053004rm(0x2d)` and then walks the client list
+  at `PMU+0x18d8` (link `+0x88`, vtable `+68`). The client callback
+  posts the group commands. So the group posts are still required, but
+  they happen with the client object state present.
+- `_nv052441rm` is the command-element builder: it allocates
+  `(request + 0x17 + scratch) & ~3` via `_nv052635rm`, stamps a sequence,
+  fills the element, and submits. Our `execute_with_scratch_data` matches
+  this shape; the remaining difference is the client/OBJVOLT state and
+  the init command list, not the element layout.
+- `_nv052476rm` (halt): `_nv052233rm(0,0)`, `_nv028526rm()`, then
+  `_nv053912rm(0x10a100, 0, 2, 0)`. The last write is reproduced as the
+  opt-in `pmu_halt_clear=1` in `PmuIo::halted()` (dump, read 0x10a100,
+  write 0, re-read, notes `0x504d_0067/0068`). Default 0 keeps the
+  report-only path; the exact width/sequence is not proven.
+
+Conclusion: the next port is the client list + the five OBJVOLT
+constructors and `+0x152`, not another queue, timing, or element change.

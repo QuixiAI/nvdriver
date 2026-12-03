@@ -280,6 +280,15 @@ static bool init_groups = 0;
 module_param(init_groups, bool, 0444);
 MODULE_PARM_DESC(init_groups, "Opt-in: post the Perf/Pmgr INIT group surfaces in OEM order before VOLT (default: 0)");
 bool nv_rs_init_groups(void) { return init_groups; }
+/* Opt-in: reproduce the _nv052476rm halt clear. On a halted PMU the
+ * handler dumps EXCI/DBG/PC and writes 0x10a100 = 0 before returning, so
+ * the ACR unload may still run and the card can avoid a cold power off.
+ * The exact write width/sequence is not fully proven; default 0 keeps the
+ * current report-only behaviour. */
+static bool pmu_halt_clear = 0;
+module_param(pmu_halt_clear, bool, 0444);
+MODULE_PARM_DESC(pmu_halt_clear, "Opt-in: clear PMU halt status (0x10a100) in the halt handler (default: 0)");
+bool nv_rs_pmu_halt_clear(void) { return pmu_halt_clear; }
 /* Opt-in for the OEM's early VOLT timing: the three groups are posted
  * immediately after PMU INIT, before SEC2/FECS, instead of after FECS.
  * Requires volt_groups=1. Default 0 keeps the current post-FECS path. */

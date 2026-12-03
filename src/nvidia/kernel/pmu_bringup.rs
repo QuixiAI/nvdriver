@@ -101,6 +101,7 @@ unsafe extern "C" {
     fn nv_rs_volt_groups() -> bool;
     fn nv_rs_volt_early() -> bool;
     fn nv_rs_init_groups() -> bool;
+    fn nv_rs_pmu_halt_clear() -> bool;
     fn nv_rs_volt_skip_log(gpu_id: u32, target_uv: u32);
     fn nv_rs_voyager_stock_turbo() -> u32;
     fn nv_rs_vid_priv_log(gpu_id: u32, mask: u32, locked: u32);
@@ -1479,6 +1480,17 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         self.parts.notes.note(NOTE_DUMP + 1, exci);
         self.parts.notes.note(NOTE_DUMP + 2, dbg);
         self.parts.notes.note(NOTE_DUMP + 3, pc);
+        // `_nv052476rm` ends with `_nv053912rm(0x10a100, 0, 2, 0)`. The
+        // exact width/sequence is not proven, so the clear is opt-in: the
+        // ACR unload runs on the PMU, and clearing the halt status may let
+        // it run instead of leaving dead0007 for a cold power off.
+        if unsafe { nv_rs_pmu_halt_clear() } {
+            let before = self.registers.read32(0x0010_a100).unwrap_or(0);
+            let _ = self.registers.write32(0x0010_a100, 0);
+            let after = self.registers.read32(0x0010_a100).unwrap_or(0);
+            self.parts.notes.note(NOTE_DUMP + 4, before);
+            self.parts.notes.note(NOTE_DUMP + 5, after);
+        }
         self.unavailable(SERVICE_HALT)
     }
 }
