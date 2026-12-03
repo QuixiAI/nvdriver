@@ -21,6 +21,8 @@ int nv_rs_gpu_owner_qualify_gp100(struct nv_rs_gpu_owner *, struct nv_rs_pci *, 
         const struct nv_rs_gp100_handoff_snapshot *, const struct nv_rs_gp100_handoff_snapshot *, u64 *bytes);
 int nv_rs_gpu_owner_pre_acr_gp100(struct nv_rs_gpu_owner *, struct nv_rs_pci *,
         struct nv_rs_gp100_pre_acr_sample *);
+int nv_rs_gpu_owner_signed_acr_gp100(struct nv_rs_gpu_owner *, struct nv_rs_pci *,
+        struct nv_rs_gp100_acr_checkpoint *);
 int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *, struct nv_rs_pci *, u32 posted_cstatus);
 struct firmware;
 int nv_rs_gpu_owner_bootstrap_gp104(struct nv_rs_gpu_owner *, struct nv_rs_pci *,

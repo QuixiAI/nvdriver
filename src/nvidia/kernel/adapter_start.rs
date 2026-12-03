@@ -1706,11 +1706,22 @@ struct LegacyAcrScratch {
 /// `gm20x.fw` / `gp100.fw` / `gp10x.fw` container onto `falcon_base` (`0x10a000` PMU or
 /// `0x087000` SEC2), returning `MAILBOX0` after Falcon halt.
 #[inline(never)]
-fn run_legacy_acr_hs_falcon(
+pub(crate) fn run_legacy_acr_hs_falcon(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
+) -> Result<u32, i32> {
+    let mut stage = 0;
+    run_legacy_acr_hs_falcon_staged(guard, pack, chip_id, falcon_base, &mut stage)
+}
+
+fn run_legacy_acr_hs_falcon_staged(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    falcon_base: u32,
+    stage: &mut u32,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -1719,6 +1730,7 @@ fn run_legacy_acr_hs_falcon(
         fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
     }
 
+    *stage = 1; // exact firmware records
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
         return Ok(0);
     };
@@ -1746,6 +1758,7 @@ fn run_legacy_acr_hs_falcon(
         max_blocks: 1024,
         max_symbols: 1_000_000,
     };
+    *stage = 2; // bounded unpack and metadata
     let img_len = firmware_unpack::unpack(
         img_rec.header,
         img_rec.stored,
@@ -1791,6 +1804,7 @@ fn run_legacy_acr_hs_falcon(
         return Err(-22);
     }
 
+    *stage = 3; // signed image selection/patch
     // Patch the HS signature selected by the Falcon's debug-mode bit.
     let mut signature_patched = false;
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
@@ -1823,6 +1837,7 @@ fn run_legacy_acr_hs_falcon(
         return Err(-22);
     }
 
+    *stage = 4; // Falcon scrub idle
     // Wait for Falcon IMEM/DMEM scrubbing idle (DMACTL bits 2:1).
     let scrubbed = poll_legacy_acr(guard, falcon_base + 0x10c, 0x6, 0, 10_000, gp100)?;
     if gp100 && !scrubbed {
@@ -1852,6 +1867,7 @@ fn run_legacy_acr_hs_falcon(
             Ok(())
         };
 
+    *stage = 5; // bounded PIO IMEM/DMEM upload
     load_imem(os_code_off, os_code_off, os_code_sz, false)?;
     load_imem(app_code_off, app_code_off, app_code_sz, true)?;
 
@@ -1867,20 +1883,227 @@ fn run_legacy_acr_hs_falcon(
         off += 4;
     }
 
+    *stage = 6; // start writes
     // Kick Falcon HS execution at BOOTVEC=0 and wait for CPUCTL.HALTED (bit 4).
     guard.write(falcon_base + 0x040, 0)?;
     guard.write(falcon_base + 0x104, 0)?;
     guard.write(falcon_base + 0x100, 0x2)?;
+    *stage = 7; // HALTED poll
     let halted = poll_legacy_acr(guard, falcon_base + 0x100, 0x10, 0x10, 200_000, gp100)?;
     if gp100 && !halted {
         return Err(-110);
     }
+    *stage = 8; // mailbox readback
     let mailbox = guard.read(falcon_base + 0x040);
     if gp100 {
         mailbox.and_then(gp100_acr_readback)
     } else {
         mailbox
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Gp100SignedAcrCheckpoint {
+    pub boot0: u32,
+    pub post_before: u32,
+    pub cstatus_before: u32,
+    pub wpr_lo_before: u32,
+    pub wpr_hi_before: u32,
+    pub mailbox0: u32,
+    pub post_after: u32,
+    pub cstatus_after: u32,
+    pub wpr_lo_after: u32,
+    pub wpr_hi_after: u32,
+    pub records: u32,
+    pub image_decoded_bytes: u32,
+    pub metadata_bytes: u32,
+    pub signature_mask: u32,
+}
+
+const NOTE_GP100_PRIVATE_ACR_STAGE: u32 = 0x4c47_0390;
+const NOTE_GP100_PRIVATE_ACR_ERRNO: u32 = 0x4c47_0391;
+const NOTE_GP100_PRIVATE_ACR_CPUCTL: u32 = 0x4c47_0392;
+const NOTE_GP100_PRIVATE_ACR_DMACTL: u32 = 0x4c47_0393;
+const NOTE_GP100_PRIVATE_ACR_MAILBOX0: u32 = 0x4c47_0394;
+const NOTE_GP100_PRIVATE_ACR_MAILBOX1: u32 = 0x4c47_0395;
+const NOTE_GP100_PRIVATE_ACR_WPR_LO: u32 = 0x4c47_0396;
+const NOTE_GP100_PRIVATE_ACR_WPR_HI: u32 = 0x4c47_0397;
+const NOTE_GP100_PRIVATE_ACR_READ_ERROR: u32 = 0x4c47_0398;
+
+fn note_gp100_private_acr_stage(pci: *mut core::ffi::c_void, stage: u32) {
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage) };
+}
+
+fn fail_gp100_private_acr_before_guard(
+    pci: *mut core::ffi::c_void,
+    stage: u32,
+    error: i32,
+) -> i32 {
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage);
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_ERRNO, error as u32);
+    }
+    error
+}
+
+fn report_gp100_private_acr_failure(
+    guard: &mut LockedGpuRegisters,
+    stage: u32,
+    error: i32,
+) {
+    let pci = guard.pci_token();
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage);
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_ERRNO, error as u32);
+    }
+    for (register, note) in [
+        (0x0010_a100, NOTE_GP100_PRIVATE_ACR_CPUCTL),
+        (0x0010_a10c, NOTE_GP100_PRIVATE_ACR_DMACTL),
+        (0x0010_a040, NOTE_GP100_PRIVATE_ACR_MAILBOX0),
+        (0x0010_a044, NOTE_GP100_PRIVATE_ACR_MAILBOX1),
+    ] {
+        match guard.read(register).and_then(gp100_acr_readback) {
+            Ok(value) => unsafe { nv_rs_bringup_note(pci, note, value) },
+            Err(errno) => unsafe {
+                nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_READ_ERROR, errno as u32)
+            },
+        }
+    }
+    // Selector writes only choose the readback field. Failure remains the
+    // primary result and no decoded WPR claim is made from a partial pair.
+    match gp100_checkpoint_wpr(guard) {
+        Ok((lo, hi)) => unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_WPR_LO, lo);
+            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_WPR_HI, hi);
+        },
+        Err(errno) => unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_READ_ERROR, errno as u32)
+        },
+    }
+}
+
+fn gp100_checkpoint_identity(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, u32), i32> {
+    let boot0 = gp100_acr_readback(guard.read(0)?)?;
+    let post = gp100_acr_readback(guard.read(0x0002_240c)?)?;
+    let cstatus = gp100_acr_readback(guard.read(0x0010_0ce0)?)?;
+    if boot0 != 0x1300_00a1 || post != 2 || cstatus != 0x209 {
+        return Err(-117);
+    }
+    Ok((boot0, post, cstatus))
+}
+
+fn gp100_checkpoint_wpr(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
+    use nv_rs_core::gpu::legacy_hal::pre_gsp_boot::{
+        NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_HI,
+        WPR_INFO_INDEX_WPR1_ADDR_LO,
+    };
+    guard.write(NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_LO)?;
+    let lo = gp100_acr_readback(guard.read(NV_PFB_PRI_MMU_WPR_INFO)?)?;
+    guard.write(NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_HI)?;
+    let hi = gp100_acr_readback(guard.read(NV_PFB_PRI_MMU_WPR_INFO)?)?;
+    Ok((lo, hi))
+}
+
+/// Execute only the signed GP100 PMU ACR HS image on an already-qualified
+/// private owner. This allocates no DMA, never enables bus mastering, and does
+/// not enter RM/UVM, FECS or PFIFO. Success is narrower than memory/runtime
+/// readiness: Falcon halt/mailbox plus the stock-derived WPR1 selector pair.
+pub(crate) fn run_gp100_private_signed_acr_checkpoint(
+    lease: &GpuLease,
+) -> Result<Gp100SignedAcrCheckpoint, i32> {
+    use nv_rs_core::gpu::firmware_pack::gp100_acr_inventory;
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+    let pci = lease.pci_token();
+    note_gp100_private_acr_stage(pci, 0x10);
+    if !lease.is_private() || lease.gp100_handoff_vram() != Some(16u64 << 30) {
+        return Err(fail_gp100_private_acr_before_guard(pci, 0x10, -18));
+    }
+    if lease.boot()?.boot0 != 0x1300_00a1 {
+        return Err(fail_gp100_private_acr_before_guard(pci, 0x10, -18));
+    }
+    note_gp100_private_acr_stage(pci, 0x20);
+    let loaded = unsafe { LoadedPack::request_legacy(pci, ChipId::Gp100) }
+        .map_err(|error| match error {
+            crate::firmware_pack::Error::Request(errno) => errno,
+            crate::firmware_pack::Error::Format(_) => -22,
+        })
+        .map_err(|error| fail_gp100_private_acr_before_guard(pci, 0x20, error))?;
+    let pack = loaded
+        .pack()
+        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x20, -22))?;
+    note_gp100_private_acr_stage(pci, 0x30);
+    let inventory = gp100_acr_inventory(&pack)
+        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x30, -2))?;
+    note_gp100_private_acr_stage(pci, 0x40);
+    let mut guard = unsafe { lease.lock_register_io() }
+        .map_err(|error| fail_gp100_private_acr_before_guard(pci, 0x40, error))?;
+    let (boot0, post_before, cstatus_before) = match gp100_checkpoint_identity(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x40, error);
+            return Err(error);
+        }
+    };
+    let (wpr_lo_before, wpr_hi_before) = match gp100_checkpoint_wpr(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x40, error);
+            return Err(error);
+        }
+    };
+    let mut stage = 0;
+    let mailbox0 = match run_legacy_acr_hs_falcon_staged(
+        &mut guard, &pack, ChipId::Gp100, 0x0010_a000, &mut stage,
+    ) {
+        Ok(mailbox) => mailbox,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x100 + stage, error);
+            return Err(error);
+        }
+    };
+    let (_, post_after, cstatus_after) = match gp100_checkpoint_identity(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x109, error);
+            return Err(error);
+        }
+    };
+    let (wpr_lo_after, wpr_hi_after) = match gp100_checkpoint_wpr(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x109, error);
+            return Err(error);
+        }
+    };
+    let evidence = nv_rs_core::gpu::gp100_acr_checkpoint::Evidence {
+        boot0,
+        post_before,
+        cstatus_before,
+        mailbox0,
+        post_after,
+        cstatus_after,
+        wpr_lo_after,
+        wpr_hi_after,
+        records: inventory.records,
+        image_decoded_bytes: inventory.image_decoded_bytes,
+        metadata_bytes: inventory.metadata_bytes,
+        signature_mask: inventory.signature_mask,
+    };
+    stage = 0x109; // mailbox and WPR guard
+    if nv_rs_core::gpu::gp100_acr_checkpoint::validate(evidence).is_err() {
+        report_gp100_private_acr_failure(&mut guard, stage, -117);
+        return Err(-117);
+    }
+    Ok(Gp100SignedAcrCheckpoint {
+        boot0, post_before, cstatus_before, wpr_lo_before, wpr_hi_before,
+        mailbox0, post_after, cstatus_after, wpr_lo_after, wpr_hi_after,
+        records: inventory.records,
+        image_decoded_bytes: inventory.image_decoded_bytes,
+        metadata_bytes: inventory.metadata_bytes,
+        signature_mask: inventory.signature_mask,
+    })
 }
 
 fn gp100_acr_readback(value: u32) -> Result<u32, i32> {

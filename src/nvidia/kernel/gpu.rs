@@ -1345,6 +1345,41 @@ pub unsafe extern "C" fn nv_rs_gpu_private_gp100_pre_acr_check(
     }
 }
 
+#[unsafe(no_mangle)]
+#[cfg(not(test))]
+pub unsafe extern "C" fn nv_rs_gpu_private_gp100_signed_acr_checkpoint(
+    storage: *mut KernelGpu,
+    pci: *mut c_void,
+    output: *mut crate::adapter_start::Gp100SignedAcrCheckpoint,
+) -> i32 {
+    unsafe {
+        if !valid(storage) || pci.is_null() || output.is_null() {
+            return -22;
+        }
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+            || gpu.gp100_handoff_vram.load(Ordering::Acquire) != 16u64 << 30
+        {
+            return -18;
+        }
+        let lease = match GpuLease::acquire_pinned(storage) {
+            Ok(lease) => lease,
+            Err(error) => return error,
+        };
+        match crate::adapter_start::run_gp100_private_signed_acr_checkpoint(&lease) {
+            Ok(checkpoint) => {
+                ptr::write(output, checkpoint);
+                0
+            }
+            Err(error) => error,
+        }
+    }
+}
+
 /// # Safety
 /// Storage is live through a base reference or lease; caller serializes legacy
 /// base close with first lookup. Managed owner storage always returns Busy and

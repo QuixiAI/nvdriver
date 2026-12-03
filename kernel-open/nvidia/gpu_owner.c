@@ -1064,6 +1064,16 @@ int nv_rs_gpu_owner_pre_acr_gp100(struct nv_rs_gpu_owner *owner, struct nv_rs_pc
     return error;
 }
 
+int nv_rs_gpu_owner_signed_acr_gp100(struct nv_rs_gpu_owner *owner, struct nv_rs_pci *pci,
+        struct nv_rs_gp100_acr_checkpoint *checkpoint)
+{
+    if (!owner || !owner->private_owner || owner->pci != pci || !checkpoint)
+        return -EINVAL;
+    /* Rust pins this storage and acquires this exact owner's sequence mutex.
+     * Taking it here too would recurse on the non-recursive operation lock. */
+    return nv_rs_gpu_private_gp100_signed_acr_checkpoint(owner->gpu, pci, checkpoint);
+}
+
 int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *owner, struct nv_rs_pci *pci,
         u32 posted_cstatus)
 {
