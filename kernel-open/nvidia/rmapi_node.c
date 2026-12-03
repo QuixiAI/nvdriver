@@ -3259,10 +3259,12 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     if (!nv_rs_rmapi_state)
         return -ENODEV;
     mutex_lock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
     if (nv_rs_gpu_registry_private_p104(gpu_id)) {
         mutex_unlock(&nv_rs_rmapi_lock);
         return -EBUSY;
     }
+#endif
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
     if (minor >= NV_RS_RMAPI_MAX_GPUS || (minor >= 0 && nv_rs_rmapi_gpu_nodes[minor].live)) {
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);

@@ -887,8 +887,11 @@ static void destroy_owner(void *opaque)
     kfree(owner);
 }
 static int remove_owner(struct nv_rs_gpu_owner *owner);
+#ifndef NV_RS_PCI_TEST_EDU
 static int remove_owner_terminal(struct nv_rs_gpu_owner *owner);
 static void retain_terminal_failure(struct nv_rs_gpu_owner *owner, int error);
+#endif
+
 static void queue_owner_retry(struct nv_rs_gpu_owner *owner, bool removal)
 {
     WRITE_ONCE(owner->removal_retry, removal);
@@ -904,6 +907,7 @@ static void schedule_retry(void *opaque)
 static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
+#ifndef NV_RS_PCI_TEST_EDU
     if (READ_ONCE(owner->removal_retry)) {
         int error;
 
@@ -913,10 +917,12 @@ static void retry_worker(struct work_struct *work)
             retain_terminal_failure(owner, error);
         return;
     }
+#endif
     /* This call may destroy owner and work; no access after handoff. */
     nv_rs_gpu_retry_cleanup(owner->gpu);
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
 static void retain_terminal_failure(struct nv_rs_gpu_owner *owner, int error)
 {
     if (nv_rs_terminal_retire_retry(&owner->terminal_failures)) {
@@ -938,6 +944,8 @@ static void retain_terminal_failure(struct nv_rs_gpu_owner *owner, int error)
     if (atomic_dec_and_test(&pending_owners))
         wake_up_all(&owner_wait);
 }
+#endif
+
 int nv_rs_gpu_owner_queue_init(void)
 {
     cleanup_queue = alloc_ordered_workqueue("nvidia_rs_cleanup", WQ_MEM_RECLAIM);
@@ -967,6 +975,11 @@ static int create_owner(struct nv_rs_pci *pci, const struct nv_rs_probe_info *in
     int error;
     if (!result || !pci || !info || !cleanup_queue) return -EINVAL;
     *result = NULL;
+#ifdef NV_RS_PCI_TEST_EDU
+    /* The fixture only owns normally published emulated devices. */
+    if (private_owner)
+        return -EOPNOTSUPP;
+#endif
     if (nv_rs_gpu_state_align() > ARCH_KMALLOC_MINALIGN || nv_rs_gpu_state_size() > 65536) return -EINVAL;
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
@@ -978,10 +991,12 @@ static int create_owner(struct nv_rs_pci *pci, const struct nv_rs_probe_info *in
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
+#ifndef NV_RS_PCI_TEST_EDU
     if (private_owner)
         error = nv_rs_gpu_prepare_private_owned(pci, info, owner->gpu, owner,
                 destroy_owner, schedule_retry, lock_operation, unlock_operation);
     else
+#endif
         error = nv_rs_gpu_prepare_owned(pci, info, owner->gpu, owner,
                 destroy_owner, schedule_retry, lock_operation, unlock_operation);
     if (error) { kfree(owner->gpu); kfree(owner); return error; }
@@ -994,8 +1009,12 @@ static int create_owner(struct nv_rs_pci *pci, const struct nv_rs_probe_info *in
                 pdev->bus->number,PCI_SLOT(pdev->devfn),PCI_FUNC(pdev->devfn),pdev->is_virtfn?1:0);
     }
     if (!error)
+#ifndef NV_RS_PCI_TEST_EDU
         error = private_owner ? nv_rs_gpu_registry_reserve_private(owner->gpu, pci, &owner->key)
                               : nv_rs_gpu_registry_publish(owner->gpu, pci, &owner->key);
+#else
+        error = nv_rs_gpu_registry_publish(owner->gpu, pci, &owner->key);
+#endif
     if (error) {
         /* No registry publication on failure. Retain partial cleanup as usual,
          * while leaving the incoming PCI reference owned by the caller. */
@@ -1012,6 +1031,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return create_owner(pci, info, result, false);
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
 int nv_rs_gpu_owner_create_private(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
         struct nv_rs_gpu_owner **result)
 {
@@ -1106,6 +1126,7 @@ int nv_rs_gpu_owner_probe_gp104_fecs(struct nv_rs_gpu_owner *owner,
         return -EINVAL;
     return nv_rs_gp104_probe_private_fecs(pci, &owner->key, retained, mode);
 }
+#endif
 
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner)
 {
@@ -1224,6 +1245,7 @@ static int remove_owner(struct nv_rs_gpu_owner *owner)
     return 0;
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
 static int remove_owner_terminal(struct nv_rs_gpu_owner *owner)
 {
     int outcome;
@@ -1259,6 +1281,7 @@ static int remove_owner_terminal(struct nv_rs_gpu_owner *owner)
     nv_rs_gpu_release_driver(owner->gpu);
     return 0;
 }
+#endif
 
 int nv_rs_gpu_owner_remove_retained(struct nv_rs_gpu_owner **retained)
 {
@@ -1274,6 +1297,7 @@ int nv_rs_gpu_owner_remove_retained(struct nv_rs_gpu_owner **retained)
     return error;
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_gpu_owner_remove_terminal(struct nv_rs_gpu_owner *owner)
 {
     int error;
@@ -1286,6 +1310,7 @@ void nv_rs_gpu_owner_remove_terminal(struct nv_rs_gpu_owner *owner)
         retain_terminal_failure(owner, error);
     }
 }
+#endif
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
