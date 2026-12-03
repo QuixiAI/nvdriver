@@ -737,3 +737,51 @@ still requires establishing the current clock-domain value and the
 rest of the target startup contract; the trace’s clock word is a
 capture value. The stage-20 result only
 establishes a stopped bind with the observed ACR state preserved.
+
+### Stock-shaped stopped bind after the stage-19 result
+
+The physical `07db5ac` guest log
+(`p104-pmu-preserve-07db5ac/serial.log`, lines 565–583) has valid points
+1 and 3 with identical preserved state. It then exits stage 19 with
+Rust bind stage 4, status `0x40`. It has no point 4. That stage did not
+distinguish the old request write, polling reads, or pre-ACK tuple
+guard. The log therefore does not identify which condition failed.
+
+The preserved branch now follows the first observed stock bind
+(596185–596194) after the already owned MMU flush. In order, it updates
+ITFEN and DEBUG1, writes the owned INSTANCE, checks BIND_DONE, observes
+BIND_STATE phase 5 (`0x8ed03d` in the capture), issues ACK 2 once, observes
+phase 0 with completion set (`0x8e003f`), then clears just the context
+IRQ. The second stock bind around 600957 encounters an already complete
+context. That fast path cannot authorize the private first bind.
+The private branch reads `0x10a054` for ownership checks and accepts zero
+or the exact owned instance. It does not write that register. It
+requires the exact owned INSTANCE and attached context on final
+readback, and checks the protected tuple after each setup write and
+before ACK and IRQ clear. Existing reset-path binds are independent.
+There is no PMU reset, START, DMEM programming, or INIT acknowledgement
+in this experiment.
+
+Failure note `4c4703b3` retains stages 1–5 and adds these preserved
+bind substages. `4c4703b4` carries the status.
+
+| Substage | Last operation or gate attempted |
+| --- | --- |
+| 6, 7 | ITFEN read/write, then preserved tuple and unbound checks |
+| 8, 9 | DEBUG1 read/write, then preserved tuple and unbound checks |
+| 10, 11 | INSTANCE write, then preserved tuple and ownership checks |
+| 12 | BIND_DONE and wait for a fresh phase-5 request |
+| 13, 14 | Pre-ACK tuple, ownership and phase checks, then ACK 2 |
+| 15 | Wait for completion after ACK |
+| 16, 17 | Pre-clear tuple, ownership and completion checks, then clear the context IRQ |
+| 5 | Final exact attachment, quiet IRQ, completion and tuple readback |
+
+On rejection, `4c470411..41e` contain one bounded raw snapshot, in
+order: IRQ, BIND_DONE, BIND_STATE, attached (`0x10a050`), request
+(`0x10a054`), INSTANCE, CPUCTL, SCTL, BOOTVEC, DMACTL, ENGINE_RESET,
+IDLESTATE, ITFEN, DEBUG1. `4c470410` is the validity bitmap ordered
+the same way. `4c47041f` is the expected instance. A BADF word is
+reported raw with its validity bit clear. Failed transport reads use
+all ones and also clear their validity bit. These are rejection-time
+readbacks and may differ from the value seen on an earlier poll.
+The stage-20 success criteria and guest launch mode stay the same.

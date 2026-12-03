@@ -533,6 +533,17 @@ class StageOnlyTests(unittest.TestCase):
         firmware.assert_called_once_with(self.root)
         self.assertEqual(self.loads, 1)
 
+    def test_pmu_preserve_acr_reports_bind_failure_snapshot(self):
+        token = "fresh-stock-bind-failure"
+        note = f"nvidia_rs {guest.BDF}: bringup note 4c470413 008ed03d"
+        terminal = self.terminal.replace("stage=5 rc=-95", "stage=19 rc=-5").replace(
+            "acr=scratch-unregistered", "acr=retained"
+        )
+        with patch("builtins.print") as emit, self.assertRaises(guest.AttemptUnconfirmed):
+            guest.validate_stage_log("\n".join((token, note, terminal)), token,
+                                     expected_range=(8136, 8144), signed=True, pmu_preserve=True)
+        emit.assert_any_call(f"P104_SAME_OWNER_PMU_BIND_LOG {note}", flush=True)
+
     def test_pmu_fbq_guest_cli_passes_only_the_selected_opt_in(self):
         for mode, option, verdict in (
             ("pmu-prepare-fbq", "gp104_same_owner_pmu_prepare_fbq=1", guest.PMU_PREPARE_RESULT),

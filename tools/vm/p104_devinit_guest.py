@@ -158,7 +158,7 @@ def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=Fa
             emit_pmu_notes(messages, markers[0], records[0][0])
         if pmu_bind or pmu_prepare or pmu_preserve:
             window = messages[markers[0] + 1:records[0][0]]
-            for _, _, message in pmu_bind_notes(window, residency=pmu_preserve):
+            for _, _, message in pmu_bind_notes(window, residency=pmu_preserve, failure=pmu_preserve):
                 print(f"P104_SAME_OWNER_PMU_BIND_LOG {message}", flush=True)
         raise AttemptUnconfirmed("terminal record did not confirm the requested checkpoint")
     stage, errno, write, mailbox, generation, scratch = match.groups()
@@ -268,10 +268,12 @@ def validate_pmu_snapshot(messages, marker, wpr_seen, terminal, errno):
           f"cursors={','.join(map(str, cursors))} transport=unconfirmed", flush=True)
 
 
-def pmu_bind_notes(messages, *, residency=False):
+def pmu_bind_notes(messages, *, residency=False, failure=False):
     codes = "4c4703b[0-5]|4c4703c0"
     if residency:
         codes += "|4c47040[0-7]"
+    if failure:
+        codes += "|4c47041[0-9a-f]"
     pattern = re.compile(rf"nvidia_rs {re.escape(BDF)}: bringup note ({codes})(?: (.*))?")
     for i, message in enumerate(messages):
         if match := pattern.fullmatch(message):

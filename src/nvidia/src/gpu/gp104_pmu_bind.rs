@@ -174,6 +174,18 @@ pub enum Stage {
     Flush = 3,
     Bind = 4,
     Readback = 5,
+    StockItfen = 6,
+    StockAfterItfen = 7,
+    StockDebug = 8,
+    StockAfterDebug = 9,
+    StockInstance = 10,
+    StockAfterInstance = 11,
+    StockWaitRequest = 12,
+    StockBeforeAck = 13,
+    StockAck = 14,
+    StockWaitComplete = 15,
+    StockBeforeIrqClear = 16,
+    StockIrqClear = 17,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -300,7 +312,6 @@ fn reset(
 fn bind_idle(
     io: &mut impl RegisterIo,
     word: u32,
-    preserve: bool,
     delay: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     let itfen = read(io, pmu::ITFEN)?;
@@ -316,19 +327,89 @@ fn bind_idle(
         require(attached == 0 || attached == word)?;
         if attached == word {
             if read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH != 0 {
-                if preserve {
-                    preserved_acr_state(io)?;
-                }
                 io.write32(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)?;
             }
             return Ok(());
         }
         if !acknowledged && read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH != 0 {
-            if preserve {
-                preserved_acr_state(io)?;
-            }
             io.write32(pmu::CTXACK, 2)?;
             acknowledged = true;
+        }
+        delay(10);
+    }
+    Err(pmu::TIMEOUT)
+}
+
+fn stock_context(io: &mut impl RegisterIo, word: u32) -> Result<(), NvStatus> {
+    let request = read(io, PMU_CTX_REQUEST)?;
+    let attached = read(io, pmu::REG_10A050)?;
+    require(
+        (request == 0 || request == word)
+            && (attached == 0 || attached == word)
+            && read(io, pmu::INSTANCE)? == word
+            && read(io, PMU_IRQ_STATUS)? & !pmu::IRQ_CONTEXT_SWITCH == 0,
+    )
+}
+
+// GP104 stock 580.178.04 trace lines 596185–596194. INSTANCE triggers
+// the request. Observe phase 5 before ACK 2 and a fresh phase-0 completion
+// before clearing the context IRQ. A repeated stock bind at 600957–600964
+// saw a completed context already, which cannot authorize this first bind.
+#[inline(never)]
+fn bind_preserved(
+    io: &mut impl RegisterIo,
+    word: u32,
+    stage: &mut Stage,
+    delay: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    *stage = Stage::StockItfen;
+    let itfen = read(io, pmu::ITFEN)?;
+    io.write32(pmu::ITFEN, itfen | 1)?;
+    *stage = Stage::StockAfterItfen;
+    preserved_acr_state(io)?;
+    require(unbound(io)? == 0)?;
+
+    *stage = Stage::StockDebug;
+    let debug = read(io, pmu::DEBUG1)?;
+    io.write32(pmu::DEBUG1, debug | 0x1_0000)?;
+    *stage = Stage::StockAfterDebug;
+    preserved_acr_state(io)?;
+    require(unbound(io)? == 0)?;
+
+    *stage = Stage::StockInstance;
+    io.write32(pmu::INSTANCE, word)?;
+    *stage = Stage::StockAfterInstance;
+    preserved_acr_state(io)?;
+    stock_context(io, word)?;
+
+    *stage = Stage::StockWaitRequest;
+    require(read(io, pmu::BIND_DONE)? & 1 == 0)?;
+    let mut acknowledged = false;
+    for _ in 0..POLLS {
+        let state = read(io, pmu::BIND_STATE)?;
+        let phase = (state >> 12) & 7;
+        if state & 2 != 0 {
+            require(acknowledged && phase == 0)?;
+            *stage = Stage::StockBeforeIrqClear;
+            preserved_acr_state(io)?;
+            stock_context(io, word)?;
+            require(read(io, pmu::BIND_STATE)? & 0x7002 == 2)?;
+            *stage = Stage::StockIrqClear;
+            return io.write32(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH);
+        }
+        // Phase 2 would need ACK 1 in the general stock helper. That
+        // alternative has not been observed on this GP104 handoff.
+        require(phase != 2)?;
+        if phase == 5 && !acknowledged {
+            *stage = Stage::StockBeforeAck;
+            preserved_acr_state(io)?;
+            stock_context(io, word)?;
+            let state = read(io, pmu::BIND_STATE)?;
+            require(state & 2 == 0 && (state >> 12) & 7 == 5)?;
+            *stage = Stage::StockAck;
+            io.write32(pmu::CTXACK, 2)?;
+            acknowledged = true;
+            *stage = Stage::StockWaitComplete;
         }
         delay(10);
     }
@@ -420,18 +501,23 @@ pub fn bind(
         }
         stage = Stage::Bind;
         let word = placement.instance();
-        bind_idle(io, word, preserve, &mut delay)?;
+        if preserve {
+            bind_preserved(io, word, &mut stage, &mut delay)?;
+        } else {
+            bind_idle(io, word, &mut delay)?;
+        }
         stage = Stage::Readback;
+        require(read(io, pmu::REG_10A050)? == word)?;
+        let request = read(io, PMU_CTX_REQUEST)?;
         require(
-            read(io, pmu::REG_10A050)? == word
-                && read(io, PMU_CTX_REQUEST)? == word
+            (request == word || (preserve && request == 0))
                 && read(io, pmu::INSTANCE)? == word
                 && read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH == 0
                 && read(io, pmu::ITFEN)? & 1 != 0
                 && read(io, pmu::DEBUG1)? & 0x1_0000 != 0,
         )?;
         if preserve {
-            require(read(io, PMU_IRQ_STATUS)? == 0)?;
+            require(read(io, PMU_IRQ_STATUS)? == 0 && read(io, pmu::BIND_STATE)? & 0x7002 == 2)?;
             preserved_acr_state(io)?;
         } else {
             stopped(io, allow_reset_state)?;

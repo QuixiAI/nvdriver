@@ -503,6 +503,42 @@ impl FecsIo<'_> {
 }
 
 #[inline(never)]
+fn note_preserved_bind_failure(io: &mut FecsIo<'_>, pci: *mut c_void, instance: u32) {
+    use nv_rs_core::gpu::pmu_ls_start as pmu;
+
+    // One bounded, read-only snapshot at rejection. Keep raw BADF words
+    // distinguishable from transport failures, and qualify both by validity.
+    let mut valid = 0;
+    for (index, register) in [
+        pmu::PMU_BASE + 0x08,
+        pmu::BIND_DONE,
+        pmu::BIND_STATE,
+        pmu::REG_10A050,
+        pmu::PMU_BASE + 0x54,
+        pmu::INSTANCE,
+        pmu::CPUCTL,
+        pmu::PMU_BASE + 0x240,
+        pmu::BOOTVEC,
+        pmu::DMACTL,
+        pmu::ENGINE_RESET,
+        pmu::IDLESTATE,
+        pmu::ITFEN,
+        pmu::DEBUG1,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = io.regs.read(register).unwrap_or(u32::MAX);
+        if value != u32::MAX && value >> 20 != 0xbad {
+            valid |= 1 << index;
+        }
+        note(pci, 0x4c47_0411 + index as u32, value);
+    }
+    note(pci, 0x4c47_0410, valid);
+    note(pci, 0x4c47_041f, instance);
+}
+
+#[inline(never)]
 fn bind_private_pmu(
     io: &mut FecsIo<'_>,
     hold: &mut Retained,
@@ -612,6 +648,9 @@ fn bind_private_pmu(
     .map_err(|error| {
         note(pci, 0x4c47_03b3, error.stage as u32);
         note(pci, 0x4c47_03b4, error.status.0);
+        if policy == gp104_pmu_bind::ResetPolicy::PreserveAcrState {
+            note_preserved_bind_failure(io, pci, place.instance());
+        }
         if error.status == nv_rs_core::gpu::pmu_ls_start::TIMEOUT {
             -110
         } else {
