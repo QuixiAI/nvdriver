@@ -204,6 +204,16 @@ fn copy_out_region_matches_the_recorded_stock_span() {
 }
 
 #[test]
+fn pwr_device_header_slots_follow_the_highest_device_bit() {
+    // Reference card: one type-2 at bit 7 -> 8, the old hard-coded value.
+    assert_eq!(pwr_device_slots(0x83), 8);
+    // PCIe board: devices through bit 15 -> 16, not 8.
+    assert_eq!(pwr_device_slots(0x83ff), 16);
+    assert_eq!(pwr_device_slots(0), 0);
+    assert_eq!(pwr_device_slots(0x8000_0001), 32);
+}
+
+#[test]
 fn status_shape_matches_reference_card_when_fixture_present() {
     let Ok(rom) = std::env::var("NV_RS_V100_VBIOS") else {
         return;

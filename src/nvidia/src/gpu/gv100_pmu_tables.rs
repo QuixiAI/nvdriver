@@ -856,6 +856,14 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     })
 }
 
+/// `PWR_DEVICE` header slot count: highest set device bit + 1. The reference
+/// board's hard-coded 8 is bit 7 + 1; a table with a device above bit 7 must
+/// carry the larger count (mask `0x83ff` -> 16), or the PMU walks past the
+/// declared slots. [O] Cool3reeze, PCIe-board table shape.
+fn pwr_device_slots(mask: u32) -> u16 {
+    (32 - mask.leading_zeros()) as u16
+}
+
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
     let mut i = 0;
@@ -877,9 +885,9 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         }
         i += 1;
     }
-    o.e32_header(0x28, 8, d.mask, 0)?; // [O] slot count 8 although the table has 20
-                                       // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
-                                       // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
+    o.e32_header(0x28, pwr_device_slots(d.mask), d.mask, 0)?;
+    // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
+    // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
