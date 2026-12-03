@@ -3,30 +3,65 @@
 
 Run under tools/ioctl_capture/capture_stock.sh so the ioctl sequence is recorded.
 """
-import ctypes
+from contextlib import ExitStack
+import ctypes as C
+from pathlib import Path
 import sys
 
-cuda = ctypes.CDLL("libcuda.so.1")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cuda_driver_api import DEVICE_PTR, HOST_PTR, MEMORY_SIGNATURES, bind, call
 
 
-def ok(name, rc):
-    print(f"{name}: {rc}", flush=True)
-    if rc != 0 and name != "cuCtxDestroy_v2":
-        sys.exit(f"{name} failed with {rc}")
+def logged(function, *args):
+    call(function, *args)
+    print(f"{function.__name__}: 0", flush=True)
 
 
-ok("cuInit", cuda.cuInit(0))
-dev = ctypes.c_int()
-ok("cuDeviceGet", cuda.cuDeviceGet(ctypes.byref(dev), 0))
-ctx = ctypes.c_void_p()
-ok("cuCtxCreate_v2", cuda.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev))
-ptr = ctypes.c_uint64()
-ok("cuMemAlloc_v2", cuda.cuMemAlloc_v2(ctypes.byref(ptr), 1 << 20))
-src = (ctypes.c_ubyte * 4096)(*[i & 0xFF for i in range(4096)])
-dst = (ctypes.c_ubyte * 4096)()
-ok("cuMemcpyHtoD_v2", cuda.cuMemcpyHtoD_v2(ptr, src, 4096))
-ok("cuMemcpyDtoH_v2", cuda.cuMemcpyDtoH_v2(dst, ptr, 4096))
-ok("cuCtxSynchronize", cuda.cuCtxSynchronize())
-print("roundtrip_match", bytes(src) == bytes(dst), flush=True)
-ok("cuMemFree_v2", cuda.cuMemFree_v2(ptr))
-ok("cuCtxDestroy_v2", cuda.cuCtxDestroy_v2(ctx))
+def run(cuda):
+    bind(cuda, {
+        **MEMORY_SIGNATURES,
+        "cuInit": (C.c_uint,),
+        "cuDeviceGet": (C.POINTER(C.c_int), C.c_int),
+        "cuCtxCreate_v2": (C.POINTER(HOST_PTR), C.c_uint, C.c_int),
+        "cuCtxDestroy_v2": (HOST_PTR,),
+    })
+    logged(cuda.cuInit, 0)
+    device = C.c_int()
+    logged(cuda.cuDeviceGet, C.byref(device), 0)
+    context = HOST_PTR()
+    pointer = DEVICE_PTR()
+    with ExitStack() as release:
+        call(cuda.cuCtxCreate_v2, C.byref(context), 0, device)
+        release.callback(logged, cuda.cuCtxDestroy_v2, context)
+        print("cuCtxCreate_v2: 0", flush=True)
+        call(cuda.cuMemAlloc_v2, C.byref(pointer), 1 << 20)
+        release.callback(logged, cuda.cuMemFree_v2, pointer)
+        print("cuMemAlloc_v2: 0", flush=True)
+
+        payload = bytes(range(256)) * 16
+        received = C.create_string_buffer(len(payload))
+        logged(cuda.cuMemcpyHtoD_v2, pointer, payload, len(payload))
+        logged(cuda.cuMemcpyDtoH_v2, received, pointer, len(payload))
+        logged(cuda.cuCtxSynchronize)
+        matched = received.raw == payload
+        print("roundtrip_match", matched, flush=True)
+        if not matched:
+            raise RuntimeError("CUDA round trip returned different bytes")
+
+
+def main():
+    try:
+        run(C.CDLL("libcuda.so.1"))
+    except (AttributeError, OSError, RuntimeError) as error:
+        # ExitStack still attempts context teardown when an earlier step fails.
+        chain = []
+        while error is not None:
+            chain.append(str(error))
+            error = error.__context__
+        print("\n".join(reversed(chain)), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -133,14 +135,13 @@ def run_single_gpu_suite(device_idx: int = 0) -> dict:
     }
 
 
-def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = "29507"
+def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, rendezvous: str) -> None:
     os.environ["NCCL_IB_DISABLE"] = "1"
     os.environ["NCCL_SOCKET_IFNAME"] = "lo"
     os.environ["NCCL_ALGO"] = "Ring"
     torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    store = dist.FileStore(rendezvous, world_size)
+    dist.init_process_group(backend="nccl", store=store, rank=rank, world_size=world_size)
     dev = torch.device(f"cuda:{rank}")
 
     # 1. AllReduce (SUM)
@@ -205,11 +206,14 @@ def main() -> int:
     if n_gpus > 1:
         ctx = mp.get_context("spawn")
         q = ctx.Queue()
-        mp.spawn(_nccl_worker, args=(n_gpus, q), nprocs=n_gpus, join=True)
+        with TemporaryDirectory(prefix="nv-rs-nccl-") as directory:
+            rendezvous = str(Path(directory) / "process-group")
+            mp.spawn(_nccl_worker, args=(n_gpus, q, rendezvous), nprocs=n_gpus, join=True)
         items = sorted([q.get() for _ in range(n_gpus)], key=lambda d: d["rank"])
         expected_ar = float(n_gpus * (n_gpus + 1) // 2)
         all_synced = (
             all(abs(r["all_reduce_val"] - expected_ar) < 1e-4 for r in items)
+            and all(abs(r["reduce_scatter_val"] - expected_ar * (r["rank"] + 1)) < 1e-4 for r in items)
             and len({r["all_reduce_digest"] for r in items}) == 1
             and len({r["broadcast_digest"] for r in items}) == 1
             and len({r["all_gather_digest"] for r in items}) == 1

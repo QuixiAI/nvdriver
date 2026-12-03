@@ -32,8 +32,9 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
   `replay_live.sh --update` (not committed; the live gate fails on a new divergence and reports
   fixed ones, so a baseline only shrinks).
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
-  alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
-  `replay_live.sh` and `replay_diff.py golden`.
+  alloc, H2D, D2H, free, destroy). The CUDA workload fails the capture if the round trip returns
+  different bytes or a CUDA operation fails, including cleanup. Add a workload by recording it
+  with `run` and listing it in `replay_live.sh` and `replay_diff.py golden`.
 
 Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed for hybrid JSONL
 output. Encoded records under 64 KiB use direct writes. The first record at or above 64 KiB
