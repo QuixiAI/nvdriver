@@ -614,3 +614,28 @@ The success criteria are unchanged. Eleven offline runtime tests passed,
 including a simulated context timeout and replay of the saved stock
 completion logs for both cards. Both staged hardware images contain the
 updated probe and the same c6fc594b module as above.
+
+### Direct channel versus hardware TSG on stock Pascal
+
+The stock ioctl captures contain successful device-parented and
+explicitly TSG-parented 0xc06f allocations on both cards. An RM device
+parent does not establish that the submitted hardware channel is direct.
+The available PTOP, runlist status and PBDMA register snapshots do not
+tie the device-parented object to the complete hardware runlist buffer.
+The direct-channel implementation and CHID preempt in
+[PR 411](https://github.com/QuixiAI/nvdriver/pull/411) have been exercised
+on GP102. The equivalent GP100 and GP104 comparison is still pending.
+
+For the comparison, record the CHID and instance address tied to the
+same device-parented channel and the exact runlist submission. Save the
+active byte range from the first entry, with its submitted entry count.
+Use [the classifier](../../tools/pascal_runlist_capture_check.py) with
+the raw capture and its independently recorded metadata:
+
+    python3 tools/pascal_runlist_capture_check.py CAPTURE --entries COUNT --chid CHID --instance BYTE_ADDRESS
+
+An explicitly TSG-parented channel from the same capture is a useful
+control. The classifier checks the entire range and declines ambiguous
+or truncated captures. Eight offline CLI cases passed, including a
+TSG-member match, a direct match and six refusals. No kernel module
+or hardware state changed for this check.
