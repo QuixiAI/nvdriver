@@ -8,6 +8,7 @@ struct Model {
     initial_mailbox: u32,
     clear_works: bool,
     frontend_busy: bool,
+    current_context: u32,
     reply: u32,
     post_hold: Result<(), i32>,
     hold_checks: usize,
@@ -22,6 +23,7 @@ impl Model {
             initial_mailbox: READY,
             clear_works: true,
             frontend_busy: false,
+            current_context: 0,
             reply: 0xb8b00, // GTX 1070 example in #358, not a P104 default
             post_hold: Ok(()),
             hold_checks: 0,
@@ -39,7 +41,8 @@ impl RegisterIo for Model {
             FECS_BOOTVEC => P104_BOOTVEC,
             FECS_MAILBOX0 if self.writes.is_empty() => self.initial_mailbox,
             FECS_MAILBOX0 => self.mailbox,
-            FECS_HOST_PENDING | GR_STATUS | FECS_CURRENT_CONTEXT => u32::from(self.frontend_busy),
+            FECS_CURRENT_CONTEXT => self.current_context,
+            FECS_HOST_PENDING | GR_STATUS => u32::from(self.frontend_busy),
             _ => panic!("unexpected register {offset:#x}"),
         })
     }
@@ -161,4 +164,15 @@ fn gp104_fecs_stock_sec2_is_not_the_pr358_queue_firmware() {
         &wpr[stock_data..stock_data + 64],
         &image[nv_data..nv_data + 64]
     );
+}
+
+#[test]
+fn gp104_fecs_rejects_a_valid_current_context_before_writes() {
+    let mut io = Model::new();
+    io.current_context = VALID_CONTEXT;
+    assert_eq!(
+        discover(&mut io, || {}),
+        Err(Failure::Frontend(FECS_CURRENT_CONTEXT, VALID_CONTEXT))
+    );
+    assert!(io.writes.is_empty());
 }
