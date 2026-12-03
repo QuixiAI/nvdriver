@@ -834,3 +834,26 @@ establish its earlier state or the state under nvdriver.
 The P104 was detached from VFIO and reattached to stock NVIDIA
 in place. Both GPUs enumerated under NVIDIA 580.178.04 with the
 original host boot ID.
+
+### Early P104 PMU sequence in the stock trace
+
+The first PMU bootstrap used before POST is distinct from the later
+PMU runtime entry at BOOTVEC `0x5e00`. In the early window, stock
+toggles the PMU reset at `0x10a3c0`, initializes the transfer indices,
+and writes 21 32-bit words through the DMEM data port after
+selecting `0x01000000`. It writes 128 32-bit words through the IMEM
+data port after selecting `0x0100fe00`, with tags `0x100` and
+`0x101`. It then writes BOOTVEC `0x10000` and CPUCTL `0x12`.
+The next observed HALTED state precedes POST `2` and CSTATUS
+`0x208`. The latter samples precede the SEC2 ACR launch.
+
+The two captured little-endian port streams are 84 bytes (DMEM)
+and 512 bytes (IMEM). Neither complete stream occurs verbatim in
+the saved board PROM, the current GP10x pack, or the pinned stock
+`nvidia.ko`. This comparison establishes no firmware identity:
+it does not account for decoded data or values initialized at
+runtime. The existing private GP104 DEVINIT uses a board-ROM plan
+and a mailbox predicate. Its exact correspondence with the stock
+early PMU stage must be established before changing the normal
+runtime path. Captured payload bytes and live addresses are not
+included in this report.
