@@ -1497,3 +1497,41 @@ CRC comparisons. Module SHA-256:
 `e5d9fc584912809de9c0a299b766179242295b5fabb33839bc22b551222ecf11`.
 P104 serial SHA-256:
 `5b891471f46f92a98574ca82bd67745814a514200529e29797363229e5152ab2`.
+
+### P100 ordinary runtime after a clean stock-driver release
+
+A single Q35 VFIO guest kept the same physical P100 and PCI
+function for the whole comparison. The stock 580.178.04 driver
+started from POST/CSTATUS zero, passed CUDA context creation and
+the exact 4,096-byte copy, then unloaded UVM and the main driver.
+The card retained POST `2` and CSTATUS `0x209` after both PCI
+unbind and module removal. PCI Bus Master was clear and no PCIe
+transactions were pending at the handoff.
+
+The exact `f430013a` source then entered normal nvdriver runtime.
+Both POST samples were `2`. The BAR1 USERD initialization reported
+its validation, invalidation and base receipts (`4c47007a=1`,
+`4c47007b=0`, `4c470075=0x10000200`). The CUDA subprocess
+still timed out after 55 seconds. This trial established that the
+normal owner could initialize USERD on the warm GPU. Its runner
+did not retain the partial CUDA call output on timeout, so the
+last completed CUDA call cannot be inferred from this run.
+
+The first version of the guest script failed to import its helper
+in the stock-unbind subprocess. The run above used the corrected
+script. Both runs restored NVIDIA on Next without reboot.
+
+Module SHA-256:
+`e0ba9f72e0e3e9e3533ca213cfe8c3ccbbf7d8d033aa09480e1425a194db0af4`.
+Completed comparison serial SHA-256:
+`4edd895011c3fb92c044ad008d2540fc57d5bc3296835e16e6fded711078212d`.
+
+### Sync 0f8299f4 and validate both Linux bridges
+
+The merge includes the CMP product-ID change (#450) and the DCB
+and NVKMS update (#446). The Rust link rule retains the existing
+Pascal and checked UVM symbols and adds the two NVKMS query
+validators. Workspace tests passed (1,486 passed, 156 ignored),
+the kernel module static gate passed, and the UVM and modeset
+bridges matched 77/77 and 2/2 reference CRCs respectively.
+The warm physical comparison above used the preceding source.
