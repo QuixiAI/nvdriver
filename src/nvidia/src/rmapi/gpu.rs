@@ -6903,6 +6903,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
                         status::OK
+                    } else if gpu.arch()[..2] == [0x130, 4] {
+                        // Stock selector 0x1f returns a zero mask successfully
+                        // when the logical GPC index exceeds the active topology.
+                        put(params, 0x14, 0);
+                        status::OK
                     } else {
                         status::INVALID_ARGUMENT
                     }
