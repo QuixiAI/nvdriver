@@ -381,6 +381,8 @@ impl Engine for RecordingEngine {
 pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    /// Where the doorbell page is in BAR1; `None`: only in BAR0.
+    pub bar1_doorbell: Option<u64>,
     pub freed: Vec<OsToken>,
     userd_calls: Vec<String>,
 }
@@ -468,6 +470,17 @@ impl OsMemory for TestOs {
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
         Ok(0xec00_0000 + offset)
+    }
+    fn map_doorbell(
+        &mut self,
+        _: u32,
+        offset: u64,
+        _length: u64,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        self.bar1_doorbell
+            .map(|base| base + offset)
+            .ok_or(status::NOT_SUPPORTED)
     }
     fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         self.stored.insert((pages, offset), bytes.to_vec());
@@ -4525,6 +4538,47 @@ fn register_windows_usermode_and_subdevice_master() {
             &mut [],
         );
         assert_eq!((rc, word(&out, 24)), (0, 0));
+    }
+}
+
+/// `NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`: the doorbell is mapped from BAR1 where there is one, else from BAR0.
+#[test]
+fn usermode_doorbell_in_bar1() {
+    for (bar1_mapping, bar1_doorbell, expected) in [
+        (1u8, Some(0xd000_0000u64), 0xd000_0000u64),
+        (0, Some(0xd000_0000), 0xec81_0000),
+        (1, None, 0xec81_0000),
+    ] {
+        let mut world = World::new();
+        world.os.bar1_doorbell = bar1_doorbell;
+        let usermode = 0x5c00_0080;
+        assert_eq!(
+            world
+                .alloc(SUBDEVICE, usermode, 0xc761, &[bar1_mapping, 0])
+                .0,
+            0
+        );
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, world.client);
+        put(&mut map, 4, SUBDEVICE);
+        put(&mut map, 8, usermode);
+        map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        put(&mut map, 48, 5);
+        let (rc, out, _) = world.call(
+            &world.who.clone(),
+            escape::RM_MAP_MEMORY,
+            true,
+            &map,
+            &[],
+            &mut [],
+        );
+        assert_eq!((rc, word(&out, 40)), (0, 0));
+        assert_eq!(
+            u64::from_le_bytes(out[32..40].try_into().unwrap()),
+            expected
+        );
+        // a register mapping either way: uncached
+        assert_eq!((word(&out, 44) >> 23) & 7, 6);
     }
 }
 
