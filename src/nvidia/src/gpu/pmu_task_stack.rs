@@ -1,13 +1,15 @@
 //! Full GV100 PMU Task Stack (`VFE` -> `THERM` -> `VOLT` -> `CLK` -> `PMGR` -> `PERF`).
 //!
 //! Coordinates the exact `580.178.04` PMU prerequisite initialization order so that:
-//! 1. `VFE` (`RM_PMU_UNIT_PERF = 0x09`) evaluates silicon voltage/frequency equations,
-//! 2. `THERM` (`RM_PMU_UNIT_THERM = 0x0d`) activates hardware thermal channels & policies,
+//! 1. `VFE` (`0x0b`, the `GV100_VF_INIT_SEQUENCE` VFE_VAR/EQU unit) evaluates
+//!    silicon voltage/frequency equations,
+//! 2. `THERM` (`0x08`) activates hardware thermal channels & policies,
 //! 3. `VOLT` (`RM_PMU_UNIT_VOLT = 0x0e`) loads `VOLT_DEVICE` / `VOLT_RAIL` / `VOLT_POLICY`,
-//! 4. `CLK` (`RM_PMU_UNIT_CLK = 0x07`) loads `CLK_DOMAIN` / `CLK_PROG` / `CLK_VF_POINT`,
+//! 4. `CLK` (`0x0c`) loads `CLK_DOMAIN` / `CLK_PROG` / `CLK_VF_POINT`,
 //! 5. `PMGR` (`RM_PMU_UNIT_PMGR = 0x18`) loads `PWR_DEVICE` / `PWR_CHANNEL` / `PWR_POLICY`
 //!    for real hardware power-limit capping (`nvidia-smi -pl`),
-//! 6. `PERF` (`RM_PMU_UNIT_PERF = 0x09`) enables dynamic V/F boost up to `1530 MHz`
+//! 6. `PERF` (`0x13`, the BOARDOBJ group unit at object `+0xa0`) enables dynamic
+//!    V/F boost up to `1530 MHz`
 //!    (`NDIV = 204`) with strict voltage-before-frequency ramping.
 
 use crate::gpu::pmu_pmgr::{FUNC_PMGR_LOAD, UNIT_PMGR};
@@ -18,9 +20,10 @@ use crate::gpu::pmu_volt::{
 use nv_rs_abi::NvStatus;
 
 /// Stock `580.178.04` PMU unit IDs (`rmpmucmdif.h`).
-pub const UNIT_CLK: u8 = 0x07;
-pub const UNIT_PERF: u8 = 0x09;
-pub const UNIT_THERM: u8 = 0x0d;
+pub const UNIT_CLK: u8 = 0x0c;
+pub const UNIT_PERF: u8 = 0x13;
+pub const UNIT_THERM: u8 = 0x08;
+pub const UNIT_VFE: u8 = 0x0b;
 
 /// Standard PMU RPC function IDs for task stack load.
 pub const FUNC_BOARDOBJ_GRP_CMD: u8 = 0x00;
@@ -59,7 +62,8 @@ impl PmuTaskStage {
 
     pub const fn unit_id(self) -> u8 {
         match self {
-            Self::Vfe | Self::Perf => UNIT_PERF,
+            Self::Vfe => UNIT_VFE,
+            Self::Perf => UNIT_PERF,
             Self::Therm => UNIT_THERM,
             Self::Volt => UNIT_VOLT,
             Self::Clk => UNIT_CLK,
@@ -268,5 +272,15 @@ mod tests {
         for s in &steps[1..down] {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
+    }
+
+    #[test]
+    fn stage_units_match_the_vf_init_sequence() {
+        assert_eq!(PmuTaskStage::Vfe.unit_id(), 0x0b);
+        assert_eq!(PmuTaskStage::Therm.unit_id(), 0x08);
+        assert_eq!(PmuTaskStage::Volt.unit_id(), 0x0e);
+        assert_eq!(PmuTaskStage::Clk.unit_id(), 0x0c);
+        assert_eq!(PmuTaskStage::Pmgr.unit_id(), 0x18);
+        assert_eq!(PmuTaskStage::Perf.unit_id(), 0x13);
     }
 }
