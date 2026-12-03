@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -61,6 +62,30 @@ def launcher(args, out, card, expected, host_bdf):
     return "\n".join(lines)
 
 
+def require_gp104_sec2_loader(path):
+    # The kernel still validates the complete pack when it loads it.
+    with path.open("rb") as stream:
+        header = stream.read(48)
+        if len(header) != 48 or header[:8] != b"NVRSFW01":
+            raise SystemExit("refused: invalid GP104 firmware pack header")
+        version, count = struct.unpack_from("<II", header, 8)
+        if version != 1 or not 1 <= count <= 4096:
+            raise SystemExit("refused: invalid GP104 firmware pack version or record count")
+        table = stream.read(count * 64)
+        if len(table) != count * 64:
+            raise SystemExit("refused: truncated GP104 firmware record table")
+        file_size = os.fstat(stream.fileno()).st_size
+    data_start = 48 + len(table)
+    required = {0x12, 0x23}
+    for record in range(0, len(table), 64):
+        _, bundle, tag, _, stored, _, offset, _ = struct.unpack_from("<8I", table, record)
+        if (bundle == 0x011401D8 and tag in required and stored
+                and data_start <= offset <= file_size - stored):
+            required.remove(tag)
+    if required:
+        raise SystemExit("refused: GP104 firmware pack lacks the SEC2 loader or its metadata")
+
+
 def prepare(args):
     tool_dir = Path(__file__).resolve().parent
     if not args.qemu.is_file() or not os.access(args.qemu, os.X_OK):
@@ -72,6 +97,10 @@ def prepare(args):
         snapshot = Path(work) / "nvidia_rs.ko"
         shutil.copyfile(args.module, snapshot)
         verify_module(snapshot, args.expected_sha256)
+        firmware_snapshot = Path(work) / firmware
+        shutil.copyfile(args.firmware, firmware_snapshot)
+        if args.card == "gp104":
+            require_gp104_sec2_loader(firmware_snapshot)
         vermagic = subprocess.check_output(["modinfo", "-F", "vermagic", snapshot], text=True)
         if vermagic.split()[0] != os.uname().release:
             raise SystemExit("refused: module and guest kernel release differ")
@@ -93,7 +122,7 @@ def prepare(args):
                 "bin/cuda-smoke.py": args.cuda_smoke,
                 "payload/model.gguf": args.model,
                 "kmods/nvidia_rs.ko": snapshot,
-                f"kmods/nvidia-rs/580.178.04/{firmware}": args.firmware,
+                f"kmods/nvidia-rs/580.178.04/{firmware}": firmware_snapshot,
             },
             kernel_image=args.out / "vmlinuz",
         )

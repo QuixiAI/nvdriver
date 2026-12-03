@@ -652,3 +652,8 @@ image, bundle 0x011401d8 tags 0x12/0x23. The GP104 pack SHA-256 is
 The GP100 pack reproduced its earlier SHA-256 unchanged. The extractor
 check passed for both packs and the staged guests contain the verified
 copies. The kernel module and acceptance workload are unchanged.
+
+The runtime image builder now checks both SEC2 loader records in the
+copied GP104 firmware before preparing an image. The twelve-test
+runtime suite passed. A staging attempt using the historical ten-record
+pack was refused, and one using the current twelve-record pack passed.

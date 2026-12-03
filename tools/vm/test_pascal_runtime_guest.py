@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -62,6 +63,27 @@ class RuntimeGuestTests(unittest.TestCase):
                 guest.run_guest("gp104", SHA)
             pci.assert_not_called()
             load.assert_not_called()
+
+    def test_gp104_firmware_requires_both_sec2_records_with_payloads(self):
+        def pack(tags, offset_override=None):
+            data_start = 48 + len(tags) * 64
+            header = b"NVRSFW01" + struct.pack("<II", 1, len(tags)) + bytes(32)
+            table = b"".join(
+                struct.pack("<8I32x", index, 0x011401D8, tag, 1, 1, 0,
+                            data_start + index if offset_override is None else offset_override, 0)
+                for index, tag in enumerate(tags)
+            )
+            return header + table + b"x" * len(tags)
+
+        with tempfile.TemporaryDirectory() as root:
+            artifact = Path(root) / "gp10x.fw"
+            artifact.write_bytes(pack((0x12, 0x23)))
+            prepare.require_gp104_sec2_loader(artifact)
+            for data in (pack((0x12,)), pack((0x23,)), pack((0x12, 0x23), 12),
+                         pack((0x12, 0x23))[:-1], pack((0x12, 0x23))[:50]):
+                with self.subTest(data=data), self.assertRaises(SystemExit):
+                    artifact.write_bytes(data)
+                    prepare.require_gp104_sec2_loader(artifact)
 
     def test_staged_plans_do_not_add_an_unrequested_bridge_or_passthrough(self):
         out = Path("/scratch/staged")
