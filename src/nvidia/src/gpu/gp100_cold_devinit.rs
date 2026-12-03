@@ -147,6 +147,7 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(raw)
 }
 
+#[inline(never)]
 fn load_imem<T: Transport>(
     transport: &mut T,
     phase: Phase,
@@ -171,6 +172,7 @@ fn load_imem<T: Transport>(
     Ok(())
 }
 
+#[inline(never)]
 fn load_dmem<T: Transport>(
     transport: &mut T,
     phase: Phase,
@@ -188,6 +190,7 @@ fn load_dmem<T: Transport>(
     Ok(())
 }
 
+#[inline(never)]
 fn load_app<T: Transport>(
     transport: &mut T,
     phase: Phase,

@@ -154,6 +154,7 @@ impl<'a> Map<'a> {
     }
 }
 
+#[inline(never)]
 fn application<'a>(
     map: Map<'a>,
     app_type: u8,
@@ -222,6 +223,7 @@ fn application<'a>(
     })
 }
 
+#[inline(never)]
 pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
     let map = Map::new(rom)?;
     let legacy = slice(rom, 0, map.legacy)?;

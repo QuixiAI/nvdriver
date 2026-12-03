@@ -6,8 +6,9 @@
 //! * `nvkm/subdev/pmu/gm200.c` for the GP100 PMU Falcon function table;
 //! * `nvkm/subdev/mc/{base,gk104,gp100,nv04}.c` for PMU reset mask `0x2000`.
 //!
-//! It intentionally accepts only `FakeRegisterIo`; there is no blanket bridge
-//! from the driver's `RegisterIo`, no BAR mapping, and no live constructor.
+//! The generic register interface has two explicit constructors: `fake_only`
+//! for tests and `driver_owned` for the dedicated GP100 VFIO owner.  It is not
+//! a blanket bridge from the ordinary runtime register interface.
 
 use super::gp100_cold_devinit::{Phase, Transport};
 
@@ -31,14 +32,14 @@ const AINCW: u32 = 1 << 24;
 const AINCR: u32 = 1 << 25;
 const SECURE: u32 = 1 << 28;
 
-/// Marker interface for an emulated register file. Implementing this trait is
-/// an explicit assertion that accesses cannot reach physical hardware.
-pub trait FakeRegisterIo {
+pub trait RegisterIo {
     type Error;
     fn read32(&mut self, register: u32) -> Result<u32, Self::Error>;
     fn write32(&mut self, register: u32, value: u32) -> Result<(), Self::Error>;
     fn wait_one_ms(&mut self) -> Result<(), Self::Error>;
 }
+/// Backward-compatible test name; production code uses `RegisterIo` directly.
+pub use RegisterIo as FakeRegisterIo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<E> {
@@ -103,6 +104,10 @@ impl<F> Backend<F> {
         }
     }
 
+    pub fn driver_owned(io: F) -> Self {
+        Self::fake_only(io)
+    }
+
     pub fn evidence(&self) -> Evidence {
         self.evidence
     }
@@ -112,7 +117,7 @@ impl<F> Backend<F> {
     }
 }
 
-impl<F: FakeRegisterIo> Backend<F> {
+impl<F: RegisterIo> Backend<F> {
     fn read(&mut self, register: u32) -> Result<u32, Error<F::Error>> {
         let value = self
             .io
@@ -207,7 +212,7 @@ impl<F: FakeRegisterIo> Backend<F> {
     }
 }
 
-impl<F: FakeRegisterIo> Transport for Backend<F> {
+impl<F: RegisterIo> Transport for Backend<F> {
     type Error = Error<F::Error>;
 
     fn phase(&mut self, phase: Phase) {

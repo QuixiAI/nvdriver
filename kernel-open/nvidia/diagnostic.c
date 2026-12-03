@@ -16,6 +16,7 @@
 #include "ioctl_policy.h"
 #include "pci_driver.h"
 #include "gp104_cold.h"
+#include "gp100_cold.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -210,12 +211,15 @@ static int __init nvidia_rs_init(void)
 {
     int status;
 
-    if (nv_rs_gp104_cold_enabled() && nv_rs_gp104_same_owner_enabled())
+    if (nv_rs_gp104_cold_enabled() + nv_rs_gp104_same_owner_enabled() +
+        nv_rs_gp100_cold_enabled() > 1)
         return -EINVAL;
     if (nv_rs_gp104_same_owner_enabled())
         return nv_rs_pci_gp104_probe_register();
     if (nv_rs_gp104_cold_enabled())
         return nv_rs_gp104_cold_register();
+    if (nv_rs_gp100_cold_enabled())
+        return nv_rs_gp100_cold_register();
     protocol_version = nv_rs_protocol_version();
     if (nv_rs_gpu_capabilities() != 0 || nv_rs_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_device_size() > 1048576 || nv_rs_file_size() > 65536)
@@ -267,6 +271,10 @@ static void __exit nvidia_rs_exit(void)
     }
     if (nv_rs_gp104_cold_enabled()) {
         nv_rs_gp104_cold_unregister();
+        return;
+    }
+    if (nv_rs_gp100_cold_enabled()) {
+        nv_rs_gp100_cold_unregister();
         return;
     }
     misc_deregister(&nv_rs_control);

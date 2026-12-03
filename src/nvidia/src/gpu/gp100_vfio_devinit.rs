@@ -12,6 +12,7 @@ pub const EXPECTED_PROM_SHA256: [u8; 32] = [
 const BOOT0: u32 = 0x1300_00a1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Identity {
     pub vendor: u16,
     pub device: u16,
@@ -26,6 +27,7 @@ const P100_NEXT: Identity = Identity {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct PhysicalState {
     pub boot0: u32,
     pub post_status: u32,
@@ -106,6 +108,8 @@ pub trait OwnedBar0Transport: gp100_cold_devinit::Transport {
     /// The lifecycle deliberately carries no second production SHA-256.
     fn prom_sha256(&mut self, saved_prom: &[u8; PROM_BYTES]) -> Result<[u8; 32], Self::Error>;
     fn physical_state(&mut self) -> Result<PhysicalState, Self::Error>;
+    /// Pins the same BAR0 owner and one-shot epoch without writing hardware.
+    fn consume(&mut self) -> Result<(), Self::Error>;
 }
 
 pub struct Attempt<T> {
@@ -200,6 +204,7 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             cold: a,
         })
     }
+    #[inline(never)]
     pub fn inspect(
         &mut self,
         scratch: &mut [u8; PROM_BYTES],
@@ -218,6 +223,7 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             }
         }
     }
+    #[inline(never)]
     pub fn run_once(
         &mut self,
         token: &str,
@@ -235,6 +241,10 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             return Err(e);
         }
         self.state = State::Consumed;
+        if let Err(e) = self.transport.consume() {
+            self.state = State::Quarantined;
+            return Err(Error::StateRead(e));
+        }
         if let Err(e) = gp100_cold_devinit::run(
             scratch,
             gp100_cold_devinit::PostState::Required,
