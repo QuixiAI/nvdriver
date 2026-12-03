@@ -101,6 +101,7 @@ unsafe extern "C" {
     fn nv_rs_volt_groups() -> bool;
     fn nv_rs_volt_early() -> bool;
     fn nv_rs_init_groups() -> bool;
+    fn nv_rs_volt_probe() -> bool;
     fn nv_rs_pmu_halt_clear() -> bool;
     fn nv_rs_volt_skip_log(gpu_id: u32, target_uv: u32);
     fn nv_rs_voyager_stock_turbo() -> u32;
@@ -2669,6 +2670,15 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                 // _nv016598rm: the client groups are posted after the PMU
                 // is initialized. A failure keeps the VOLT ramp closed.
                 #[cfg(not(nv_rs_edu_guest))]
+                if unsafe { nv_rs_volt_probe() } {
+                    // Decisive diagnostic: a read-only VOLT command with no
+                    // group surface. Success means the transport and unit
+                    // 0x0e are live and the group format is the problem; a
+                    // halt here means the OBJVOLT object is missing entirely.
+                    let transport = field!(io, transport);
+                    runtime_pmu_volt_probe(&mut io, transport);
+                }
+                #[cfg(not(nv_rs_edu_guest))]
                 let mut init_groups_failed = false;
                 #[cfg(not(nv_rs_edu_guest))]
                 if unsafe { nv_rs_init_groups() } {
@@ -3995,6 +4005,41 @@ fn runtime_pmu_init_groups(
         }
     }
     0
+}
+
+/// Diagnostic-only: issue `VOLT_RAIL_GET_VOLTAGE` (`_nv060955rm`, unit
+/// `0x0e`, func 4) with no group surface. Logs the status at step `0x40`
+/// and the parsed microvolts at step `0x41` when the PMU replies.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_probe(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let mut rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+    let status = match transport.execute(io, &mut rpc) {
+        Ok(st) => st.0,
+        Err(st) => 0x80 | (st.0 & 0x7f),
+    };
+    unsafe {
+        nv_rs_cmd_step_log(
+            gpu_id,
+            u32::from(pmu_volt::UNIT_VOLT),
+            u32::from(pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE),
+            0x40,
+            status,
+        );
+    }
+    if status == 0 {
+        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&rpc);
+        unsafe {
+            nv_rs_cmd_step_log(
+                gpu_id,
+                u32::from(pmu_volt::UNIT_VOLT),
+                u32::from(pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE),
+                0x41,
+                uv,
+            );
+        }
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

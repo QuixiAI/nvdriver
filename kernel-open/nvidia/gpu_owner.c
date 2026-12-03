@@ -280,6 +280,10 @@ static bool init_groups = 0;
 module_param(init_groups, bool, 0444);
 MODULE_PARM_DESC(init_groups, "Opt-in: post the Perf/Pmgr INIT group surfaces in OEM order before VOLT (default: 0)");
 bool nv_rs_init_groups(void) { return init_groups; }
+static bool volt_probe = 0;
+module_param(volt_probe, bool, 0444);
+MODULE_PARM_DESC(volt_probe, "Diagnostic: issue a VOLT_RAIL_GET_VOLTAGE probe after PMU INIT and log status/voltage via CMDSTEP (default: 0)");
+bool nv_rs_volt_probe(void) { return volt_probe; }
 /* Opt-in: reproduce the _nv052476rm halt clear. On a halted PMU the
  * handler dumps EXCI/DBG/PC and writes 0x10a100 = 0 before returning, so
  * the ACR unload may still run and the card can avoid a cold power off.
