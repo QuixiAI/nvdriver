@@ -241,10 +241,12 @@ fn inspected_can_repeat_full_preflight_then_consume_once() {
     );
     let mut a = Attempt::new(f);
     a.inspect(&mut s).unwrap();
+    assert_eq!(a.transport().consumes, 0);
     let c = a.run_once(OPT_IN_TOKEN, &mut s).unwrap();
     assert!(!c.memory_ready);
     assert_eq!(a.state(), State::CompleteHeld);
     assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1001);
+    assert_eq!(a.transport().consumes, 1);
 }
 #[test]
 fn absent_physical_post_quarantines() {
@@ -287,10 +289,9 @@ fn unauthenticated_raw_tail_is_not_a_parser_or_launch_input() {
 }
 
 #[test]
+#[ignore = "requires two captured ROMs; provide GP100_PROM and GP100_PROM_ALT and run with --ignored"]
 fn both_captured_roms_have_one_identical_authenticated_devinit_plan() {
-    let Some(other) = std::env::var_os("GP100_PROM_ALT") else {
-        return;
-    };
+    let other = std::env::var_os("GP100_PROM_ALT").expect("GP100_PROM_ALT must identify the second capture");
     let first = rom();
     let second: Box<[u8; PROM_BYTES]> = std::fs::read(other)
         .unwrap()
