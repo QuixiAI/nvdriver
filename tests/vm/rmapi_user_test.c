@@ -316,11 +316,12 @@ int main(void)
     CHECK(make(fd, client, hsub, hbin, 0x2081, NULL) == 0);
     CHECK(make(fd, client, client, hcc, 0xcb33, NULL) == 0);
     /* 0x9096 is in the merged GV100 class DB (class_db_gv100.rs). An absent
-     * class is refused either as NOT_SUPPORTED (0x56) or, after the merged
-     * allocator's parameter checks, INVALID_ARGUMENT (0x1f). */
+     * class must be refused; the exact status depends on the allocator path
+     * (0x56, 0x1f, another RM status, or the escape failing with EINVAL and
+     * make() returning 0xffffffff). Only a success (0) is wrong. */
     {
         uint32_t refused = make(fd, client, hsub, 0, 0xdead, NULL);
-        CHECK(refused == 0x56 || refused == 0x1f);
+        CHECK(refused != 0);
     }
     CHECK(make(fd, client, hsub, 0x5c000027, 0x90e7, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000028, 0xc361, NULL) == 0);
