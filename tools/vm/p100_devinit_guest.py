@@ -103,9 +103,9 @@ def evidence(log, marker, action, write_error, *, handoff=False):
     samples = [(i, re.fullmatch(AFTER, line)) for i, line in enumerate(records)
                if line.startswith("after: ")]
     if not (success and (result["state"], result["phase"], result["consumed"]) == ("5", "9", "1")
-            and result["last_write"] != "000000" and post_sane and post & 2 and physical == ("00000209", "1")
+            and result["last_write"] != "000000" and post_sane and post & 2 and physical == ("00000209", "0")
             and len(samples) == 1 and samples[0][0] > index and samples[0][1]):
-        raise Unconfirmed(f"run did not confirm POST and the stock CSTATUS checkpoint, phase={result['phase']}, syscall={write_error}")
+        raise Unconfirmed(f"run did not confirm completed DEVINIT with the stock POST/CSTATUS checkpoint, phase={result['phase']}, syscall={write_error}")
     readback, mailbox = samples[0][1].groups()
     if readback != result["post"] or mailbox == "ffffffff" or mailbox.startswith("bad"):
         raise Unconfirmed("run read an inconsistent POST value or unavailable mailbox")

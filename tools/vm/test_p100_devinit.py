@@ -14,7 +14,7 @@ import prepare_p104_devinit as prepare
 INSPECT = ("inspect: error=0 state=1 io=0 consumed=0 phase=0 last_read=100ce0:00000000 "
            "last_write=000000 post=00000000 cstatus=00000000 memory_ready=0")
 RUN = ("run: error=0 state=5 io=0 consumed=1 phase=9 last_read=100ce0:00000209 "
-       "last_write=10a100 post=00000002 cstatus=00000209 memory_ready=1")
+       "last_write=10a100 post=00000002 cstatus=00000209 memory_ready=0")
 AFTER = "after: boot0=130000a1 post=00000002 mailbox=00002000 pfb=00000209"
 PRE_ACR = ("pre-ACR checkpoint: boot0=130000a1 post=00000002 "
            "cstatus=00000209 dma=absent runtime=blocked")

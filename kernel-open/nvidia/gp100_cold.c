@@ -19,6 +19,7 @@
 #include "gp100_cold_bounds.h"
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
+#include "gp100_handoff_gate.h"
 #include "pci_adapter.h"
 
 #define GP100_DRIVER "nvidia_rs_gp100_cold"
@@ -615,7 +616,9 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
         result = ctx.transport_error;
     else if (outcome.error)
         result = -EIO;
-    else if (ctx.run && !outcome.memory_ready)
+    else if (ctx.run && !nv_rs_gp100_completed_checkpoint_gate(
+                outcome.error, outcome.state, ctx.consumed, ctx.phase,
+                outcome.post, outcome.cstatus, outcome.memory_ready))
         result = -EUCLEAN;
     else if (ctx.run && gp100_vfio_prepare_private) {
         u64 bytes = 0;
