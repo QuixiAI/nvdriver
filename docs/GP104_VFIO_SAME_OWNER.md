@@ -606,7 +606,7 @@ Line numbers below count uncompressed lines from one.
 | --- | --- |
 | 594001–600990 | Between signed SEC2 start and PMU alias start there are no host writes to PMU IMEMC/IMEMD/IMEMT. Both observed writes to PMU engine reset (595596, 595624) write zero. |
 | 600951–600955 | PMU transfer-selector writes at `0x10ae00..0x10ae10` are `4, 0, 4, 5, 6`. |
-| 600973–600985 | DMEMC `0x0100ffd0` followed by twelve words at DMEMD. This establishes the destination and length. Captured address-bearing arguments are specific to the stock allocations. |
+| 600973–600985 | DMEMC `0x0100ffd0` followed by twelve words at DMEMD. The 48 bytes exactly match the existing argument-layout fixture, including the PMU virtual FBQ address. |
 | 600986–600991 | BOOTVEC `0x5e00`, CPUCTL `0x50` read and `0x52` write, CPUCTL_ALIAS zero read and `2` write, OS `0x02498436` write. |
 | 601002–601015 | PMU IRQ status `0x40`, message tail zero, eight overlapping BAR3 reads covering exactly 60 bytes at FBQ offset `0x10200`, then message tail written to one. The first captured read of message head `1` is later (605653). |
 
@@ -677,3 +677,63 @@ selects an alternate start doorbell for the staged secure Falcon and
 drives graphics bootstrap through its SEC2 provider. That sequence
 does not provide an IMEM residency check for the private GP104 PMU
 after this bind's reset.
+
+### Stage 20 stopped PMU bind without reset
+
+The physical `4c57162` stage-18 serial log
+(`p104-pmu-residency-4c57162/serial.log`, lines 565–592) shows all six
+fields valid. Before local reset the tuple is
+`50 / 7021 / 5e00 / 1 / 0 / 0`. After reset and before instance bind
+it is `10 / 3000 / 0 / 1 / 0 / 0`. Binding changes only INSTANCE in
+the last sample. The local reset discards the programmed entry and
+security mode observed after signed SEC2.
+
+The new kernel parameter `gp104_same_owner_pmu_preserve_acr=1` is
+exclusive with the other PMU and FECS modes. It requires the existing
+signed ACR option and private scratch opt-in. The ordinary PCI path
+still checks the exact device and quiet PCI before and after the
+Rust call. This mode requires the fresh accepted SEC2 session and
+protected WPR under the same reservation and private generation,
+rereading SEC2's mailboxes and context, with the original scratch
+retained on any ambiguous error. It stages the same primary FBQ as
+stage 18, and checks the exact halted tuple with zero idle status and
+an empty IRQ/context at entry. It rechecks the tuple after the flush,
+before context ACK or IRQ clear, and after the exact instance readback.
+There is no reset fallback.
+
+The ordered 580.178.04 stock trace gives the closest control:
+
+| Stock lines | Relation to the private experiment |
+| --- | --- |
+| 595596, 595624 | Reset register writes both leave it at zero. The experiment leaves it untouched. |
+| 596180–596194 | FB flush, then ITFEN/DEBUG1/INSTANCE, context ACK and IRQ clear. The retained bind still includes a scoped MMU invalidation and an explicit write/readback of context request `0x10a054`. No host write to that register appears in the stock window. A rejection at this handshake requires separating that difference, without adding reset. |
+| 600934–600935, 600951–600964 | Primary FBQ self pointer appears in BAR3, then transfer-index programming and another instance/IRQ sequence. The experiment stages the owned primary FBQ before the single retained bind and leaves transfer indexes untouched. |
+| 600973–600991 | Stock DMEM arguments, BOOTVEC, CPUCTL/alias START and OS. The experiment performs none of these writes and leaves the message tail untouched. |
+
+An accepted stopped bind reports `stage=20 rc=-95 pci_quiet=1
+acr=wpr-held runtime=blocked`. Require stage-18 FBQ markers
+`4c4703c0=1/2/3`, checkpoint `4c470400=1/3/4`, all three validity
+masks `0x3f`, the same first five words in all three samples, and
+the final instance matching `4c4703b5`. Stage 19 is the incomplete
+path. For an admission error, additional raw reads `4c4703e8..3ea`
+give SCTL, BOOTVEC and ENGINE_RESET. The module parameter is the entry
+point for a future guest harness.
+
+The pinned input archive gives PMU WPR row `0x48`: Falcon ID 0, LSB
+`0x44800`, owner 7, non-lazy, version 2, initial status 1 (COPY).
+The accepted signed SEC2 command and protected WPR establish provenance
+for the handoff, and preserving the halted tuple avoids the known
+destructive reset. They do not authenticate the IMEM bytes. The live
+per-client completion status has not been captured through an authorized
+read path. Even a proven BOOTSTRAP_READY receipt would need to be tied
+to the current reset epoch. The next START decision additionally needs
+owned PMU DMEM/DMA argument composition and proof of which second
+surface policy, if any, this GP104 requires. The physical GP104 block
+matches the 48-byte fixture in `reports/gpu-pmu-ls-start-validation.json`
+byte for byte. It gives clock word 540000000 Hz and primary PMU VA
+`0x04000000`, transfer index 1 and length `0x207a00`. The retained
+placement already maps that virtual range. Building a live block
+still requires establishing the current clock-domain value and the
+rest of the target startup contract; the trace’s clock word is a
+capture value. The stage-20 result only
+establishes a stopped bind with the observed ACR state preserved.

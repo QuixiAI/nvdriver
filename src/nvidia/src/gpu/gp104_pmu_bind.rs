@@ -22,6 +22,13 @@ const PMU_IRQ_STATUS: u32 = pmu::PMU_BASE + 0x08;
 const POLLS: usize = 1000;
 const CPUCTL_RESET_STATE: u32 = 0x20;
 const CPUCTL_HALTED_ALIAS: u32 = flcn::CPUCTL_HALTED | flcn::CPUCTL_ALIAS_EN;
+const PMU_SCTL: u32 = pmu::PMU_BASE + 0x240;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResetPolicy {
+    Existing,
+    PreserveAcrState,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Placement {
@@ -237,10 +244,33 @@ fn admission(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     Ok(control)
 }
 
+// GP104 4c57162 signed-ACR pre-reset snapshot. This is a preservation
+// predicate for the same owner, not authentication of the IMEM contents.
+fn preserved_acr_state(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    require(
+        read(io, pmu::CPUCTL)? == CPUCTL_HALTED_ALIAS
+            && read(io, PMU_SCTL)? == 0x7021
+            && read(io, pmu::BOOTVEC)? == 0x5e00
+            && read(io, pmu::IDLESTATE)? == 0
+            && read(io, pmu::DMACTL)? == 1
+            && read(io, pmu::ENGINE_RESET)? == 0,
+    )
+}
+
+fn admit(io: &mut impl RegisterIo, policy: ResetPolicy) -> Result<u32, NvStatus> {
+    match policy {
+        ResetPolicy::Existing => admission(io),
+        ResetPolicy::PreserveAcrState => {
+            require(unbound(io)? == 0)?;
+            preserved_acr_state(io)?;
+            Ok(CPUCTL_HALTED_ALIAS)
+        }
+    }
+}
+
 /// Read-only entry gate under the caller's private owner/POST/WPR proof.
-/// Admission of 0x20 or 0x50 still requires reset in bind().
-pub fn inspect(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
-    admission(io).map(|_| ())
+pub fn inspect(io: &mut impl RegisterIo, policy: ResetPolicy) -> Result<(), NvStatus> {
+    admit(io, policy).map(|_| ())
 }
 
 fn reset(
@@ -270,6 +300,7 @@ fn reset(
 fn bind_idle(
     io: &mut impl RegisterIo,
     word: u32,
+    preserve: bool,
     delay: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     let itfen = read(io, pmu::ITFEN)?;
@@ -285,11 +316,17 @@ fn bind_idle(
         require(attached == 0 || attached == word)?;
         if attached == word {
             if read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH != 0 {
+                if preserve {
+                    preserved_acr_state(io)?;
+                }
                 io.write32(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)?;
             }
             return Ok(());
         }
         if !acknowledged && read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH != 0 {
+            if preserve {
+                preserved_acr_state(io)?;
+            }
             io.write32(pmu::CTXACK, 2)?;
             acknowledged = true;
         }
@@ -320,7 +357,7 @@ impl ResidencySample {
         let mut sample = Self { valid: 0, values: [u32::MAX; 6] };
         for (index, register) in [
             pmu::CPUCTL,
-            pmu::PMU_BASE + 0x240, // Falcon SCTL
+            PMU_SCTL,
             pmu::BOOTVEC,
             pmu::DMACTL,
             pmu::ENGINE_RESET,
@@ -344,21 +381,23 @@ impl ResidencySample {
 pub fn bind(
     io: &mut impl RegisterIo,
     placement: Placement,
+    policy: ResetPolicy,
     mut delay: impl FnMut(u32),
     mut observe: Option<&mut dyn FnMut(ResidencyPoint, ResidencySample)>,
 ) -> Result<u32, Failure> {
     let mut stage = Stage::Admission;
     let result = (|| {
-        let control = admission(io)?;
+        let control = admit(io, policy)?;
+        let preserve = policy == ResetPolicy::PreserveAcrState;
         let allow_reset_state = control == CPUCTL_RESET_STATE;
-        let reset_required = control != flcn::CPUCTL_HALTED;
+        let reset_required = !preserve && control != flcn::CPUCTL_HALTED;
         if let Some(observer) = observe.as_mut() {
             observer(ResidencyPoint::Admitted, ResidencySample::read(io));
         }
         if reset_required {
             stage = Stage::Reset;
             reset(io, &mut delay, allow_reset_state)?;
-        } else {
+        } else if !preserve {
             stopped(io, false)?;
         }
         if let Some(observer) = observe.as_mut() {
@@ -372,11 +411,16 @@ pub fn bind(
         unbound(io)?;
         stage = Stage::Flush;
         sec2::flush(io, placement.root(), &mut || delay(1))?;
-        unbound(io)?;
-        stopped(io, allow_reset_state)?;
+        let irq = unbound(io)?;
+        if preserve {
+            require(irq == 0)?;
+            preserved_acr_state(io)?;
+        } else {
+            stopped(io, allow_reset_state)?;
+        }
         stage = Stage::Bind;
         let word = placement.instance();
-        bind_idle(io, word, &mut delay)?;
+        bind_idle(io, word, preserve, &mut delay)?;
         stage = Stage::Readback;
         require(
             read(io, pmu::REG_10A050)? == word
@@ -386,7 +430,12 @@ pub fn bind(
                 && read(io, pmu::ITFEN)? & 1 != 0
                 && read(io, pmu::DEBUG1)? & 0x1_0000 != 0,
         )?;
-        stopped(io, allow_reset_state)?;
+        if preserve {
+            require(read(io, PMU_IRQ_STATUS)? == 0)?;
+            preserved_acr_state(io)?;
+        } else {
+            stopped(io, allow_reset_state)?;
+        }
         if let Some(observer) = observe {
             observer(ResidencyPoint::Bound, ResidencySample::read(io));
         }

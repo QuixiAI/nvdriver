@@ -60,6 +60,10 @@ static bool gp104_same_owner_pmu_prepare_fbq;
 module_param(gp104_same_owner_pmu_prepare_fbq, bool, 0400);
 MODULE_PARM_DESC(gp104_same_owner_pmu_prepare_fbq, "P104 private retained primary PMU FBQ preparation and bind; stop before INIT");
 
+static bool gp104_same_owner_pmu_preserve_acr;
+module_param(gp104_same_owner_pmu_preserve_acr, bool, 0400);
+MODULE_PARM_DESC(gp104_same_owner_pmu_preserve_acr, "P104 private retained primary FBQ bind without PMU reset or START");
+
 static const u8 board_digest[SHA256_DIGEST_SIZE] = {
     0xd7, 0x12, 0x9f, 0x46, 0xb2, 0x1c, 0x6c, 0x1b,
     0x38, 0x7a, 0x6b, 0xde, 0xac, 0x35, 0x15, 0xd3,
@@ -353,6 +357,8 @@ enum gp104_probe_checkpoint {
     GP104_PRIVATE_PMU_BOUND = 16,
     GP104_PRIVATE_PMU_FBQ_PREPARE = 17,
     GP104_PRIVATE_PMU_FBQ_PREPARED = 18,
+    GP104_PRIVATE_PMU_PRESERVE = 19,
+    GP104_PRIVATE_PMU_PRESERVED = 20,
 };
 
 struct gp104_same_owner {
@@ -577,7 +583,9 @@ static int same_owner_after_signed(struct gp104_same_owner *s, struct nv_rs_pci 
     int error, pci_error;
     unsigned int mode = gp104_same_owner_pmu_preflight;
 
-    if (gp104_same_owner_pmu_prepare_fbq)
+    if (gp104_same_owner_pmu_preserve_acr)
+        mode = 4;
+    else if (gp104_same_owner_pmu_prepare_fbq)
         mode = 3;
     else if (gp104_same_owner_pmu_bind)
         mode = 2;
@@ -590,7 +598,9 @@ static int same_owner_after_signed(struct gp104_same_owner *s, struct nv_rs_pci 
     s->checkpoint = GP104_PRIVATE_ACR_HELD;
     if (!mode && !gp104_same_owner_fecs_probe)
         return -EOPNOTSUPP;
-    if (mode == 3)
+    if (mode == 4)
+        s->checkpoint = GP104_PRIVATE_PMU_PRESERVE;
+    else if (mode == 3)
         s->checkpoint = GP104_PRIVATE_PMU_FBQ_PREPARE;
     else if (mode == 2)
         s->checkpoint = GP104_PRIVATE_PMU_BIND;
@@ -605,7 +615,9 @@ static int same_owner_after_signed(struct gp104_same_owner *s, struct nv_rs_pci 
         return error;
     if (pci_error)
         return pci_error;
-    if (mode == 3)
+    if (mode == 4)
+        s->checkpoint = GP104_PRIVATE_PMU_PRESERVED;
+    else if (mode == 3)
         s->checkpoint = GP104_PRIVATE_PMU_FBQ_PREPARED;
     else if (mode == 2)
         s->checkpoint = GP104_PRIVATE_PMU_BOUND;
@@ -692,9 +704,11 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
               s->checkpoint == GP104_PRIVATE_FECS_REPLIED ||
               s->checkpoint == GP104_PRIVATE_PMU_PREFLIGHT ||
               s->checkpoint == GP104_PRIVATE_PMU_BOUND ||
-              s->checkpoint == GP104_PRIVATE_PMU_FBQ_PREPARED) ? "wpr-held" :
+              s->checkpoint == GP104_PRIVATE_PMU_FBQ_PREPARED ||
+              s->checkpoint == GP104_PRIVATE_PMU_PRESERVED) ? "wpr-held" :
              (s->checkpoint == GP104_PRIVATE_PMU_BIND ||
-              s->checkpoint == GP104_PRIVATE_PMU_FBQ_PREPARE) ? "retained" :
+              s->checkpoint == GP104_PRIVATE_PMU_FBQ_PREPARE ||
+              s->checkpoint == GP104_PRIVATE_PMU_PRESERVE) ? "retained" :
              s->checkpoint == GP104_PRIVATE_FECS_REJECTED ? "retained" :
              s->checkpoint == GP104_PRIVATE_ACR_REJECTED ?
              (s->acr_hold ? "retained-error" : "not-started") :
@@ -912,6 +926,11 @@ static struct pci_driver gp104_cold_driver = {
 
 bool nv_rs_gp104_same_owner_options_valid(void)
 {
+    if (gp104_same_owner_pmu_preserve_acr &&
+        (!gp104_same_owner_signed_acr || gp104_same_owner_fecs_probe ||
+         gp104_same_owner_pmu_preflight || gp104_same_owner_pmu_bind ||
+         gp104_same_owner_pmu_prepare_fbq))
+        return false;
     if (gp104_same_owner_pmu_prepare_fbq &&
         (!gp104_same_owner_signed_acr || gp104_same_owner_fecs_probe ||
          gp104_same_owner_pmu_preflight || gp104_same_owner_pmu_bind))

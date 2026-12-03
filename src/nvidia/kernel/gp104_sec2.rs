@@ -484,24 +484,41 @@ impl nv_rs_core::gpu::gp104_fecs::HeldIo for FecsIo<'_> {
     }
 }
 
+impl FecsIo<'_> {
+    fn verify_pmu_hold(&mut self, policy: gp104_pmu_bind::ResetPolicy) -> Result<(), i32> {
+        use nv_rs_core::gpu::gp104_fecs::HeldIo;
+
+        self.verify_hold()?;
+        if policy == gp104_pmu_bind::ResetPolicy::PreserveAcrState {
+            if self.regs.read(0x87040)? != self.accepted.sec2.mailbox0
+                || self.regs.read(0x87044)? != self.accepted.sec2.mailbox1
+                || self.regs.read(0x870dc)? != self.accepted.sec2.context_state
+            {
+                return Err(-5);
+            }
+            gpu_registry::commit_private(self.key, self.lease, || {})?;
+        }
+        Ok(())
+    }
+}
+
 #[inline(never)]
 fn bind_private_pmu(
     io: &mut FecsIo<'_>,
     hold: &mut Retained,
     prepare_fbq: bool,
+    policy: gp104_pmu_bind::ResetPolicy,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::gp104_fecs::HeldIo;
-
     let pci = io.lease.pci_token();
     if hold.pmu.is_some() {
         return Err(-16);
     }
-    io.verify_hold()?;
+    io.verify_pmu_hold(policy)?;
     if hold.pmu_input.is_none() {
         return Err(-22);
     }
     let place = gp104_pmu_bind::Placement::from_reservation(hold.binding.range).ok_or(-22)?;
-    if let Err(status) = gp104_pmu_bind::inspect(io) {
+    if let Err(status) = gp104_pmu_bind::inspect(io, policy) {
         use nv_rs_core::gpu::pmu_ls_start as pmu;
 
         note(pci, 0x4c47_03e0, status.0);
@@ -518,6 +535,14 @@ fn bind_private_pmu(
         .enumerate()
         {
             note(pci, 0x4c47_03e1 + index as u32, io.regs.read(register).unwrap_or(u32::MAX));
+        }
+        if policy == gp104_pmu_bind::ResetPolicy::PreserveAcrState {
+            for (index, register) in [pmu::PMU_BASE + 0x240, pmu::BOOTVEC, pmu::ENGINE_RESET]
+                .into_iter()
+                .enumerate()
+            {
+                note(pci, 0x4c47_03e8 + index as u32, io.regs.read(register).unwrap_or(u32::MAX));
+            }
         }
         return Err(-16);
     }
@@ -565,7 +590,7 @@ fn bind_private_pmu(
         nv_rs_core::gpu::gp104_scratch::Error::Io(err) => err,
         _ => -5,
     })?;
-    io.verify_hold()?;
+    io.verify_pmu_hold(policy)?;
     note(pci, 0x4c47_03b0, 2);
     if prepare_fbq {
         note(pci, 0x4c47_03c0, 2);
@@ -580,6 +605,7 @@ fn bind_private_pmu(
     let instance = gp104_pmu_bind::bind(
         io,
         place,
+        policy,
         |us| unsafe { nv_rs_os_busy_us(us) },
         if prepare_fbq { Some(&mut observe) } else { None },
     )
@@ -592,7 +618,7 @@ fn bind_private_pmu(
             -5
         }
     })?;
-    io.verify_hold()?;
+    io.verify_pmu_hold(policy)?;
     gpu_registry::commit_private(io.key, io.lease, || pending.instance = Some(instance))?;
     note(pci, 0x4c47_03b5, instance);
     note(pci, 0x4c47_03b0, 3);
@@ -659,7 +685,7 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
     hold: *mut Retained,
     mode: u32,
 ) -> i32 {
-    if mode > 3 || key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
+    if mode > 4 || key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
         return -22;
     }
     let key = unsafe { key.read() };
@@ -684,7 +710,16 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
             accepted,
         };
         match mode {
-            2 | 3 => return bind_private_pmu(&mut io, hold, mode == 3),
+            2 | 3 => {
+                return bind_private_pmu(
+                    &mut io, hold, mode == 3, gp104_pmu_bind::ResetPolicy::Existing,
+                );
+            }
+            4 => {
+                return bind_private_pmu(
+                    &mut io, hold, true, gp104_pmu_bind::ResetPolicy::PreserveAcrState,
+                );
+            }
             1 => return pmu_preflight(&mut io, pci, hold.pmu_input.is_some()),
             _ if hold.pmu.is_some() => return Err(-16),
             _ => {}

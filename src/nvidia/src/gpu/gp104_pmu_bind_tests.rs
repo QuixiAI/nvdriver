@@ -100,6 +100,7 @@ struct Device {
     writes: Vec<(u32, u32)>,
     no_ack: bool,
     fail_write: Option<u32>,
+    change_on_write: Option<(u32, u32, u32)>,
     reset_release: Option<(u32, u32)>,
     ignored_reset_write: Option<bool>,
 }
@@ -116,6 +117,7 @@ impl Device {
             writes: Vec::new(),
             no_ack: false,
             fail_write: None,
+            change_on_write: None,
             reset_release: None,
             ignored_reset_write: None,
         }
@@ -136,6 +138,11 @@ impl RegisterIo for Device {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.writes.push((offset, value));
+        if let Some((trigger, register, new_value)) = self.change_on_write {
+            if offset == trigger {
+                self.regs.insert(register, new_value);
+            }
+        }
         if offset == 0x70000 {
             return Ok(());
         }
@@ -173,7 +180,7 @@ impl RegisterIo for Device {
 fn archived_gp104_bind_is_bounded_and_leaves_the_exact_instance_stopped() {
     let place = Placement::from_reservation(RESERVATION).unwrap();
     let mut io = Device::new();
-    assert_eq!(bind(&mut io, place, |_| {}, None), Ok(place.instance()));
+    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None), Ok(place.instance()));
     for (offset, value) in [
         (pmu::ENGINE_RESET, 1),
         (pmu::ENGINE_RESET, 0),
@@ -205,25 +212,25 @@ fn foreign_stale_and_partial_bind_never_produce_a_receipt() {
         let mut io = Device::new();
         io.regs.insert(reg, value);
         assert_eq!(
-            bind(&mut io, place, |_| {}, None).unwrap_err().stage,
+            bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage,
             Stage::Admission
         );
         assert!(io.writes.is_empty());
     }
     let mut io = Device::new();
     io.fail_write = Some(PMU_CTX_REQUEST);
-    assert_eq!(bind(&mut io, place, |_| {}, None).unwrap_err().stage, Stage::Bind);
+    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage, Stage::Bind);
     assert_eq!(io.regs[&PMU_CTX_REQUEST], place.instance());
     assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::INSTANCE));
     let mut io = Device::new();
     io.no_ack = true;
     let mut waited = 0;
-    let error = bind(&mut io, place, |us| waited += us, None).unwrap_err();
+    let error = bind(&mut io, place, ResetPolicy::Existing, |us| waited += us, None).unwrap_err();
     assert_eq!((error.stage, error.status), (Stage::Bind, pmu::TIMEOUT));
     assert!(waited <= 10 * (POLLS as u32 + 2));
     assert_eq!(io.regs[&pmu::INSTANCE], place.instance());
     assert_eq!(
-        bind(&mut io, place, |_| {}, None).unwrap_err().stage,
+        bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage,
         Stage::Admission
     );
 }
@@ -235,9 +242,9 @@ fn halted_alias_requires_a_fresh_reset_before_flush_or_bind() {
     let mut io = Device::halted_alias();
     io.reset_release = Some((flcn::CPUCTL_HALTED, 1));
     io.regs.insert(pmu::ENGINE_RESET, 0x100);
-    assert_eq!(inspect(&mut io), Ok(()));
+    assert_eq!(inspect(&mut io, ResetPolicy::Existing), Ok(()));
     assert!(io.writes.is_empty());
-    assert_eq!(bind(&mut io, place, |_| {}, None), Ok(place.instance()));
+    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None), Ok(place.instance()));
     assert_eq!(
         &io.writes[..2],
         &[(pmu::ENGINE_RESET, 0x101), (pmu::ENGINE_RESET, 0x100)]
@@ -270,8 +277,8 @@ fn halted_alias_rejects_unproven_admission_without_writes() {
     ] {
         let mut io = Device::halted_alias();
         io.regs.insert(reg, value);
-        assert!(inspect(&mut io).is_err());
-        assert_eq!(bind(&mut io, place, |_| {}, None).unwrap_err().stage, Stage::Admission);
+        assert!(inspect(&mut io, ResetPolicy::Existing).is_err());
+        assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage, Stage::Admission);
         assert!(io.writes.is_empty(), "unexpected write for {reg:#x}={value:#x}");
     }
 }
@@ -291,7 +298,7 @@ fn halted_alias_requires_reset_readbacks_scrub_completion_and_plain_halt() {
         io.ignored_reset_write = ignored_reset_write;
         let mut waited = 0;
         assert_eq!(
-            bind(&mut io, place, |us| waited += us, None),
+            bind(&mut io, place, ResetPolicy::Existing, |us| waited += us, None),
             Err(Failure { stage: Stage::Reset, status })
         );
         assert!(waited <= 10 * (POLLS as u32 + 1));
@@ -310,12 +317,12 @@ fn residency_checkpoint_distinguishes_reset_epoch_without_changing_writes() {
         io
     };
     let mut baseline = setup();
-    assert_eq!(bind(&mut baseline, place, |_| {}, None), Ok(place.instance()));
+    assert_eq!(bind(&mut baseline, place, ResetPolicy::Existing, |_| {}, None), Ok(place.instance()));
 
     let mut io = setup();
     let mut samples = Vec::new();
     let mut observe = |point, sample| samples.push((point, sample));
-    assert_eq!(bind(&mut io, place, |_| {}, Some(&mut observe)), Ok(place.instance()));
+    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, Some(&mut observe)), Ok(place.instance()));
     assert_eq!(io.writes, baseline.writes);
     let summary: Vec<_> = samples
         .into_iter()
@@ -344,7 +351,7 @@ fn residency_checkpoint_reports_no_local_reset_and_no_false_reset_success() {
     let mut io = Device::new();
     io.regs.insert(pmu::CPUCTL, flcn::CPUCTL_HALTED);
     let mut points = Vec::new();
-    bind(&mut io, place, |_| {}, Some(&mut |point, _| points.push(point))).unwrap();
+    bind(&mut io, place, ResetPolicy::Existing, |_| {}, Some(&mut |point, _| points.push(point))).unwrap();
     assert_eq!(
         points,
         [ResidencyPoint::Admitted, ResidencyPoint::NoLocalReset, ResidencyPoint::Bound]
@@ -354,8 +361,97 @@ fn residency_checkpoint_reports_no_local_reset_and_no_false_reset_success() {
     let mut io = Device::halted_alias();
     io.ignored_reset_write = Some(true);
     points.clear();
-    let error = bind(&mut io, place, |_| {}, Some(&mut |point, _| points.push(point)))
+    let error = bind(&mut io, place, ResetPolicy::Existing, |_| {}, Some(&mut |point, _| points.push(point)))
         .unwrap_err();
     assert_eq!(error.stage, Stage::Reset);
     assert_eq!(points, [ResidencyPoint::Admitted]);
+}
+
+fn acr_stopped_device() -> Device {
+    let mut io = Device::halted_alias();
+    io.regs.insert(PMU_SCTL, 0x7021);
+    io.regs.insert(pmu::BOOTVEC, 0x5e00);
+    io
+}
+
+#[test]
+fn reset_free_gp104_binds_only_the_owned_instance_and_preserves_acr_state() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    let mut io = acr_stopped_device();
+    let mut samples = Vec::new();
+    let mut observe = |point, sample| samples.push((point, sample));
+    assert_eq!(
+        bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, Some(&mut observe)),
+        Ok(place.instance())
+    );
+    let (unchanged, bound) = samples.split_at(2);
+    assert_eq!(unchanged[0].0, ResidencyPoint::Admitted);
+    assert_eq!(unchanged[1].0, ResidencyPoint::NoLocalReset);
+    assert_eq!(unchanged[0].1, unchanged[1].1);
+    assert_eq!(unchanged[0].1.values, [0x50, 0x7021, 0x5e00, 1, 0, 0]);
+    assert_eq!(
+        bound,
+        [(ResidencyPoint::Bound, ResidencySample {
+            valid: 0x3f,
+            values: [0x50, 0x7021, 0x5e00, 1, 0, place.instance()],
+        })]
+    );
+    let written_pmu_regs: Vec<_> = io.writes.iter()
+        .filter(|&&(reg, _)| (pmu::PMU_BASE..pmu::PMU_BASE + 0x1000).contains(&reg))
+        .map(|&(reg, _)| reg)
+        .collect();
+    assert_eq!(
+        written_pmu_regs,
+        [pmu::ITFEN, pmu::DEBUG1, PMU_CTX_REQUEST, pmu::INSTANCE, pmu::CTXACK, pmu::IRQSCLR]
+    );
+}
+
+#[test]
+fn reset_free_gp104_refuses_mismatched_entry_without_writes_or_fallback() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    for (reg, bad) in [
+        (pmu::CPUCTL, 0x10),
+        (PMU_SCTL, 0x3000),
+        (pmu::BOOTVEC, 0),
+        (pmu::BOOTVEC, 0xbadf_1301),
+        (pmu::DMACTL, 3),
+        (pmu::IDLESTATE, 1),
+        (pmu::ENGINE_RESET, 1),
+        (PMU_IRQ_STATUS, 0x40),
+        (pmu::INSTANCE, place.instance()),
+    ] {
+        let mut io = acr_stopped_device();
+        io.regs.insert(reg, bad);
+        assert!(inspect(&mut io, ResetPolicy::PreserveAcrState).is_err());
+        assert_eq!(
+            bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
+                .unwrap_err().stage,
+            Stage::Admission
+        );
+        assert!(io.writes.is_empty());
+    }
+}
+
+#[test]
+fn reset_free_gp104_blocks_progress_when_acr_state_changes_mid_bind() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    for (trigger, expected) in [
+        (0x70000, Stage::Flush),
+        (pmu::INSTANCE, Stage::Bind),
+        (pmu::IRQSCLR, Stage::Readback),
+    ] {
+        let mut io = acr_stopped_device();
+        io.change_on_write = Some((trigger, PMU_SCTL, 0x3000));
+        let mut points = Vec::new();
+        let error = bind(
+            &mut io, place, ResetPolicy::PreserveAcrState, |_| {},
+            Some(&mut |point, _| points.push(point)),
+        ).unwrap_err();
+        assert_eq!(error.stage, expected);
+        assert_eq!(points, [ResidencyPoint::Admitted, ResidencyPoint::NoLocalReset]);
+        assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::ENGINE_RESET));
+        if expected != Stage::Readback {
+            assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
+        }
+    }
 }
