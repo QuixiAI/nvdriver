@@ -20,6 +20,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use nv_rs_core::gpu::bar1_slots::{Bar1Slots, SLOTS, SLOT_SHIFT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::mmu_v3;
 
@@ -83,6 +84,9 @@ pub(crate) struct Ga10xMem {
     pub bar1_mapped: u64,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
+    /// BAR1 shorter than video memory: what the 2 MiB from BAR1 `bar1_mapped` on show, and the PD0 pages to change that.
+    bar1_slots: Bar1Slots,
+    bar1_pd0: u64,
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
     /// answers.
     pub ce_class_db: bool,
@@ -461,6 +465,13 @@ impl Ga10xMem {
         }
         self.bar1_mapped = vram;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
+        if len < self.info.fb_length {
+            // The upper half follows the mappings (`bar1_map`); without that only the lowest `len` bytes could be mapped.
+            let slots = ((self.bar1_mapped / 2) >> SLOT_SHIFT).min(SLOTS as u64);
+            self.bar1_mapped -= slots << SLOT_SHIFT;
+            self.bar1_pd0 = pd0;
+            self.bar1_slots.set_len(slots as usize);
+        }
         crate::ga10x_gsp::note(
             self.regs.0,
             b"BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root)\0",
@@ -470,6 +481,41 @@ impl Ga10xMem {
             root,
         );
         Ok(())
+    }
+
+    /// Where in BAR1 the video memory `[phys, phys + bytes)` is: in the 1:1 part, or in slots that are pointed there.
+    /// `bar1_unmap` gives the slots back once nothing is mapped through them any more.
+    #[inline(never)]
+    pub fn bar1_map(&mut self, phys: u64, bytes: u64) -> Result<u64, i32> {
+        let end = phys.checked_add(bytes).ok_or(EINVAL)?;
+        if end <= self.bar1_mapped {
+            return Ok(phys);
+        }
+        if end > self.info.fb_length {
+            return Err(EINVAL);
+        }
+        let (at, n, fresh) = self.bar1_slots.get(phys, bytes).ok_or(ENOSPC)?;
+        let va = self.bar1_mapped + ((at as u64) << SLOT_SHIFT);
+        let offset = va + (phys & ((1 << SLOT_SHIFT) - 1));
+        if fresh {
+            for i in 0..n as u64 {
+                let pte = self.pte(((phys >> SLOT_SHIFT) + i) << SLOT_SHIFT, false, 0, false, false);
+                self.wr64(self.bar1_pd0 + ((va >> SLOT_SHIFT) + i) * 16, pte);
+            }
+            let _ = self.rd32(self.bar1_pd0);
+            if let Err(e) = self.tlb_invalidate(0) {
+                self.bar1_unmap(offset, bytes);
+                return Err(e);
+            }
+        }
+        Ok(offset)
+    }
+
+    /// Ends the use of BAR1 `[offset, offset + bytes)`. Does nothing outside the slots.
+    pub fn bar1_unmap(&mut self, offset: u64, bytes: u64) {
+        if let Some(o) = offset.checked_sub(self.bar1_mapped) {
+            self.bar1_slots.put(o, bytes);
+        }
     }
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.

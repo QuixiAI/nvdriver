@@ -243,16 +243,12 @@ impl OsMemory for KernelOs {
             return Err(status::NOT_SUPPORTED);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset
-            .checked_add(super::bar1_identity_base(gpu))
-            .ok_or(status::INVALID_ADDRESS)?;
-        #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::bar1_doorbell(gpu)
-            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
-        {
-            // The doorbell's slot of the window is not video memory.
-            return Err(status::INVALID_ADDRESS);
-        }
+        let bar1_offset = match crate::gsp_route::bar1_map(gpu, offset, length) {
+            Some(result) => result?,
+            None => offset
+                .checked_add(super::bar1_identity_base(gpu))
+                .ok_or(status::INVALID_ADDRESS)?,
+        };
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = offset;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
@@ -261,7 +257,11 @@ impl OsMemory for KernelOs {
             nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
         } {
             0 => Ok(address),
-            error => Err(NvStatus(error)),
+            error => {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::gsp_route::bar1_unmap(gpu, bar1_offset, length);
+                Err(NvStatus(error))
+            }
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -618,6 +618,21 @@ pub unsafe extern "C" fn nv_rs_file_map_get(owner: u64, out: *mut FileMappingRec
             true
         }
         None => false,
+    }
+}
+
+/// The file `owner` is being released, so nothing is mapped through it any more: its part of BAR1 can show something else.
+/// The caller holds the node lock and the file maps' lock, and checked that `gpu` is still the GPU the file was opened on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_release_bar1(gpu: u32, owner: u64) {
+    let slots = unsafe { &*ptr::addr_of!(FILE_MAP_SLOTS) };
+    if let Some(rec) = FileMappingLedger::get(slots.as_slice(), owner).filter(|rec| rec.is_io) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(offset) = crate::gsp_route::bar1_phys(gpu).and_then(|bar1| rec.io_phys.checked_sub(bar1)) {
+            crate::gsp_route::bar1_unmap(gpu, offset, rec.io_bytes);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, rec);
     }
 }
 

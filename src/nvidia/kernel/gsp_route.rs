@@ -139,7 +139,8 @@ const EMPTY: Mirror = Mirror {
     object: 0,
     class: 0,
 };
-const MAX_MIRRORS: usize = 1024;
+/// A CUDA context takes 54: enough for as many of them as `ga10x_objects` has channels for.
+const MAX_MIRRORS: usize = 8192;
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
@@ -2616,6 +2617,27 @@ pub(crate) fn mmu_v3(gpu: u32) -> bool {
 /// Where the doorbell page is in `gpu`'s BAR1. `None`: only in BAR0 (before Hopper).
 pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
     ga10x::get(gpu).map(|g| g.mem.bar1_doorbell).filter(|d| *d != 0)
+}
+
+/// Where `gpu`'s video memory `[phys, phys + bytes)` is in BAR1 (`Ga10xMem::bar1_map`). `None`: not a GA10x GPU.
+pub(crate) fn bar1_map(gpu: u32, phys: u64, bytes: u64) -> Option<Result<u64, nv_rs_abi::NvStatus>> {
+    let g = ga10x::get(gpu)?;
+    Some(g.mem.bar1_map(phys, bytes).map_err(|e| match e {
+        crate::ga10x_gsp::ENOSPC => nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES,
+        crate::ga10x_gsp::EINVAL => nv_rs_core::rmapi::status::INVALID_ADDRESS,
+        _ => nv_rs_core::rmapi::status::NOT_READY,
+    }))
+}
+
+/// BAR1 `[offset, offset + bytes)` of `gpu`, from `bar1_map`, is not mapped any more.
+pub(crate) fn bar1_unmap(gpu: u32, offset: u64, bytes: u64) {
+    if let Some(g) = ga10x::get(gpu) {
+        g.mem.bar1_unmap(offset, bytes);
+    }
+}
+
+pub(crate) fn bar1_phys(gpu: u32) -> Option<u64> {
+    ga10x::get(gpu).map(|g| g.mem.bar1_phys)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

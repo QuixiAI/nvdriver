@@ -23,11 +23,12 @@ unsafe extern "C" {
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
-const MAX_TSG: usize = 128;
-const MAX_CHAN: usize = 512;
-const MAX_SHARE: usize = 256;
-const MAX_VAS: usize = 64;
 const CHIDS: usize = 2048;
+// The channel IDs are the limit. A CUDA context takes 16 channels in 3 groups, so the rest is enough for 128 of them.
+const MAX_CHAN: usize = CHIDS;
+const MAX_TSG: usize = 512;
+const MAX_SHARE: usize = 1024;
+const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).

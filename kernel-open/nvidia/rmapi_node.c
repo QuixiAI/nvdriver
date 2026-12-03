@@ -441,6 +441,7 @@ extern int nv_rs_file_map_insert_alloc(u64 owner, void *alloc_ptr, u64 page_inde
 extern int nv_rs_file_map_insert_io(u64 owner, u64 io_phys, u64 io_bytes,
                                     u32 protection, u32 caching);
 extern bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out);
+extern void nv_rs_file_map_release_bar1(u32 gpu_id, u64 owner);
 extern void *nv_rs_file_map_remove(u64 owner);
 extern u32 nv_rs_gpu_slot_activate(u32 minor, u32 gpu_id, u64 bar0, u64 bar0_size,
                                    u64 bar1, u64 bar1_size);
@@ -2950,8 +2951,12 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
     if (context->gpu >= 0 &&
-        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
+        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        nv_rs_file_map_release_bar1(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id, context->owner);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
+    }
     /* The final file reference implies no VMA, but a revoker may still be zapping. */
     mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);
