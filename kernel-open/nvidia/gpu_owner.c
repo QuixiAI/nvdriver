@@ -309,6 +309,21 @@ static bool volt_init = 0;
 module_param(volt_init, bool, 0444);
 MODULE_PARM_DESC(volt_init, "Opt-in: post the R1 VOLT groups inside the INIT message callback (OEM _nv051824rm placement; requires volt_groups=1; default: 0)");
 bool nv_rs_volt_init(void) { return volt_init; }
+/* Opt-in: keep the OEM split between the INIT groups and the late SET.
+ * Stock posts the VOLT groups during INIT but sends VOLT_SET_VOLTAGE much
+ * later (VFIO #259, after THERM/CLK/PERF). With volt_init=1 this defers the
+ * SET to the post-SEC2/FECS path instead of running it inside init_done.
+ * Requires volt_groups=1 and volt_init=1. Default 0. */
+static bool volt_set_late = 0;
+module_param(volt_set_late, bool, 0444);
+MODULE_PARM_DESC(volt_set_late, "Opt-in: post the VOLT groups in INIT but defer VOLT_SET_VOLTAGE to the post-SEC2/FECS path (requires volt_groups=1 and volt_init=1; default: 0)");
+bool nv_rs_volt_set_late(void) { return volt_set_late; }
+/* Opt-in: send the func 5 VOLT sanity check immediately before the deferred
+ * SET (stock #257 precedes #259). Requires volt_set_late=1. Default 0. */
+static bool volt_sanity = 0;
+module_param(volt_sanity, bool, 0444);
+MODULE_PARM_DESC(volt_sanity, "Opt-in: send VOLT func 5 sanity before the deferred SET (requires volt_set_late=1; default: 0)");
+bool nv_rs_volt_sanity(void) { return volt_sanity; }
 /* Per-wait interval override for the in-INIT VOLT post. The PMU may still
  * be finishing its own INIT when _nv051824rm posts the first group; the
  * original default (~0.1 s) times out. 0 keeps the original interval. */

@@ -104,6 +104,8 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_volt_groups() -> bool;
     fn nv_rs_volt_init() -> bool;
+    fn nv_rs_volt_set_late() -> bool;
+    fn nv_rs_volt_sanity() -> bool;
     fn nv_rs_volt_wait_us() -> u32;
     fn nv_rs_volt_early() -> bool;
     fn nv_rs_init_groups() -> bool;
@@ -1448,12 +1450,17 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
                 let wait_us = unsafe { nv_rs_volt_wait_us() };
                 *field!(self, wait_us_override) =
                     if wait_us != 0 { Some(wait_us) } else { None };
-                let (raised, live) =
-                    runtime_pmu_volt_init_and_scale(self, transport, req_volt_uv);
+                let late_set = unsafe { nv_rs_volt_set_late() };
+                let (raised, live, init_ok) =
+                    runtime_pmu_volt_init_and_scale(self, transport, req_volt_uv, !late_set);
                 *field!(self, wait_us_override) = saved_wait;
                 *field!(self, volt_raised) = raised;
                 *field!(self, live_volt_uv) = live;
-                *field!(self, volt_attempted) = true;
+                // Late mode leaves the flag clear only when the groups and
+                // LOAD reached the PMU, so the R1 path may run SET-only.
+                if !late_set || !init_ok {
+                    *field!(self, volt_attempted) = true;
+                }
             }
         }
         let _ = transport;
@@ -2869,11 +2876,14 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                 {
                     let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
                     let transport = field!(io, transport);
-                    let (raised, live) =
-                        runtime_pmu_volt_init_and_scale(&mut io, transport, req_volt_uv);
+                    let late_set = unsafe { nv_rs_volt_set_late() };
+                    let (raised, live, init_ok) =
+                        runtime_pmu_volt_init_and_scale(&mut io, transport, req_volt_uv, !late_set);
                     volt_raised = raised;
                     live_volt_uv = live;
-                    volt_attempted = true;
+                    if !late_set || !init_ok {
+                        volt_attempted = true;
+                    }
                 }
                 if io.budget_left(STEP_SEC2) {
                     sec2_attempted = true;
@@ -2895,8 +2905,23 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                             {
                                 let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
                                 let transport = field!(io, transport);
-                                let (raised, live) =
-                                    runtime_pmu_volt_init_and_scale(&mut io, transport, req_volt_uv);
+                                let late_set = unsafe { nv_rs_volt_set_late() };
+                                let (raised, live) = if late_set {
+                                    runtime_pmu_volt_set_only(
+                                        &mut io,
+                                        transport,
+                                        req_volt_uv,
+                                        live_volt_uv,
+                                    )
+                                } else {
+                                    let (r, l, _) = runtime_pmu_volt_init_and_scale(
+                                        &mut io,
+                                        transport,
+                                        req_volt_uv,
+                                        true,
+                                    );
+                                    (r, l)
+                                };
                                 volt_raised = raised;
                                 live_volt_uv = live;
                                 volt_attempted = true;
@@ -4570,12 +4595,13 @@ fn runtime_pmu_volt_init_and_scale(
     io: &mut PmuIo<'_, '_>,
     transport: &mut pmu_fbq::Transport,
     target_uv: u32,
-) -> (bool, u32) {
+    apply_set: bool,
+) -> (bool, u32, bool) {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let pwm_before = io.registers.read32(0x0002_0344).unwrap_or(0);
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
     if target_uv <= pmu_volt::BOOT_VOLT_UV {
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     // The OEM only posts these groups inside the INIT client loop, after the
     // OBJVOLT object exists (five constructors, +0x152). Posting them from the
@@ -4584,7 +4610,7 @@ fn runtime_pmu_volt_init_and_scale(
     // supported placement; these fallback callers stay behind volt_groups.
     if !unsafe { nv_rs_volt_groups() } {
         unsafe { nv_rs_volt_skip_log(gpu_id, target_uv) };
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
 
     // `+0x152`: the five `_nv017931rm` registrations must fit the mapped
@@ -4602,7 +4628,7 @@ fn runtime_pmu_volt_init_and_scale(
                 0x40,
             );
         }
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
 
     let saved_budget = *field!(io, budget);
@@ -4646,7 +4672,7 @@ fn runtime_pmu_volt_init_and_scale(
             nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x21, 0x40);
         }
         *field!(io, budget) = saved_budget;
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     let dev_written = io
         .surface_at(
@@ -4660,7 +4686,7 @@ fn runtime_pmu_volt_init_and_scale(
             nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x22, 0x40);
         }
         *field!(io, budget) = saved_budget;
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     let mut dev_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_DEVICE);
     let dev_st = match {
@@ -4689,7 +4715,7 @@ fn runtime_pmu_volt_init_and_scale(
             nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x23, 0x40);
         }
         *field!(io, budget) = saved_budget;
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     let rail_written = io
         .surface_at(
@@ -4703,7 +4729,7 @@ fn runtime_pmu_volt_init_and_scale(
             nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x24, 0x40);
         }
         *field!(io, budget) = saved_budget;
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     let mut rail_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_RAIL);
     let rail_st = match {
@@ -4732,7 +4758,7 @@ fn runtime_pmu_volt_init_and_scale(
             nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x25, 0x40);
         }
         *field!(io, budget) = saved_budget;
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     let pol_written = io
         .surface_at(
@@ -4746,7 +4772,7 @@ fn runtime_pmu_volt_init_and_scale(
             nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x26, 0x40);
         }
         *field!(io, budget) = saved_budget;
-        return (false, pmu_volt::BOOT_VOLT_UV);
+        return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     let mut pol_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_POLICY);
     let pol_st = match {
@@ -4801,7 +4827,7 @@ fn runtime_pmu_volt_init_and_scale(
     //    via `VOLT_SET_VOLTAGE` (`_nv060974rm`, unit=0x0e, func=2).
     let mut cur_uv = boot_uv;
     let mut set_st = 0xffffu32;
-    if load_st == 0 {
+    if load_st == 0 && apply_set {
         let mut steps = 0u32;
         while cur_uv != target_uv && steps < 16 {
             let next_uv = pmu_volt::next_volt_step_uv(cur_uv, target_uv);
@@ -4845,7 +4871,107 @@ fn runtime_pmu_volt_init_and_scale(
         );
     }
     let raised = load_st == 0 && set_st == 0 && (pwm_after & 0x0fff) > (pwm_before & 0x0fff);
-    (raised, if raised { cur_uv } else { boot_uv })
+    (
+        raised,
+        if raised { cur_uv } else { boot_uv },
+        load_st == 0,
+    )
+}
+
+/// Deferred `VOLT_SET_VOLTAGE` after SEC2/FECS. Stock sends the SET at
+/// command #259, long after the INIT groups (VFIO trace, issue #136);
+/// window15 sent it at #21 and took a PCIe AER. The groups and LOAD were
+/// already posted by `runtime_pmu_volt_init_and_scale(..., apply_set = false)`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_set_only(
+    io: &mut PmuIo<'_, '_>,
+    transport: &mut pmu_fbq::Transport,
+    target_uv: u32,
+    start_uv: u32,
+) -> (bool, u32) {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
+    if target_uv <= pmu_volt::BOOT_VOLT_UV || !unsafe { nv_rs_volt_groups() } {
+        return (false, start_uv);
+    }
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let pwm_before = io.registers.read32(0x0002_0344).unwrap_or(0);
+    let raw_period = io.registers.read32(0x0002_0340).unwrap_or(0xa0) & 0x0fff;
+    let raw_period = if raw_period == 0 { 0xa0 } else { raw_period };
+
+    // #257: func 5 is the SET payload's sibling. A failure keeps SET closed.
+    let sanity_st = if unsafe { nv_rs_volt_sanity() } {
+        let rpc = field!(io, volt_rpc_buf);
+        pmu_volt::init_volt_sanity_rpc(rpc, pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, target_uv);
+        let st = match {
+            transport.execute(io, rpc)
+        } {
+            Ok(st) => st.0,
+            Err(st) => 0x80 | (st.0 & 0x7f),
+        };
+        unsafe {
+            nv_rs_cmd_step_log(
+                gpu_id,
+                u32::from(pmu_volt::UNIT_VOLT),
+                u32::from(pmu_volt::FUNC_VOLT_SANITY_CHECK),
+                0x50,
+                st,
+            );
+        }
+        st
+    } else {
+        0
+    };
+
+    let mut cur_uv = start_uv;
+    let mut set_st = 0xffffu32;
+    if sanity_st == 0 {
+        let mut steps = 0u32;
+        while cur_uv != target_uv && steps < 16 {
+            let next_uv = pmu_volt::next_volt_step_uv(cur_uv, target_uv);
+            let rpc = field!(io, volt_rpc_buf);
+            pmu_volt::init_volt_set_voltage_rpc(
+                rpc,
+                pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+                0,
+                next_uv,
+            );
+            set_st = match {
+                transport.execute(io, rpc)
+            } {
+                Ok(st) => st.0,
+                Err(st) => 0x80 | (st.0 & 0x7f),
+            };
+            if set_st != 0 {
+                break;
+            }
+            cur_uv = next_uv;
+            unsafe {
+                nv_rs_os_busy_us(2_000);
+            }
+            steps += 1;
+        }
+    }
+
+    *field!(io, budget) = saved_budget;
+    let pwm_after = io.registers.read32(0x0002_0344).unwrap_or(0);
+    unsafe {
+        nv_rs_volt_scale_log(
+            gpu_id,
+            0,
+            0,
+            set_st,
+            start_uv,
+            target_uv,
+            pwm_before,
+            pwm_after,
+            raw_period,
+        );
+    }
+    let raised = sanity_st == 0 && set_st == 0 && (pwm_after & 0x0fff) > (pwm_before & 0x0fff);
+    (raised, if raised { cur_uv } else { start_uv })
 }
 
 #[cfg(not(nv_rs_edu_guest))]

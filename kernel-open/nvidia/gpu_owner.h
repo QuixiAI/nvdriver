@@ -65,6 +65,8 @@ bool nv_rs_volt_probe(void);
 bool nv_rs_pmu_halt_clear(void);
 bool nv_rs_volt_early(void);
 bool nv_rs_volt_init(void);
+bool nv_rs_volt_set_late(void);
+bool nv_rs_volt_sanity(void);
 u32 nv_rs_volt_wait_us(void);
 u32 nv_rs_voyager_stock_turbo(void);
 void nv_rs_vid_priv_log(u32 gpu_id, u32 mask, u32 locked);
