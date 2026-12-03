@@ -32,13 +32,19 @@ use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
+pub const CLASS_LOCAL_PRIVILEGED: u32 = 0x3f;
 pub const CLASS_SYSTEM: u32 = 0x3e;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
 /// 0xc361 `VOLTA_USERMODE_A`: BAR0+0x810000 (64 KiB write-only doorbell region; `_nv059710rm`).
 pub const CLASS_USERMODE: u32 = 0xc361;
+/// 0xc461 `TURING_USERMODE_A` / 0xc661 `HOPPER_USERMODE_A`: BAR0+0xbb0000 (64 KiB).
+pub const CLASS_TURING_USERMODE: u32 = 0xc461;
+pub const CLASS_HOPPER_USERMODE: u32 = 0xc661;
 /// 0x90e6 `GF100_SUBDEVICE_MASTER`: BAR0+0 (4 KiB read-only PMC page; `_nv029257rm`).
 pub const CLASS_SUBDEVICE_MASTER: u32 = 0x90e6;
+/// 0xde `RM_USER_SHARED_DATA`: shared-data sysmem page (`gpushareddataConstruct_IMPL`).
+pub const CLASS_USER_SHARED_DATA: u32 = 0xde;
 /// `NV_MEMORY_ALLOCATION_PARAMS`.
 pub const PARAMS: usize = 128;
 /// `NV_OS_DESC_MEMORY_ALLOCATION_PARAMS`.
@@ -300,6 +306,14 @@ fn requested_alignment(params: &Params) -> u64 {
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
 fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> {
+    resources_for_arch(params, space, false)
+}
+
+fn resources_for_arch(
+    params: &mut Params,
+    space: Space,
+    turing_plus: bool,
+) -> Result<(u64, u64), NvStatus> {
     // A depth surface (type 1) needs a depth format, which a plain request has not.
     if params.kind > 17 || params.kind == 1 {
         return Err(status::INVALID_ARGUMENT);
@@ -353,9 +367,16 @@ fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> 
     if params.attr2 & 0x2_0000 == 0 {
         params.attr2 = params.attr2 & !3 | 1;
     }
-    // The page-table kind the original chooses: 0, or 0xfe with a format override
-    // (attr bit 17).
-    params.format = if params.attr & 0x2_0000 != 0 { 0xfe } else { 0 };
+    // GV100 uses PITCH (0) or GENERIC_16BX2 (0xfe) with BLOCK_LINEAR (attr bit 17).
+    // Turing+ (`memmgrChooseKind_TU102`) retired PITCH/0xfe and uses
+    // `NV_MMU_PTE_KIND_GENERIC_MEMORY` (0x06) for all uncompressed surfaces.
+    params.format = if turing_plus {
+        0x06
+    } else if params.attr & 0x2_0000 != 0 {
+        0xfe
+    } else {
+        0
+    };
     params.zcull = 0;
     let align = if params.flags & FLAG_HOST_PAGE != 0 && space == Space::Framebuffer {
         align.max(PAGE_4K)
@@ -825,7 +846,7 @@ pub fn video(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request::<DefaultAlloc>(&mut params, region, None, Some(used), None);
+    let result = video_request::<DefaultAlloc>(&mut params, region, None, Some(used), None, false);
     if result.is_ok() {
         params.write(block);
     }
@@ -838,8 +859,26 @@ pub fn video_sorted(
     region: &VideoRegion,
     sorted_used: &[Extent],
 ) -> Result<Video, NvStatus> {
+    video_sorted_for_arch(block, region, sorted_used, false)
+}
+
+/// Architecture-aware [`video_sorted`] (`turing_plus = true` selects `NV_MMU_PTE_KIND_GENERIC_MEMORY`
+/// `0x06` instead of Volta's `0x00`/`0xfe`).
+pub fn video_sorted_for_arch(
+    block: &mut [u8],
+    region: &VideoRegion,
+    sorted_used: &[Extent],
+    turing_plus: bool,
+) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request::<DefaultAlloc>(&mut params, region, Some(sorted_used), None, None);
+    let result = video_request::<DefaultAlloc>(
+        &mut params,
+        region,
+        Some(sorted_used),
+        None,
+        None,
+        turing_plus,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -852,6 +891,7 @@ fn video_request<A: RmAlloc>(
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
+    turing_plus: bool,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1061,7 +1101,7 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources(params, Space::Framebuffer)?;
+        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -1196,7 +1236,7 @@ pub fn virtual_memory(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, None, Some(used));
+    let result = virtual_request(&mut params, heap, None, Some(used), None, false);
     if result.is_ok() {
         params.write(block);
     }
@@ -1209,8 +1249,26 @@ pub fn virtual_memory_sorted(
     heap: &Heap,
     sorted_used: &[Extent],
 ) -> Result<Option<Extent>, NvStatus> {
+    virtual_memory_sorted_for_arch(block, heap, sorted_used, None, false)
+}
+
+/// Architecture- and SplitVAS-aware [`virtual_memory_sorted`].
+pub fn virtual_memory_sorted_for_arch(
+    block: &mut [u8],
+    heap: &Heap,
+    sorted_used: &[Extent],
+    server_reserved: Option<Extent>,
+    turing_plus: bool,
+) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, Some(sorted_used), None);
+    let result = virtual_request(
+        &mut params,
+        heap,
+        Some(sorted_used),
+        None,
+        server_reserved,
+        turing_plus,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1242,6 +1300,8 @@ fn virtual_request(
     heap: &Heap,
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
+    server_reserved: Option<Extent>,
+    turing_plus: bool,
 ) -> Result<Option<Extent>, NvStatus> {
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
@@ -1249,7 +1309,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources(params, Space::Virtual)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -1261,6 +1321,11 @@ fn virtual_request(
         let pad = offset % align;
         offset -= pad;
         size = size.wrapping_sub(pad);
+        if let Some(srv) = server_reserved {
+            if size != 0 && offset <= srv.last && offset.saturating_add(size - 1) >= srv.base {
+                return Err(status::INVALID_PARAMETER);
+            }
+        }
     }
     // gvaspaceApplyDefaultAlignment: the largest page the range may be mapped with.
     let largest = match request_page {
@@ -1580,6 +1645,17 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Reads `bytes.len()` bytes from byte `offset` of a page allocation through its kernel
+    /// mapping (`memdescGetKernelMapping`), or answers `NOT_SUPPORTED` if unavailable.
+    fn kernel_read(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _bytes: &mut [u8],
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
     /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
     /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
@@ -1674,7 +1750,11 @@ pub enum Backing {
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one.
-    Virtual { space: u32, range: Option<Extent> },
+    Virtual {
+        space: u32,
+        range: Option<Extent>,
+        pte_kind: u8,
+    },
     /// Pinned user pages.
     UserPages {
         lock: OsToken,
@@ -2016,6 +2096,16 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         region: &VideoRegion,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_arch(gpu, block, region, false)
+    }
+    /// Architecture-aware [`Self::video_alloc`].
+    pub fn video_alloc_for_arch(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+    ) -> Result<Video, NvStatus> {
         self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let used_len = merge_sorted_extents(self.scratch.as_mut_slice());
@@ -2026,6 +2116,7 @@ impl<A: RmAlloc> Table<A> {
             Some(&self.scratch.as_slice()[..used_len]),
             None,
             Some(&mut self.scatter_segments),
+            turing_plus,
         );
         if result.is_ok() {
             params.write(block);
@@ -2052,7 +2143,23 @@ impl<A: RmAlloc> Table<A> {
         heap: &Heap,
         reserved: Option<Extent>,
     ) -> Result<Option<Extent>, NvStatus> {
-        self.virtual_alloc_with_reserved(block, heap, reserved, |c, s| c == client && s == space)
+        self.virtual_alloc_with_reserved_for_arch(block, heap, reserved, false, |c, s| {
+            c == client && s == space
+        })
+    }
+    /// Architecture- and SplitVAS-aware [`Self::virtual_alloc_reserved`].
+    pub fn virtual_alloc_reserved_for_arch(
+        &mut self,
+        client: u32,
+        space: u32,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        turing_plus: bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_with_reserved_for_arch(block, heap, reserved, turing_plus, |c, s| {
+            c == client && s == space
+        })
     }
     /// Allocates a virtual range against all existing extents whose `(client, space)`
     /// satisfy `same_space`, allowing original and duplicated VA-space handles to share
@@ -2062,6 +2169,17 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
         reserved: Option<Extent>,
+        same_space: impl FnMut(u32, u32) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_with_reserved_for_arch(block, heap, reserved, false, same_space)
+    }
+    /// Architecture- and SplitVAS-aware [`Self::virtual_alloc_with_reserved`].
+    pub fn virtual_alloc_with_reserved_for_arch(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        turing_plus: bool,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
@@ -2074,6 +2192,7 @@ impl<A: RmAlloc> Table<A> {
             if let Backing::Virtual {
                 space: owner,
                 range: Some(ext),
+                ..
             } = object.backing
             {
                 if same_space(object.client, owner) && !self.scratch.try_push(ext) {
@@ -2083,7 +2202,13 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted(block, heap, &self.scratch.as_slice()[..merged_len])
+        virtual_memory_sorted_for_arch(
+            block,
+            heap,
+            &self.scratch.as_slice()[..merged_len],
+            reserved,
+            turing_plus,
+        )
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Object> {
         self.objects
@@ -2385,6 +2510,7 @@ impl<A: RmAlloc> Table<A> {
                 Backing::Virtual {
                     space: owner,
                     range,
+                    ..
                 } if object.client == client && owner == space => range,
                 _ => None,
             })
@@ -2517,6 +2643,70 @@ pub fn map_protection(flags: u32) -> u32 {
         2 => 2,
         _ => 3,
     }
+}
+
+/// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
+/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
+/// (`virt_mem_allocator_gm107.c:1323-1342`).
+pub fn resolve_mapping_pte_attrs(
+    turing_plus: bool,
+    dma_flags: u32,
+    kind_override: u32,
+    is_sysmem: bool,
+    default_gpu_cacheable: bool,
+    backing_kind: u8,
+    virt_kind: u8,
+) -> Result<(u8, bool, bool), NvStatus> {
+    let page_kind_override = (dma_flags & 0x8_0000) != 0;
+    let page_kind_virtual = (dma_flags & 0x08) != 0;
+    if page_kind_override && page_kind_virtual {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let raw_kind = if page_kind_override {
+        if turing_plus && !matches!(kind_override, 0x00..=0x06 | 0x08..=0x0f) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        kind_override as u8
+    } else if page_kind_virtual {
+        if turing_plus && (virt_kind == 0 || virt_kind == 0xfe) {
+            0x06
+        } else {
+            virt_kind
+        }
+    } else if turing_plus {
+        if is_sysmem || backing_kind == 0 || backing_kind == 0xfe {
+            0x06
+        } else {
+            backing_kind
+        }
+    } else if is_sysmem {
+        0x00
+    } else {
+        backing_kind
+    };
+    let pte_kind = if turing_plus {
+        // Uncompressed physical backing has no comptags (`virtual_mem.c:1264-1299`,
+        // `memmgrGetUncompressedKind_TU102`): downgrade compressible kinds to their
+        // uncompressed equivalents instead of emitting unbacked comptag PTEs.
+        match raw_kind {
+            0x08 | 0x09 => 0x06,
+            0x0a => 0x02,
+            0x0b => 0x01,
+            0x0c => 0x03,
+            0x0d => 0x04,
+            0x0e => 0x05,
+            other => other,
+        }
+    } else {
+        raw_kind
+    };
+    let read_only = (dma_flags & 0x3) == 1;
+    let volatile = match (dma_flags >> 17) & 3 {
+        1 => false,
+        2 => true,
+        _ => !default_gpu_cacheable,
+    };
+    Ok((pte_kind, read_only, volatile))
 }
 
 /// The mapping kind field (16:15) of a system memory mapping: REFLECTED alone is refused;
@@ -3260,6 +3450,7 @@ mod tests {
                 Backing::Virtual {
                     space: 9,
                     range: None,
+                    pte_kind: 0,
                 },
                 false,
             ),

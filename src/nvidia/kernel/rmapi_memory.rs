@@ -92,6 +92,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_unmap_pascal_userd(cookie: u64);
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
+    fn nv_rs_rmapi_os_kernel_read(token: u64, offset: u64, bytes: *mut u8, length: usize) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
@@ -342,6 +343,17 @@ impl OsMemory for KernelOs {
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }
+    fn kernel_read(
+        &mut self,
+        _gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> NvStatus {
+        NvStatus(unsafe {
+            nv_rs_rmapi_os_kernel_read(pages, offset, bytes.as_mut_ptr(), bytes.len())
+        })
+    }
     fn page_dma(&mut self, gpu: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
         let mut dma = 0u64;
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
@@ -493,8 +505,12 @@ pub unsafe extern "C" fn nv_rs_dma_reg_find(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
-    DmaMapLedger::find(slots.as_slice(), alloc_ptr as usize, gpu_id, dev_ptr as usize)
-        as *mut c_void
+    DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) as *mut c_void
 }
 
 #[unsafe(no_mangle)]

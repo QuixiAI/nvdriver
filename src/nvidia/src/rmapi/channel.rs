@@ -645,6 +645,84 @@ pub trait Engine {
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
     /// (used to roll back partial scatter DMA mappings when a later segment fails).
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
+
+    /// Maps a `0x3e` / `0x71` system-memory allocation into the explicit page directory `pdb_phys`.
+    fn map_space_sysmem(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        let _ = pdb_phys;
+        self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+    }
+
+    /// Maps a `0x3e` / `0x71` system-memory allocation with explicit `NV_MMU_VER2_PTE` attributes
+    /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        let _ = (pte_kind, read_only, volatile);
+        if pdb_phys != 0 {
+            self.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
+        } else {
+            self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+        }
+    }
+
+    /// Maps a `0x40` VRAM allocation into the explicit page directory `pdb_phys`.
+    fn map_space_vram(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        let _ = pdb_phys;
+        self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+    }
+
+    /// Maps a `0x40` VRAM allocation with explicit `NV_MMU_VER2_PTE` attributes
+    /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_vram_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        let _ = (read_only, volatile);
+        if pdb_phys != 0 {
+            self.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind)
+        } else {
+            self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+        }
+    }
+
+    /// Unmaps `[va, va + size)` from the explicit page directory `pdb_phys` and invalidates TLB.
+    fn unmap_space(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
+        status::OK
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into

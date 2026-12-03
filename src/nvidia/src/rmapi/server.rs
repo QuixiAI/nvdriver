@@ -374,6 +374,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// Collects the handles of all clients allocated through `owner` into `out`,
+    /// returning the number written (capped at `out.len()`).
+    pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
+        let mut count = 0usize;
+        for client in self.clients.iter().flatten() {
+            if client.owner == owner && count < out.len() {
+                out[count] = client.handle;
+                count += 1;
+            }
+        }
+        count
+    }
     /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
         let slot = self.client_slot(handle)?;
@@ -1442,6 +1454,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 }
                 params[0..4].copy_from_slice(&0u32.to_le_bytes());
                 status::OK
+            }
+            crate::rmapi::ctrl_ext7::CMD_ROOT_0102 => {
+                crate::rmapi::ctrl_ext7::dispatch(request.cmd, params)
+                    .unwrap_or(status::NOT_SUPPORTED)
             }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
