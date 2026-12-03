@@ -419,13 +419,7 @@ static int prepare_private_handoff(struct gp100_cold_device *cold,
 
     if (!cold)
         return -EINVAL;
-    if (cold->resources_held) {
-        if (cold->qualified)
-            return -EBUSY;
-        error = release_private_handoff(cold);
-        return error ? error : -EUCLEAN;
-    }
-    if (cold->qualified || cold->pci || cold->gpu)
+    if (cold->resources_held || cold->qualified || cold->pci || cold->gpu)
         return -EBUSY;
     error = pci_snapshot(cold->pdev);
     if (error)
@@ -534,6 +528,14 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
     cold = pci_get_drvdata(pdev);
     ctx.bar0 = cold ? cold->bar0 : NULL;
     ctx.bar0_length = cold ? cold->mapped_bytes : 0;
+    /* A failed cleanup may be retried without executing the consumed ROM. */
+    if (cold && ctx.run && cold->resources_held && !cold->qualified) {
+        stage = "private-cleanup";
+        result = release_private_handoff(cold);
+        if (!result)
+            result = -EUCLEAN;
+        goto out_unlock;
+    }
     if (!ctx.bar0 || atomic_read(&epoch_consumed)) {
         result = -EBUSY;
         goto out_unlock;
