@@ -2432,6 +2432,10 @@ static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
         return;
     if (ctx->filter_gpu && dm->gpu_id != ctx->gpu_id)
         return;
+    if (dm->sg_mapped) {
+        dma_sync_sgtable_for_cpu(dm->dev, &dm->sgt, ctx->dir);
+        return;
+    }
     if (dm->map_bytes) {
         if (dm->count && dm->encoded[0]) {
             dma_sync_single_for_cpu(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
@@ -2459,6 +2463,10 @@ static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
         return;
     if (ctx->filter_gpu && dm->gpu_id != ctx->gpu_id)
         return;
+    if (dm->sg_mapped) {
+        dma_sync_sgtable_for_device(dm->dev, &dm->sgt, ctx->dir);
+        return;
+    }
     if (dm->map_bytes) {
         if (dm->count && dm->encoded[0]) {
             dma_sync_single_for_device(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
@@ -2537,9 +2545,7 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
             if (!alloc->kernel) {
-                alloc->kernel = alloc->count == 1
-                                    ? page_address(alloc->pages[0])
-                                    : vmap(alloc->pages, alloc->count, VM_MAP, PAGE_KERNEL);
+                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
                 if (!alloc->kernel)
                     rc = NV_RS_STATUS_NO_MEMORY;
             }
