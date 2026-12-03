@@ -12,11 +12,11 @@ host's committed hardware policy instead of tracking upstream defaults.
 
 | | |
 |---|---|
-| Upstream base | `ff5e757` (2026-12-02 23:17 -0800), merged as `c9c2bc1`; all 510 upstream commits since `db720ba` are in, including PR #227, the GV100 power-cap/idle-governor work and the HBM backoff fixes |
+| Upstream base | `23db150` (2026-12-03 08:29 -0800), merged as `eab88d4`; 155 commits since `ff5e757` (Pascal P100/P104, VFIO harness, RMAPI caps, first-open verdict, 580 citation tooling) |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `c9c2bc1` (upstream merge; policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`, pmu-volt-bounds `79d2930`, pmu-scratch `16647a3`, halt-failfast `e13927e`, volt-failclosed `e1591e2`, volt-early `37f7aef`, vbios-tables `4b89c91`, init-hook `9a98525`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `f48bd82308b04f26d6c58e09aaffaae9d47774344f9815375b5caae9155bb67f` |
+| Commit | `eab88d4` (second upstream merge; first merge `c9c2bc1`; policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`, pmu-volt-bounds `79d2930`, pmu-scratch `16647a3`, halt-failfast `e13927e`, volt-failclosed `e1591e2`, volt-early `37f7aef`, vbios-tables `4b89c91`, init-hook `9a98525`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `e373dbcdf481e739869f94aa71085c9d6414d228c8799be6ae8a8466da11a5ab` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -203,3 +203,14 @@ fixture mismatch, not an SM70 host regression; keep it tracked.
 
 Pre-merge branch: `voyager/safe-pre-merge-20261203` (`d9ca8fc`), tag
 `voyager/pre-merge-20261203`.
+
+### Second merge, same day: `23db150`
+
+`eab88d4` merges `23db150` (155 commits since `ff5e757`): the Pascal
+P100/P104 bring-up, VFIO harness portability fixes, RMAPI caps/mmio,
+first-open verdict split and the 580 citation tooling. No conflicts; the
+Voyager pins are unchanged. Module `e373dbcd...` (stack 1016 B). Host
+gate: 1302 unit tests / 0 failed, 30 PASS + 2 SKIP; the same three EDU
+guest steps fail (`guest`, `guest_iommu`, `result_gate`) for the class-DB
+mismatch, as recorded above. Pre-merge rollback: tag
+`voyager/pre-merge-23db150` (`6e1487c`).
