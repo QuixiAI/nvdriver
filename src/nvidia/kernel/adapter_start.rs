@@ -2627,7 +2627,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    let has_pascal_userd = matches!(profile.id, ChipId::Gp100 | ChipId::Gp104);
+    if runtime && has_pascal_userd {
         report_pascal_register(
             &mut guard,
             nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
@@ -2804,8 +2806,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // A cold GP100 or GP104 can report no capacity before firmware initialization
     // has completed. Retry an unavailable result after ACR/FECS under the same
     // register owner. The capacity HAL still rejects zero and invalid samples.
-    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    let has_pascal_userd = matches!(profile.id, ChipId::Gp100 | ChipId::Gp104);
     let probed_vram_bytes = if runtime && has_pascal_userd && probed_vram_bytes.is_none()
     {
         let late = guard.read(0x0010_0ce0);
@@ -2815,13 +2815,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         probed_vram_bytes
     };
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+    if runtime && has_pascal_userd {
         report_pascal_register(
             &mut guard,
             nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
             0x4c47_0382,
             0x4c47_0383,
         );
+    }
+    if runtime && profile.id == ChipId::Gp100 {
         // Capture the raw observation before the FBPA validator rejects
         // unavailable reads and sentinel values as the same snapshot error.
         report_pascal_register(&mut guard, 0x0090_020c, 0x4c47_0384, 0x4c47_0385);
