@@ -67,7 +67,11 @@ use crate::rmapi::ctrl_ext9;
 use crate::rmapi::event;
 use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
 use crate::rmapi::providers::bif::{self, Atomics};
+use crate::rmapi::providers::ce_gm206;
 use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
+use crate::rmapi::providers::class_db_gm206;
+use crate::rmapi::providers::engines_gm206;
+use crate::rmapi::providers::gr_gm206;
 use crate::rmapi::providers::kernel_bus::{self, Chipset};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::providers::kernel_rc::{self, Requests, Watchdog};
@@ -2702,6 +2706,9 @@ impl GpuFacts {
         }
     }
 
+    /// PCI device of the recorded GTX 960, in the high half of `pci_device_id`.
+    pub const RECORDED_GM206_DEVICE_ID: u16 = 0x1401;
+
     pub const fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
         Self {
@@ -2834,6 +2841,27 @@ impl GpuFacts {
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+    }
+    /// The GM206 (Maxwell 2, HAL `0x1c`): architecture `0x12`, implementation `0x06`. GM200
+    /// and GM204 are `0x12` with another implementation and keep the GV100 path. This is the
+    /// board-agnostic die predicate; every recorded `providers::*_gm206` answer dispatches
+    /// through [`Self::is_gm206_recorded`] instead, because the recorded topology describes
+    /// one board, not the die.
+    pub fn is_gm206(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation) == (0x120, 0x06)
+    }
+    /// The GM206 board the `providers::*_gm206` recordings were captured on: the GTX 960,
+    /// PCI device [`Self::RECORDED_GM206_DEVICE_ID`] (subsystem `1462:3202`, boot0
+    /// `0x1260_00a1`, stock 580.159.04). The GPC/TPC masks, the global SM order, the
+    /// floorsweeping answers and the class/engine tables are the active units of that board:
+    /// a GTX 950 shares this die and boot0 with units floorswept differently, so without its
+    /// own recording it must not receive them — it falls through to the attach-time `gr_fs`
+    /// path below (`NOT_SUPPORTED` when `gr_fs` is absent), which stays consistent with the
+    /// board that is actually attached. Per-board recordings extend this predicate when they
+    /// land; until then one recording earns exactly one device.
+    pub fn is_gm206_recorded(&self) -> bool {
+        self.is_gm206() && ((self.pci_device_id >> 16) as u16) == Self::RECORDED_GM206_DEVICE_ID
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -3846,6 +3874,21 @@ pub fn class_list_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> N
             status::OK
         }
         Err(status) => status,
+    }
+}
+
+/// 0x800292 on the GM206: the recorded class list of `providers::class_db_gm206`, in the
+/// same shape as [`class_list`]. The GV100 stage there needs a display fuse this driver
+/// does not read on Maxwell, so the recording is served as-is.
+pub fn gm206_class_list(params: &mut [u8]) -> NvStatus {
+    put(params, 0, class_db::CLASS_LIST_CAPACITY);
+    let (head, list) = params.split_at_mut(4);
+    match class_db_gm206::class_list(class_db::CLASS_LIST_CAPACITY, list) {
+        Ok(count) => {
+            head.copy_from_slice(&count.to_le_bytes());
+            status::OK
+        }
+        Err(st) => st,
     }
 }
 
@@ -6663,18 +6706,35 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(mapping) => {
-                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                }
-                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => {
-                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+            CMD_CE_ALL_CAPS => {
+                if gpu.is_gm206_recorded() {
+                    // The GM206 recording of `providers::ce_gm206`, captured from stock
+                    // 580.159.04 on the GTX 960. Maxwell has no PCE2LCE crossbar at
+                    // 0x104040, so the register decode of #286 never sees the real CE
+                    // topology here and can only offer `default_for_arch` — the recorded
+                    // answer is the measured one for this board.
+                    ce_gm206::ce_all_caps(params)
+                } else {
+                    match gpu.ce {
+                        CeState::Loaded(mapping) => ce_all_caps_for_arch(
+                            gpu.arch(),
+                            gpu.active_nvlink_mask,
+                            &mapping,
+                            params,
+                        ),
+                        CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+                            Some(mapping) => ce_all_caps_for_arch(
+                                gpu.arch(),
+                                gpu.active_nvlink_mask,
+                                &mapping,
+                                params,
+                            ),
+                            None => status::NOT_SUPPORTED,
+                        },
+                        CeState::NotLoaded => status::NOT_SUPPORTED,
                     }
-                    None => status::NOT_SUPPORTED,
-                },
-                CeState::NotLoaded => status::NOT_SUPPORTED,
-            },
+                }
+            }
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.
@@ -6783,18 +6843,53 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
                 crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
             }
-            CMD_GR_INFO => match &gpu.gr_fs {
-                Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
-                None => status::NOT_SUPPORTED,
-            },
-            CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(params),
-                None => status::NOT_SUPPORTED,
-            },
-            CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
-                Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
-                None => status::NOT_SUPPORTED,
-            },
+            CMD_GR_INFO => {
+                if gpu.is_gm206_recorded() {
+                    // The GM206 recording of `providers::gr_gm206`; the translated GV100
+                    // values below are wrong for this chip, not merely unavailable.
+                    gr_gm206::gr_info(params, self.nested)
+                } else if gpu.is_gm206() {
+                    // An unverified GM206 board: no recording of its units, and the
+                    // floorsweeping probe below is GV100-derived register decoding (#338).
+                    // Until a recording for this board exists, report NOT_SUPPORTED rather
+                    // than another board's topology.
+                    status::NOT_SUPPORTED
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
+            CMD_GR_CAPS_V2 => {
+                if gpu.is_gm206_recorded() {
+                    // The GM206 recording of `providers::gr_gm206`.
+                    gr_gm206::caps(params)
+                } else {
+                    match &gpu.gr_fs {
+                        Some(_) => gr_caps_v2(params),
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
+            CMD_GR_GLOBAL_SM_ORDER => {
+                if gpu.is_gm206_recorded() {
+                    // The GM206 recording of `providers::gr_gm206`: its header is not
+                    // what the GV100 loop over floorsweeping builds (8 SMs, not 16).
+                    gr_gm206::global_sm_order(params)
+                } else if gpu.is_gm206() {
+                    // An unverified GM206 board: no recording of its units, and the
+                    // floorsweeping probe below is GV100-derived register decoding (#338).
+                    // Until a recording for this board exists, report NOT_SUPPORTED rather
+                    // than another board's topology.
+                    status::NOT_SUPPORTED
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {
@@ -6831,34 +6926,75 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x2080182c `_nv057466rm` -> `_nv039109rm` [A]: unconditionally returns NOT_SUPPORTED (0x56).
             CMD_BUS_SET_KBIF_PCIE_GEN => status::NOT_SUPPORTED,
             // 0x2080122a `_nv058170rm` [D]: active GPC mask at +0x10.
-            CMD_GR_GPC_MASK => match &gpu.gr_fs {
-                Some(fs) => {
-                    put(params, 0x10, fs.gpc_mask);
-                    status::OK
-                }
-                None => status::NOT_SUPPORTED,
-            },
-            // 0x20800137 `_nv057803rm` [A]: forwards to 0x2080122a and writes gpcMask at +0x0.
-            CMD_GPU_GET_FERMI_GPC_INFO => match &gpu.gr_fs {
-                Some(fs) => {
-                    put(params, 0, fs.gpc_mask);
-                    status::OK
-                }
-                None => status::NOT_SUPPORTED,
-            },
-            // 0x20800138 `_nv057805rm` [A]: forwards gpcId (+0x0) to 0x2080122b and writes tpcMask at +0x4.
-            CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
-                Some(fs) => {
-                    let gpc_id = get(params, 0);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 4, fs.tpc_masks[gpc_id as usize]);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
+            CMD_GR_GPC_MASK => {
+                if gpu.is_gm206_recorded() {
+                    // Recorded active GPC mask of `providers::gr_gm206`.
+                    gr_gm206::gpc_mask(params)
+                } else if gpu.is_gm206() {
+                    // An unverified GM206 board: no recording of its units, and the
+                    // floorsweeping probe below is GV100-derived register decoding (#338).
+                    // Until a recording for this board exists, report NOT_SUPPORTED rather
+                    // than another board's topology.
+                    status::NOT_SUPPORTED
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => {
+                            put(params, 0x10, fs.gpc_mask);
+                            status::OK
+                        }
+                        None => status::NOT_SUPPORTED,
                     }
                 }
-                None => status::NOT_SUPPORTED,
-            },
+            }
+            // 0x20800137 `_nv057803rm` [A]: forwards to 0x2080122a and writes gpcMask at +0x0.
+            CMD_GPU_GET_FERMI_GPC_INFO => {
+                if gpu.is_gm206_recorded() {
+                    // Recorded: only the 4-byte block is accepted, and it answers `GPC_MASK`.
+                    gr_gm206::gpc_info(params)
+                } else if gpu.is_gm206() {
+                    // An unverified GM206 board: no recording of its units, and the
+                    // floorsweeping probe below is GV100-derived register decoding (#338).
+                    // Until a recording for this board exists, report NOT_SUPPORTED rather
+                    // than another board's topology.
+                    status::NOT_SUPPORTED
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => {
+                            put(params, 0, fs.gpc_mask);
+                            status::OK
+                        }
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
+            // 0x20800138 `_nv057805rm` [A]: forwards gpcId (+0x0) to 0x2080122b and writes tpcMask at +0x4.
+            CMD_GPU_GET_FERMI_TPC_INFO => {
+                if gpu.is_gm206_recorded() {
+                    // Recorded: never raises in the probed range; gpcId 2..=8 answer `0x0`.
+                    gr_gm206::tpc_info(params)
+                } else if gpu.is_gm206() {
+                    // An unverified GM206 board: no recording of its units, and the
+                    // floorsweeping probe below is GV100-derived register decoding (#338).
+                    // Until a recording for this board exists, report NOT_SUPPORTED rather
+                    // than another board's topology.
+                    status::NOT_SUPPORTED
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => {
+                            let gpc_id = get(params, 0);
+                            if gpc_id < fs.gpc_mask.count_ones()
+                                && (gpc_id as usize) < fs.tpc_masks.len()
+                            {
+                                put(params, 4, fs.tpc_masks[gpc_id as usize]);
+                                status::OK
+                            } else {
+                                status::INVALID_ARGUMENT
+                            }
+                        }
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
             // 0x20800143 `_nv057903rm` [A]: 1 sets GPU+0x1e38=1, 2 clears it, else INVALID_ARGUMENT.
             CMD_GPU_SET_COMPUTE_PROHIBITED => match get(params, 0) {
                 1 => {
@@ -6891,22 +7027,50 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x2080014c `_nv057905rm` [A]: marks FB+0x422 if params[0] != 0, returns NV_OK.
             CMD_GPU_SET_FB_422 => status::OK,
             // 0x2080122b `_nv058182rm` [D]: per-GPC TPC mask at +0x14 for gpcId at +0x10.
-            CMD_GR_TPC_MASK => match &gpu.gr_fs {
-                Some(fs) => {
-                    let gpc_id = get(params, 0x10);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
+            CMD_GR_TPC_MASK => {
+                if gpu.is_gm206_recorded() {
+                    // Recorded per-GPC TPC masks of `providers::gr_gm206`.
+                    gr_gm206::tpc_mask(params)
+                } else if gpu.is_gm206() {
+                    // An unverified GM206 board: no recording of its units, and the
+                    // floorsweeping probe below is GV100-derived register decoding (#338).
+                    // Until a recording for this board exists, report NOT_SUPPORTED rather
+                    // than another board's topology.
+                    status::NOT_SUPPORTED
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => {
+                            let gpc_id = get(params, 0x10);
+                            if gpc_id < fs.gpc_mask.count_ones()
+                                && (gpc_id as usize) < fs.tpc_masks.len()
+                            {
+                                put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+                                status::OK
+                            } else {
+                                status::INVALID_ARGUMENT
+                            }
+                        }
+                        None => status::NOT_SUPPORTED,
                     }
                 }
-                None => status::NOT_SUPPORTED,
-            },
-            CMD_GRMGR_FS_INFO => match &gpu.gr_fs {
-                Some(fs) => grmgr_fs_info(fs, params),
-                None => status::NOT_SUPPORTED,
-            },
+            }
+            CMD_GRMGR_FS_INFO => {
+                if gpu.is_gm206_recorded() {
+                    // The GV100 query loop over the recorded GM206 floorsweeping.
+                    gr_gm206::fs_info(params)
+                } else if gpu.is_gm206() {
+                    // An unverified GM206 board: no recording of its units, and the
+                    // floorsweeping probe below is GV100-derived register decoding (#338).
+                    // Until a recording for this board exists, report NOT_SUPPORTED rather
+                    // than another board's topology.
+                    status::NOT_SUPPORTED
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => grmgr_fs_info(fs, params),
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
             // The handler clears the block and the GV100 bus object adds nothing.
             CMD_C2C_INFO | CMD_GSP_FEATURES => {
                 clear(params);
@@ -6924,29 +7088,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params[0x3d8] = 0;
                 status::OK
             }
-            CMD_CLASS_LIST => match gpu.class_stage() {
-                Some(stage) => class_list_for_arch(gpu.arch(), stage, params),
-                // The sweep ran but the display fuse was never read from the GPU.
-                None => status::NOT_SUPPORTED,
-            },
-            0x80_0201 => match gpu.class_stage() {
-                Some(stage) => {
-                    let arch = gpu.arch();
-                    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+            // On the GM206 the answer is the recording of `providers::class_db_gm206`;
+            // every other chip uses the architecture-translated database below.
+            CMD_CLASS_LIST => {
+                if gpu.is_gm206_recorded() {
+                    gm206_class_list(params)
+                } else {
+                    match gpu.class_stage() {
+                        Some(stage) => class_list_for_arch(gpu.arch(), stage, params),
+                        // The sweep ran but the display fuse was never read from the GPU.
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
+            0x80_0201 => {
+                let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+                if gpu.is_gm206_recorded() {
+                    // The GM206 recording of `providers::class_db_gm206`, counted and
+                    // copied with the same semantics as the stage below.
                     if list_ptr == 0 {
-                        let mut count = 0u32;
-                        let mut prev = 0u32;
-                        for (cls, _) in class_db::records_for_arch(arch, stage) {
-                            if cls != prev {
-                                count += 1;
-                                prev = cls;
-                            }
-                        }
-                        put(params, 0, count);
+                        put(params, 0, class_db_gm206::dedup_count());
                         status::OK
                     } else {
                         let cap = get(params, 0);
-                        match class_db::class_list_for_arch(arch, stage, cap, self.nested) {
+                        match class_db_gm206::class_list(cap, self.nested) {
                             Ok(count) => {
                                 put(params, 0, count);
                                 status::OK
@@ -6954,9 +7119,37 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             Err(st) => st,
                         }
                     }
+                } else {
+                    match gpu.class_stage() {
+                        Some(stage) => {
+                            let arch = gpu.arch();
+                            if list_ptr == 0 {
+                                let mut count = 0u32;
+                                let mut prev = 0u32;
+                                for (cls, _) in class_db::records_for_arch(arch, stage) {
+                                    if cls != prev {
+                                        count += 1;
+                                        prev = cls;
+                                    }
+                                }
+                                put(params, 0, count);
+                                status::OK
+                            } else {
+                                let cap = get(params, 0);
+                                match class_db::class_list_for_arch(arch, stage, cap, self.nested) {
+                                    Ok(count) => {
+                                        put(params, 0, count);
+                                        status::OK
+                                    }
+                                    Err(st) => st,
+                                }
+                            }
+                        }
+                        // The sweep ran but the display fuse was never read from the GPU.
+                        None => status::NOT_SUPPORTED,
+                    }
                 }
-                None => status::NOT_SUPPORTED,
-            },
+            }
             0x80_1713 => {
                 if params.len() < 2 {
                     return status::INVALID_PARAM_STRUCT;
@@ -7035,10 +7228,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
+                let gm206 = gpu.is_gm206_recorded();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if gm206 {
+                    // The GM206 recording of `providers::engines_gm206`: the stage above
+                    // is `None` on this chip, so the GV100 derivation cannot answer.
+                    return engines_gm206::engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines(stage, params),
@@ -7232,6 +7431,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
+                if gpu.is_gm206_recorded() {
+                    // Recorded: same range as GV100, but the value is 0x4 — not a TPC mask.
+                    return gr_gm206::zcull_mask(params);
+                }
+                if gpu.is_gm206() {
+                    // Unverified GM206 board: the GV100 default below is another board's
+                    // topology (#338); a GTX 950 gets NOT_SUPPORTED instead.
+                    return status::NOT_SUPPORTED;
+                }
                 let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
                     gpc_mask: 0x3f,
                     tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
@@ -7248,6 +7456,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GR_PES_MASK | CMD_GPU_GET_FERMI_ZCULL_INFO => {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
+                }
+                if gpu.is_gm206_recorded() {
+                    // Recorded: 0xf / 0x0 in range, boundary at gpcId 6 — not GV100's 0x7 at 2.
+                    return gr_gm206::zcull_pes_info(params);
+                }
+                if gpu.is_gm206() {
+                    // Unverified GM206 board: PES per GPC is not in `GrFloorsweeping`, so the
+                    // fixed GV100 `0x7` below would be another board's answer (#338).
+                    return status::NOT_SUPPORTED;
                 }
                 let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
                     gpc_mask: 0x3f,
