@@ -2497,6 +2497,11 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
+    /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
+    /// where stock leaves the gate unset or it was not read. `Some(false)` makes
+    /// `0x2080012f` answer `NV_ERR_NOT_SUPPORTED`.
+    pub vbios_ecc_capable: Option<bool>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2734,6 +2739,7 @@ impl GpuFacts {
             uuid: [0; 16],
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            vbios_ecc_capable: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
@@ -6475,6 +6481,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_GPU_ECC_STATUS => {
                 clear(params);
+                // 580.178.04 `_nv031075rm` (Subdevice+0x2a8 -> `_nv057872rm` on a
+                // monolithic pre-GSP RM): with the VBIOS ECC gate set and its bit 0 clear
+                // (OBJVBIOS+0x2c2 && !(OBJVBIOS+0x53c & 1)) and GPU+0x90e / GPU+0x4de2
+                // (simulation) clear, the reply is NV_ERR_NOT_SUPPORTED whatever the unit
+                // records say. A VF installs another handler, so only physical GPUs.
+                if !gpu.props.is_virtual && gpu.vbios_ecc_capable == Some(false) {
+                    return status::NOT_SUPPORTED;
+                }
                 if gpu.ecc_enabled && params.len() >= 0xf4 {
                     // NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS: enabled(1), scrubComplete(1), supported(1)
                     // for units 0 (FBPA), 1 (L2), 3 (L1), 4 (RF), 5 (CBU), 6 (TEX), matching 580.178.04.

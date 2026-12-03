@@ -1678,6 +1678,97 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
 }
 
+/// Sends `0x2080012f` (`GPU_QUERY_ECC_STATUS`, 1464 bytes, zero-filled as libcuda does) to
+/// a fresh subdevice of the GPU described by `facts` and returns `(status, reply)`.
+fn ecc_status_reply(boot0: u32, device_id: u16, set: impl FnOnce(&mut GpuFacts)) -> (u32, Vec<u8>) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    let mut facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, 0xa1);
+    set(&mut facts);
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut params = std::vec![0u8; 1464];
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdev.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_GPU_ECC_STATUS.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    (word(&top, 28), params)
+}
+
+/// `0x2080012f` on a GPU whose VBIOS clears the ECC gate (#371).
+///
+/// 580.178.04 `_nv031075rm` returns `NV_ERR_NOT_SUPPORTED` (0x56) when OBJVBIOS+0x2c2 is set
+/// and bit 0 of OBJVBIOS+0x53c is clear (GPU+0x90e / GPU+0x4de2 clear on silicon), whatever
+/// the unit records hold [D]. Stock GP102 (GTX 1080 Ti) answers 0x56 [O] (#371, 580.196.07).
+/// The GP102 case below sets `ecc_enabled` as master derived it on that board, so the reply
+/// must not depend on it.
+#[test]
+fn ecc_status_not_supported_when_vbios_ecc_gate_is_clear() {
+    // GP102 (#371 board, 10de:1b06), GP106, GM204.
+    for (boot0, device_id) in [
+        (0x1320_00a1u32, 0x1b06u16),
+        (0x1360_00a1, 0x1c03),
+        (0x1240_00a1, 0x13c2),
+    ] {
+        let (st, reply) = ecc_status_reply(boot0, device_id, |f| {
+            f.ecc_enabled = true;
+            f.vbios_ecc_capable = Some(false);
+        });
+        assert_eq!(st, 0x56, "boot0 {boot0:#x}");
+        assert!(reply.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
+    }
+}
+
+/// Where the gate is unset (`None`, e.g. GV100, which does not read it here), set with bit 0
+/// (`Some(true)`), or the GPU is virtual, the prior reply is kept.
+#[test]
+fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
+    let units = [0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
+    // GV100 with ECC on: six unit records `0x00010101`.
+    let (st, reply) = ecc_status_reply(0x1400_00a1, 0x1db5, |f| f.ecc_enabled = true);
+    assert_eq!(st, 0);
+    for off in units {
+        assert_eq!(word(&reply, off), 0x0001_0101, "GV100 unit at {off:#x}");
+    }
+    // GP100 board whose VBIOS sets the gate bit: unchanged.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(true);
+    });
+    assert_eq!(st, 0);
+    assert_eq!(word(&reply, 0), 0x0001_0101);
+    // A virtual GP102 is not answered from the gate.
+    let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(false);
+        f.props.is_virtual = true;
+    });
+    assert_eq!(st, 0);
+    assert_eq!(word(&reply, 0), 0x0001_0101);
+    // ECC off and no gate: status 0, all zero, as before.
+    let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |_| {});
+    assert_eq!(st, 0);
+    assert!(reply.iter().all(|&b| b == 0));
+}
+
 #[test]
 fn nvml_client_escapes_and_rm_controls() {
     use crate::rmapi::client;
