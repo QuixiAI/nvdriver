@@ -383,6 +383,31 @@ class StageOnlyTests(unittest.TestCase):
                 guest.validate_stage_log("\n".join(notes), token, expected_range=(8136, 8144),
                                          signed=True, pmu=True)
 
+    def test_pmu_bind_requires_disjoint_placement_after_accepted_wpr(self):
+        token = "fresh-pmu-bind"
+        prefix = "nvidia_rs 0000:03:00.0: bringup note "
+        scratch = (prefix + "4c470360 00001fc8", prefix + "4c470361 00001fd0")
+        wpr = (prefix + "4c470394 001fcd00", prefix + "4c470395 001fcde0")
+        bind = tuple(prefix + value for value in (
+            "4c4703b1 001fcaf1", "4c4703b2 001fcaf8", "4c4703b0 00000001",
+            "4c4703b0 00000002", "4c4703b5 401fcaf1", "4c4703b0 00000003",
+        ))
+        terminal = self.terminal.replace("stage=5", "stage=16").replace("acr=scratch-unregistered", "acr=wpr-held")
+        base = (token, *scratch, *wpr)
+        guest.validate_stage_log("\n".join((*base, *bind, terminal)), token,
+                                 expected_range=(8136, 8144), signed=True, pmu_bind=True)
+        invalid = (
+            (*base, *bind[:-1], terminal), (*base, *bind, bind[-1], terminal),
+            (*base, *bind[:-1], terminal, bind[-1]),
+            (token, *bind, *scratch, *wpr, terminal),
+            (*base, *bind[:4], bind[4].replace("401fcaf1", "401fcd00"), bind[5], terminal),
+            (*base, *bind, terminal.replace("stage=16", "stage=15")),
+        )
+        for messages in invalid:
+            with self.subTest(messages=messages), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log("\n".join(messages), token, expected_range=(8136, 8144),
+                                         signed=True, pmu_bind=True)
+
     def test_signed_firmware_inputs_are_checked_in_guest_before_load(self):
         firmware = self.root / guest.FIRMWARE_ROOT.lstrip("/") / "nvidia-rs/gp104-signed"
         firmware.mkdir(parents=True)
