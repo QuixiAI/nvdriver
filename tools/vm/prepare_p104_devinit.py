@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from p104_devinit_guest import BDF, MODES, STAGE_RESULT, parse_sha256
+from p104_devinit_guest import BDF, MODES, RESERVE_RESULT, STAGE_RESULT, add_reservation_options, parse_sha256, reservation_parameters
 from run_vfio_guest import ROOT, build_initramfs, build_qemu_cmd, build_vfio_device_arg
 
 
@@ -31,8 +31,9 @@ def qemu_plan(out, qemu):
 
 def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") / BDF):
     serial = shlex.quote(str(out / 'serial.log'))
-    stage_only = mode == "stage-only"
-    verdict = shlex.quote(STAGE_RESULT if stage_only else f"P104_DEVINIT_RESULT {mode} ok")
+    stage_only = mode in ("stage-only", "reserve-only")
+    result = RESERVE_RESULT if mode == "reserve-only" else STAGE_RESULT
+    verdict = shlex.quote(result if stage_only else f"P104_DEVINIT_RESULT {mode} ok")
     result_filter = (
         "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else "grep '^P104_DEVINIT_RESULT '"
     )
@@ -64,7 +65,7 @@ def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") /
     ))
 
 
-def prepare(mode, out, qemu, module, expected_sha256):
+def prepare(mode, out, qemu, module, expected_sha256, *, reservation=()):
     if not qemu.is_file() or not os.access(qemu, os.X_OK):
         raise SystemExit("refused: QEMU path is not executable")
 
@@ -84,7 +85,7 @@ def prepare(mode, out, qemu, module, expected_sha256):
         out.mkdir(parents=True)
         guest_cmd = shlex.join([
             "/usr/bin/python3", "-I", "-B", "/bin/p104_devinit_guest.py",
-            mode, "--expected-sha256", expected_sha256,
+            mode, "--expected-sha256", expected_sha256, *reservation,
         ])
         build_initramfs(
             guest_cmd, "", "gp104-devinit", out, out / "initramfs.cpio.gz",
@@ -110,8 +111,17 @@ def main():
     parser.add_argument("--qemu", required=True, type=Path)
     parser.add_argument("--module", type=Path, default=ROOT / "kernel-open/nvidia_rs.ko")
     parser.add_argument("--expected-sha256", required=True, type=parse_sha256)
+    add_reservation_options(parser)
     args = parser.parse_args()
-    prepare(args.mode, args.out.resolve(), args.qemu.absolute(), args.module, args.expected_sha256)
+    reservation_parameters(parser, args)
+    reservation = ()
+    if args.mode == "reserve-only":
+        reservation = (
+            "--scratch-mb", str(args.scratch_mb), "--confirmed-fb-mb", str(args.confirmed_fb_mb),
+            "--vram-limit-mb", str(args.vram_limit_mb),
+        )
+    prepare(args.mode, args.out.resolve(), args.qemu.absolute(), args.module, args.expected_sha256,
+            reservation=reservation)
 
 
 if __name__ == "__main__":

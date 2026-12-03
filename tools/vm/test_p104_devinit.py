@@ -277,6 +277,36 @@ class StageOnlyTests(unittest.TestCase):
                 self.assertEqual(result.returncode, expected)
                 (self.dev / "driver").unlink()
 
+    def test_reserve_checkpoint_cannot_be_substituted_by_private_owner(self):
+        token = "stage-marker"
+        reserved = self.terminal.replace("stage=5", "stage=9").replace("acr=scratch-unregistered", "acr=scratch-private")
+        with self.assertRaises(guest.AttemptUnconfirmed):
+            guest.validate_stage_log(token + "\n" + self.terminal, token, reserve=True)
+        with self.assertRaises(guest.AttemptUnconfirmed):
+            guest.validate_stage_log(token + "\n" + reserved, token)
+        with self.assertRaises(guest.AttemptUnconfirmed):
+            guest.validate_stage_log(token + "\n" + reserved.replace("stage=9", "stage=8"), token, reserve=True)
+        guest.validate_stage_log(token + "\n" + reserved, token, reserve=True)
+
+    def test_reserve_cli_passes_all_three_module_parameters(self):
+        def run(mode, dev, module, cmdline, load, *_args, **kwargs):
+            self.assertEqual(mode, "reserve-only")
+            load(module)
+
+        argv = ["guest", "reserve-only", "--expected-sha256", self.digest,
+                "--scratch-mb", "8", "--confirmed-fb-mb", "8192", "--vram-limit-mb", "8184"]
+        with patch.object(sys, "argv", argv), \
+             patch.object(guest.Path, "read_text", return_value="p104_devinit_guest=1"), \
+             patch.object(guest, "run_guest", side_effect=run), \
+             patch.object(guest.subprocess, "run") as insmod, patch("builtins.print") as emit:
+            self.assertEqual(guest.main(), 0)
+        insmod.assert_called_once_with(
+            ["/bin/insmod", "/kmods/nvidia_rs.ko", "gp104_same_owner_target=0000:03:00.0",
+             "gp104_scratch_preflight_mb=8", "gp104_scratch_confirmed_fb_mb=8192",
+             "vram_limit_mb=8184"], check=True, timeout=10,
+        )
+        emit.assert_called_once_with(guest.RESERVE_RESULT, flush=True)
+
     def test_stage_launcher_refuses_shared_group_before_start(self):
         (self.dev / "driver").symlink_to(self.root / "vfio-pci")
         (self.group_members / "0000:03:00.1").symlink_to(self.root / "sibling")
