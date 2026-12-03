@@ -120,7 +120,7 @@ def require_stage_isolation(dev, root):
         raise Refused("stock NVIDIA or UVM module is present")
 
 
-def validate_stage_log(log, token, *, reserve=False):
+def validate_stage_log(log, token, *, expected_range=None):
     # BusyBox dmesg prepends a monotonic timestamp; match the whole message.
     messages = [re.sub(r"^\[\s*\d+\.\d+\]\s+", "", line) for line in log.splitlines()]
     markers = [i for i, line in enumerate(messages) if line == token]
@@ -131,17 +131,31 @@ def validate_stage_log(log, token, *, reserve=False):
     if not match:
         raise AttemptUnconfirmed("stage-only: terminal record did not confirm private ownership after POST")
     stage, write, mailbox, generation, scratch = match.groups()
-    expected = ("9", "scratch-private") if reserve else ("5", "scratch-unregistered")
+    expected = ("9", "scratch-private") if expected_range else ("5", "scratch-unregistered")
     if (stage, scratch) != expected:
         raise AttemptUnconfirmed("unexpected private scratch checkpoint")
     if int(generation) > (1 << 64) - 1:
         raise AttemptUnconfirmed("stage-only: private generation exceeds u64")
     if write == "000000" or mailbox == "ffffffff" or mailbox.startswith("bad") or not int(mailbox, 16) & 0x2000:
         raise AttemptUnconfirmed("stage-only: missing write or invalid mailbox completion")
+    if expected_range:
+        validate_reservation_range(messages, markers[0], records[0][0], expected_range)
     print(f"P104_SAME_OWNER_LOG {records[0][1]}", flush=True)
 
 
-def run_stage_only(dev, module, load, mark, read_log, root, *, reserve=False):
+
+def validate_reservation_range(messages, marker, terminal, expected_range):
+    for code, bound in zip(("4c470360", "4c470361"), expected_range, strict=True):
+        prefix = f"nvidia_rs {BDF}: bringup note {code} "
+        notes = [(i, line.removeprefix(prefix)) for i, line in enumerate(messages)
+                 if i > marker and line.startswith(prefix)]
+        if len(notes) != 1 or notes[0][0] >= terminal or notes[0][1] != f"{bound:08x}":
+            raise AttemptUnconfirmed(f"reserve-only: missing, duplicate or wrong scratch bound {code}")
+    start, end = expected_range
+    print(f"P104_SAME_OWNER_SCRATCH start_mib={start} end_mib_exclusive={end}", flush=True)
+
+
+def run_stage_only(dev, module, load, mark, read_log, root, *, expected_range=None):
     require_stage_isolation(dev, root)
     token = "p104-same-owner-" + uuid.uuid4().hex
     mark(token)
@@ -153,12 +167,12 @@ def run_stage_only(dev, module, load, mark, read_log, root, *, reserve=False):
         if not driver.is_symlink() or driver.resolve(strict=True).name != "nvidia_rs":
             raise Refused("same-owner PCI binding was not retained")
         require_stage_isolation(dev, root)
-        validate_stage_log(read_log(), token, reserve=reserve)
+        validate_stage_log(read_log(), token, expected_range=expected_range)
     except (Refused, OSError, subprocess.SubprocessError) as error:
         raise AttemptUnconfirmed(f"stage-only: {error}") from error
 
 
-def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expected_sha256, root=Path("/")):
+def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expected_sha256, root=Path("/"), expected_range=None):
     if mode not in MODES or "p104_devinit_guest=1" not in cmdline.split():
         raise Refused("dedicated VFIO guest required")
     if dev.name != BDF:
@@ -169,8 +183,10 @@ def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expect
     with module.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha256:
             raise Refused("wrong nvidia_rs.ko SHA256")
+    if (mode == "reserve-only") != (expected_range is not None):
+        raise Refused("reservation requires an expected scratch range")
     if mode in ("stage-only", "reserve-only"):
-        return run_stage_only(dev, module, load, mark, read_log, root, reserve=mode == "reserve-only")
+        return run_stage_only(dev, module, load, mark, read_log, root, expected_range=expected_range)
     load(module)
     round_trip("inspect", require_binding(dev), mark, write, read_log)
     if mode == "run-once":
@@ -199,6 +215,14 @@ def add_reservation_options(parser):
     parser.add_argument("--vram-limit-mb", type=int)
 
 
+
+def expected_reservation(args):
+    # GP104's legacy_vram_window starts its downward cursor 48 MiB
+    # below confirmed VRAM for this diagnostic's supported capacities.
+    end = args.confirmed_fb_mb - 48
+    return end - args.scratch_mb, end
+
+
 def reservation_parameters(parser, args):
     values = (args.scratch_mb, args.confirmed_fb_mb, args.vram_limit_mb)
     if args.mode != "reserve-only":
@@ -206,7 +230,8 @@ def reservation_parameters(parser, args):
             parser.error("scratch parameters require reserve-only")
         return []
     scratch, fb, limit = values
-    if None in values or not (0 < scratch < fb <= 0xffffffff and 256 <= limit <= fb - scratch):
+    if None in values or not (0 < scratch < fb <= 0xffffffff and fb >= 512
+                              and 256 <= limit <= expected_reservation(args)[0]):
         parser.error("reserve-only requires an explicit scratch, confirmed VRAM and a bounded allocator limit")
     names = ("gp104_scratch_preflight_mb", "gp104_scratch_confirmed_fb_mb", "vram_limit_mb")
     return [f"{name}={value}" for name, value in zip(names, values, strict=True)]
@@ -234,6 +259,7 @@ def main():
             write_word,
             lambda: subprocess.check_output(["/bin/dmesg"], text=True, timeout=5),
             expected_sha256=args.expected_sha256,
+            expected_range=expected_reservation(args) if args.mode == "reserve-only" else None,
         )
     except AttemptUnconfirmed as error:
         print(f"{result} unconfirmed {error}", flush=True)

@@ -331,7 +331,11 @@ stable WPR readbacks. While the generation is private, public RM, the
 legacy engine and UVM allocation entry points remain fenced. The
 reserve-only VFIO guest verifies the distinct stage 9 checkpoint,
 including the same nonzero private generation, explicitly reserved
-scratch and a blocked runtime.
+scratch and a blocked runtime. It also requires fresh, unique boundary
+notes from the same PCI function before the checkpoint. With 8192 MiB
+confirmed and an 8 MiB request, the expected range is [8136, 8144) MiB
+and the allocator cap must be at most 8136 MiB. The limit accounts for
+the native allocator cursor 48 MiB below the top of VRAM.
 
 Linux 7.0.0-44: 1335 Rust tests passed (152 ignored in the standard run),
 17 registry fixtures and 28 P104 guest tests passed, and the 12-record

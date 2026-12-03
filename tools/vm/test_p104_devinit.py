@@ -280,21 +280,28 @@ class StageOnlyTests(unittest.TestCase):
     def test_reserve_checkpoint_cannot_be_substituted_by_private_owner(self):
         token = "stage-marker"
         reserved = self.terminal.replace("stage=5", "stage=9").replace("acr=scratch-unregistered", "acr=scratch-private")
-        with self.assertRaises(guest.AttemptUnconfirmed):
-            guest.validate_stage_log(token + "\n" + self.terminal, token, reserve=True)
+        start = "nvidia_rs 0000:03:00.0: bringup note 4c470360 00001fc8"
+        end = "nvidia_rs 0000:03:00.0: bringup note 4c470361 00001fd0"
+        bounds = (8136, 8144)
         with self.assertRaises(guest.AttemptUnconfirmed):
             guest.validate_stage_log(token + "\n" + reserved, token)
-        with self.assertRaises(guest.AttemptUnconfirmed):
-            guest.validate_stage_log(token + "\n" + reserved.replace("stage=9", "stage=8"), token, reserve=True)
-        guest.validate_stage_log(token + "\n" + reserved, token, reserve=True)
+        for notes in ((token, self.terminal), (token, reserved), (start, token, end, reserved),
+                      (token, start, end, reserved.replace("stage=9", "stage=8")),
+                      (token, start, start, end, reserved), (token, start, reserved, end),
+                      (token, start, end.replace("00001fd0", "00001fd1"), reserved),
+                      (token, start.replace("03:00.0", "02:00.0"), end, reserved)):
+            with self.subTest(notes=notes), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log("\n".join(notes), token, expected_range=bounds)
+        guest.validate_stage_log("\n".join((token, start, end, reserved)), token, expected_range=bounds)
 
     def test_reserve_cli_passes_all_three_module_parameters(self):
         def run(mode, dev, module, cmdline, load, *_args, **kwargs):
             self.assertEqual(mode, "reserve-only")
+            self.assertEqual(kwargs["expected_range"], (8136, 8144))
             load(module)
 
         argv = ["guest", "reserve-only", "--expected-sha256", self.digest,
-                "--scratch-mb", "8", "--confirmed-fb-mb", "8192", "--vram-limit-mb", "8184"]
+                "--scratch-mb", "8", "--confirmed-fb-mb", "8192", "--vram-limit-mb", "8136"]
         with patch.object(sys, "argv", argv), \
              patch.object(guest.Path, "read_text", return_value="p104_devinit_guest=1"), \
              patch.object(guest, "run_guest", side_effect=run), \
@@ -303,7 +310,7 @@ class StageOnlyTests(unittest.TestCase):
         insmod.assert_called_once_with(
             ["/bin/insmod", "/kmods/nvidia_rs.ko", "gp104_same_owner_target=0000:03:00.0",
              "gp104_scratch_preflight_mb=8", "gp104_scratch_confirmed_fb_mb=8192",
-             "vram_limit_mb=8184"], check=True, timeout=10,
+             "vram_limit_mb=8136"], check=True, timeout=10,
         )
         emit.assert_called_once_with(guest.RESERVE_RESULT, flush=True)
 
