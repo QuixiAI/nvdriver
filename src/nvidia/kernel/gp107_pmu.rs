@@ -272,6 +272,7 @@ struct ClockHardware<'a> {
     mclk_gen: u32,
     mclk_init_done: bool,
     mclk_p0_active: bool,
+    mclk_restore_failed: bool,
     mclk_active_subp0: u8,
 }
 
@@ -855,9 +856,8 @@ impl Session {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
-        let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
-        let disabled = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false);
-        restored.and(disabled).map_err(errno)
+        clock.data().hardware.restore(&mut io, &mut self.transport).map_err(errno)?;
+        BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno)
     }
 
     #[inline(never)]
@@ -866,6 +866,9 @@ impl Session {
         request: Option<[u32; 5]>,
     ) -> Result<(), NvStatus> {
         let clock = clock.data();
+        if request.is_none() && clock.hardware.mclk_restore_failed {
+            return Ok(());
+        }
         let mut io = ProbeIo {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
@@ -985,6 +988,7 @@ impl<'a> RuntimeClock<'a> {
             core::ptr::addr_of_mut!((*hardware).mclk_gen).write(nv_rs_gp10x_mclk_p0_gen());
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_active_subp0).write(0);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(Slab::new());
@@ -1006,6 +1010,9 @@ impl Drop for RuntimeClock<'_> {
 
 impl ClockHardware<'_> {
     fn raise(&mut self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
         if self.raised {
             return Ok(());
         }
@@ -1040,7 +1047,7 @@ impl ClockHardware<'_> {
         }
         if unsafe { nv_rs_gp10x_mclk_p0() } == 3 {
             if let Err(error) = self.raise_mclk_p0(io, transport) {
-                self.restore(io, transport)?;
+                let _ = self.restore(io, transport);
                 return Err(error);
             }
         }
@@ -1050,44 +1057,44 @@ impl ClockHardware<'_> {
     }
 
     fn restore(&mut self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        if !self.mclk_p0_active && !self.voltage_changed && !self.clock_changed {
-            return Ok(());
-        }
-        self.raised = false;
-        let mclk_err = if self.mclk_p0_active {
-            self.restore_mclk_p8(io, transport).err()
-        } else {
-            None
-        };
-        let cv_res = if self.voltage_changed || self.clock_changed {
-            let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
-                self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-            let fll = self.fll;
-            let vid = &self.vid;
-            let baseline = self.baseline;
-            let mut ctx = (io, transport, packet);
-            gp107_clock_transition::restore_clock_and_voltage(
-                &mut ctx,
-                &mut self.clock_changed,
-                &mut self.voltage_changed,
-                |(io, transport, packet)| {
-                    BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
-                    io.note(0x4c47_01ae, 1);
-                    Ok(())
-                },
-                |(io, transport, packet)| {
-                    let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet)?;
-                    io.note(0x4c47_01a8, duty);
-                    Ok(())
-                },
-            )
-        } else {
-            Ok(())
-        };
-        match (mclk_err, cv_res) {
-            (Some(err), _) => Err(err),
-            (None, res) => res,
-        }
+        let transport_failed = transport.has_failed();
+        let mclk_p0_active = self.mclk_p0_active;
+        let fll = self.fll;
+        let vid = &self.vid;
+        let baseline = self.baseline;
+        let active_subp0 = self.mclk_active_subp0;
+        let seq_buf = &mut self.seq_buf;
+        let packet_buf = &mut self.packet;
+        let mclk_active_flag = &mut self.mclk_p0_active;
+        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag);
+        gp10x_mclk_p0::restore_mclk_clock_and_voltage(
+            &mut ctx,
+            transport_failed,
+            gp10x_mclk_p0::RestoreFlags {
+                mclk_restore_failed: &mut self.mclk_restore_failed,
+                mclk_p0_active,
+                clock_changed: &mut self.clock_changed,
+                voltage_changed: &mut self.voltage_changed,
+                raised: &mut self.raised,
+            },
+            |(io, transport, seq_buf, _, mclk_active_flag)| {
+                Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
+            },
+            |(io, transport, _, packet_buf, _)| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                io.note(0x4c47_01ae, 1);
+                Ok(())
+            },
+            |(io, transport, _, packet_buf, _)| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet)?;
+                io.note(0x4c47_01a8, duty);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1160,11 +1167,11 @@ impl ClockHardware<'_> {
     }
 
     #[inline(never)]
-    fn write_seq_words(
-        &mut self,
+    fn write_seq_words_in(
+        seq_buf: &mut ImageBuffer,
         build: impl FnOnce(&mut [u32]) -> Option<usize>,
     ) -> Result<usize, NvStatus> {
-        let bytes = self.seq_buf.bytes_mut();
+        let bytes = seq_buf.bytes_mut();
         let words_cap = bytes.len() / 4;
         // Safety: ImageBuffer is a page-aligned kernel allocation (4-byte aligned).
         let words = unsafe {
@@ -1174,18 +1181,29 @@ impl ClockHardware<'_> {
     }
 
     #[inline(never)]
-    fn run_seq_words(
+    fn write_seq_words(
         &mut self,
+        build: impl FnOnce(&mut [u32]) -> Option<usize>,
+    ) -> Result<usize, NvStatus> {
+        Self::write_seq_words_in(&mut self.seq_buf, build)
+    }
+
+    #[inline(never)]
+    fn run_seq_words_in(
+        seq_buf: &ImageBuffer,
         io: &mut ProbeIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
         word_count: usize,
     ) -> Result<NvStatus, NvStatus> {
         use pmu_fbq::Io;
+        if transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
         let byte_len = word_count * 4;
         if byte_len == 0 || byte_len > gp10x_mclk_p0::SEQ_MAX_BYTES {
             return Err(INVALID_STATE);
         }
-        let bytes = &self.seq_buf.bytes()[..byte_len];
+        let bytes = &seq_buf.bytes()[..byte_len];
         io.surface_write(gp10x_mclk_p0::SEQ_SURFACE_OFFSET, bytes)?;
         let mut rpc = gp10x_mclk_p0::build_seq_rpc(byte_len as u32);
         let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
@@ -1196,6 +1214,19 @@ impl ClockHardware<'_> {
             return Err(status);
         }
         Ok(status)
+    }
+
+    #[inline(never)]
+    fn run_seq_words(
+        &mut self,
+        io: &mut ProbeIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        word_count: usize,
+    ) -> Result<NvStatus, NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        Self::run_seq_words_in(&self.seq_buf, io, transport, word_count)
     }
 
     #[inline(never)]
@@ -1222,6 +1253,9 @@ impl ClockHardware<'_> {
         io: &mut ProbeIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
         if self.mclk_init_done {
             return Ok(());
         }
@@ -1257,6 +1291,9 @@ impl ClockHardware<'_> {
         io: &mut ProbeIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
         if self.mclk_p0_active {
             return Ok(());
         }
@@ -1307,21 +1344,26 @@ impl ClockHardware<'_> {
             Ok(())
         })();
         if let Err(err) = res {
+            self.mclk_restore_failed = true;
             io.note(0x4c47_01df, err.0);
         }
         res
     }
 
     #[inline(never)]
-    fn restore_mclk_p8(
-        &mut self,
+    fn restore_mclk_p8_inner(
         io: &mut ProbeIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
+        seq_buf: &mut ImageBuffer,
+        active_subp0: u8,
+        mclk_p0_active: &mut bool,
     ) -> Result<(), NvStatus> {
-        if !self.mclk_p0_active {
+        if transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        if !*mclk_p0_active {
             return Ok(());
         }
-        let active_subp0 = self.mclk_active_subp0;
         let res: Result<(), NvStatus> = (|| {
             // Phase D1: P0 (5508 MHz) -> P5 (810 MHz) (0x137300 at L1044177).
             // Evidence class: original-driver mmiotrace observation
@@ -1331,10 +1373,10 @@ impl ClockHardware<'_> {
             io.write_register(0x0013_7300, 0x2000_0103)?;
             let pad_b08 = io.register(0x009a_0b08)?;
             let pad_b18 = io.register(0x009a_0b18)?;
-            let n3 = self.write_seq_words(|w| {
+            let n3 = Self::write_seq_words_in(seq_buf, |w| {
                 gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
             })?;
-            self.run_seq_words(io, transport, n3)?;
+            Self::run_seq_words_in(seq_buf, io, transport, n3)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
             Self::write_fbpa_050_all(io, true)?;
             Self::log_mclk_snapshot(io, 0x0303)?;
@@ -1345,16 +1387,40 @@ impl ClockHardware<'_> {
             Self::write_fbpa_050_all(io, false)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             io.write_register(0x0013_7300, 0x2000_0103)?;
-            let n4 = self.write_seq_words(|w| gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w))?;
-            self.run_seq_words(io, transport, n4)?;
+            let n4 = Self::write_seq_words_in(seq_buf, |w| {
+                gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w)
+            })?;
+            Self::run_seq_words_in(seq_buf, io, transport, n4)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             Self::write_fbpa_050_all(io, false)?;
-            self.mclk_p0_active = false;
+            *mclk_p0_active = false;
             Self::log_mclk_snapshot(io, 0x0304)?;
             Ok(())
         })();
         if let Err(err) = res {
             io.note(0x4c47_01df, err.0 | 0x8000_0000);
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn restore_mclk_p8(
+        &mut self,
+        io: &mut ProbeIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        let res = Self::restore_mclk_p8_inner(
+            io,
+            transport,
+            &mut self.seq_buf,
+            self.mclk_active_subp0,
+            &mut self.mclk_p0_active,
+        );
+        if res.is_err() {
+            self.mclk_restore_failed = true;
         }
         res
     }
@@ -1366,6 +1432,9 @@ impl ClockHardware<'_> {
         transport: &mut pmu_fbq::Transport,
         mode: u32,
     ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
         let res = match mode {
             0 => self.restore_mclk_p8(io, transport),
             1 => {
