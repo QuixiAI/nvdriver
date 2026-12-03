@@ -37,6 +37,12 @@ DEF_RE = re.compile(
 )
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+IMPORT_RE = re.compile(r"^[ 	]*(?:pub(?:\s*\([^)]*\))?\s+)?use\b[^;]*;", re.MULTILINE)
+
+
+def omit_imports(lines):
+    return IMPORT_RE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), "\n".join(lines)).split("\n")
+
 
 def test_mask(lines, structural=None):
     """True for lines inside a `#[cfg(test)]` item, tracked by structural tokens."""
@@ -60,7 +66,7 @@ def scan(root: Path):
     for path, lines, uncommented, structural, mask in sources:
         if production_exclusion(path, lines, fixtures, root):
             continue
-        for i, tokens in enumerate(structural):
+        for i, tokens in enumerate(omit_imports(structural)):
             stripped = tokens.strip()
             if mask[i] or not stripped or stripped.startswith(("#!", "use ", "pub use")):
                 continue

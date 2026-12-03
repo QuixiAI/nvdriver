@@ -125,9 +125,8 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual((captures / "sample.stderr").read_text(), "")
             failed_logs = list(captures.glob("sample.failed.*/stderr"))
             self.assertEqual(len(failed_logs), 3)
-            self.assertIn("error\n", [path.read_text() for path in failed_logs])
-            self.assertTrue(any(str(path).endswith(rejected.stderr.decode().strip().split(" and ")[-1].rstrip(")"))
-                                for path in failed_logs))
+            rejected_log = next(path for path in failed_logs if path.read_text() == "error\n")
+            self.assertIn(str(rejected_log.relative_to(work)), rejected.stderr.decode())
             self.assertEqual(list(captures.glob(".capture.*")), [])
 
 

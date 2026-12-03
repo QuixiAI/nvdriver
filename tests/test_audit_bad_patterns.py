@@ -287,6 +287,74 @@ class AuditBadPatternsTests(unittest.TestCase):
                 [(11, "unpinned git"), (13, "wildcard"), (20, "unpinned git")],
             )
 
+    def test_typed_bindings_and_conversion_assignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("""fn demo() {
+    let _: Result<(), u32> = write();
+    let _ignored: Result<(), u32> = write();
+    let _: Result<(), u32> = write()?;
+    let _guard: Guard = lock();
+    let value: Option<u32> = read().ok();
+    consume(value);
+    fields[index] = read().ok();
+    read().ok();
+}
+""")
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([h[2] for h in hits if h[0] == "B"], [2, 9, 3])
+
+    def test_cfg_test_in_multiline_all_and_any(self):
+        lines = [
+            "#[cfg(all(", "    unix,", "    all(debug_assertions, test),", "))]",
+            "mod hidden {", '    panic!("test only");', "}",
+            "#[cfg(any(unix, test))]", 'fn prod() { panic!("production"); }',
+        ]
+        mask = abp.test_mask(lines)
+        self.assertEqual(mask, [True] * 7 + [False, False])
+
+    def test_module_declared_in_production_and_included_by_test_stays_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            (src / "wrapper").mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                'mod wrapper { mod shared; }\n'
+                '#[cfg(test)]\nmod tests { include!("wrapper/shared.rs"); include!("fixture.rs"); }\n'
+            )
+            (src / "wrapper/shared.rs").write_text("fn demo() { panic!(); }\n")
+            (src / "fixture.rs").write_text("fn fixture() { panic!(); }\n")
+            _, hits, stats = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([h[1] for h in hits if h[0] == "P"], ["src/nvidia/src/wrapper/shared.rs"])
+            self.assertEqual(stats["skipped_fixtures"], 1)
+
+    def test_reachability_ignores_restricted_and_multiline_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "pub fn restricted() {}\npub fn multiline() {}\npub fn mentioned() {}\n"
+                "pub(crate) use crate::restricted as alias;\n"
+                "use crate::{\n  multiline,\n  mentioned\n};\n"
+                "fn consumer() { remember(mentioned); }\n"
+            )
+            self.assertEqual([name for name, _, _ in reachability.scan(root)], ["multiline", "restricted"])
+
+    def test_cargo_checks_workspace_and_target_dependencies_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "Cargo.toml"
+            manifest.write_text(
+                '[package.metadata.audit]\npattern = "*"\nexample = { git = "https://example.com" }\n'
+                '[workspace.dependencies]\nworkspace_wild = "*"\n'
+                "[target.'cfg(unix)'.dev-dependencies.demo]\nversion = \"*\"\n"
+            )
+            hits = abp.scan_cargo_manifest(manifest, root=root)
+            self.assertEqual([hit[2] for hit in hits], [5, 7])
+
     def test_baseline_multiset_counts_preserved_in_section_and_summary(self):
         hits = [
             ("B", "src/a.rs", 10, "let _ = work();", r"let[ \t]+_[ \t]*="),

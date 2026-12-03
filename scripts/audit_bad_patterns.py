@@ -35,6 +35,14 @@ TEST_SUPPORT = {
     "src/nvidia/src/gpu/engine_live_support.rs",
 }
 
+LET_TYPE = r"(?:[ \t]*:[^=;\n]+)?"
+DISCARD_BINDING = r"\blet[ \t]+_" + LET_TYPE + r"[ \t]*=(?!=)"
+NAMED_DISCARD_BINDING = re.compile(r"\blet[ \t]+_[A-Za-z0-9_]+" + LET_TYPE + r"[ \t]*=(?!=)")
+ASSIGNED_CONVERSION = re.compile(
+    r"\blet[ \t]+(?:mut[ \t]+)?[A-Za-z_]\w*" + LET_TYPE
+    + r"[ \t]*=(?!=)|(?:^|[;{\n])[ \t]*[A-Za-z_]\w*(?:\.\w+|\[[^;=\n]+\])*[ \t]*=(?!=)"
+)
+
 SECTIONS = {
     "P": [
         r"\.unwrap\(\)", r"\.expect\(", r"\.unwrap_or_default\(\)",
@@ -43,7 +51,7 @@ SECTIONS = {
         r"\btodo\s*!\s*[(\[{]", r"\bunimplemented\s*!\s*[(\[{]",
     ],
     "B": [
-        r"let[ \t]+_[ \t]*=",
+        DISCARD_BINDING,
         r"if[ \t]+let[ \t]+Ok\(",
         r"while[ \t]+let[ \t]+Ok\(",
         r"Err\(_[A-Za-z0-9_]*\)",
@@ -67,9 +75,7 @@ SECTIONS = {
 COMPILED = {k: [re.compile(p) for p in v] for k, v in SECTIONS.items()}
 STRICT_SECTIONS = ("P", "B", "U", "C", "Q")
 
-CFG_TEST_RE = re.compile(
-    r"#\s*\[\s*cfg\s*\(\s*(?:test\s*\)\s*\]|all\s*\(\s*test\b[^]]*\])"
-)
+CFG_RE = re.compile(r"#\s*\[\s*cfg\s*\((?P<predicate>[^]]*)\)\s*\]")
 IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_']")
 KEEPALIVE_CALLEE_RE = re.compile(
     r"(?:(?:^|::|\.)[A-Za-z0-9_]*(?:guard|Guard)|Guard::[A-Za-z0-9_]+|(?:^|::|\.)lock)$"
@@ -238,6 +244,42 @@ def lex_rust_lines(lines) -> tuple[list[str], list[str]]:
     return uncommented, structural
 
 
+def cfg_requires_test(predicate):
+    """Return true if the predicate is test or has a test-only conjunct."""
+    predicate = predicate.strip().rstrip(",").strip()
+    if predicate == "test":
+        return True
+    group = re.fullmatch(r"all\s*\((.*)\)", predicate, re.DOTALL)
+    if not group:
+        return False
+    inner = group[1]
+    depth = start = 0
+    for index, char in enumerate(inner):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            if cfg_requires_test(inner[start:index]):
+                return True
+            start = index + 1
+    return cfg_requires_test(inner[start:])
+
+
+def test_attributes(structural):
+    """Map required-test attribute starts to their ends, across lines."""
+    offsets = [0]
+    for line in structural:
+        offsets.append(offsets[-1] + len(line) + 1)
+    positions = {}
+    for attr in CFG_RE.finditer("\n".join(structural)):
+        if cfg_requires_test(attr["predicate"]):
+            start = bisect_right(offsets, attr.start()) - 1
+            end = bisect_right(offsets, attr.end()) - 1
+            positions[(start, attr.start() - offsets[start])] = (end, attr.end() - offsets[end])
+    return positions
+
+
 def test_mask(lines, structural=None):
     """True for lines inside a #[cfg(test)] item, tracked by structural tokens.
 
@@ -253,19 +295,27 @@ def test_mask(lines, structural=None):
     in_test = False
     test_depth = 0
     pending = False
+    attributes = test_attributes(structural)
+    skip_line = skip_col = 0
 
     for i, sline in enumerate(structural):
+        if i < skip_line:
+            mask[i] = True
+            continue
         line_masked = in_test or pending
-        k = 0
+        k = skip_col if i == skip_line else 0
         n = len(sline)
         while k < n:
             if not in_test and not pending:
-                m = CFG_TEST_RE.match(sline, k)
-                if m:
+                attr_end = attributes.get((i, k))
+                if attr_end:
                     pending = True
                     if not sline[:k].strip():
                         line_masked = True
-                    k = m.end()
+                    skip_line, skip_col = attr_end
+                    if i != skip_line:
+                        break
+                    k = skip_col
                     continue
             ch = sline[k]
             if ch in "([":
@@ -454,6 +504,35 @@ def follow_includes(edges, roots, *, include_test_edges):
     return reached
 
 
+MODULE_EDGE_RE = re.compile(r"\bmod\s+([A-Za-z_]\w*)\s*([;{])|[{}]")
+
+
+def module_edges(path, structural, mask):
+    """Resolve conventional Rust module paths, including inline parents."""
+    directory = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
+    depth = 0
+    parents = []
+    for index, line in enumerate(structural):
+        for token in MODULE_EDGE_RE.finditer(line):
+            name, delimiter = token.groups()
+            if delimiter == ";":
+                if not mask[index]:
+                    base = parents[-1][1] if parents else directory
+                    for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
+                        if candidate.is_file():
+                            yield candidate.resolve()
+            elif delimiter == "{":
+                depth += 1
+                base = parents[-1][1] if parents else directory
+                parents.append((depth, base / name))
+            elif token[0] == "{":
+                depth += 1
+            else:
+                if parents and parents[-1][0] == depth:
+                    parents.pop()
+                depth -= 1
+
+
 def test_fixtures(sources, root: Path = ROOT):
     """Return files included only from test code."""
     edges = defaultdict(list)
@@ -465,6 +544,9 @@ def test_fixtures(sources, root: Path = ROOT):
         is_test = is_test_file(path) or source in TEST_SUPPORT
         if not is_test:
             production_sources.add(source)
+            for target in module_edges(path, structural, mask):
+                if target.is_relative_to(root):
+                    edges[source].append((target.relative_to(root).as_posix(), False))
         if not any("include" in tokens for tokens in structural):
             continue
 
@@ -582,6 +664,12 @@ TOML_WILDCARD_KV_RE = re.compile(
 )
 
 
+TOML_DEPENDENCY_SECTION = re.compile(
+    r"""^\s*\[\s*(?:(?:workspace|target\s*\.\s*(?:'[^']*'|"[^"]*"|[\w-]+))\s*\.\s*)?"""
+    r"""(?:dependencies|dev-dependencies|build-dependencies)(?:\s*\.\s*(?:'[^']+'|"[^"]+"|[\w-]+))?\s*\]\s*$"""
+)
+
+
 def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
     """Check `Cargo.toml` for wildcard versions and unpinned `git` dependencies
     across both single/multi-line inline tables and `[...]` table sections."""
@@ -591,6 +679,7 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
 
     q_hits = []
     brace_depth = 0
+    in_dependencies = False
     inline_entries: list[tuple[int, str, str]] = []
     section_entries: list[tuple[int, str, str]] = []
 
@@ -619,11 +708,14 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
         inline_entries.clear()
 
     for lineno, (raw, cl) in enumerate(zip(raw_lines, clean_lines), 1):
+        if brace_depth == 0 and cl.lstrip().startswith("["):
+            flush_section()
+            in_dependencies = bool(TOML_DEPENDENCY_SECTION.fullmatch(cl))
+            continue
+        if not in_dependencies:
+            continue
         delta = _brace_delta_outside_toml_strings(cl)
         if brace_depth == 0 and "{" not in cl:
-            if re.match(r"^[ \t]*\[", cl):
-                flush_section()
-                continue
             section_entries.append((lineno, cl, raw))
         else:
             inline_entries.append((lineno, cl, raw))
@@ -670,7 +762,7 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                     # not a swallow.
                     if section == "B":
                         if pat.pattern in (
-                            r"let[ \t]+_[ \t]*=",
+                            DISCARD_BINDING,
                         ) and propagates_result(structural, i, ";"):
                             continue
                         if pat.pattern in (
@@ -686,17 +778,12 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                             # discards.
                             first, last = statement_span(structural, i)
                             stmt = "\n".join(structural[first : last + 1])
-                            if re.search(
-                                r"(let[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*=[^=]"
-                                r"|self\.[A-Za-z_0-9.]+[ \t]*=[^=])",
-                                stmt,
-                            ):
+                            if ASSIGNED_CONVERSION.search(stmt):
                                 continue
                     by_pattern[section][pat.pattern] += 1
                     hits.append((section, rel_posix, i + 1, line.strip(), pat.pattern))
 
     # Named `let _uned = ...` binding (excluding the RAII guard idiom).
-    named = re.compile(r"let[ \t]+_[A-Za-z0-9_]+[ \t]*=")
     for rel_posix, lines, uncommented, structural, mask in scoped_files:
         for i, line in enumerate(lines):
             tokens = structural[i]
@@ -707,7 +794,7 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
             # a discard. Match guard/lock calls in the RHS expression rather than
             # searching the binding name or comments.
             if (
-                named.search(tokens)
+                NAMED_DISCARD_BINDING.search(tokens)
                 and not is_keepalive_expr(structural, i)
                 and not propagates_result(structural, i, ";")
             ):
