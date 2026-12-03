@@ -1074,7 +1074,9 @@ impl LiveEngine {
                 self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
             }
             self.flush_bus();
-            self.flush_tlb(pde3);
+            if !self.flush_tlb(pde3) {
+                return None;
+            }
             return Some(());
         }
         // PTE flags: VALID=1, VID=0<<1 or SYS_COH=2<<1, VOL=1<<3 for sysmem.
@@ -1104,7 +1106,27 @@ impl LiveEngine {
             mapped += chunk;
         }
         self.flush_bus();
-        self.flush_tlb(pde3);
+        if !self.flush_tlb(pde3) {
+            // Best-effort clear of written PTEs before reporting TLB flush failure.
+            let mut cleared = 0u64;
+            while cleared < total_pages {
+                let va = va_base + cleared * 0x1000;
+                let slot = (va >> 21) & 0xff;
+                let pte_start = (va >> 12) & 0x1ff;
+                let chunk = (512 - pte_start).min(total_pages - cleared);
+                let pde0_entry_addr = pde0 + slot * 16 + 8;
+                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
+                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
+                if (existing & 0x3) == 2 {
+                    let pte4k = (existing >> 8) << 12;
+                    for i in 0..chunk {
+                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                    }
+                }
+                cleared += chunk;
+            }
+            return None;
+        }
         Some(())
     }
 
@@ -1148,7 +1170,27 @@ impl LiveEngine {
             mapped += chunk;
         }
         self.flush_bus();
-        self.flush_tlb(pde3);
+        if !self.flush_tlb(pde3) {
+            // Best-effort clear of written PTEs before reporting TLB flush failure.
+            let mut cleared = 0u64;
+            while cleared < total_pages {
+                let va = va_base + cleared * 0x1000;
+                let slot = (va >> 21) & 0xff;
+                let pte_start = (va >> 12) & 0x1ff;
+                let chunk = (512 - pte_start).min(total_pages - cleared);
+                let pde0_entry_addr = pde0 + slot * 16 + 8;
+                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
+                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
+                if (existing & 0x3) == 2 {
+                    let pte4k = (existing >> 8) << 12;
+                    for i in 0..chunk {
+                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                    }
+                }
+                cleared += chunk;
+            }
+            return None;
+        }
         Some(())
     }
 
@@ -1231,7 +1273,10 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        self.flush_tlb(pde3);
+        if !self.flush_tlb(pde3) {
+            self.unmap_rm_default_vram(va_base, page_count * 0x1000);
+            return None;
+        }
         Some(())
     }
 
@@ -1280,7 +1325,7 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        self.flush_tlb(pde3);
+        let _ = self.flush_tlb(pde3);
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
@@ -1326,7 +1371,10 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        self.flush_tlb(pde3);
+        if !self.flush_tlb(pde3) {
+            self.unmap_rm_default_vram(va_base, page_count * 0x1000);
+            return None;
+        }
         Some(())
     }
 
@@ -1507,9 +1555,9 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        self.flush_tlb(old_pde3);
+        let _ = self.flush_tlb(old_pde3);
         if vidmem {
-            self.flush_tlb(new_pde3);
+            let _ = self.flush_tlb(new_pde3);
         }
     }
 
@@ -1597,7 +1645,7 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        self.flush_tlb(pde3);
+        let _ = self.flush_tlb(pde3);
     }
 
     /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
@@ -1959,37 +2007,48 @@ impl LiveEngine {
         }
         self.bar1_ext_pde1 = pde1;
         self.bar1_ext_dir_end = max_dir;
-        // what the installed directories map from VRAM 0 (a failed allocation ends the loop early); none installed:
-        // 0, bar1_bringup's window applies
-        self.bar1_ext_bytes = if max_dir > 4 {
-            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
-        } else {
-            0
-        };
+        self.bar1_ext_bytes = 0;
         self.flush_bus();
         // Invalidate BAR1 MMU TLB (VID_MEM PDB aperture = 0, INVALIDATE_ENTRIES = 0x8000_00c5).
+        let mut ready = false;
         for _ in 0..10_000 {
             let v = self.rd32(0x10_0c80);
             if v == u32::MAX {
                 return;
             }
             if v & 0x00ff_0000 != 0 {
+                ready = true;
                 break;
             }
+        }
+        if !ready {
+            return;
         }
         self.wr32(MMU_INVALIDATE_PDB_REG, ((pde3 >> 12) as u32) << 4);
         self.wr32(MMU_INVALIDATE_UPPER_REG, ((pde3 >> 40) & 0xf_ffff) as u32);
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
+        let mut acked = false;
         for _ in 0..10_000 {
             let v = self.rd32(0x10_0c80);
             if v == u32::MAX {
                 return;
             }
             if v & 0x8000 != 0 {
+                acked = true;
                 break;
             }
         }
+        if !acked {
+            return;
+        }
         self.flush_bus();
+        // Publish extended BAR1 extent only after invalidation completes so peer P2P
+        // never observes an uninvalidated translation.
+        self.bar1_ext_bytes = if max_dir > 4 {
+            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
+        } else {
+            0
+        };
         let mapped_mib = ((u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base) >> 20;
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_EXTEND, mapped_mib as u32) };
     }
@@ -2104,7 +2163,10 @@ impl LiveEngine {
         self.pramin_write32(inst_vram + 0x220, mb_vram as u32);
         self.pramin_write32(inst_vram + 0x224, (mb_vram >> 32) as u32);
         self.flush_bus();
-        self.flush_tlb(pde3);
+        if !self.flush_tlb(pde3) {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
+            return;
+        }
 
         let Ok(bind_word) = nv_rs_core::fifo::ccsr_binding(inst_vram, Aperture::Video) else {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 7) };
@@ -2760,9 +2822,10 @@ impl LiveEngine {
     /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`).
     /// - Volta (`GV100`): existing exact GV100 sequence (unchanged).
     #[inline(never)]
-    pub fn flush_tlb(&mut self, pdb_phys: u64) {
+    #[must_use]
+    pub fn flush_tlb(&mut self, pdb_phys: u64) -> bool {
         if !self.active || pdb_phys == 0 {
-            return;
+            return false;
         }
         let pdb_in_vram = pdb_phys >= self.vram_floor
             && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
@@ -2779,10 +2842,17 @@ impl LiveEngine {
                     ack_type: 1,
                 });
                 for op in ops {
-                    self.exec_legacy_mmio(op);
+                    if let MmioOp::Poll32 { mask, expect, .. } = op {
+                        let v = self.exec_legacy_mmio(op);
+                        if v == u32::MAX || (v & mask) != expect {
+                            return false;
+                        }
+                    } else {
+                        self.exec_legacy_mmio(op);
+                    }
                 }
                 self.flush_bus();
-                return;
+                return true;
             }
             EngineArchMode::Pascal(_) => {
                 let ops =
@@ -2797,39 +2867,57 @@ impl LiveEngine {
                         cache_level: 0,
                     });
                 for op in ops {
-                    self.exec_legacy_mmio(op);
+                    if let MmioOp::Poll32 { mask, expect, .. } = op {
+                        let v = self.exec_legacy_mmio(op);
+                        if v == u32::MAX || (v & mask) != expect {
+                            return false;
+                        }
+                    } else {
+                        self.exec_legacy_mmio(op);
+                    }
                 }
                 self.flush_bus();
-                return;
+                return true;
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
+        let mut ready = false;
         for _ in 0..10_000 {
             let v = self.rd32(0x10_0c80);
             if v == u32::MAX {
-                return;
+                return false;
             }
             if v & 0x00ff_0000 != 0 {
+                ready = true;
                 break;
             }
+        }
+        if !ready {
+            return false;
         }
         let lo = (((pdb_phys >> 12) as u32) << 4) | 0x2;
         let hi = ((pdb_phys >> 40) & 0xf_ffff) as u32;
         self.wr32(0x10_0cb8, lo);
         self.wr32(0x10_0cec, hi);
         self.wr32(0x10_0cbc, 0x8000_00c3);
+        let mut acked = false;
         for _ in 0..10_000 {
             let v = self.rd32(0x10_0c80);
             if v == u32::MAX {
-                return;
+                return false;
             }
             if v & 0x8000 != 0 {
+                acked = true;
                 break;
             }
+        }
+        if !acked {
+            return false;
         }
         // GV100 requires 2 post-invalidate membars to flush HSHUB (`uvm_volta.c:73-76`, bug 1975028).
         self.flush_bus();
         self.flush_bus();
+        true
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.
@@ -4529,8 +4617,12 @@ impl Engine for LiveEngine {
                 let pte_idx = (va >> 12) & 0x1ff;
                 self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
                 self.flush_bus();
-                self.flush_tlb(pde3);
-                (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                if self.flush_tlb(pde3) {
+                    (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                } else {
+                    self.pramin_write64(pte4k + pte_idx * 8, 0);
+                    ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                }
             } else {
                 ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
             }
@@ -5584,12 +5676,12 @@ impl LiveEnginePool {
         }
         if gpu_id != 0 {
             if let Some(eng) = self.by_gpu_mut(gpu_id) {
-                eng.flush_tlb(pdb_phys);
+                let _ = eng.flush_tlb(pdb_phys);
             }
         } else {
             for eng in self.engines.iter_mut() {
                 if eng.active {
-                    eng.flush_tlb(pdb_phys);
+                    let _ = eng.flush_tlb(pdb_phys);
                 }
             }
         }
