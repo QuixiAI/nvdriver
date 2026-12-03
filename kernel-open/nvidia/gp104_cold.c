@@ -859,6 +859,16 @@ static struct pci_driver gp104_cold_driver = {
     },
 };
 
+bool nv_rs_gp104_same_owner_options_valid(void)
+{
+    if (gp104_same_owner_fecs_probe && !gp104_same_owner_signed_acr)
+        return false;
+    if (gp104_same_owner_signed_acr &&
+        (!nv_rs_gp104_same_owner_enabled() || !nv_rs_gp104_scratch_preflight_mb()))
+        return false;
+    return true;
+}
+
 bool nv_rs_gp104_cold_enabled(void)
 {
     return gp104_vfio_target[0] != '\0';
