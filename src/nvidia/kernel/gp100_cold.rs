@@ -119,7 +119,11 @@ impl OwnedBar0Transport for Live<'_> {
         unsafe { nv_rs_gp100_cold_dma_active(self.ctx) }
     }
     fn read_prom(&mut self, d: &mut [u8; PROM_BYTES]) -> Result<(), Self::Error> {
-        d.copy_from_slice(self.rom);
+        let mut i = 0;
+        while i < PROM_BYTES {
+            d[i] = unsafe { self.rom.as_ptr().add(i).read_volatile() };
+            i += 1;
+        }
         Ok(())
     }
     fn prom_sha256(&mut self, s: &[u8; PROM_BYTES]) -> Result<[u8; 32], Self::Error> {

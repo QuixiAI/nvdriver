@@ -165,6 +165,17 @@ fn validate_state<E>(s: PhysicalState, cold: bool) -> Result<(), Error<E>> {
 }
 
 impl<T: OwnedBar0Transport> Attempt<T> {
+    fn digest_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        let mut i = 0;
+        while i < 32 {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     fn preflight(&mut self, scratch: &mut [u8; PROM_BYTES]) -> Result<Inspection, Error<T::Error>> {
         if !self.transport.owner_live() {
             return Err(Error::OwnerLost);
@@ -178,13 +189,14 @@ impl<T: OwnedBar0Transport> Attempt<T> {
         }
         self.transport.read_prom(scratch).map_err(Error::Prom)?;
         let digest = self.transport.prom_sha256(scratch).map_err(Error::Prom)?;
-        if digest != EXPECTED_PROM_SHA256 {
+        if !Self::digest_equal(&digest, &EXPECTED_PROM_SHA256) {
             return Err(Error::PromDigest(digest));
         }
-        gp100_vbios_devinit::parse(scratch).map_err(Error::PromParse)?;
+        let mut plan = gp100_vbios_devinit::empty_plan(scratch);
+        gp100_vbios_devinit::parse_into(scratch, &mut plan).map_err(Error::PromParse)?;
         self.transport.read_prom(scratch).map_err(Error::Prom)?;
         let second = self.transport.prom_sha256(scratch).map_err(Error::Prom)?;
-        if second != digest {
+        if !Self::digest_equal(&second, &digest) {
             return Err(Error::PromDigest(second));
         }
         let a = self.transport.physical_state().map_err(Error::StateRead)?;

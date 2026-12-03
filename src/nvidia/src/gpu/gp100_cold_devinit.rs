@@ -127,12 +127,18 @@ fn validate(plan: &LoadPlan<'_>) -> Result<(), PlanError> {
 }
 
 fn validate_upload(exact: Region<'_>, upload: Region<'_>) -> Result<(), PlanError> {
+    let mut prefix_matches = upload.bytes.len() >= exact.bytes.len();
+    let mut index = 0;
+    while prefix_matches && index < exact.bytes.len() {
+        prefix_matches = upload.bytes[index] == exact.bytes[index];
+        index += 1;
+    }
     if upload.bytes.is_empty()
         || upload.bytes.len() & 3 != 0
         || upload.logical != exact.logical
         || upload.physical != exact.physical
         || upload.bytes.len() != (exact.bytes.len() + 3) & !3
-        || !upload.bytes.starts_with(exact.bytes)
+        || !prefix_matches
     {
         return Err(PlanError::DestinationOverflow);
     }
@@ -140,11 +146,15 @@ fn validate_upload(exact: Region<'_>, upload: Region<'_>) -> Result<(), PlanErro
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    let mut raw = [0u8; 4];
-    if let Some(part) = bytes.get(offset..bytes.len().min(offset + 4)) {
-        raw[..part.len()].copy_from_slice(part);
+    let mut value = 0u32;
+    let mut byte = 0;
+    while byte < 4 {
+        if let Some(current) = bytes.get(offset + byte) {
+            value |= u32::from(*current) << (byte * 8);
+        }
+        byte += 1;
     }
-    u32::from_le_bytes(raw)
+    value
 }
 
 #[inline(never)]
@@ -228,18 +238,11 @@ fn argument_destination<T: Transport>(
     Ok(destination)
 }
 
-pub fn run<T: Transport>(
-    rom: &[u8],
-    post: PostState,
+#[inline(never)]
+fn run_devinit<T: Transport>(
     transport: &mut T,
+    plan: &gp100_vbios_devinit::LoadPlan<'_>,
 ) -> Result<(), RunError<T::Error>> {
-    transport.phase(Phase::Validate);
-    if post != PostState::Required {
-        return Err(RunError::WrongPost);
-    }
-    let plan = gp100_vbios_devinit::parse(rom).map_err(RunError::Prom)?;
-    validate(&plan).map_err(RunError::BadPlan)?;
-
     transport.phase(Phase::DevinitReset);
     transport.reset_pmu().map_err(|error| RunError::Transport {
         phase: Phase::DevinitReset,
@@ -305,6 +308,14 @@ pub fn run<T: Transport>(
             })?;
     }
 
+    Ok(())
+}
+
+#[inline(never)]
+fn run_pre_os<T: Transport>(
+    transport: &mut T,
+    plan: &gp100_vbios_devinit::LoadPlan<'_>,
+) -> Result<(), RunError<T::Error>> {
     transport.phase(Phase::PreOsReset);
     transport.reset_pmu().map_err(|error| RunError::Transport {
         phase: Phase::PreOsReset,
@@ -321,6 +332,23 @@ pub fn run<T: Transport>(
         })?;
     transport.phase(Phase::Complete);
     Ok(())
+}
+
+#[inline(never)]
+pub fn run<T: Transport>(
+    rom: &[u8],
+    post: PostState,
+    transport: &mut T,
+) -> Result<(), RunError<T::Error>> {
+    transport.phase(Phase::Validate);
+    if post != PostState::Required {
+        return Err(RunError::WrongPost);
+    }
+    let mut plan = gp100_vbios_devinit::empty_plan(rom);
+    gp100_vbios_devinit::parse_into(rom, &mut plan).map_err(RunError::Prom)?;
+    validate(&plan).map_err(RunError::BadPlan)?;
+    run_devinit(transport, &plan)?;
+    run_pre_os(transport, &plan)
 }
 
 #[cfg(test)]
