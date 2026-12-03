@@ -67,16 +67,18 @@ use nv_rs_core::{
         falcon_ls_start as ls, fecs_mailbox,
         firmware_pack::Pack,
         firmware_unpack::{self, Workspace},
-        gr_fecs_start as fecs, gr_level, gv100_pmu_tables, intr_table, level_guard,
-        nvdec_hs_inputs as constructed, nvdec_hs_run as flcn, pmgr_i2c, pmu_bar2, pmu_events,
-        pmu_fbq, pmu_irq_service, pmu_level, pmu_init_groups, pmu_ls_start, pmu_objvolt, pmu_pmgr,
-        pmu_surface_size, pmu_unload,
+        gr_fecs_start as fecs, gr_level, intr_table, level_guard, nvdec_hs_inputs as constructed,
+        nvdec_hs_run as flcn, pmgr_i2c, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service, pmu_level,
+        pmu_init_groups, pmu_ls_start, pmu_objvolt, pmu_pmgr, pmu_surface_size, pmu_unload,
         pmu_volt,
         registers::RegisterIo,
-        rom, rom_bit, rom_descriptors, wpr_blob, RuntimeVariant,
+        wpr_blob,
     },
     mmu::{bar2_setup, engine_discovery::EngineRecord, placement},
 };
+// #136 power path: only built outside the EDU guest, like the code that uses it.
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, rom_descriptors, RuntimeVariant};
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);

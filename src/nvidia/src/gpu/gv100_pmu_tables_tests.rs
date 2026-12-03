@@ -56,18 +56,91 @@ fn refuses_an_empty_image_without_panicking() {
     assert!(Vbios::new(&rom, 0, 0, 0).is_none());
 }
 
+/// A pseudo-random VBIOS whose BIT 'P' slots (and the DCB I2C device table) point at
+/// in-ROM tables with small headers, so the serializers run on junk entries. Bytes lean
+/// towards small values so entry types hit the cases the serializers handle.
+fn random_rom(seed: u64) -> Vec<u8> {
+    const LEN: usize = 0x4000;
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut rom = vec![0u8; LEN];
+    for b in rom.iter_mut() {
+        let r = next();
+        *b = if r & 1 == 0 {
+            (r >> 8) as u8 % 8
+        } else {
+            (r >> 8) as u8
+        };
+    }
+    // BIT header at 0 (12 bytes, 6-byte tokens, one token): 'P' v2, 0x70 bytes at 0x40.
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    // DCB at 0x20; its I2C device table pointer (+0x12) is the eleventh table below.
+    rom[0x36..0x38].copy_from_slice(&0x20u16.to_le_bytes());
+    let slots = [0x00, 0x20, 0x28, 0x2c, 0x38, 0x3c, 0x40, 0x44, 0x4c, 0x6c];
+    let mut k = 0;
+    while k <= slots.len() {
+        let at = 0x100 + k * 0x600;
+        if k < slots.len() {
+            let p = 0x40 + slots[k];
+            rom[p..p + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        } else {
+            rom[0x32..0x34].copy_from_slice(&(at as u16).to_le_bytes());
+        }
+        // Header: size 6..=9, then sizes and counts that pass the guards most of the time.
+        let r = next();
+        rom[at + 1] = 6 + (r % 4) as u8;
+        let mut j = 2;
+        while j < 6 {
+            rom[at + j] = (next() % 48) as u8;
+            j += 1;
+        }
+        k += 1;
+    }
+    rom
+}
+
+/// Junk VBIOS tables: every group is refused or written inside its region, never a
+/// panic (an overflowing offset or shift panics here, as tests build with overflow
+/// checks), and every serializer really writes on some inputs, so the check is live.
 #[test]
 fn writes_stay_inside_each_region() {
-    // A BIT header with one 'P' v2 token pointing at a 'P' table whose every slot points
-    // to junk: emit must refuse or stay in bounds, never panic.
-    let mut rom = vec![0xffu8; 0x400];
-    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
-    rom[12..18].copy_from_slice(&[0x50, 2, 0x80, 0, 0x40, 0]);
-    let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
-    for (i, g) in GROUPS.iter().enumerate() {
-        let mut max = 0u32;
-        let _ = emit(&vb, i, &mut |at, _| max = max.max(at));
-        assert!(max < g.region);
+    let mut written = [0usize; GROUPS.len()];
+    let mut seed = 1u64;
+    while seed <= 4000 {
+        let rom = random_rom(seed);
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).expect("token found");
+        for (i, g) in GROUPS.iter().enumerate() {
+            let mut n = 0usize;
+            let _ = emit(&vb, i, &mut |at, _| {
+                assert!(at < g.region, "class {:02x} wrote {at:#x}", g.class);
+                n += 1;
+            });
+            written[i] += n;
+        }
+        // The copy-out shape and the SET group come from one reading of the table.
+        if let Some((mask, _)) = pwr_device_status_shape(&vb) {
+            let mut hdr = [0u8; 12];
+            let idx = GROUPS.iter().position(|g| g.class == 0x28).unwrap();
+            if emit(&vb, idx, &mut |at, b| {
+                if (at as usize) < hdr.len() {
+                    hdr[at as usize] = b;
+                }
+            })
+            .is_some()
+            {
+                assert_eq!(hdr[8..12], mask.to_le_bytes());
+            }
+        }
+        seed += 1;
+    }
+    for (g, n) in GROUPS.iter().zip(written) {
+        assert!(n > 0, "class {:02x} never wrote a byte", g.class);
     }
 }
 

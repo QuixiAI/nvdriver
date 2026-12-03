@@ -803,7 +803,20 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u32(0x10, 108_000) // [A] _nv020519rm: clock domain 0x17 -> 108000 kHz
 }
 
-fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+/// The PWR_DEVICE table (BIT 'P' slot 0x3c) as both the SET group and the copy-out
+/// region read it, so the two cannot disagree: `mask` = devices of type 1 or 2,
+/// `smask` / `top` = the inputs of the type-2 devices and the highest input index + 1.
+struct PwrDevices {
+    t: usize,
+    hs: usize,
+    es: usize,
+    n: usize,
+    mask: u32,
+    smask: u32,
+    top: u16,
+}
+
+fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     let t = vb.table(0x3c)?;
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
@@ -813,41 +826,65 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if es < 16 || n > 32 {
         return None;
     }
-    let mut mask = 0u32;
+    let (mut mask, mut smask, mut top) = (0u32, 0u32, 0u16);
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
-        let ty = vb.b(v)?;
-        let pmu_type = match ty {
-            0x01 => 3,
-            0x02 => 1,
-            _ => {
-                i += 1;
-                continue;
+        match vb.b(v)? {
+            0x01 => mask |= 1 << i,
+            0x02 => {
+                mask |= 1 << i;
+                let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
+                if a >= 32 || b >= 32 {
+                    return None;
+                }
+                smask |= 1 << a | 1 << b;
+                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
             }
-        };
-        mask |= 1 << i;
-        let e = 0x30 + i * 0x150;
-        o.u32(e, pmu_type)?;
-        o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
-        o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-        o.u32(e + 0x18, 0x1000)?; // [O] FXP4.12 1.0, source unknown
-        o.u32(e + 0x1c, u32::from(vb.b(v + 10)?))?;
-        o.u8(e + 0x30, vb.b(v + 14)?)?;
-        o.u8(e + 0x31, vb.b(v + 15)?)?;
-        if ty == 0x02 {
-            o.u32(e + 0x20, 3)?; // [O] unexplained
+            _ => {}
         }
         i += 1;
     }
-    o.e32_header(0x28, 8, mask, 0)?; // [O] slot count 8 although the table has 20
-                                     // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
-                                     // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
+    Some(PwrDevices {
+        t,
+        hs,
+        es,
+        n,
+        mask,
+        smask,
+        top,
+    })
+}
+
+fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    let d = pwr_devices(vb)?;
+    let mut i = 0;
+    while i < d.n {
+        let v = d.t + d.hs + i * d.es;
+        let ty = vb.b(v)?;
+        if d.mask & 1 << i != 0 {
+            let e = 0x30 + i * 0x150;
+            o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
+            o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
+            o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
+            o.u32(e + 0x18, 0x1000)?; // [O] FXP4.12 1.0, source unknown
+            o.u32(e + 0x1c, u32::from(vb.b(v + 10)?))?;
+            o.u8(e + 0x30, vb.b(v + 14)?)?;
+            o.u8(e + 0x31, vb.b(v + 15)?)?;
+            if ty == 0x02 {
+                o.u32(e + 0x20, 3)?; // [O] unexplained
+            }
+        }
+        i += 1;
+    }
+    o.e32_header(0x28, 8, d.mask, 0)?; // [O] slot count 8 although the table has 20
+                                       // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
+                                       // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
-    o.u32(0x18, mask.count_ones())?;
-    o.u32(0x1c, mask)?;
+    o.u32(0x18, d.mask.count_ones())?;
+    o.u32(0x1c, d.mask)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
@@ -857,26 +894,20 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // bytes 14 / 15 weighted -1.0 / +1.0 (FXP4.12). [O] one card; [D] PMU firmware
     // 0x17a0f halts when this header's type byte does not match.
     let sub = 0x30 + 32 * 0x150;
-    let (mut smask, mut top) = (0u32, 0usize);
     let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
+    while i < d.n {
+        let v = d.t + d.hs + i * d.es;
         if vb.b(v)? == 0x02 {
             let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
-            if a >= 32 || b >= 32 {
-                return None;
-            }
             o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
             o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
             o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
-            smask |= 1 << a | 1 << b;
-            top = top.max(a + 1).max(b + 1);
         }
         i += 1;
     }
     o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub + 4, top as u16)?; // [O] count = highest index + 1
-    o.u32(sub + 8, smask)
+    o.u16(sub + 4, d.top)?; // [O] count = highest index + 1
+    o.u32(sub + 8, d.smask)
 }
 
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
@@ -1060,34 +1091,8 @@ pub fn request_byte(cmd: usize, i: usize) -> u8 {
 /// 1 or 2) and the sub-group count (highest input index of a type-2 device + 1), the same
 /// values the SET group (command 8) carries. `None` if the table is not understood.
 pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
-    let t = vb.table(0x3c)?;
-    let (hs, es, n) = (
-        usize::from(vb.b(t + 1)?),
-        usize::from(vb.b(t + 2)?),
-        usize::from(vb.b(t + 3)?),
-    );
-    if es < 16 || n > 32 {
-        return None;
-    }
-    let (mut mask, mut top) = (0u32, 0u16);
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
-        match vb.b(v)? {
-            0x01 => mask |= 1 << i,
-            0x02 => {
-                mask |= 1 << i;
-                let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
-                if a >= 32 || b >= 32 {
-                    return None;
-                }
-                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    Some((mask, top))
+    let d = pwr_devices(vb)?;
+    Some((d.mask, d.top))
 }
 
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header
