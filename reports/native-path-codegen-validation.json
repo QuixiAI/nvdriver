@@ -35,6 +35,10 @@
       440
     ],
     [
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      408
+    ],
+    [
       "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       392
     ],
@@ -59,10 +63,6 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
-      280
-    ],
-    [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::create_instance",
       264
     ],
@@ -79,7 +79,7 @@
       232
     ],
     [
-      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
+      "<nv_rs_codegen_audit::device_software::Stored>::construct::{closure#0}::{closure#1}",
       232
     ],
     [
@@ -87,11 +87,11 @@
       232
     ],
     [
-      "<nv_rs_codegen_audit::bar2_tables::LinuxArena>::prepare",
-      216
+      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
+      232
     ]
   ],
-  "object_sha256": "da210dbdf48028dff7d1d9e234351c51ed7509c24fcc1dc71b369bc6bed29319",
+  "object_sha256": "0c22f561a7fac3d54a309ebfc67ec1e4cdc3863742de7cdd4ab4b7dcc7ffb3fc",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

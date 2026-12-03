@@ -1,9 +1,6 @@
 {
-  "passed": false,
-  "validation_errors": [
-    "expected two RM API userspace results",
-    "RM API userspace test failed"
-  ],
+  "passed": true,
+  "validation_errors": [],
   "exit_code": 0,
   "timeout": false,
   "guest_results": [
@@ -100,8 +97,8 @@
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
     "target/vm/vmlinuz": "b5d0842130ead8e8ab4078effda0a75dafc5c1f320d9d7c4dad5b756b8495974",
-    "target/vm/initramfs.cpio.gz": "30424e9ade79072d60746efbd3b5107135a27206b050c804b92db1fd588a9d3a",
-    "target/vm-module/nv_rs_edu_test.ko": "333e29948ab97fff0307b99ddd219de5b925bbb4f91824487f031f82bfd50534"
+    "target/vm/initramfs.cpio.gz": "bfd54cff2e61f32b1c6c1eb6400b4369a93e87b04a6909ff60a1255ee1afab8e",
+    "target/vm-module/nv_rs_edu_test.ko": "9fbe5d25850674843bdc845052e6c3b8026a9803f170c260b0b281d9bf1ad221"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

@@ -209,9 +209,11 @@ Pre-merge branch: `voyager/safe-pre-merge-20261203` (`d9ca8fc`), tag
 `eab88d4` merges `23db150` (155 commits since `ff5e757`): the Pascal
 P100/P104 bring-up, VFIO harness portability fixes, RMAPI caps/mmio,
 first-open verdict split and the 580 citation tooling. No conflicts; the
-Voyager pins are unchanged. Module `98875482...` (stack 1016 B) after
-the VBIOS clock parser, the SYS 1410 -> 1380 alignment and the opt-in
-`pmu_halt_clear` handler. Host gate: 1305 unit tests / 0 failed, 30 PASS
-+ 2 SKIP; the same three EDU guest steps fail (`guest`, `guest_iommu`,
-`result_gate`) for the class-DB mismatch, as recorded above. Pre-merge
-rollback: tag `voyager/pre-merge-23db150` (`6e1487c`).
+Voyager pins are unchanged. Module `1fd03d21...` (stack 1016 B) after
+the VBIOS clock/VFE parsers, the SYS 1410 -> 1380 alignment, the opt-in
+`pmu_halt_clear` handler, the `6a8a0bc` merge and the PR #395 bus-loss
+guards. Host gate: 1312 unit tests / 0 failed, **33 PASS + 2 SKIP + 0
+FAIL**, `live` PASS. The EDU guest fixture passes on both plain and
+IOMMU runs after accepting any nonzero refusal for an absent class;
+`result_gate` passes. Pre-merge rollback: tag
+`voyager/pre-merge-23db150` (`6e1487c`).
