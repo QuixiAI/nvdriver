@@ -239,16 +239,21 @@ impl<A: RmAlloc> Table<A> {
     /// `NV_ESC_FREE_OS_EVENT`: the record of (client, descriptor) leaves the list. Events
     /// that reference it keep their registration (the original defers the release of the
     /// record until they are gone).
-    pub fn free_os_event(&mut self, top: &mut [u8]) -> Result<(), NvStatus> {
+    pub fn free_os_event(
+        &mut self,
+        file: u64,
+        admin: bool,
+        top: &mut [u8],
+    ) -> Result<(), NvStatus> {
         if top.len() != ESCAPE_BYTES {
             return Err(status::INVALID_ARGUMENT);
         }
         let (client, fd) = (word(top, 0), word(top, 8));
-        let result = match self
-            .os
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|record| record.client == client && record.fd == fd))
-        {
+        let result = match self.os.iter_mut().find(|slot| {
+            slot.is_some_and(|record| {
+                record.client == client && record.fd == fd && (admin || record.file == file)
+            })
+        }) {
             Some(slot) => {
                 *slot = None;
                 status::OK

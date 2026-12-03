@@ -68,18 +68,21 @@ pub fn parse_edid_preferred_mode(edid: &[u8; EDID_BLOCK_BYTES]) -> Result<EdidMo
     let hblank = (edid[57] as u16) | (((edid[58] as u16) & 0x0f) << 8);
     let vactive = (edid[59] as u16) | (((edid[61] as u16) & 0xf0) << 4);
     let vblank = (edid[60] as u16) | (((edid[61] as u16) & 0x0f) << 8);
-
-    let htotal = (hactive as u64) + (hblank as u64);
-    let vtotal = (vactive as u64) + (vblank as u64);
-    let pixels_per_frame = htotal.saturating_mul(vtotal);
-    if hactive == 0 || vactive == 0 || pixels_per_frame == 0 {
+    if hactive == 0 || vactive == 0 {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
-    let refresh_hz = ((pixel_clock_khz as u64)
+
+    let htotal = u64::from(hactive) + u64::from(hblank);
+    let vtotal = u64::from(vactive) + u64::from(vblank);
+    let pixels_per_frame = htotal.saturating_mul(vtotal);
+    if pixels_per_frame == 0 {
+        return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+    }
+    let refresh_hz = (u64::from(pixel_clock_khz)
         .saturating_mul(1000)
         .saturating_add(pixels_per_frame / 2)
         / pixels_per_frame)
-        .min(u16::MAX as u64) as u16;
+        .min(u64::from(u16::MAX)) as u16;
 
     Ok(EdidMode {
         manufacturer_id,

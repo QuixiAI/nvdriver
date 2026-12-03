@@ -1526,6 +1526,18 @@ pub trait OsMemory {
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
     /// Hardware: the end of such a mapping.
+    fn map_pascal_userd(
+        &mut self,
+        _gpu: u32,
+        _address: u64,
+        _length: u64,
+        _descriptor: i32,
+        _owner: u64,
+        _block: u32,
+    ) -> Result<(u64, u64), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    fn unmap_pascal_userd(&mut self, _cookie: u64) {}
     fn unmap_video(&mut self, gpu: u32, address: u64);
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
@@ -1555,6 +1567,11 @@ pub trait OsMemory {
         _bytes: &[u8],
     ) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+    /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
+    /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
+    fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
 }
 
@@ -1686,6 +1703,8 @@ pub struct Mapping {
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
+    /// GPU file's unique USERD VMA key; zero for other mappings.
+    pub userd_cookie: u64,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -2019,6 +2038,18 @@ impl<A: RmAlloc> Table<A> {
         heap: &Heap,
         reserved: Option<Extent>,
     ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_with_reserved(block, heap, reserved, |c, s| c == client && s == space)
+    }
+    /// Allocates a virtual range against all existing extents whose `(client, space)`
+    /// satisfy `same_space`, allowing original and duplicated VA-space handles to share
+    /// a single non-overlapping extent set, while excluding an optional reserved range.
+    pub fn virtual_alloc_with_reserved(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        mut same_space: impl FnMut(u32, u32) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
         if let Some(res) = reserved {
             if !self.scratch.try_push(res) {
@@ -2031,7 +2062,7 @@ impl<A: RmAlloc> Table<A> {
                 range: Some(ext),
             } = object.backing
             {
-                if object.client == client && owner == space && !self.scratch.try_push(ext) {
+                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
                     return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }
@@ -2124,6 +2155,31 @@ impl<A: RmAlloc> Table<A> {
             self.free_scatter_id(released_scatter);
         }
     }
+    /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
+    /// still retained in the table.
+    pub fn has_system_orphan(&self, pages: OsToken) -> bool {
+        pages != 0
+            && self.objects.iter().flatten().any(|object| {
+                object.handle == 0
+                    && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+            })
+    }
+    /// Removes and returns the orphaned (`handle == 0`) system-memory allocation for `pages`
+    /// so the caller can release its OS pages once the last channel exits.
+    pub fn take_system_orphan(&mut self, pages: OsToken) -> Option<Object> {
+        if pages == 0 {
+            return None;
+        }
+        self.objects
+            .iter_mut()
+            .find(|slot| {
+                slot.is_some_and(|object| {
+                    object.handle == 0
+                        && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+                })
+            })
+            .and_then(Option::take)
+    }
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
     /// IPC-aliased handles are counted once).
@@ -2190,6 +2246,7 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .take_while(|e| e.base == offset)
                 .filter(|e| e.last == last)
+                .take(2)
                 .count();
             let share = if holders <= 1 {
                 VideoShare::Private
@@ -2206,14 +2263,25 @@ impl<A: RmAlloc> Table<A> {
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
     /// so duped or IPC-aliased handles are counted once.
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
+        self.video_heap_stats_with_base(gpu, region)
+            .map(|(used, largest_free, _)| (used, largest_free))
+    }
+    /// Returns `(allocated_bytes, largest_free_bytes, largest_free_base)` within `region`
+    /// on `gpu`. When the heap is empty, `largest_free_base == region.base`.
+    pub fn video_heap_stats_with_base(
+        &mut self,
+        gpu: u32,
+        region: Extent,
+    ) -> Result<(u64, u64, u64), NvStatus> {
         if region.base > region.last {
-            return Ok((0, 0));
+            return Ok((0, 0, region.base));
         }
         self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;
+        let mut largest_free_base = region.base;
         let mut exhausted = false;
         for &ext in self.scratch.as_slice() {
             if ext.last < cursor {
@@ -2226,6 +2294,7 @@ impl<A: RmAlloc> Table<A> {
                 let gap = ext.base - cursor;
                 if gap > largest_free {
                     largest_free = gap;
+                    largest_free_base = cursor;
                 }
                 cursor = ext.base;
             }
@@ -2241,9 +2310,10 @@ impl<A: RmAlloc> Table<A> {
             let gap = region.last.saturating_sub(cursor).saturating_add(1);
             if gap > largest_free {
                 largest_free = gap;
+                largest_free_base = cursor;
             }
         }
-        Ok((used, largest_free))
+        Ok((used, largest_free, largest_free_base))
     }
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).

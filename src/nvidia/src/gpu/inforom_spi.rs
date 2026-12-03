@@ -242,7 +242,11 @@ pub fn scan_inforom_from_bytes(rom: &[u8]) -> LiveInfoRom {
                 }
                 b"BBX" => {
                     let sz = u16::from_le_bytes([slice[5], slice[6]]) as usize;
-                    if sz >= 8 && sz <= slice.len() && inforom_verify_checksum(&slice[..sz]) {
+                    if &slice[0..3] == b"BBX"
+                        && sz >= 8
+                        && sz <= slice.len()
+                        && inforom_verify_checksum(&slice[..sz])
+                    {
                         info.bbx_present = true;
                         info.bbx_version = slice[3];
                         info.bbx_subversion = slice[4];
@@ -347,14 +351,11 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
     obj_buf: &mut [u8; 512],
     info: &mut LiveInfoRom,
 ) {
-    if obj_off + 8 > NV_PROM_WINDOW_BYTES {
+    let mut hdr = [0u8; 8];
+    if !read_prom_bytes(regs, obj_off, &mut hdr) || &hdr[0..3] != tag {
         return;
     }
-    let ow1 = match regs.read32((NV_PROM_DATA_BASE + obj_off + 4) as u32) {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-    let obj_sz = ((ow1 >> 8) & 0xffff) as usize;
+    let obj_sz = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
     if obj_sz < 8
         || obj_sz > obj_buf.len()
         || !read_prom_bytes(regs, obj_off, &mut obj_buf[..obj_sz])
@@ -598,5 +599,59 @@ mod tests {
         let mut ver = [0u8; 16];
         assert!(parsed.format_image_version(&mut ver));
         assert_eq!(&ver[..15], b"G503.0203.00.04");
+    }
+
+    #[test]
+    fn prom_scan_handles_unaligned_object_offsets_and_rejects_mismatched_bbx_tag() {
+        struct AlignedPromIo {
+            rom: [u8; 2048],
+        }
+        impl RegisterIo for AlignedPromIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                assert_eq!(offset & 3, 0, "BAR0 PROM read must be 4-byte aligned");
+                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+                if rel + 4 > self.rom.len() {
+                    return Ok(0);
+                }
+                Ok(u32::from_le_bytes([
+                    self.rom[rel],
+                    self.rom[rel + 1],
+                    self.rom[rel + 2],
+                    self.rom[rel + 3],
+                ]))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut io = AlignedPromIo { rom: [0u8; 2048] };
+        let dir_base = 256;
+        let mut dir = [0u8; 0x40];
+        // Place IMG at an unaligned relative offset (+65) and a mismatched tag at BBX (+160).
+        dir[0x0e..0x11].copy_from_slice(b"IMG");
+        dir[0x11..0x13].copy_from_slice(&65u16.to_le_bytes());
+        dir[0x13..0x16].copy_from_slice(b"BBX");
+        dir[0x16..0x18].copy_from_slice(&160u16.to_le_bytes());
+        finish_obj(&mut dir, b"ROM", 1, 0);
+        io.rom[dir_base..dir_base + dir.len()].copy_from_slice(&dir);
+
+        let mut img = [0u8; 64];
+        img[8..23].copy_from_slice(b"G503.0203.00.04");
+        finish_obj(&mut img, b"IMG", 1, 0);
+        io.rom[dir_base + 65..dir_base + 65 + 64].copy_from_slice(&img);
+
+        let mut wrong = [0u8; 32];
+        finish_obj(&mut wrong, b"FOO", 1, 0);
+        io.rom[dir_base + 160..dir_base + 192].copy_from_slice(&wrong);
+
+        let mut parsed = LiveInfoRom::empty();
+        scan_inforom_from_prom_into(&mut io, &mut parsed);
+        assert!(parsed.valid);
+        assert!(parsed.img.is_some());
+        assert!(!parsed.bbx_present);
+
+        let byte_parsed = scan_inforom_from_bytes(&io.rom);
+        assert!(!byte_parsed.bbx_present);
     }
 }

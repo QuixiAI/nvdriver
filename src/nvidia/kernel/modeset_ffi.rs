@@ -25,7 +25,7 @@ unsafe extern "C" {
 static mut MODESET_REG: ModesetRegistry = ModesetRegistry::new();
 static mut DISP_IRQS: DispIrqRegistry = DispIrqRegistry::new();
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
-static mut VERSION_CSTR_BUF: [u8; 64] = *b"580.178.04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
 
 /// Configures the live `DisplayEngineState` when a GPU's `NV_FUSE_STATUS_OPT_DISPLAY`
 /// (`0x21c04`, REA `_nv030372rm`) reports display hardware is NOT fused off (`bit 0 == 0`).
@@ -455,8 +455,27 @@ pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbac
     }
 }
 
-/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the active
-/// `driver_version=` module parameter (default `"580.178.04"`).
+unsafe fn publish_modeset_version_cstr(ver: &[u8]) -> usize {
+    unsafe {
+        let len = ver.len().min(63);
+        let dst = ptr::addr_of_mut!(MODESET_VERSION_CSTR).cast::<u8>();
+        let mut i = 0usize;
+        while i < len {
+            ptr::write_volatile(dst.add(i), ver[i]);
+            i += 1;
+        }
+        ptr::write_volatile(dst.add(len), 0);
+        dst as usize
+    }
+}
+
+/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the exact
+/// in-kernel callback ABI implemented by this table (`NV_MODESET_VERSION_STRING`).
+///
+/// Permissive userspace RMAPI negotiation (`strict_version_check=0`) intentionally does NOT
+/// relax this kernel-to-kernel callback handshake: newer `nvidia-modeset.ko` releases (e.g.
+/// 610+/620+) declare incompatible `open_gpu`/`close_gpu` signatures (`reset_aware` arg) that
+/// this 580-ABI table does not implement.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -> u32 {
     unsafe {
@@ -467,36 +486,35 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         if ver_ptr.is_null() {
             return NvStatus(0x1f).0;
         }
-        let _guard = LockGuard::acquire();
-        let mut ver_buf = [0u8; 64];
-        let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
-        let expected = if ver_len > 0 {
-            &ver_buf[..ver_len]
-        } else {
-            NV_MODESET_VERSION_STRING.as_bytes()
-        };
-        let dst = &mut *ptr::addr_of_mut!(VERSION_CSTR_BUF);
-        let copy_len = expected.len().min(63);
-        let mut k = 0;
-        while k < copy_len {
-            ptr::write_volatile(&mut dst[k], expected[k]);
-            k += 1;
-        }
-        ptr::write_volatile(&mut dst[copy_len], 0);
-
-        let mut i = 0;
-        while i < copy_len {
-            if *ver_ptr.add(i) != dst[i] {
-                (*rm_ops).version_string = dst.as_ptr() as usize;
-                return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
+        let mut caller = [0u8; 64];
+        let mut caller_len = 0usize;
+        let mut found_nul = false;
+        while caller_len < caller.len() {
+            let b = *ver_ptr.add(caller_len);
+            caller[caller_len] = b;
+            if b == 0 {
+                found_nul = true;
+                break;
             }
-            i += 1;
+            caller_len += 1;
         }
-        if *ver_ptr.add(copy_len) != 0 {
-            (*rm_ops).version_string = dst.as_ptr() as usize;
-            return NvStatus(0xffff).0;
+        let _guard = LockGuard::acquire();
+        let expected = NV_MODESET_VERSION_STRING.as_bytes();
+        let mut matched = found_nul && caller_len == expected.len();
+        if matched {
+            let mut i = 0usize;
+            while i < caller_len {
+                if core::hint::black_box(caller[i]) != expected[i] {
+                    matched = false;
+                    break;
+                }
+                i += 1;
+            }
         }
-        (*rm_ops).version_string = dst.as_ptr() as usize;
+        (*rm_ops).version_string = publish_modeset_version_cstr(expected);
+        if !matched {
+            return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
+        }
         (*rm_ops).system_info = NvModesetSystemInfo {
             allow_write_combining: 1,
         };
@@ -508,5 +526,210 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         (*rm_ops).op = nv_rs_modeset_op as *const () as usize;
         (*rm_ops).set_callbacks = nv_rs_modeset_set_callbacks as *const () as usize;
         0
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: returns the exact 580.178.04
+/// `paramsSize` for `cmd` (0 if out of range).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
+    nv_rs_core::nvkms::param_size_580(cmd)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
+    address: u64,
+    size: u32,
+    rm_device_id: u32,
+    mig_device: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_alloc_device(address, size, rm_device_id, mig_device) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_DECLARE_EVENT_INTEREST`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, mask: u32) -> i32 {
+    match nv_rs_core::nvkms::validate_event_interest(address, size, mask) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_SWAP_GROUP`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
+    address: u64,
+    size: u32,
+    head_masks: *const u32,
+) -> i32 {
+    if head_masks.is_null() {
+        return nv_rs_core::nvkms::EINVAL;
+    }
+    let mut masks = [0u32; 8];
+    let mut i = 0;
+    while i < 8 {
+        masks[i] = unsafe { *head_masks.add(i) };
+        i += 1;
+    }
+    match nv_rs_core::nvkms::validate_alloc_swap_group(address, size, &masks) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// Global NVKMS exclusive display ownership table; caller (`nvidia_rs_modeset.c`)
+/// serializes all mutations under `nv_rs_modeset_owner_lock`.
+static mut NVKMS_OWNERSHIP: nv_rs_core::nvkms::OwnershipTable =
+    nv_rs_core::nvkms::OwnershipTable::new();
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FREE_DEVICE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_free_device(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_free_device(address, size, device_handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_GET_NEXT_EVENT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32 {
+    match nv_rs_core::nvkms::validate_get_next_event(address, size) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FREE_SWAP_GROUP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_free_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_free_swap_group(
+        address,
+        size,
+        device_handle,
+        swap_group_handle,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: grabs exclusive display ownership.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_grab(
+    rm_device_id: u32,
+    file_id: u64,
+    device_handle: u32,
+) -> i32 {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    match tbl.grab(rm_device_id, file_id, device_handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: releases exclusive display ownership.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_release(
+    rm_device_id: u32,
+    file_id: u64,
+    device_handle: u32,
+) -> i32 {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    match tbl.release(rm_device_id, file_id, device_handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: checks exclusive display ownership.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_is_owner(
+    rm_device_id: u32,
+    file_id: u64,
+    device_handle: u32,
+) -> u8 {
+    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_OWNERSHIP) };
+    u8::from(tbl.is_owner(rm_device_id, file_id, device_handle))
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: clears ownership for one device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_release_device(file_id: u64, device_handle: u32) {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    tbl.release_device(file_id, device_handle);
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: clears all ownership for a closed file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_release_file(file_id: u64) {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    tbl.release_all_for_file(file_id);
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_fbcon_disabled_userspace(
+    address: u64,
+    size: u32,
+    device_exists: u8,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_fbcon_disabled_userspace(address, size, device_exists != 0) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY`
+/// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms` implementation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_validate_gem_alloc_nvkms(
+    modeset_enabled: u8,
+    pad0: u16,
+    pad1: u32,
+    memory_size: u64,
+    out_aligned_size: *mut u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_alloc_nvkms(modeset_enabled != 0, pad0, pad1, memory_size) {
+        Ok(aligned) => {
+            if !out_aligned_size.is_null() {
+                unsafe { *out_aligned_size = aligned };
+            }
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_USERSPACE_MEMORY`
+/// via the unit-tested `nv_rs_core::drm::validate_gem_import_userspace_with_page_size`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_userspace(
+    address: u64,
+    size: u64,
+    page_size: u64,
+    out_pages_count: *mut u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_import_userspace_with_page_size(address, size, page_size) {
+        Ok(pages_count) => {
+            if !out_pages_count.is_null() {
+                unsafe { *out_pages_count = pages_count };
+            }
+            0
+        }
+        Err(err) => err,
     }
 }
