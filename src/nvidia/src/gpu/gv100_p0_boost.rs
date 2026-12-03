@@ -101,6 +101,27 @@ pub struct P0GpcRetune {
     pub report_clamp: bool,
 }
 
+impl P0GpcRetune {
+    /// NDIV to name as "applied" in the capped-request notice.
+    ///
+    /// After a successful write that is the NDIV just written. When the write was
+    /// skipped, the thermal guard, idle governor or power cap may have lowered the clock
+    /// below the retune target without changing the retune baseline, so the notice
+    /// names the live clock (`live_ndiv`, `SavedP0State::cur_gpc_ndiv`) instead. The
+    /// live value is for the report only; it never feeds the write decision, which
+    /// would raise the clock back to the cap during a hot tick.
+    #[inline]
+    pub const fn notice_ndiv(&self, live_ndiv: Option<u16>) -> u16 {
+        if self.retuned {
+            return self.applied;
+        }
+        match live_ndiv {
+            Some(live) => live,
+            None => self.applied,
+        }
+    }
+}
+
 /// Decides, for the bring-up path and for the governor tick (which re-reads the sysfs
 /// parameter every pass), whether the GPC clock must be rewritten and whether a capped
 /// request should be reported (#367).
@@ -797,6 +818,35 @@ mod tests {
                 .retune(204, false, 172, true, never_write)
                 .report_clamp
         );
+    }
+
+    #[test]
+    fn p0_gpc_skipped_retune_notice_names_the_live_clock() {
+        let mut notice = P0GpcClampNotice::new();
+        // Request 190 at boot voltage: boosted to the cap and reported.
+        let step = notice.retune(190, false, 0, false, |ndiv| ndiv == 172);
+        assert!(step.report_clamp);
+        // A successful write names what was written, whatever the stale live value is.
+        assert_eq!(step.notice_ndiv(None), 172);
+        assert_eq!(step.notice_ndiv(Some(74)), 172);
+        // A hot thermal tick lowers the hardware clock to HOT_GPC_NDIV (160); only the
+        // live state changes, the retune baseline stays 172. The request then becomes 204.
+        let step = notice.retune(204, false, 172, true, never_write);
+        // The write decision still uses the retune target: no write back up to the cap.
+        assert_eq!(
+            step,
+            P0GpcRetune {
+                target: 172,
+                applied: 172,
+                retuned: false,
+                report_clamp: true
+            }
+        );
+        // The notice must name the clock that is in effect, 160, not the baseline 172.
+        assert_eq!(step.notice_ndiv(Some(HOT_GPC_NDIV)), 160);
+        // With the live clock at the cap, or no live state, it names the baseline.
+        assert_eq!(step.notice_ndiv(Some(172)), 172);
+        assert_eq!(step.notice_ndiv(None), 172);
     }
 
     #[test]

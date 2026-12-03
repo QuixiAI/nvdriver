@@ -2801,11 +2801,15 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                     // Only after the write succeeded, or when the active
                                     // boost already sits at the cap: never before (#367).
+                                    // A skipped write names the live clock, which a hot
+                                    // thermal tick may have lowered below the cap.
                                     if gpc_step.report_clamp {
                                         log_p0_gpc_clamp(
                                             regs.pci_token(),
                                             new_req_gpc,
-                                            gpc_step.applied,
+                                            gpc_step.notice_ndiv(
+                                                p0_restore.as_ref().map(|st| st.cur_gpc_ndiv),
+                                            ),
                                         );
                                     }
                                     if let Some((gpc_from_khz, gpc_to_khz, xbar_to_khz)) = retune_khz {
