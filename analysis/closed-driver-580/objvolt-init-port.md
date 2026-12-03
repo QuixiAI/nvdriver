@@ -873,3 +873,30 @@ volt_wait_us=2000000 v100_pmu_power=1 runtime_engines=1`. Success is
 stage-4 statuses 0 for commands 1-9 followed by the DEVICE/RAIL/POLICY
 posts returning 0 and a duty change; a halt names the first rejected
 group. Then cold power off if `414300ff dead0007`.
+
+## Window 6: seven of nine groups accepted; PWR_DEVICE (class 0x28) faults
+
+`v100_pmu_power=1 volt_groups=1 volt_init=1 volt_wait_us=2000000` on the
+merged `4db116e6...` module:
+
+```
+stage=2 a=0x83ff b=0x7          PWR_DEVICE shape (mask 0x83ff, 7 sub)
+stage=4 a=1..7 b=0 c=0x60       groups 1-7: status 0, CPUCTL running
+stage=4 a=8 b=0x65 c=0x50       group 8 (0x28 PWR_DEVICE): timeout, halted
+CMDSTEP unit=0x18 func=0 status=0x65
+EXCI=0x01017b85 DBG=0 PC(0x0e)=0x2 PC(0x15)=0xa7e; stage=6 PC=0xa7e SP=0x2a34 r14=2
+```
+
+So the VBIOS-built Perf/VFE groups (1-4), the I2C group (5), the power
+equation (6) and the sensor set (7) are all accepted by the PMU. The halt
+moved to the **PWR_DEVICE** group on this V100-PCIE-32GB; its 0xa7e is a
+linked-list pointer load (`ld b32 $r15 D[$r10+0x10]` ; `lbra 0x999`) in the
+PMU's derived-device walk, and EXCI is no longer TRAP0. The builder was
+byte-matched on a V100-SXM2-16GB (88.00.4F.00.09); this board's P[10]
+(type-2 derived device) produces a group the PMU cannot walk.
+
+VOLT never ran. For the 1380 goal the PMGR device/policy groups are not
+needed: next post groups 1-7 as the VFE/PMGR prerequisite and skip 8-9
+(new `v100_pmu_groups=7` limit), then the three VOLT groups. If VOLT is
+accepted, the remaining PWR_DEVICE generator bug is a #136 power issue,
+not a voltage blocker.
