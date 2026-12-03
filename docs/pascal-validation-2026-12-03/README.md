@@ -763,3 +763,21 @@ Both guests stopped before the CUDA copy and model inference stages.
 The P104 cold stock PMU capture is a separate procedure and was not
 run in this comparison. After the host reboot the stock NVIDIA driver
 enumerated both GPUs again.
+
+## GP104 capacity retry and USERD diagnostics
+
+Normal GP104 runtime now retries the Pascal capacity HAL after ACR/FECS
+when the initial result is unavailable, using the existing register owner.
+The retry applies to GP100 and GP104. A failed read, zero or a PRI
+sentinel still cannot enable USERD BAR1, and the 256 MiB admission
+threshold still applies after VRAM clamping. The runtime logs distinguish
+skipped USERD setup (`4c470077` plus early CSTATUS `4c470078` when read),
+late CSTATUS (`4c47007c`), setup failure (`4c470074`) and a missing or
+unusable binding at channel allocation (`4c470079`). The late sample
+uses a distinct marker from the USERD BAR1 readback flag `4c47007a`.
+
+On Next, 1,401 core tests passed, 155 were ignored and none failed.
+The module static check and UVM bridge checks passed, with 77/77 exact
+stock CRC matches. Staged both VFIO guest plans with module SHA-256
+`ee2fca8732ea2f5708c38d69a1efc147bcacf207a0cdaac99dd93f311c4f3eb8`.
+No physical boots were performed with this module.

@@ -2577,16 +2577,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
-    // A cold GP100 can report zero before ACR/FECS. Try the same capacity HAL
-    // once more after initialization, with the same register owner. A zero,
-    // sentinel or failed read still cannot admit a BAR1 USERD span.
-    let probed_vram_bytes = if runtime
-        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
-        && probed_vram_bytes.is_none()
+    // A cold GP100 or GP104 can report no capacity before firmware initialization
+    // has completed. Retry an unavailable result after ACR/FECS under the same
+    // register owner. The capacity HAL still rejects zero and invalid samples.
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    let has_pascal_userd = matches!(profile.id, ChipId::Gp100 | ChipId::Gp104);
+    let probed_vram_bytes = if runtime && has_pascal_userd && probed_vram_bytes.is_none()
     {
         let late = guard.read(0x0010_0ce0);
         // SAFETY: the live GPU lease and this register guard pin `pci`.
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_007a, late.unwrap_or(u32::MAX)) };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_007c, late.unwrap_or(u32::MAX)) };
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |_| late.ok())
     } else {
         probed_vram_bytes
@@ -2622,7 +2622,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
             let vram_probed = probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024;
-            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 && !vram_probed {
+            if has_pascal_userd && !vram_probed {
                 let reason = match (cstatus, probed_vram_bytes) {
                     (None, _) => 1,
                     (Some(_), None) => 2,

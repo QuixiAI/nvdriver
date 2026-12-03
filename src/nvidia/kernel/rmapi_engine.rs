@@ -4222,14 +4222,12 @@ impl Engine for LiveEngine {
             return Ok(None);
         }
         let Some(binding) = self.live_pascal_userd() else {
-            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) {
-                let reason = match self.pascal_userd_bar1 {
-                    None => 1,
-                    Some(binding) if !binding.ready || !self.active => 2,
-                    Some(_) => 3,
-                };
-                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0079, reason) };
-            }
+            let reason = match self.pascal_userd_bar1 {
+                None => 1,
+                Some(binding) if !binding.ready || !self.active => 2,
+                Some(_) => 3,
+            };
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0079, reason) };
             return Err(status::NOT_SUPPORTED);
         };
         let offset = u64::from(channel) * nv_rs_core::fifo::USERD_BYTES as u64;
