@@ -10,7 +10,7 @@ struct nv_rs_pci;
 struct nv_rs_gp100_handoff_snapshot {
     u64 owner_cookie, pci_cookie;
     u32 boot0, post_status, cstatus, fbp_count, fbpa_per_fbp;
-    u32 fbp_disable_mask, fbpa_disable_mask, fbpa_amount_mb[16];
+    u32 fbp_disable_mask, fbpa_disable_mask, ltc_masks[8], fbpa_amount_mb[16];
 };
 struct nv_rs_gp100_pre_acr_sample {
     u32 boot0, post, cstatus;

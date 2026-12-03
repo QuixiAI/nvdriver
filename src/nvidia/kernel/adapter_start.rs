@@ -2037,6 +2037,8 @@ pub(crate) fn run_gp100_private_signed_acr_checkpoint(
     note_gp100_private_acr_stage(pci, 0x30);
     let inventory = gp100_acr_inventory(&pack)
         .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x30, -2))?;
+    nv_rs_core::gpu::gp100_acr_checkpoint::validate_inventory(inventory)
+        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x30, -22))?;
     note_gp100_private_acr_stage(pci, 0x40);
     let mut guard = unsafe { lease.lock_register_io() }
         .map_err(|error| fail_gp100_private_acr_before_guard(pci, 0x40, error))?;

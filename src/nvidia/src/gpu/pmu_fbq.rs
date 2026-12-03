@@ -58,7 +58,6 @@ pub const LPQ_HEAD: u32 = 0x10_a804;
 // GP104 _nv052160rm: independent command head/tail banks, stride four.
 pub const GP104_COMMAND_HEAD: u32 = 0x10_a4a0;
 pub const GP104_COMMAND_TAIL: u32 = 0x10_a4b0;
-const GP104_REPLY_POLLS: u32 = 1024;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -771,7 +770,6 @@ impl Transport {
         timeout: &mut S::Timeout,
     ) -> Result<NvStatus, NvStatus> {
         let done = |transport: &Self| transport.pending.is_some_and(|pending| pending.done);
-        let mut polls = 0;
         loop {
             if io.interrupt_pass()? {
                 self.pass(io, request)?;
@@ -788,12 +786,6 @@ impl Transport {
             }
             if status != NvStatus::OK {
                 return Err(NOT_SUPPORTED);
-            }
-            if self.gp104 {
-                polls += 1;
-                if polls == GP104_REPLY_POLLS {
-                    return Ok(TIMEOUT);
-                }
             }
         }
     }

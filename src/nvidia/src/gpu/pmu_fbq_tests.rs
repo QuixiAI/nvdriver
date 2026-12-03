@@ -948,10 +948,24 @@ fn gp104_bootstrap_never_crosses_failed_stage_or_polls_unbounded() {
 
     let mut model = gp104_model();
     model.replies.clear();
+    model.checks = vec![0; 1024];
+    model.checks.push(TIMEOUT.0);
     let error = Bootstrap::new().run(&mut model, input).unwrap_err();
     assert_eq!((error.stage, error.status), (Stage::RegisterWpr, TIMEOUT));
-    assert_eq!(model.passes, GP104_REPLY_POLLS);
+    assert_eq!(model.passes, 1026);
     assert_eq!(model.gp104_commands.len(), 1);
+}
+
+#[test]
+fn gp104_accepts_reply_after_1024_polls_before_deadline() {
+    let input = Firmware::from_archive(&gp104_archive()).unwrap();
+    let mut model = gp104_model();
+    for (index, reply) in model.replies.iter_mut().enumerate() {
+        reply.0 = 1025 + index as u32;
+    }
+    model.checks = vec![0; 1030];
+    assert_eq!(Bootstrap::new().run(&mut model, input), Ok(()));
+    assert!(model.passes >= 1027);
 }
 
 #[test]

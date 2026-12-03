@@ -21,6 +21,7 @@ pub struct Snapshot {
     pub fbpa_per_fbp: u32,
     pub fbp_disable_mask: u32,
     pub fbpa_disable_mask: u32,
+    pub ltc_masks: [u32; GP100_FBPS as usize],
     pub fbpa_amount_mb: [u32; GP100_FBPAS],
 }
 
@@ -69,6 +70,15 @@ pub fn capture(
     {
         return Err(Error::Geometry);
     }
+    let mut ltc_masks = [0u32; GP100_FBPS as usize];
+    for (index, mask) in ltc_masks.iter_mut().enumerate() {
+        let expected = 0x0002_1d70 + index as u32 * 4;
+        let (register, value) = records[5 + index];
+        if register != expected {
+            return Err(Error::Geometry);
+        }
+        *mask = value;
+    }
     let mut amounts = [0u32; GP100_FBPAS];
     for (index, amount) in amounts.iter_mut().enumerate() {
         let expected = 0x0090_020c + index as u32 * 0x4000;
@@ -88,6 +98,7 @@ pub fn capture(
         fbpa_per_fbp: records[3].1 & 0x1f,
         fbp_disable_mask: records[1].1,
         fbpa_disable_mask: records[4].1,
+        ltc_masks,
         fbpa_amount_mb: amounts,
     })
 }
@@ -102,6 +113,11 @@ fn same_snapshot(first: &Snapshot, second: &Snapshot) -> bool {
         && first.fbpa_per_fbp == second.fbpa_per_fbp
         && first.fbp_disable_mask == second.fbp_disable_mask
         && first.fbpa_disable_mask == second.fbpa_disable_mask
+        && first
+            .ltc_masks
+            .iter()
+            .zip(second.ltc_masks.iter())
+            .all(|(left, right)| left == right)
         && first
             .fbpa_amount_mb
             .iter()
@@ -204,6 +220,7 @@ mod tests {
             fbpa_per_fbp: 2,
             fbp_disable_mask: 0,
             fbpa_disable_mask: 0,
+            ltc_masks: [1; GP100_FBPS as usize],
             fbpa_amount_mb: [0x400; 16],
         }
     }
@@ -255,6 +272,12 @@ mod tests {
         let mut changed = good;
         changed.fbpa_amount_mb[15] = 0x200;
         assert_eq!(validate_pair(&good, &changed), Err(Error::SnapshotMismatch));
+        let mut changed_ltc = good;
+        changed_ltc.ltc_masks[0] = 0;
+        assert_eq!(
+            validate_pair(&good, &changed_ltc),
+            Err(Error::SnapshotMismatch)
+        );
     }
 
     #[test]

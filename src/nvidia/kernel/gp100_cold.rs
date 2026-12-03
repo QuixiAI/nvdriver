@@ -39,12 +39,18 @@ fn status(register: u32, result: i32) -> Result<(), PioError<NvStatus>> {
     }
 }
 
+fn unavailable_mmio(value: u32) -> bool {
+    value == u32::MAX || value >> 20 == 0xbad
+}
+
 struct Board(*mut c_void);
 impl RegisterIo for Board {
     type Error = NvStatus;
     fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
         let mut value = 0;
-        if unsafe { nv_rs_gp100_cold_read(self.0, register, &mut value) } == 0 {
+        if unsafe { nv_rs_gp100_cold_read(self.0, register, &mut value) } == 0
+            && !unavailable_mmio(value)
+        {
             Ok(value)
         } else {
             Err(NvStatus::INVALID_ARGUMENT)
@@ -63,6 +69,18 @@ impl RegisterIo for Board {
         } else {
             Err(NvStatus::INVALID_ARGUMENT)
         }
+    }
+}
+
+#[cfg(test)]
+mod mmio_tests {
+    use super::unavailable_mmio;
+    #[test]
+    fn rejects_all_bad_prefixes_before_writeback() {
+        assert!(unavailable_mmio(0xbad0_0103));
+        assert!(unavailable_mmio(0xbadf_5040));
+        assert!(unavailable_mmio(u32::MAX));
+        assert!(!unavailable_mmio(0x0000_0003));
     }
 }
 
