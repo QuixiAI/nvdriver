@@ -975,6 +975,12 @@ pub fn encode_gsp_system_info_615(
     if reg.disable_ecc {
         emit_dword("RMEnableEcc", 0);
     }
+    if let Some(speed) = reg.pcie_link_speed {
+        emit_dword("RMPcieLinkSpeed", speed);
+    }
+    if let Some(gen2) = reg.force_enable_gen2 {
+        emit_dword("RmForceEnableGen2", gen2);
+    }
     emit_dword("RMSetClientRMAllocatedCtxBuffer", 1);
     emit_dword("RMSplitVasMgmtServerClientRm", 0);
 

@@ -124,6 +124,48 @@ pub fn startup_msi(parameter: u32, global: &[u8], per_device: &[u8], device: Pci
     value
 }
 
+/// Look up a DWORD registry key from `NVreg_RegistryDwords` (global) and
+/// `NVreg_RegistryDwordsPerDevice` (per PCI BDF), folding ASCII case on key
+/// names. Per-device matches override global assignments.
+pub fn lookup_registry_dword(
+    key_lower: &[u8],
+    global: &[u8],
+    per_device: &[u8],
+    device: PciAddress,
+) -> Option<u32> {
+    let mut value = None;
+    for (name, option) in assignments(global) {
+        if bytes(name)
+            .map(|byte| byte.to_ascii_lowercase())
+            .eq(key_lower.iter().copied())
+        {
+            let (parsed, consumed) = number(&mut bytes(option).peekable(), 0);
+            if consumed {
+                value = Some(parsed);
+            }
+        }
+    }
+    let mut matches_device = false;
+    for (name, option) in assignments(per_device) {
+        if bytes(name)
+            .map(|byte| byte.to_ascii_lowercase())
+            .eq(b"pci".iter().copied())
+        {
+            matches_device = pci_address(option) == Some(device);
+        } else if matches_device
+            && bytes(name)
+                .map(|byte| byte.to_ascii_lowercase())
+                .eq(key_lower.iter().copied())
+        {
+            let (parsed, consumed) = number(&mut bytes(option).peekable(), 0);
+            if consumed {
+                value = Some(parsed);
+            }
+        }
+    }
+    value
+}
+
 pub trait Io {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn delay_1ms(&mut self) -> Result<(), NvStatus>;
@@ -198,6 +240,51 @@ mod tests {
                 DEVICE,
             ),
             1
+        );
+    }
+
+    #[test]
+    fn lookup_registry_dword_matches_global_and_per_device_precedence() {
+        assert_eq!(
+            lookup_registry_dword(b"rmpcielinkspeed", b"", b"", DEVICE),
+            None
+        );
+        assert_eq!(
+            lookup_registry_dword(
+                b"rmforceenablegen2",
+                b"RmForceEnableGen2=1;ForceP2P=0x11",
+                b"",
+                DEVICE
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            lookup_registry_dword(
+                b"rmpcielinkspeed",
+                b"RMPcieLinkSpeed=0x1",
+                b"pci=0000:1a:00.0;RMPcieLinkSpeed=0x5;pci=0000:81:00.0;RMPcieLinkSpeed=0x2",
+                DEVICE
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            lookup_registry_dword(
+                b"rmpcielinkspeed",
+                b"",
+                b"pci=0000:81:00.0;RMPcieLinkSpeed=0x5",
+                DEVICE
+            ),
+            None
+        );
+        // Non-numeric value does not clobber a valid earlier assignment.
+        assert_eq!(
+            lookup_registry_dword(
+                b"rmpcielinkspeed",
+                b"RMPcieLinkSpeed=0x5;RMPcieLinkSpeed=bad",
+                b"",
+                DEVICE
+            ),
+            Some(5)
         );
     }
 

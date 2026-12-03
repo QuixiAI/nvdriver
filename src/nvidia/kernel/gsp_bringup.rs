@@ -343,6 +343,10 @@ extern "C" {
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
+    fn nv_rs_registry_msi_options(
+        global: *mut *const core::ffi::c_char,
+        per_device: *mut *const core::ffi::c_char,
+    ) -> u32;
     fn nv_rs_pci_gsp_sysinfo(pci: *mut c_void, out: *mut RawPciSysinfo) -> i32;
     fn nv_rs_pci_self_read_config32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
@@ -7458,11 +7462,14 @@ fn populate_580_boot_queues(
         qprof.bar1_p2p_registry,
         family,
     );
+    let (pcie_link_speed, force_enable_gen2) = lookup_pcie_registry_overrides(&raw_pci);
     let reg_cfg = nv_rs_core::gpu::gsp_rpc::GspUnlockRegistryConfig {
         enable_resizable_bar: unsafe { crate::ga100_platform_hooks::nv_rs_enable_resizable_bar() },
         enable_dyn_bar1_p2p: p2p_dyn_bar1,
         unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
         disable_ecc: unsafe { nv_rs_disable_ecc() },
+        pcie_link_speed,
+        force_enable_gen2,
     };
     if let Ok(reg_len) =
         nv_rs_core::gpu::gsp_rpc::pack_unlock_registry(reg_cfg, &mut ws.tx_payload)
@@ -7621,15 +7628,45 @@ fn populate_615_boot_queues(
         BootQueueProfile::ga100_libos2().bar1_p2p_registry,
         ArchFamily::Ampere,
     );
+    let (pcie_link_speed, force_enable_gen2) = lookup_pcie_registry_overrides(&raw_pci);
     let reg_cfg = nv_rs_core::gpu::gsp_rpc::GspUnlockRegistryConfig {
         enable_resizable_bar: unsafe { crate::ga100_platform_hooks::nv_rs_enable_resizable_bar() },
         enable_dyn_bar1_p2p: p2p_dyn_bar1,
         unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
         disable_ecc: unsafe { nv_rs_disable_ecc() },
+        pcie_link_speed,
+        force_enable_gen2,
     };
     let nvkv_len = encode_gsp_system_info_615(&sys_inputs, reg_cfg, &mut ws.tx_payload)
         .map_err(|_| -22)?;
     Ok(nvkv_len)
+}
+
+#[inline(never)]
+fn lookup_pcie_registry_overrides(raw_pci: &RawPciSysinfo) -> (Option<u32>, Option<u32>) {
+    let mut global = core::ptr::null();
+    let mut per_device = core::ptr::null();
+    let _ = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
+    let global = if global.is_null() {
+        &[][..]
+    } else {
+        unsafe { core::ffi::CStr::from_ptr(global).to_bytes() }
+    };
+    let per_device = if per_device.is_null() {
+        &[][..]
+    } else {
+        unsafe { core::ffi::CStr::from_ptr(per_device).to_bytes() }
+    };
+    let dev = nv_rs_core::gpu::gv100::load::access::PciAddress {
+        domain: raw_pci.domain,
+        bus: raw_pci.bus as u8,
+        slot: raw_pci.slot as u8,
+        function: 0,
+    };
+    (
+        nv_rs_core::gpu::msix::lookup_registry_dword(b"rmpcielinkspeed", global, per_device, dev),
+        nv_rs_core::gpu::msix::lookup_registry_dword(b"rmforceenablegen2", global, per_device, dev),
+    )
 }
 
 #[inline(never)]

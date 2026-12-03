@@ -1498,6 +1498,8 @@ pub struct GspUnlockRegistryConfig {
     pub enable_dyn_bar1_p2p: bool,
     pub unpriv_profiling: bool,
     pub disable_ecc: bool,
+    pub pcie_link_speed: Option<u32>,
+    pub force_enable_gen2: Option<u32>,
 }
 
 impl Default for GspUnlockRegistryConfig {
@@ -1507,6 +1509,8 @@ impl Default for GspUnlockRegistryConfig {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: false,
+            pcie_link_speed: None,
+            force_enable_gen2: None,
         }
     }
 }
@@ -1516,7 +1520,7 @@ pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Res
     let mut entries = [RegistryEntry {
         name: "",
         value: RegistryValue::Dword(0),
-    }; 8];
+    }; 10];
     let mut n = 0usize;
     if cfg.enable_resizable_bar {
         entries[n] = RegistryEntry {
@@ -1553,6 +1557,20 @@ pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Res
         entries[n] = RegistryEntry {
             name: "RMEnableEcc",
             value: RegistryValue::Dword(0),
+        };
+        n += 1;
+    }
+    if let Some(speed) = cfg.pcie_link_speed {
+        entries[n] = RegistryEntry {
+            name: "RMPcieLinkSpeed",
+            value: RegistryValue::Dword(speed),
+        };
+        n += 1;
+    }
+    if let Some(gen2) = cfg.force_enable_gen2 {
+        entries[n] = RegistryEntry {
+            name: "RmForceEnableGen2",
+            value: RegistryValue::Dword(gen2),
         };
         n += 1;
     }
@@ -2177,6 +2195,9 @@ mod tests {
         assert!(!default_bytes
             .windows(b"RMEnableEcc".len())
             .any(|w| w == b"RMEnableEcc"));
+        assert!(!default_bytes
+            .windows(b"RMPcieLinkSpeed".len())
+            .any(|w| w == b"RMPcieLinkSpeed"));
 
         let ecc_off = GspUnlockRegistryConfig {
             disable_ecc: true,
@@ -2187,5 +2208,20 @@ mod tests {
         assert!(buf[..ecc_len]
             .windows(b"RMEnableEcc".len())
             .any(|w| w == b"RMEnableEcc"));
+
+        let pcie_cfg = GspUnlockRegistryConfig {
+            disable_ecc: true,
+            pcie_link_speed: Some(0x5),
+            force_enable_gen2: Some(1),
+            ..GspUnlockRegistryConfig::default()
+        };
+        let pcie_len = pack_unlock_registry(pcie_cfg, &mut buf).unwrap();
+        assert!(pcie_len > ecc_len);
+        assert!(buf[..pcie_len]
+            .windows(b"RMPcieLinkSpeed".len())
+            .any(|w| w == b"RMPcieLinkSpeed"));
+        assert!(buf[..pcie_len]
+            .windows(b"RmForceEnableGen2".len())
+            .any(|w| w == b"RmForceEnableGen2"));
     }
 }
