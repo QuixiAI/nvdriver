@@ -558,8 +558,9 @@ Bind-only continues to stage the seven table pages.
 
 Stock 580.178.04 selector `0x1f` sets `PMU+0x58c=1` in `_nv052502rm`.
 The queue selector therefore uses `_nv052416rm` (FBQ). `_nv052179rm`
-returns `0x207a00` for both size outputs. Those size outputs do not
-establish that a single mapping supplies both surfaces. Stock common
+returns `0x207a00` for both outputs of the one super-surface:
+`_nv052522rm` passes the first size to `_nv052601rm` and the second
+to `_nv052572rm`. `PMU+0xe88` is a separate policy decision. Stock
 surface helper `_nv052584rm` writes the two words obtained from the
 memory descriptor to `+0x10600` and `+0x10604`, then requests a 16-byte
 flush at `+0x10600`. This is placement and header evidence, not a
@@ -589,3 +590,61 @@ The checkpoint is 17 during preparation and 18 after verified bind
 and a successful post-operation PCI snapshot. `4c4703c0` distinguishes
 snapshot start (1), primary FBQ and table readback (2), and stopped
 retained binding (3). The final result is still `-EOPNOTSUPP`.
+
+## Stock evidence for the next GP104 PMU start stage
+
+The physical P104 VFIO comparison establishes cold POST/CSTATUS
+`0/0` and post-CUDA `2/0x208`, but its sampler reads only BOOT0,
+POST, and CSTATUS. The physical stock PMU bind snapshot establishes
+`CPUCTL=0x40`, `HWCFG=0x400e0100` and matching status/request/instance
+`0x401fee7f` after initialization. The queue watch samples cursor
+movement. Those captures contain no host PMU DMEM writes or second
+surface mapping. The recorded 48-byte DMEM write in
+`gv100-acr-bootstrap-analysis.json` came from a V100.
+
+The pinned GP104 WPR archive and original-instruction GP104 WPR
+composition agree on Falcon 0's boot descriptor at blob offset
+`0x8e500`. Its `argc=1` and `argv=0xffd0` identify the destination,
+and its LSB describes a bootloader IMEM offset of `0x5e00`. These
+are archive/constructor data. They do not establish which writes
+fill DMEM, the argument payload, or a live BOOTVEC write.
+
+The stock `_nv052623rm` policy may skip the `PMU+0xe88` object.
+When enabled, its separate branch describes `0x1f5b0` bytes via
+`_nv052618rm` and `_nv052625rm` maps that descriptor. In the inline
+branch `_nv052634rm` forms a pointer `super_cpu_base + 0x1e79b0`
+and `_nv052625rm` flushes `0x1f5b0` bytes from that offset in the
+super-surface. A selector-`0x1f` replay reproduced both with
+injected policy bits, descriptors and mapping callbacks. It did
+not determine the branch selected by a live P104. Keep the primary
+FBQ preparation separate from this second-surface operation.
+
+For a future P104 stock capture, record one complete guest trace from
+before the stock driver's first mapping through the first successful
+CUDA context and PMU INIT acknowledgement. Use the same exact P104
+`10de:1b87` / subsystem `10de:1237` and 580.178.04. Preserve PCI
+BAR mapping records, ordered R/W with width, value and call site,
+the trace markers for load and first CUDA open, and loss markers.
+Enable mmiotrace inside the guest before stock BARs are mapped.
+A gap in the capture window leaves the corresponding field unverified.
+Confirm POST/CSTATUS `0/0` before the workload. Save these fields:
+
+- PMU BAR0 `0x10a1c0`/`0x10a1c4` writes in order, and any alternate
+  DMEM port used by the same writer. Include `0x10a108`, `0x10a268`,
+  `0x10a040`/`0x10a044`, `0x10a080`, `0x10a100`/`0x10a104`/
+  `0x10a130`, `0x10ae00` through `0x10ae10`, `0x10a050`/
+  `0x10a054`/`0x10a480` and the first `0x10a4c8`/`0x10a4cc`
+  transition. Retain the SEC2 start/halt ordering if no host PMU
+  DMEM stream appears.
+- Observe `_nv052623rm`, `_nv052634rm` and `_nv052625rm` with the
+  actual selected function addresses for that loaded stock build.
+  Record `GPU+0x4de2`, `PMU+0x8fb` and the `e88+0x59/+0x68/+0x78`
+  policy at the relevant calls. Record whether `e88+0x80` holds a
+  separate descriptor. For a separate surface return the allocation
+  size, aperture/address and PMU VA. For an inline surface return
+  the offset and length in the primary mapping. Preserve whether
+  the call happened before or after PMU CPU start.
+- Save the raw argument bytes and INIT element where the first writer
+  or reader exposes them. If mmiotrace reports an undecoded copy,
+  observe its source bytes at the driver's copy callback. Report
+  missing bytes as a capture gap, without filling from GV100/GP107.
