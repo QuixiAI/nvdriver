@@ -215,42 +215,129 @@ pub fn write_volt_device_grp_hdr(buf: &mut [u8; VOLT_DEVICE_HDR_BYTES], obj_mask
     write_boardobjgrp_e32_header(buf, CLASS_VOLT_DEVICE, slots, obj_mask);
 }
 
+/// The active V/F entry (`BIT 'P'` P[27], `2b1w5d`) that fills the VBIOS
+/// object fields `+0x872..+0x91c` (`_nv000275rm`, PROM `0x588b` on
+/// 88.00.48.00.02). `_nv060673rm`/`_nv016574rm` copy those fields into the
+/// PWM device entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltConfig {
+    pub min_uv: u32,
+    pub max_uv: u32,
+    pub delay: u32,
+    pub source: u8,
+    pub step_uv: u32,
+    pub offset_low: u8,
+    pub span_uv: u32,
+    pub sign: u8,
+    pub ramp0: u32,
+    pub ramp1: u32,
+    pub tail: u8,
+}
+
+impl VbiosVoltConfig {
+    /// The single active entry of the V100-PCIE-32GB 88.00.48.00.02 V/F table
+    /// (PROM `0x588b`: `02 00 80 00 b8 4c 0a ff e0 93 04 00 20 d6 13 00`).
+    pub const fn gv100_v100_pcie() -> Self {
+        Self {
+            min_uv: 300_000,
+            max_uv: 1_300_000,
+            delay: 128,
+            source: 184,
+            step_uv: 10_000,
+            offset_low: 0xe0,
+            span_uv: 1_000_000,
+            sign: 1,
+            ramp0: 0x0403_0201,
+            ramp1: 0x0007_0605,
+            tail: 0,
+        }
+    }
+
+    /// Parse the first active entry of a P[27] table (header
+    /// `tag/header_size/entry_size/count`, 24-byte `2b1w5d` entries).
+    pub fn parse_vbios(table: &[u8]) -> Option<Self> {
+        if table.len() < 4 {
+            return None;
+        }
+        let header = usize::from(table[1]);
+        let entry_size = usize::from(table[2]);
+        let count = usize::from(table[3]);
+        if entry_size < 24 || header > table.len() || count == 0 {
+            return None;
+        }
+        for index in 0..count {
+            let offset = header.checked_add(index.checked_mul(entry_size)?)?;
+            let entry = table.get(offset..offset.checked_add(entry_size)?)?;
+            if !(1..=5).contains(&entry[0]) {
+                continue;
+            }
+            let d0 = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            let d1 = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+            let d2 = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+            let d3 = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
+            let d4 = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]);
+            let base = pack24(d3);
+            let span = pack24(d4);
+            return Some(Self {
+                min_uv: d1 & 0x00ff_ffff,
+                max_uv: d2 & 0x00ff_ffff,
+                delay: u32::from(u16::from_le_bytes([entry[2], entry[3]])),
+                source: (d0 & 0xff) as u8,
+                step_uv: 10_000,
+                offset_low: (base & 0xff) as u8,
+                span_uv: span,
+                // `pack24` never sets bit 31, so the OEM's sign is 1 for any
+                // non-zero span and 0 for zero.
+                sign: if span == 0 { 0 } else { 1 },
+                ramp0: 0x0403_0201,
+                ramp1: 0x0007_0605,
+                tail: 0,
+            });
+        }
+        None
+    }
+}
+
+/// `_nv000275rm`'s 23-bit field: `(((x << 10) as i32 >> 31) << 22) | (x & 0xffffff)`.
+const fn pack24(value: u32) -> u32 {
+    let sign = ((value << 10) as i32 >> 31) as u32;
+    (sign << 22) | (value & 0x00ff_ffff)
+}
+
 /// Serializes GV100 `RM_PMU_VOLT_VOLT_DEVICE_PWM_BOARDOBJ_SET` (`0x40` bytes,
-/// `_nv060673rm` + `_nv016574rm` + VBIOS `BIT 'P'` `P[27][0]`).
+/// `_nv060673rm` + `_nv016574rm`; the offsets are their dword/byte copies).
 pub fn write_volt_device_pwm_entry(
     buf: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
-    raw_period: u32,
-    volt_base_uv: i32,
-    volt_offset_scale_uv: i32,
+    config: &VbiosVoltConfig,
 ) {
     let zero = core::hint::black_box(0u8);
     for b in buf.iter_mut() {
         *b = core::hint::black_box(zero);
     }
     buf[0x00] = 0x03; // super.type = VOLT_DEVICE_TYPE_PWM
-    buf[0x01] = 0x03; // type = VOLT_DEVICE_TYPE_PWM
-    buf[0x02] = 0x01; // voltDomain = LOGIC
-    buf[0x03] = 0xff; // i2cDevIdx = INVALID
-    buf[0x04] = 0x01; // operationType = DEFAULT
-    let min_b = 300_000u32.to_le_bytes();
-    let max_b = 1_300_000u32.to_le_bytes();
-    let dly_b = 128u32.to_le_bytes();
-    let base_b = volt_base_uv.to_le_bytes();
-    let scale_b = volt_offset_scale_uv.to_le_bytes();
-    let per_b = raw_period.to_le_bytes();
-    let inv_b = 0xffff_ffffu32.to_le_bytes();
-    for j in 0..4 {
-        buf[0x08 + j] = core::hint::black_box(min_b[j]);
-        buf[0x0c + j] = core::hint::black_box(max_b[j]);
-        buf[0x10 + j] = core::hint::black_box(dly_b[j]);
-        buf[0x14 + j] = core::hint::black_box(base_b[j]);
-        buf[0x18 + j] = core::hint::black_box(scale_b[j]);
-        buf[0x20 + j] = core::hint::black_box(per_b[j]);
-        buf[0x28 + j] = core::hint::black_box(inv_b[j]);
+    buf[0x01] = 0x01; // VBIOS[0x00]
+    buf[0x02] = 0x01; // VBIOS[0x58]
+    buf[0x03] = 0xff; // VBIOS[0x59] = d0 >> 24
+    buf[0x04] = 0x01; // VBIOS[0x872]
+    let fields = [
+        (0x08usize, config.min_uv),
+        (0x0c, config.max_uv),
+        (0x10, config.delay),
+        (0x14, u32::from(config.source)),
+        (0x18, config.step_uv),
+        (0x20, config.span_uv),
+        (0x28, config.ramp0),
+        (0x2c, config.ramp1),
+    ];
+    for (offset, value) in fields {
+        let bytes = value.to_le_bytes();
+        for j in 0..4 {
+            buf[offset + j] = core::hint::black_box(bytes[j]);
+        }
     }
-    buf[0x1c] = 0x04; // source = RM_PMU_PMGR_PWM_SOURCE_THERM_VID_PWM_0
-    buf[0x24] = 0xff; // gpioPin = INVALID
-    buf[0x30] = 0x00; // bTrigger / hiOffset
+    buf[0x1c] = config.offset_low; // VBIOS[0x908] byte
+    buf[0x24] = config.sign; // VBIOS[0x910]
+    buf[0x30] = config.tail; // VBIOS[0x91c]
 }
 
 /// Serializes the GV100 `VOLT_RAIL` BOARDOBJGRP header (`0x20` bytes, `_nv060777rm` `0x6b3c750`).
@@ -584,6 +671,67 @@ mod tests {
         assert_eq!(out[0].volt_step_uv, 6_250);
         assert_eq!(out[1].index, 6);
         assert_eq!(out[1].dev_type, 0x01);
+    }
+
+    #[test]
+    fn parses_the_board_vf_entry() {
+        // PROM 0x588b: header 10 04 18 01, first active entry of the real
+        // 88.00.48.00.02 V100-PCIE-32GB P[27] table.
+        let mut table = [0u8; 4 + 24];
+        table[..4].copy_from_slice(&[0x10, 0x04, 0x18, 0x01]);
+        table[4..].copy_from_slice(&[
+            0x02, 0x00, 0x80, 0x00, 0xb8, 0x4c, 0x0a, 0xff, 0xe0, 0x93, 0x04, 0x00, 0x20, 0xd6,
+            0x13, 0x00, 0xe0, 0x93, 0x04, 0x01, 0x40, 0x42, 0x0f, 0x00,
+        ]);
+        let config = VbiosVoltConfig::parse_vbios(&table).expect("active entry");
+        assert_eq!(config, VbiosVoltConfig::gv100_v100_pcie());
+        assert_eq!(config.min_uv, 300_000);
+        assert_eq!(config.max_uv, 1_300_000);
+        assert_eq!(config.source, 184);
+        assert_eq!(config.span_uv, 1_000_000);
+        assert_eq!(config.offset_low, 0xe0);
+    }
+
+    #[test]
+    fn volt_device_entry_matches_the_board_vf_table() {
+        let mut entry = [0u8; VOLT_DEVICE_ENTRY_BYTES];
+        write_volt_device_pwm_entry(&mut entry, &VbiosVoltConfig::gv100_v100_pcie());
+        assert_eq!(entry[0..5], [0x03, 0x01, 0x01, 0xff, 0x01]);
+        assert_eq!(
+            u32::from_le_bytes(entry[0x08..0x0c].try_into().unwrap()),
+            300_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(entry[0x0c..0x10].try_into().unwrap()),
+            1_300_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(entry[0x10..0x14].try_into().unwrap()),
+            128
+        );
+        assert_eq!(
+            u32::from_le_bytes(entry[0x14..0x18].try_into().unwrap()),
+            184
+        );
+        assert_eq!(
+            u32::from_le_bytes(entry[0x18..0x1c].try_into().unwrap()),
+            10_000
+        );
+        assert_eq!(entry[0x1c], 0xe0);
+        assert_eq!(
+            u32::from_le_bytes(entry[0x20..0x24].try_into().unwrap()),
+            1_000_000
+        );
+        assert_eq!(entry[0x24], 1);
+        assert_eq!(
+            u32::from_le_bytes(entry[0x28..0x2c].try_into().unwrap()),
+            0x0403_0201
+        );
+        assert_eq!(
+            u32::from_le_bytes(entry[0x2c..0x30].try_into().unwrap()),
+            0x0007_0605
+        );
+        assert_eq!(entry[0x30], 0);
     }
 
     #[test]

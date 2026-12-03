@@ -160,7 +160,11 @@ pub trait Io {
     /// pending (the caller then runs the message function).
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus>;
     /// _nv053004rm(…, 0x2d) and the client notifications after INIT.
-    fn init_done(&mut self) -> Result<(), NvStatus>;
+    ///
+    /// `transport` is the transport whose `receive_init` is calling back. It is
+    /// passed explicitly so the INIT client work can post commands without a
+    /// second, aliasing reference to the transport field the caller holds.
+    fn init_done(&mut self, transport: &mut Transport) -> Result<(), NvStatus>;
     /// A command-publication step failed. `step` is a small code and
     /// `status` is the value the caller would get. The default is a no-op.
     fn command_step(&mut self, _unit: u8, _function: u8, _step: u8, _status: NvStatus) {}
@@ -470,7 +474,7 @@ impl Transport {
         .ok();
         self.falcon_value = message.falcon_value;
         self.ready = true;
-        io.init_done()?;
+        io.init_done(self)?;
         Ok(NvStatus::OK)
     }
 

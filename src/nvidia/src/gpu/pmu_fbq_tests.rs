@@ -157,7 +157,7 @@ impl Io for Model {
         Ok(true)
     }
 
-    fn init_done(&mut self) -> Result<(), NvStatus> {
+    fn init_done(&mut self, _transport: &mut Transport) -> Result<(), NvStatus> {
         self.trace.push("n:2d".to_string());
         Ok(())
     }
@@ -538,7 +538,7 @@ impl Io for Flood {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         Ok(true)
     }
-    fn init_done(&mut self) -> Result<(), NvStatus> {
+    fn init_done(&mut self, _transport: &mut Transport) -> Result<(), NvStatus> {
         Ok(())
     }
     fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
@@ -639,8 +639,8 @@ impl Io for Broken {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         Err(NvStatus(0x999))
     }
-    fn init_done(&mut self) -> Result<(), NvStatus> {
-        self.0.init_done()
+    fn init_done(&mut self, transport: &mut Transport) -> Result<(), NvStatus> {
+        self.0.init_done(transport)
     }
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
         self.0.gpu_section(begin)
@@ -722,7 +722,7 @@ impl Io for BadReply {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         Ok(false)
     }
-    fn init_done(&mut self) -> Result<(), NvStatus> {
+    fn init_done(&mut self, _transport: &mut Transport) -> Result<(), NvStatus> {
         Ok(())
     }
     fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {

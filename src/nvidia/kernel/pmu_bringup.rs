@@ -484,6 +484,11 @@ struct Persist {
     /// RPCs so kernel stack frames stay strictly <= 1,024 bytes.
     pmgr_rpc_buf: [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
     volt_rpc_buf: [u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE],
+    /// The INIT hook's VOLT result, carried out of `receive_init` for the
+    /// post-INIT boost/restore decisions.
+    volt_raised: bool,
+    live_volt_uv: u32,
+    volt_attempted: bool,
 }
 
 impl Persist {
@@ -518,6 +523,9 @@ impl Persist {
             (&raw mut (*place).fecs_start).write(None);
             (&raw mut (*place).gpccs_start).write(None);
             (&raw mut (*place).budget).write(None);
+            (&raw mut (*place).volt_raised).write(false);
+            (&raw mut (*place).live_volt_uv).write(pmu_volt::BOOT_VOLT_UV);
+            (&raw mut (*place).volt_attempted).write(false);
             Self::initialise_rpc_scratch(place);
         }
     }
@@ -1310,8 +1318,29 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         let mask = pmu_pmc_mask();
         pmu_level::interrupt_pass(self, &gate, mask)
     }
-    /// No client engine exists on this path.
-    fn init_done(&mut self) -> Result<(), NvStatus> {
+    /// `_nv051824rm`: after the bootstrap message the OEM runs
+    /// `_nv053004rm(…, 0x2d)` and the client list before the PMU leaves INIT.
+    /// The OBJVOLT client is the one this level owns, and its group post must
+    /// happen here; posting after `wait_init` is the placement that halted the
+    /// PMU at PC 0x560. `transport` is the one whose `receive_init` called
+    /// back, so the post uses it directly instead of re-entering the field.
+    fn init_done(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let target = unsafe { nv_rs_v100_p0_volt_uv() };
+            if target != 0
+                && unsafe { nv_rs_runtime_engines() }
+                && unsafe { nv_rs_volt_groups() }
+            {
+                let target = pmu_volt::clamp_safe_volt_uv(target);
+                let (raised, live) =
+                    runtime_pmu_volt_init_and_scale(self, transport, target);
+                *field!(self, volt_raised) = raised;
+                *field!(self, live_volt_uv) = live;
+                *field!(self, volt_attempted) = true;
+            }
+        }
+        let _ = transport;
         Ok(())
     }
     /// Log the failing command-publication step when the VOLT override is
@@ -2576,19 +2605,30 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
             if io.budget_left(STEP_INIT) && wait_init(&mut io) {
                 self.steps |= STEP_INIT;
                 self.ran = true;
+                // `init_done` posted the OBJVOLT groups inside the INIT
+                // message; carry its result into the boost/restore decisions.
+                // The guest build has no VOLT path and no such fields.
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    volt_raised = *field!(io, volt_raised);
+                    live_volt_uv = *field!(io, live_volt_uv);
+                    volt_attempted = *field!(io, volt_attempted);
+                }
                 // OEM timing: the three VOLT groups are INIT-client
-                // commands, posted before SEC2/FECS. That placement is an
-                // explicit opt-in because the client object/loop is not
-                // ported yet; the default stays on the post-FECS path.
+                // commands, posted before SEC2/FECS. `init_done` now posts
+                // them inside the bootstrap message; this fallback remains
+                // only for a build that did not run that hook.
                 #[cfg(not(nv_rs_edu_guest))]
                 if override_uv != 0
+                    && !volt_attempted
                     && unsafe { nv_rs_runtime_engines() }
                     && unsafe { nv_rs_volt_groups() }
                     && unsafe { nv_rs_volt_early() }
                 {
                     let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                    let transport = field!(io, transport);
                     let (raised, live) =
-                        runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
+                        runtime_pmu_volt_init_and_scale(&mut io, transport, req_volt_uv);
                     volt_raised = raised;
                     live_volt_uv = live;
                     volt_attempted = true;
@@ -2611,8 +2651,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 && unsafe { nv_rs_runtime_engines() }
                             {
                                 let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                                let transport = field!(io, transport);
                                 let (raised, live) =
-                                    runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
+                                    runtime_pmu_volt_init_and_scale(&mut io, transport, req_volt_uv);
                                 volt_raised = raised;
                                 live_volt_uv = live;
                                 volt_attempted = true;
@@ -3749,7 +3790,11 @@ fn runtime_pmu_pmgr_poll(io: &mut PmuIo<'_, '_>) -> Option<u32> {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (bool, u32) {
+fn runtime_pmu_volt_init_and_scale(
+    io: &mut PmuIo<'_, '_>,
+    transport: &mut pmu_fbq::Transport,
+    target_uv: u32,
+) -> (bool, u32) {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let pwm_before = io.registers.read32(0x0002_0344).unwrap_or(0);
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
@@ -3759,8 +3804,8 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     // The OEM only posts these groups inside the INIT client loop, after the
     // OBJVOLT object exists (five constructors, +0x152). Posting them from the
     // post-FECS path halts the PMU at PC 0x560/EXCI 0x11, and a halted PMU
-    // cannot run the ACR unload (414300ff dead0007). Fail closed until the
-    // client loop is ported; the experimental path is an explicit opt-in.
+    // cannot run the ACR unload (414300ff dead0007). The INIT hook is the
+    // supported placement; these fallback callers stay behind volt_groups.
     if !unsafe { nv_rs_volt_groups() } {
         unsafe { nv_rs_volt_skip_log(gpu_id, target_uv) };
         return (false, pmu_volt::BOOT_VOLT_UV);
@@ -3774,7 +3819,6 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     // 0x80|0x56 from `execute_with_scratch` before posting, so record the
     // pool state before the first allocation.
     let mem = {
-        let transport = field!(io, transport);
         transport.command_memory_state()
     };
     match mem {
@@ -3797,7 +3841,8 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     let mut dev_hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
     pmu_volt::write_volt_device_grp_hdr(&mut dev_hdr, 0x01);
     let mut dev_ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
-    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, raw_period, 300_000, 1_000_000);
+    let volt_config = pmu_volt::VbiosVoltConfig::gv100_v100_pcie();
+    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, &volt_config);
     let _ = io
         .surface_at(pmu_volt::SS_OFF_VOLT_DEVICE_SET, dev_hdr.len())
         .and_then(|at| io.bar2_bytes(at, dev_hdr.len(), |i| black_box(dev_hdr[i])));
@@ -3809,7 +3854,6 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
         .and_then(|at| io.bar2_bytes(at, dev_ent.len(), |i| black_box(dev_ent[i])));
     let mut dev_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_DEVICE);
     let dev_st = match {
-        let transport = field!(io, transport);
         transport.execute_with_scratch_data(
             io,
             pmu_fbq::Queue::Low,
@@ -3837,7 +3881,6 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
         .and_then(|at| io.bar2_bytes(at, rail_ent.len(), |i| black_box(rail_ent[i])));
     let mut rail_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_RAIL);
     let rail_st = match {
-        let transport = field!(io, transport);
         transport.execute_with_scratch_data(
             io,
             pmu_fbq::Queue::Low,
@@ -3865,7 +3908,6 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
         .and_then(|at| io.bar2_bytes(at, pol_ent.len(), |i| black_box(pol_ent[i])));
     let mut pol_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_POLICY);
     let pol_st = match {
-        let transport = field!(io, transport);
         transport.execute_with_scratch_data(
             io,
             pmu_fbq::Queue::Low,
@@ -3880,7 +3922,6 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
 
     let mut load_rpc = pmu_volt::build_volt_load_rpc();
     let load_st = match {
-        let transport = field!(io, transport);
         transport.execute(io, &mut load_rpc)
     } {
         Ok(st) => st.0 & 0x7f,
@@ -3898,7 +3939,6 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
     // 2) Query current boot rail 0 (LOGIC) voltage (`_nv060955rm`, unit=0x0e, func=4).
     let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
     let get_st = match {
-        let transport = field!(io, transport);
         transport.execute(io, &mut get_rpc)
     } {
         Ok(st) => st.0,
@@ -3931,8 +3971,7 @@ fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (b
                 next_uv,
             );
             set_st = match {
-                let transport = field!(io, transport);
-                transport.execute(io, rpc)
+                        transport.execute(io, rpc)
             } {
                 Ok(st) => st.0,
                 Err(st) => 0x80 | (st.0 & 0x7f),
