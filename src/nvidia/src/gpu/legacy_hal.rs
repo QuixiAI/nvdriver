@@ -252,7 +252,14 @@ pub mod chip {
     /// and `boot_0[23:20]` is impl; when `boot_42` is populated, `boot_42[28:24]` / `[23:20]`
     /// carry the same fields.
     pub fn profile_for_pmc_boot(boot0: u32, boot42: u32) -> Option<&'static ChipProfile> {
-        let word = if (boot42 >> 24) & 0x1f != 0 {
+        // BOOT_42 only exists on Turing+; on Maxwell/Pascal the slot reads
+        // the undefined-space garbage (measured GP100: 0xbad00200 at 0xa8),
+        // which used to decode as arch 0x1d and silently voided the whole
+        // profile - the card then took the GV100 fallback path and the GP100
+        // bring-up stages never ran. Accept boot42 only when its arch field
+        // is actually a Maxwell/Pascal chip.
+        let arch42 = (boot42 >> 24) & 0x1f;
+        let word = if (0x11..=0x13).contains(&arch42) {
             boot42
         } else {
             boot0

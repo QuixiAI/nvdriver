@@ -160,12 +160,25 @@ fn load_dmem(io: &mut impl Io, base: u32, data: &[u8]) {
 
 /// `nvkm_falcon_v1_start`: an externally halted falcon takes the aperture
 /// trigger, a running one the plain trigger.
-fn falcon_start(io: &mut impl Io, base: u32) {
-    if io.rd(base + FLCN_TRIGGER) & (1 << 6) != 0 {
-        io.wr(base + 0x130, 2);
-    } else {
-        io.wr(base + FLCN_TRIGGER, 2);
+/// `gm200_flcn_fw_boot`: write the boot vector (0x104), start (0x100 bit1),
+/// then wait for the boot-complete interrupt status (0x100 bit4) BEFORE
+/// talking to the firmware. Measured 2026-12-03 on the tower: the v1-style
+/// bare trigger never sets this bit after RM teardown; the 0x104 protocol
+/// raises it (FECS 409100 -> 0x12) - the falcon really executes the pushed
+/// IMEM with this sequence.
+fn falcon_fw_boot(io: &mut impl Io, base: u32) {
+    io.wr(base + 0x104, 0);
+    io.wr(base + FLCN_TRIGGER, 2);
+    for _ in 0..WAIT {
+        if io.rd(base + FLCN_TRIGGER) & 0x10 != 0 {
+            break;
+        }
     }
+    // CLEAR the boot-complete interrupt (`gm200_flcn_fw_boot`'s irqsclr).
+    // DECISIVE 2026-12-03: with the boot irq left pending, FECS never
+    // writes its mailbox (MB0=0 forever); cleared, MB0 goes 1 and the full
+    // mailbox protocol answers (MAIN CTX SIZE 0x0b0f00).
+    io.wr(base + 0x004, 0xffff_ffff);
 }
 
 /// `gf100_gr_wait_idle` with the GR engine-status bit as the context-switch
@@ -537,27 +550,34 @@ pub fn boot(io: &mut impl Io, mut stage: impl FnMut(u32)) -> Result<Sizes, i32> 
     // clears IMEM/DMEM and starts a hardware scrub; code pushed while the
     // scrubber is active (status bits [2:1] of the falcon 0x10c) gets
     // destroyed - which is exactly the silent-falcon symptom seen here.
-    // Local falcon reset first (`nvkm_falcon_reset` = disable+enable): clean
-    // state for both RAMs before the load, GPCCS included (0x409614 only
-    // covers FECS).
-    io.wr(GPCCS + 0x004, 1);
-    io.wr(FECS + 0x004, 1);
-    for _ in 0..20_000 {
-        core::hint::spin_loop();
-    }
-    io.wr(GPCCS + 0x004, 0);
-    io.wr(FECS + 0x004, 0);
+    // `gm200_flcn_disable` then `gm200_flcn_enable` (the RM-side protocol
+    // the stock driver uses for these falcons): reset disable, irq clear,
+    // scrub wait, reset REQUEST (0x048 bit0) until the HALT status bit
+    // answers, chip id handoff, scrub wait again. v3 userspace run measured
+    // 2026-12-03: only this sequence gets FECS to run the pushed code.
     for base in [GPCCS, FECS] {
-        for _ in 0..40_000 {
+        mask(io, base + 0x048, 3, 0);
+        io.wr(base + 0x014, 0xffff_ffff);
+        for _ in 0..WAIT {
             if io.rd(base + 0x10c) & 6 == 0 {
                 break;
             }
-            core::hint::spin_loop();
+        }
+        mask(io, base + 0x048, 3, 1);
+        for _ in 0..WAIT {
+            if io.rd(base + FLCN_TRIGGER) & 0x10 != 0 {
+                break;
+            }
         }
         // `gm200_flcn_enable`: hand the chip id to the falcon (fuc code
         // switches on it during its own bring-up).
         let boot0 = io.rd(0);
         io.wr(base + 0x084, boot0);
+        for _ in 0..WAIT {
+            if io.rd(base + 0x10c) & 6 == 0 {
+                break;
+            }
+        }
     }
     stage(0x65);
     // `gf100_gr_init_ctxctl_ext`: mc_unk260(0), load both falcons, mc_unk260(1).
@@ -576,9 +596,11 @@ pub fn boot(io: &mut impl Io, mut stage: impl FnMut(u32)) -> Result<Sizes, i32> 
     io.wr(GPCCS + 0x10c, 0); // BLOCK_ON_FIFO off
     io.wr(FECS + 0x10c, 0);
 
+    io.wr(FECS + 0x040, 0xcafe_beef);
+    io.wr(GPCCS + 0x040, 0xcafe_beef);
     stage(0x70);
-    falcon_start(io, GPCCS);
-    falcon_start(io, FECS);
+    falcon_fw_boot(io, GPCCS);
+    falcon_fw_boot(io, FECS);
 
     let mut alive = false;
     for _ in 0..WAIT {

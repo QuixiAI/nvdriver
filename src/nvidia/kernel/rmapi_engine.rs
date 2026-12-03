@@ -3663,6 +3663,61 @@ impl RegisterIo for LiveEngine {
     }
 }
 
+/// `gr_gp100::Io` over the live engine register accessors, so GR bring-up
+/// can run from the adopted (hot takeover) runtime path, not only from the
+/// cold `adapter_start` sequence, which never fires after a stock teardown.
+struct GrEngineIo<'e>(&'e LiveEngine);
+impl crate::gr_gp100::Io for GrEngineIo<'_> {
+    fn rd(&mut self, reg: u32) -> u32 {
+        self.0.rd32(u64::from(reg))
+    }
+    fn wr(&mut self, reg: u32, val: u32) {
+        self.0.wr32(u64::from(reg), val);
+    }
+}
+
+impl LiveEngine {
+    /// Boot FECS/GPCCS once per module load on the adopted path. Measured
+    /// 2026-12-03: without a live FECS every runlist dispatch parks with
+    /// NV_PFIFO_ENGINE_STATUS bit31 set forever; the gm200-protocol boot in
+    /// `gr_gp100::boot` answers the mailbox handshake (MB0=1, main ctx
+    /// 0x0b0f00) from exactly this context in the userspace dry run.
+    fn ensure_fecs_booted(&self) {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static GR_STATE: AtomicU32 = AtomicU32::new(0);
+        if GR_STATE.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        GR_STATE.store(2, Ordering::SeqCst);
+        let pci = self.pci;
+        if self.rd32(0x409800) & 1 != 0 {
+            GR_STATE.store(1, Ordering::SeqCst);
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0007, 0x100);
+            }
+            return;
+        }
+        let mut io = GrEngineIo(self);
+        match crate::gr_gp100::boot(&mut io, |st| unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0008, st);
+        }) {
+            Ok(sizes) => {
+                GR_STATE.store(1, Ordering::SeqCst);
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_0007, 0x700);
+                    nv_rs_bringup_note(pci, 0x4c47_0007, sizes.main);
+                }
+            }
+            Err(code) => unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0007, 0x200 | code.unsigned_abs());
+                nv_rs_bringup_note(pci, 0x4c47_0007, self.rd32(0x409614) & 0xffff);
+                nv_rs_bringup_note(pci, 0x4c47_0007, self.rd32(0x409100));
+            },
+        }
+    }
+}
+
+
 impl Engine for LiveEngine {
     /// gp100-cuda: an engine-owned USERD page for a parameterless channel alloc:
     /// one zeroed VRAM 4 KiB page (the doorbell block plus the ring the engine
@@ -3970,6 +4025,7 @@ impl Engine for LiveEngine {
             self.strip_gr_engine_bits();
         }
         self.strip_inst_gr(u64::from(word & 0xffff_f000), channel);
+        self.ensure_fecs_booted();
         let pre = self.rd32(CCSR_BASE + 8 * u64::from(channel));
         if channel == 0 {
             self.dbg_note(1, pre);
@@ -4336,6 +4392,7 @@ impl Engine for LiveEngine {
 
     fn runlist_submit(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
         if self.arch_mode.is_pascal() {
+            self.ensure_fecs_booted();
             self.strip_gr_engine_bits();
         }
 
