@@ -12,6 +12,7 @@ pub const EXPECTED_PROM_SHA256: [u8; 32] = [
 const BOOT0: u32 = 0x1300_00a1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Identity {
     pub vendor: u16,
     pub device: u16,
@@ -26,6 +27,7 @@ const P100_NEXT: Identity = Identity {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct PhysicalState {
     pub boot0: u32,
     pub post_status: u32,
@@ -106,6 +108,8 @@ pub trait OwnedBar0Transport: gp100_cold_devinit::Transport {
     /// The lifecycle deliberately carries no second production SHA-256.
     fn prom_sha256(&mut self, saved_prom: &[u8; PROM_BYTES]) -> Result<[u8; 32], Self::Error>;
     fn physical_state(&mut self) -> Result<PhysicalState, Self::Error>;
+    /// Pins the same BAR0 owner and one-shot epoch without writing hardware.
+    fn consume(&mut self) -> Result<(), Self::Error>;
 }
 
 pub struct Attempt<T> {
@@ -161,6 +165,17 @@ fn validate_state<E>(s: PhysicalState, cold: bool) -> Result<(), Error<E>> {
 }
 
 impl<T: OwnedBar0Transport> Attempt<T> {
+    fn digest_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        let mut i = 0;
+        while i < 32 {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     fn preflight(&mut self, scratch: &mut [u8; PROM_BYTES]) -> Result<Inspection, Error<T::Error>> {
         if !self.transport.owner_live() {
             return Err(Error::OwnerLost);
@@ -174,13 +189,14 @@ impl<T: OwnedBar0Transport> Attempt<T> {
         }
         self.transport.read_prom(scratch).map_err(Error::Prom)?;
         let digest = self.transport.prom_sha256(scratch).map_err(Error::Prom)?;
-        if digest != EXPECTED_PROM_SHA256 {
+        if !Self::digest_equal(&digest, &EXPECTED_PROM_SHA256) {
             return Err(Error::PromDigest(digest));
         }
-        gp100_vbios_devinit::parse(scratch).map_err(Error::PromParse)?;
+        let mut plan = gp100_vbios_devinit::empty_plan(scratch);
+        gp100_vbios_devinit::parse_into(scratch, &mut plan).map_err(Error::PromParse)?;
         self.transport.read_prom(scratch).map_err(Error::Prom)?;
         let second = self.transport.prom_sha256(scratch).map_err(Error::Prom)?;
-        if second != digest {
+        if !Self::digest_equal(&second, &digest) {
             return Err(Error::PromDigest(second));
         }
         let a = self.transport.physical_state().map_err(Error::StateRead)?;
@@ -200,6 +216,7 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             cold: a,
         })
     }
+    #[inline(never)]
     pub fn inspect(
         &mut self,
         scratch: &mut [u8; PROM_BYTES],
@@ -218,6 +235,7 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             }
         }
     }
+    #[inline(never)]
     pub fn run_once(
         &mut self,
         token: &str,
@@ -235,6 +253,10 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             return Err(e);
         }
         self.state = State::Consumed;
+        if let Err(e) = self.transport.consume() {
+            self.state = State::Quarantined;
+            return Err(Error::StateRead(e));
+        }
         if let Err(e) = gp100_cold_devinit::run(
             scratch,
             gp100_cold_devinit::PostState::Required,

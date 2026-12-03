@@ -154,6 +154,7 @@ impl<'a> Map<'a> {
     }
 }
 
+#[inline(always)]
 fn application<'a>(
     map: Map<'a>,
     app_type: u8,
@@ -222,7 +223,43 @@ fn application<'a>(
     })
 }
 
-pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
+pub fn empty_plan(rom: &[u8]) -> LoadPlan<'_> {
+    let region = Region {
+        logical: 0,
+        physical: 0,
+        bytes: &rom[..0],
+    };
+    let app = PmuApplication {
+        app_type: 0,
+        target: 0,
+        descriptor: region,
+        stored_size: 0,
+        entry: 0,
+        args: 0,
+        boot_destination: 0,
+        code_destination: 0,
+        data_destination: 0,
+        boot: region,
+        code: region,
+        data: region,
+    };
+    LoadPlan {
+        legacy_bytes: 0,
+        efi_bytes: 0,
+        declared_end: 0,
+        bit_offset: 0,
+        pmu_table: region,
+        pre_os: app,
+        devinit: app,
+        tables: region,
+        tables_upload: region,
+        scripts: region,
+        scripts_upload: region,
+    }
+}
+
+#[inline(never)]
+pub fn parse_into<'a>(rom: &'a [u8], out: &mut LoadPlan<'a>) -> Result<(), Error> {
     let map = Map::new(rom)?;
     let legacy = slice(rom, 0, map.legacy)?;
     let mut bit = None;
@@ -306,19 +343,24 @@ pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
         scripts_at,
         scripts_len.checked_add(3).ok_or(Error::Truncated)? & !3,
     )?;
-    Ok(LoadPlan {
-        legacy_bytes: map.legacy,
-        efi_bytes: map.efi,
-        declared_end: map.end,
-        bit_offset: bit,
-        pmu_table: table,
-        pre_os: pre_os.ok_or(Error::MissingApplication)?,
-        devinit: devinit.ok_or(Error::MissingApplication)?,
-        tables,
-        tables_upload,
-        scripts,
-        scripts_upload,
-    })
+    out.legacy_bytes = map.legacy;
+    out.efi_bytes = map.efi;
+    out.declared_end = map.end;
+    out.bit_offset = bit;
+    out.pmu_table = table;
+    out.pre_os = pre_os.ok_or(Error::MissingApplication)?;
+    out.devinit = devinit.ok_or(Error::MissingApplication)?;
+    out.tables = tables;
+    out.tables_upload = tables_upload;
+    out.scripts = scripts;
+    out.scripts_upload = scripts_upload;
+    Ok(())
+}
+
+pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
+    let mut out = empty_plan(rom);
+    parse_into(rom, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]

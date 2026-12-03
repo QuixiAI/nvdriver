@@ -16,6 +16,7 @@ struct Fake {
     samples: std::vec::Vec<PhysicalState>,
     writes: u32,
     fail: bool,
+    consumes: u32,
     dmem: std::collections::BTreeMap<u32, u32>,
 }
 impl Fake {
@@ -41,6 +42,7 @@ impl Fake {
             ],
             writes: 0,
             fail: false,
+            consumes: 0,
             dmem: Default::default(),
         }
     }
@@ -114,6 +116,10 @@ impl OwnedBar0Transport for Fake {
         } else {
             Ok(self.samples.remove(0))
         }
+    }
+    fn consume(&mut self) -> Result<(), u32> {
+        self.consumes += 1;
+        Ok(())
     }
 }
 fn rom() -> Box<[u8; PROM_BYTES]> {

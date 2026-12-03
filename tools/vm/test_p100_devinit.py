@@ -1,0 +1,176 @@
+import contextlib
+import errno
+import hashlib
+import io
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import p100_devinit_guest as guest
+import prepare_p104_devinit as prepare
+
+
+INSPECT = ("inspect: error=0 state=1 io=0 consumed=0 phase=0 last_read=100ce0:00000000 "
+           "last_write=000000 post=00000000 cstatus=00000000 memory_ready=0")
+RUN = ("run: error=0 state=5 io=0 consumed=1 phase=9 last_read=100ce0:00000209 "
+       "last_write=10a100 post=00000002 cstatus=00000209 memory_ready=1")
+AFTER = "after: boot0=130000a1 post=00000002 mailbox=00002000 pfb=00000209"
+
+
+class GuestTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.dev = self.root / "sys/bus/pci/devices" / guest.BDF
+        self.dev.mkdir(parents=True)
+        self.module = self.root / "module.ko"
+        self.module.write_bytes(b"fixture module")
+        self.digest = hashlib.sha256(self.module.read_bytes()).hexdigest()
+        self.actions = []
+        self.logs = []
+        self.results = {"inspect": (INSPECT,), "run-once": (RUN, AFTER)}
+        self.cmdline = "p100_devinit_guest=1"
+        for name, value in guest.PCI.items():
+            (self.dev / name).write_text(value)
+        self.set_config(2)
+
+    def set_config(self, command):
+        (self.dev / "config").write_bytes(bytes.fromhex("de10f815") + command.to_bytes(2, "little"))
+
+    def load(self, module):
+        self.actions.append(("load", module))
+        driver = self.root / guest.DRIVER
+        driver.mkdir()
+        (self.dev / "driver").symlink_to(driver)
+        (self.dev / "gp100_cold_devinit").touch()
+
+    def write(self, attr, action):
+        self.assertEqual(attr.name, "gp100_cold_devinit")
+        self.actions.append(("write", action))
+        self.logs.extend("[    0.111111] " + guest.PREFIX + line for line in self.results[action])
+
+    def invoke(self, mode="run-once"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            guest.run_guest(
+                mode, self.root, self.module, self.digest, self.cmdline,
+                self.load, self.logs.append, self.write, lambda: "\n".join(self.logs),
+            )
+
+    def test_exact_run_once_after_cold_inspection(self):
+        self.invoke()
+        self.assertEqual(self.actions, [("load", self.module), ("write", "inspect"), ("write", "run-once")])
+
+    def test_inspect_only_has_no_run(self):
+        self.invoke("inspect")
+        self.assertEqual(self.actions, [("load", self.module), ("write", "inspect")])
+
+    def test_wrong_environment_digest_and_bme_prevent_load(self):
+        self.cmdline = ""
+        with self.assertRaises(guest.Refused):
+            self.invoke()
+        self.cmdline = "p100_devinit_guest=1"
+        self.module.write_bytes(b"wrong module")
+        with self.assertRaises(guest.Refused):
+            self.invoke()
+        self.module.write_bytes(b"fixture module")
+        self.set_config(6)
+        with self.assertRaises(guest.Refused):
+            self.invoke()
+        self.assertEqual(self.actions, [])
+
+    def test_inspect_rejection_does_not_issue_run(self):
+        self.results["inspect"] = (INSPECT.replace("last_write=000000", "last_write=10a100"),)
+        with self.assertRaises(guest.Refused):
+            self.invoke()
+        self.assertEqual(self.actions, [("load", self.module), ("write", "inspect")])
+
+    def test_run_requires_ordered_fresh_readback_and_completed_state(self):
+        marker = "exact-run-marker"
+        for records in (
+            (RUN,), (AFTER, RUN), (RUN, AFTER, AFTER), (RUN, RUN, AFTER),
+            (RUN.replace("state=5", "state=4"), AFTER),
+            (RUN.replace("phase=9", "phase=8"), AFTER),
+            (RUN.replace("cstatus=00000209", "cstatus=00000000"), AFTER),
+            (RUN, AFTER.replace("00002000", "badf5040")),
+        ):
+            with self.subTest(records=records), contextlib.redirect_stdout(io.StringIO()):
+                log = "\n".join((marker, *(guest.PREFIX + line for line in records)))
+                with self.assertRaises(guest.Unconfirmed):
+                    guest.evidence(log, marker, "run", None)
+
+    def test_bus_master_after_run_is_unconfirmed(self):
+        original = self.write
+
+        def write(attr, action):
+            original(attr, action)
+            if action == "run-once":
+                self.set_config(6)
+
+        self.write = write
+        with self.assertRaises(guest.Unconfirmed):
+            self.invoke()
+        self.assertEqual(self.actions.count(("write", "run-once")), 1)
+
+
+    def test_post_bit_allows_unrelated_stable_register_bits(self):
+        self.results = {
+            "inspect": (INSPECT.replace("post=00000000", "post=00000001"),),
+            "run-once": (RUN.replace("post=00000002", "post=00000003"),
+                         AFTER.replace("post=00000002", "post=00000003")),
+        }
+        self.invoke()
+
+    def test_sysfs_refusal_retains_stage_only_when_errno_agrees(self):
+        marker = "fresh-run-marker"
+        refusal = guest.PREFIX + "refusal: action=run stage=board-prom errno=-5 consumed=0"
+        log = marker + "\n" + refusal
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(guest.Refused, "stage=board-prom, errno=-5"):
+                guest.evidence(log, marker, "run", OSError(errno.EIO, "I/O"))
+            with self.assertRaises(guest.Unconfirmed):
+                guest.evidence(log, marker, "run", OSError(errno.EBUSY, "busy"))
+
+    def test_pci_probe_error_keeps_stage_and_does_not_issue_writes(self):
+        def load(module):
+            self.logs.append(guest.PREFIX + "probe refusal: stage=pci-snapshot errno=-5")
+            raise OSError(errno.ENODEV, "device unavailable")
+
+        self.load = load
+        with self.assertRaisesRegex(guest.Refused, "stage=pci-snapshot, errno=-5"):
+            self.invoke()
+        self.assertEqual(self.actions, [])
+
+    def test_p100_plan_attaches_only_host_p100_under_first_root_port(self):
+        args = prepare.qemu_plan(self.root, Path("/usr/bin/qemu"), card="p100")
+        targets = [arg for arg in args if arg.startswith("vfio-pci,")]
+        self.assertEqual(len(targets), 1)
+        self.assertIn("host=0000:02:00.0", targets[0])
+        self.assertIn("bus=rp0", targets[0])
+        self.assertIn("p100_devinit_guest=1", args[-1])
+        self.assertNotIn("p104_devinit_guest=1", args[-1])
+
+    def test_launcher_refuses_shared_group_and_accepts_one_exact_result(self):
+        (self.dev / "driver").symlink_to(self.root / "vfio-pci")
+        group = self.dev / "iommu_group/devices"
+        group.mkdir(parents=True)
+        (group / guest.BDF).symlink_to(self.dev)
+        sibling = group / "0000:01:00.1"
+        sibling.symlink_to(self.root / "sibling")
+        good = f"{guest.RESULT} run-once ok"
+        for name, result, code in (("shared", good, 1), ("good", good, 0), ("duplicated", good + "\n" + good, 2)):
+            out = self.root / name
+            out.mkdir()
+            launcher = prepare.guarded_launcher(
+                ["printf", "%s\n", result], out, "run-once", card="p100", pci_path=self.dev,
+            )
+            p = subprocess.run(["sh", "-c", launcher], capture_output=True)
+            self.assertEqual(p.returncode, code, p.stderr)
+            if name == "shared":
+                self.assertFalse((out / "started").exists())
+                sibling.unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

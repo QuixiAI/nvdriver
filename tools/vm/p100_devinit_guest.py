@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Run the pinned GP100 PCI DEVINIT probe once inside a dedicated VFIO guest."""
+
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import uuid
+
+from p104_devinit_guest import parse_sha256, write_word
+
+BDF = "0000:01:00.0"
+PCI = {
+    "vendor": "0x10de", "device": "0x15f8",
+    "subsystem_vendor": "0x10de", "subsystem_device": "0x118f",
+    "class": "0x030200",
+}
+DRIVER = "nvidia_rs_gp100_cold"
+RESULT = "P100_DEVINIT_RESULT"
+PREFIX = f"{DRIVER} {BDF}: cold DEVINIT "
+FIELDS = (
+    r"(?P<action>inspect|run): error=(?P<error>\d+) state=(?P<state>\d+) "
+    r"io=(?P<io>-?\d+) consumed=(?P<consumed>[01]) phase=(?P<phase>\d+) "
+    r"last_read=[0-9a-f]{6}:[0-9a-f]{8} last_write=(?P<last_write>[0-9a-f]{6}) "
+    r"post=(?P<post>[0-9a-f]{8}) cstatus=(?P<cstatus>[0-9a-f]{8}) "
+    r"memory_ready=(?P<memory_ready>[01])"
+)
+AFTER = r"after: boot0=130000a1 post=([0-9a-f]{8}) mailbox=([0-9a-f]{8}) pfb=00000209"
+REFUSAL = r"refusal: action=(inspect|run) stage=([a-z-]+) errno=(-[1-9][0-9]*) consumed=0"
+PROBE_REFUSAL = re.compile(
+    rf"(?:{DRIVER}|pci) {re.escape(BDF)}: cold DEVINIT probe refusal: stage=([a-z0-9-]+) errno=(-[1-9][0-9]*)"
+)
+
+
+class Refused(Exception):
+    pass
+
+
+class Unconfirmed(Exception):
+    pass
+
+
+def after_marker(log, marker):
+    messages = [re.sub(r"^\[\s*\d+\.\d+\]\s+", "", line) for line in log.splitlines()]
+    markers = [i for i, line in enumerate(messages) if line == marker]
+    if len(markers) != 1:
+        raise Unconfirmed("kernel marker missing or ambiguous")
+    return messages[markers[0] + 1:]
+
+
+def evidence(log, marker, action, write_error):
+    records = [
+        line.removeprefix(PREFIX) for line in after_marker(log, marker)
+        if line.startswith(PREFIX)
+    ]
+    for record in records:
+        print(f"P100_DEVINIT_LOG {record}", flush=True)
+
+    terminal = [(i, match.groupdict()) for i, line in enumerate(records)
+                if (match := re.fullmatch(FIELDS, line))]
+    refusals = [match.groups() for line in records if (match := re.fullmatch(REFUSAL, line))]
+    if refusals:
+        if (not terminal and len(refusals) == 1 and refusals[0][0] == action
+                and write_error and write_error.errno == -int(refusals[0][2])):
+            _, stage, errno = refusals[0]
+            raise Refused(f"{action} refused before writes, stage={stage}, errno={errno}")
+        raise Unconfirmed(f"{action}: contradictory kernel refusal, syscall={write_error}")
+    if len(terminal) != 1 or terminal[0][1]["action"] != action:
+        raise Unconfirmed(f"{action}: expected exactly one matching terminal, syscall={write_error}")
+    index, result = terminal[0]
+    inactive = result["consumed"] == "0" and result["last_write"] == "000000"
+    success = write_error is None and (result["error"], result["io"]) == ("0", "0")
+    post = int(result["post"], 16)
+    post_sane = result["post"] != "ffffffff" and not result["post"].startswith("bad")
+    physical = (result["cstatus"], result["memory_ready"])
+    if action == "inspect":
+        if not (success and inactive and result["state"] == "1"
+                and post_sane and not post & 2 and physical == ("00000000", "0")):
+            raise Refused("inspect did not verify cold state without writes")
+        return
+
+    if inactive and not success:
+        raise Refused(f"run refused before writes, phase={result['phase']}, syscall={write_error}")
+    samples = [(i, re.fullmatch(AFTER, line)) for i, line in enumerate(records)
+               if line.startswith("after: ")]
+    if not (success and (result["state"], result["phase"], result["consumed"]) == ("5", "9", "1")
+            and result["last_write"] != "000000" and post_sane and post & 2 and physical == ("00000209", "1")
+            and len(samples) == 1 and samples[0][0] > index and samples[0][1]):
+        raise Unconfirmed(f"run did not confirm POST and the stock CSTATUS checkpoint, phase={result['phase']}, syscall={write_error}")
+    readback, mailbox = samples[0][1].groups()
+    if readback != result["post"] or mailbox == "ffffffff" or mailbox.startswith("bad"):
+        raise Unconfirmed("run read an inconsistent POST value or unavailable mailbox")
+
+
+def check_device(root, dev, *, bound):
+    if any((dev / name).read_text().strip() != value for name, value in PCI.items()):
+        raise Refused("wrong PCI or subsystem identity")
+    with (dev / "config").open("rb", buffering=0) as config:
+        header = config.read(6)
+    if len(header) != 6 or header[:4] != bytes.fromhex("de10f815") or int.from_bytes(header[4:], "little") & 4:
+        raise Refused("PCI config identity or clear Bus Master Enable could not be verified")
+    driver = dev / "driver"
+    if (driver.is_symlink() and driver.resolve(strict=True).name != DRIVER) or driver.is_symlink() != bound:
+        raise Refused("unexpected PCI owner")
+    if any((root / "dev").glob("nvidia*")) or any((root / "sys/class/misc").glob("nvidia*")):
+        raise Refused("an NVIDIA device node is present")
+    if any((root / "sys/module" / name).exists() for name in ("nvidia", "nvidia_uvm", "nvidia_rs_uvm")):
+        raise Refused("stock NVIDIA or UVM module is present")
+
+
+def run_guest(mode, root, module, expected_sha, cmdline, load, mark, write, read_log):
+    if "p100_devinit_guest=1" not in cmdline.split():
+        raise Refused("dedicated GP100 VFIO guest required")
+    dev = root / "sys/bus/pci/devices" / BDF
+    with module.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha:
+            raise Refused("wrong nvidia_rs.ko SHA-256")
+    check_device(root, dev, bound=False)
+    probe_marker = f"p100-devinit-probe-{uuid.uuid4().hex}"
+    mark(probe_marker)
+    try:
+        load(module)
+    except (OSError, subprocess.SubprocessError) as error:
+        try:
+            records = after_marker(read_log(), probe_marker)
+        except (OSError, subprocess.SubprocessError) as log_error:
+            raise Unconfirmed(f"could not read kernel log after module load failure: {log_error}") from error
+        refusals = [match.groups() for line in records if (match := PROBE_REFUSAL.fullmatch(line))]
+        if len(refusals) == 1:
+            stage, errno = refusals[0]
+            raise Refused(f"probe refused, stage={stage}, errno={errno}") from error
+        raise Unconfirmed(f"could not confirm why the module failed to load: {error}") from error
+    attr = dev / "gp100_cold_devinit"
+    if not attr.is_file():
+        raise Refused("DEVINIT attribute is absent")
+    for action in (("inspect", "run") if mode == "run-once" else ("inspect",)):
+        check_device(root, dev, bound=True)
+        marker = f"p100-devinit-{action}-{uuid.uuid4().hex}"
+        mark(marker)
+        error = None
+        try:
+            write(attr, "run-once" if action == "run" else "inspect")
+        except OSError as exc:
+            error = exc
+        try:
+            evidence(read_log(), marker, action, error)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if action == "run":
+                raise Unconfirmed(f"run issued but kernel log is unavailable: {exc}") from exc
+            raise
+        try:
+            check_device(root, dev, bound=True)
+        except (OSError, Refused) as exc:
+            if action == "run":
+                raise Unconfirmed(f"run completed but PCI isolation is unconfirmed: {exc}") from exc
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("inspect", "run-once"))
+    parser.add_argument("--expected-sha256", type=parse_sha256, required=True)
+    args = parser.parse_args()
+    try:
+        run_guest(
+            args.mode, Path("/"), Path("/kmods/nvidia_rs.ko"), args.expected_sha256,
+            Path("/proc/cmdline").read_text(),
+            lambda module: subprocess.run(
+                ["/bin/insmod", str(module), f"gp100_vfio_target={BDF}"],
+                check=True, timeout=10,
+            ),
+            lambda marker: write_word(Path("/dev/kmsg"), "<5>" + marker),
+            write_word,
+            lambda: subprocess.check_output(["/bin/dmesg"], text=True, timeout=5),
+        )
+    except Unconfirmed as error:
+        print(f"{RESULT} unconfirmed {error}", flush=True)
+        return 2
+    except (Refused, OSError, subprocess.SubprocessError) as error:
+        print(f"{RESULT} refused {error}", flush=True)
+        return 1
+    print(f"{RESULT} {args.mode} ok", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

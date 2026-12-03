@@ -56,6 +56,7 @@ mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)] // GP104 diagnostic caller has not been wired yet.
 mod gp104_scratch_io;
+mod gp100_cold;
 mod gp104_cold;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_preflight;

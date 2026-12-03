@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a P104 DEVINIT guest and emit a launch script without running QEMU."""
+"""Stage a Pascal DEVINIT guest and emit a launch script without running QEMU."""
 
 import argparse
 import hashlib
@@ -10,17 +10,23 @@ import shutil
 import subprocess
 import tempfile
 
+from p100_devinit_guest import PCI as P100_PCI, RESULT as P100_RESULT
 from p104_devinit_guest import (
-    BDF, FIRMWARE_ROOT, MODES, OWNER_MODES, RESERVATION_MODES, SIGNED_INPUTS,
+    BDF, FIRMWARE_ROOT, MODES, OWNER_MODES, PCI_IDS, RESERVATION_MODES, SIGNED_INPUTS,
     add_reservation_options, owner_result, parse_sha256, reservation_parameters, signed_input_valid,
 )
 from run_vfio_guest import ROOT, build_initramfs, build_qemu_cmd, build_vfio_device_arg
 
 
-def qemu_plan(out, qemu, *, signed=False):
-    ports = [f"pcie-root-port,id=rp{i},slot={i + 1},chassis={i + 1},bus=pcie.0" for i in range(3)]
+P100_HOST_BDF = "0000:02:00.0"
+PCI_FIELDS = ("vendor", "device", "subsystem_vendor", "subsystem_device")
+
+
+def qemu_plan(out, qemu, *, card="p104", signed=False):
+    host_bdf, port_count = (P100_HOST_BDF, 1) if card == "p100" else (BDF, 3)
+    ports = [f"pcie-root-port,id=rp{i},slot={i + 1},chassis={i + 1},bus=pcie.0" for i in range(port_count)]
     pci = [word for port in ports for word in ("-device", port)]
-    pci += ["-device", build_vfio_device_arg(BDF, "rp2")]
+    pci += ["-device", build_vfio_device_arg(host_bdf, f"rp{port_count - 1}")]
     args = build_qemu_cmd(
         [], ram_mb=4096, hole64_gb=64, root=ROOT, extra_args=pci,
         vmlinuz=out / "vmlinuz", initramfs=out / "initramfs.cpio.gz",
@@ -28,36 +34,40 @@ def qemu_plan(out, qemu, *, signed=False):
     args[2:3] = ["/usr/bin/timeout", "-k", "5s", "90s", str(qemu)]
     repo_share = args.index(f"local,path={ROOT},mount_tag=repo,security_model=none")
     del args[repo_share - 1 : repo_share + 1]
-    args[-1] += " p104_devinit_guest=1"
+    args[-1] += f" {card}_devinit_guest=1"
     if signed:
         args[-1] += f" firmware_class.path={FIRMWARE_ROOT}"
     return args
 
 
-def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") / BDF):
+def guarded_launcher(args, out, mode, *, card="p104", pci_path=None):
+    if pci_path is None:
+        pci_path = Path("/sys/bus/pci/devices") / (P100_HOST_BDF if card == "p100" else BDF)
     serial = shlex.quote(str(out / 'serial.log'))
     stage_only = mode in OWNER_MODES
-    verdict = shlex.quote(owner_result(mode) if stage_only else f"P104_DEVINIT_RESULT {mode} ok")
-    result_filter = (
-        "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else "grep '^P104_DEVINIT_RESULT '"
-    )
+    prefix = P100_RESULT if card == "p100" else "P104_DEVINIT_RESULT"
+    verdict = shlex.quote(owner_result(mode) if stage_only else f"{prefix} {mode} ok")
+    result_filter = "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else f"grep '^{prefix} '"
+    ids = tuple(P100_PCI[name] for name in PCI_FIELDS) if card == "p100" else PCI_IDS
+    checks = [
+        f'[ "$(cat "$dev/{name}")" = {value} ]'
+        for name, value in zip(PCI_FIELDS, ids, strict=True)
+    ]
+    checks.append('[ "$(basename "$(readlink "$dev/driver")")" = vfio-pci ]')
+    pci_guard = " &&\n".join(checks) + f""" || {{
+    echo 'Refused: expected the exact {card.upper()} already owned by vfio-pci' >&2
+    exit 1
+}}"""
     group_guard = """members=$(ls -1 "$dev/iommu_group/devices") || exit 1
 [ "$members" = "$(basename "$dev")" ] || {
-    echo 'Refused: the P104 must be the only function in its host IOMMU group' >&2
+    echo 'Refused: the GPU must be the only function in its host IOMMU group' >&2
     exit 1
-}""" if stage_only else ""
+}""" if stage_only or card == "p100" else ""
     return "\n".join((
         "#!/bin/sh",
         "set -eu",
         f"dev={shlex.quote(str(pci_path))}",
-        """[ "$(cat "$dev/vendor")" = 0x10de ] &&
-[ "$(cat "$dev/device")" = 0x1b87 ] &&
-[ "$(cat "$dev/subsystem_vendor")" = 0x10de ] &&
-[ "$(cat "$dev/subsystem_device")" = 0x1237 ] &&
-[ "$(basename "$(readlink "$dev/driver")")" = vfio-pci ] || {
-    echo 'Refused: expected the exact P104 already owned by vfio-pci' >&2
-    exit 1
-}""",
+        pci_guard,
         group_guard,
         f"mkdir {shlex.quote(str(out / 'started'))}",
         f"echo 'Serial log:' {serial}",
@@ -69,7 +79,9 @@ def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") /
     ))
 
 
-def prepare(mode, out, qemu, module, expected_sha256, *, reservation=(), signed_inputs=()):
+def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservation=(), signed_inputs=()):
+    if card == "p100" and mode not in ("inspect", "run-once"):
+        raise SystemExit("refused: P100 supports inspect and run-once")
     signed = mode == "signed-only"
     if (signed and len(signed_inputs) != len(SIGNED_INPUTS)) or (not signed and signed_inputs):
         raise SystemExit("refused: both firmware inputs are required only for signed-only")
@@ -78,7 +90,7 @@ def prepare(mode, out, qemu, module, expected_sha256, *, reservation=(), signed_
 
     # Hash and package the same snapshot, even if the build replaces its .ko
     # while staging. The guest verifies the archived bytes before insmod.
-    with tempfile.TemporaryDirectory(prefix="p104-devinit-") as work:
+    with tempfile.TemporaryDirectory(prefix=f"{card}-devinit-") as work:
         snapshot = Path(work) / "nvidia_rs.ko"
         shutil.copyfile(module, snapshot)
         with snapshot.open("rb") as stream:
@@ -90,14 +102,17 @@ def prepare(mode, out, qemu, module, expected_sha256, *, reservation=(), signed_
             raise SystemExit("refused: module and guest kernel release differ")
 
         out.mkdir(parents=True)
-        guest_cmd = shlex.join([
-            "/usr/bin/python3", "-I", "-B", "/bin/p104_devinit_guest.py",
-            mode, "--expected-sha256", expected_sha256, *reservation,
-        ])
+        guest_script = f"{card}_devinit_guest.py"
+        command = ["/usr/bin/python3"]
+        # P100 reuses the verifier I/O helpers staged beside its script.
+        command += ["-E", "-s", "-B"] if card == "p100" else ["-I", "-B"]
+        guest_cmd = shlex.join([*command, f"/bin/{guest_script}", mode, "--expected-sha256", expected_sha256, *reservation])
         guest_files = {
             "bin/p104_devinit_guest.py": Path(__file__).with_name("p104_devinit_guest.py"),
             "kmods/nvidia_rs.ko": snapshot,
         }
+        if card == "p100":
+            guest_files[f"bin/{guest_script}"] = Path(__file__).with_name(guest_script)
         if signed:
             for source, (name, size, digest) in zip(signed_inputs, SIGNED_INPUTS, strict=True):
                 captured = Path(work) / name
@@ -106,13 +121,13 @@ def prepare(mode, out, qemu, module, expected_sha256, *, reservation=(), signed_
                     raise SystemExit(f"refused: invalid signed SEC2 input {name}")
                 guest_files[f"{FIRMWARE_ROOT.lstrip('/')}/nvidia-rs/gp104-signed/{name}"] = captured
         build_initramfs(
-            guest_cmd, "", "gp104-devinit", out, out / "initramfs.cpio.gz",
+            guest_cmd, "", f"g{card}-devinit", out, out / "initramfs.cpio.gz",
             guest_files=guest_files,
             kernel_image=out / "vmlinuz",
         )
 
     launcher = out / "launch.sh"
-    launcher.write_text(guarded_launcher(qemu_plan(out, qemu, signed=signed), out, mode))
+    launcher.write_text(guarded_launcher(qemu_plan(out, qemu, card=card, signed=signed), out, mode, card=card))
     subprocess.run(["sh", "-n", out / "root/init"], check=True)
     subprocess.run(["sh", "-n", launcher], check=True)
     print(f"Prepared only. Future launch: sh {shlex.quote(str(launcher))}")
@@ -121,6 +136,7 @@ def prepare(mode, out, qemu, module, expected_sha256, *, reservation=(), signed_
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--card", choices=("p100", "p104"), default="p104")
     parser.add_argument("--mode", required=True, choices=MODES)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--qemu", required=True, type=Path)
@@ -143,7 +159,7 @@ def main():
             "--vram-limit-mb", str(args.vram_limit_mb),
         )
     prepare(args.mode, args.out.resolve(), args.qemu.absolute(), args.module, args.expected_sha256,
-            reservation=reservation, signed_inputs=supplied if args.mode == "signed-only" else ())
+            card=args.card, reservation=reservation, signed_inputs=supplied if args.mode == "signed-only" else ())
 
 
 if __name__ == "__main__":
