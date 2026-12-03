@@ -1256,6 +1256,55 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_private_gp100_handoff(
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_private_gp100_pre_acr_check(
+    storage: *mut KernelGpu,
+    pci: *mut c_void,
+    output: *mut nv_rs_core::gpu::gp100_pre_acr::Sample,
+) -> i32 {
+    unsafe {
+        if !valid(storage) || pci.is_null() || output.is_null() {
+            return -22;
+        }
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+        {
+            return -18;
+        }
+        let qualified = gpu.gp100_handoff_vram.load(Ordering::Acquire);
+        let sample = || -> Result<nv_rs_core::gpu::gp100_pre_acr::Sample, i32> {
+            let mut values = [0u32; 3];
+            for (index, register) in [0u64, 0x0002_240c, 0x0010_0ce0]
+                .into_iter()
+                .enumerate()
+            {
+                let status = nv_rs_pci_read32(pci, register, &mut values[index]);
+                if status != 0 {
+                    return Err(status);
+                }
+            }
+            Ok(nv_rs_core::gpu::gp100_pre_acr::Sample {
+                boot0: values[0],
+                post: values[1],
+                cstatus: values[2],
+            })
+        };
+        let first = match sample() { Ok(value) => value, Err(error) => return error };
+        let second = match sample() { Ok(value) => value, Err(error) => return error };
+        match nv_rs_core::gpu::gp100_pre_acr::validate(first, second, qualified) {
+            Ok(accepted) => {
+                ptr::write(output, accepted);
+                0
+            }
+            Err(_) => -5,
+        }
+    }
+}
+
 /// # Safety
 /// Storage is live through a base reference or lease; caller serializes legacy
 /// base close with first lookup. Managed owner storage always returns Busy and

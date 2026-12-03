@@ -392,6 +392,7 @@ static int prepare_private_handoff(struct gp100_cold_device *cold,
                                    struct gp100_cold *ctx, u64 *bytes)
 {
     struct nv_rs_gp100_handoff_snapshot first = {}, second = {};
+    struct nv_rs_gp100_pre_acr_sample pre_acr = {};
     struct nv_rs_probe_info info = {};
     struct nv_rs_pci *pci = NULL;
     void *gpu = NULL;
@@ -439,10 +440,23 @@ static int prepare_private_handoff(struct gp100_cold_device *cold,
             (u64)(uintptr_t)cold, &first, &second, bytes);
     if (error)
         goto out_gpu;
+    error = pci_snapshot(cold->pdev);
+    if (!error)
+        error = nv_rs_gpu_private_gp100_pre_acr_check(gpu, pci, &pre_acr);
+    if (!error)
+        error = pci_snapshot(cold->pdev);
+    if (error)
+        goto out_close_gpu;
+    dev_info(&cold->pdev->dev,
+             "cold DEVINIT pre-ACR checkpoint: boot0=%08x post=%08x cstatus=%08x dma=absent runtime=blocked\n",
+             pre_acr.boot0, pre_acr.post, pre_acr.cstatus);
     cold->pci = pci;
     cold->gpu = gpu;
     cold->prepared = true;
     return 0;
+out_close_gpu:
+    if (nv_rs_gpu_close(gpu))
+        return -EBUSY;
 out_gpu:
     kfree(gpu);
 out_pci:
