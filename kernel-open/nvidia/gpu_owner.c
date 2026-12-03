@@ -341,6 +341,15 @@ static unsigned int v100_pmu_groups = 9;
 module_param(v100_pmu_groups, uint, 0444);
 MODULE_PARM_DESC(v100_pmu_groups, "GV100: VBIOS-built Perf/PMGR groups to post (1..9; default 9; <9 skips PWR_DEVICE/POLICY and the power copy-out)");
 u32 nv_rs_v100_pmu_groups(void) { return v100_pmu_groups; }
+/* Diagnostic: post the three PWR_DEVICE status copy-outs after the nine groups.
+ * The copy-out is a read-only query, but on a board whose PWR_DEVICE table the
+ * PMU rejects it halts the PMU (PC 0x1bad, EXCI 0x01000ade) and poisons the
+ * VOLT path that stock runs after it. 0 skips the copy-outs and leaves all
+ * nine SET groups in place. */
+static unsigned int v100_pmu_copyout = 1;
+module_param(v100_pmu_copyout, uint, 0444);
+MODULE_PARM_DESC(v100_pmu_copyout, "GV100: post the PWR_DEVICE copy-outs after the groups (default 1; 0 skips them for the VOLT bring-up test)");
+u32 nv_rs_v100_pmu_copyout(void) { return v100_pmu_copyout; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",

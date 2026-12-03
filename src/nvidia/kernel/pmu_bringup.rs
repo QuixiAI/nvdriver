@@ -158,6 +158,7 @@ unsafe extern "C" {
     );
     fn nv_rs_v100_pmu_power() -> bool;
     fn nv_rs_v100_pmu_groups() -> u32;
+    fn nv_rs_v100_pmu_copyout() -> u32;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
@@ -4305,7 +4306,16 @@ fn pmu_built_sequence(
     log(2, mask, u32::from(count), 0);
     let all = gv100_pmu_tables::GROUPS.len() as u32;
     let sets = all.min(limit as u32);
-    let total = if sets < all { sets } else { sets + 3 };
+    // Three copy-outs follow the full set, as stock does. `v100_pmu_copyout=0`
+    // leaves all nine SET groups posted but skips the read-only copy-outs: a
+    // board whose copy-out shape the PMU rejects halts there, which would hide
+    // the VOLT path stock runs next.
+    let copyouts = if sets == all && unsafe { nv_rs_v100_pmu_copyout() } != 0 {
+        3
+    } else {
+        0
+    };
+    let total = sets + copyouts;
     let mut k = 0u32;
     let mut mw = 0u32;
     while k < total {

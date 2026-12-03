@@ -48,6 +48,7 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_v100_p0_volt_uv(void);
 bool nv_rs_v100_pmu_power(void);
 u32 nv_rs_v100_pmu_groups(void);
+u32 nv_rs_v100_pmu_copyout(void);
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c);
 u32 nv_rs_force_pcie_gen(void);
 bool nv_rs_idle_pstate(void);
