@@ -55,6 +55,203 @@ impl<I: nv_rs_core::gpu::registers::RegisterIo> FaultRegisters for Gv100Register
         self.io.write32(self.get, index & 0x3fff_ffff)
     }
 }
+
+/// Bridges `nv_rs_core::gpu::registers::RegisterIo` onto `ga100_intr::RegisterIo`.
+struct Ga100RegAdapter<'a, I>(&'a mut I);
+
+impl<I: nv_rs_core::gpu::registers::RegisterIo> nv_rs_core::gpu::ga100_intr::RegisterIo
+    for Ga100RegAdapter<'_, I>
+{
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_core::gpu::ga100_intr::IntrError> {
+        self.0
+            .read32(offset)
+            .map_err(|st| nv_rs_core::gpu::ga100_intr::IntrError::IoFailed(-(st.0 as i32)))
+    }
+    fn write32(
+        &mut self,
+        offset: u32,
+        value: u32,
+    ) -> Result<(), nv_rs_core::gpu::ga100_intr::IntrError> {
+        self.0
+            .write32(offset, value)
+            .map_err(|st| nv_rs_core::gpu::ga100_intr::IntrError::IoFailed(-(st.0 as i32)))
+    }
+}
+
+fn intr_err_to_status(err: nv_rs_core::gpu::ga100_intr::IntrError) -> NvStatus {
+    match err {
+        nv_rs_core::gpu::ga100_intr::IntrError::IoFailed(code) if code < 0 => {
+            NvStatus((-code) as u32)
+        }
+        _ => NvStatus::INVALID_ARGUMENT,
+    }
+}
+
+/// Turing / Ampere GA100 non-replayable MMU fault-buffer register authority
+/// (`0x00B8_3008` GET, W1C `CPU_INTR_LEAF` clear at `0x00B8_1000 + leaf * 4`, default vector 132).
+pub struct Ga100FaultRegisters<I> {
+    io: I,
+    nonreplayable_vector: u32,
+}
+
+impl<I> Ga100FaultRegisters<I> {
+    pub fn new(io: I, nonreplayable_vector: u32) -> Result<Self, (NvStatus, I)> {
+        if nonreplayable_vector >= nv_rs_core::gpu::ga100_intr::MAX_CPU_INTR_VECTORS {
+            return Err((NvStatus::INVALID_ARGUMENT, io));
+        }
+        Ok(Self {
+            io,
+            nonreplayable_vector,
+        })
+    }
+
+    pub fn new_default(io: I) -> Self {
+        Self {
+            io,
+            nonreplayable_vector:
+                nv_rs_core::gpu::ga100_intr::GA100_DEFAULT_NONREPLAYABLE_FAULT_VECTOR,
+        }
+    }
+
+    pub fn into_io(self) -> I {
+        self.io
+    }
+}
+
+impl<I: nv_rs_core::gpu::registers::RegisterIo> FaultRegisters for Ga100FaultRegisters<I> {
+    fn clear_nonreplayable_interrupt(&mut self) -> Result<(), NvStatus> {
+        let mut adapter = Ga100RegAdapter(&mut self.io);
+        nv_rs_core::gpu::ga100_intr::clear_nonreplayable_fault_intr(
+            &mut adapter,
+            self.nonreplayable_vector,
+        )
+        .map_err(intr_err_to_status)
+    }
+
+    fn publish_get(&mut self, index: u32) -> Result<(), NvStatus> {
+        let mut adapter = Ga100RegAdapter(&mut self.io);
+        nv_rs_core::gpu::ga100_intr::write_get(
+            &mut adapter,
+            nv_rs_core::gpu::ga100_intr::FaultBufferKind::NonReplayable,
+            index,
+        )
+        .map_err(intr_err_to_status)
+    }
+}
+
+/// Turing / Ampere GA100 replayable MMU fault-buffer register authority (`0x00B8_3028` /
+/// `0x00B8_302c`) using the mandatory two-write `write_get` overflow-clear sequence from
+/// `kgmmuWriteFaultBufferGetPtr_TU102`.
+pub struct Ga100ReplayableFaultRegisters<I> {
+    io: I,
+    replayable_vector: u32,
+}
+
+impl<I> Ga100ReplayableFaultRegisters<I> {
+    pub fn new(io: I, replayable_vector: u32) -> Result<Self, (NvStatus, I)> {
+        if replayable_vector >= nv_rs_core::gpu::ga100_intr::MAX_CPU_INTR_VECTORS {
+            return Err((NvStatus::INVALID_ARGUMENT, io));
+        }
+        Ok(Self {
+            io,
+            replayable_vector,
+        })
+    }
+
+    pub fn new_default(io: I) -> Self {
+        Self {
+            io,
+            replayable_vector: nv_rs_core::gpu::ga100_intr::GA100_DEFAULT_REPLAYABLE_FAULT_VECTOR,
+        }
+    }
+
+    pub fn into_io(self) -> I {
+        self.io
+    }
+}
+
+impl<I: nv_rs_core::gpu::registers::RegisterIo> Ga100ReplayableFaultRegisters<I> {
+    pub fn read_get(&mut self) -> Result<u32, NvStatus> {
+        let mut adapter = Ga100RegAdapter(&mut self.io);
+        nv_rs_core::gpu::ga100_intr::read_get(
+            &mut adapter,
+            nv_rs_core::gpu::ga100_intr::FaultBufferKind::Replayable,
+        )
+        .map_err(intr_err_to_status)
+    }
+
+    pub fn read_put(&mut self) -> Result<u32, NvStatus> {
+        let mut adapter = Ga100RegAdapter(&mut self.io);
+        nv_rs_core::gpu::ga100_intr::read_put(
+            &mut adapter,
+            nv_rs_core::gpu::ga100_intr::FaultBufferKind::Replayable,
+        )
+        .map_err(intr_err_to_status)
+    }
+
+    pub fn publish_get(&mut self, index: u32) -> Result<(), NvStatus> {
+        let mut adapter = Ga100RegAdapter(&mut self.io);
+        nv_rs_core::gpu::ga100_intr::write_get(
+            &mut adapter,
+            nv_rs_core::gpu::ga100_intr::FaultBufferKind::Replayable,
+            index,
+        )
+        .map_err(intr_err_to_status)
+    }
+
+    pub fn clear_interrupt(&mut self) -> Result<(), NvStatus> {
+        let mut adapter = Ga100RegAdapter(&mut self.io);
+        nv_rs_core::gpu::ga100_intr::ack_vector(&mut adapter, self.replayable_vector)
+            .map_err(intr_err_to_status)
+    }
+}
+
+/// Architecture-dispatched non-replayable fault register owner: selects
+/// [`Ga100FaultRegisters`] (`0x00B8_3008` + `0x00B8_1000`) for `arch >= ArchFamily::Turing`
+/// and keeps [`Gv100Registers`] (`0x0010_0e2c`) exclusively for Volta.
+pub enum ArchFaultRegisters<I> {
+    Gv100(Gv100Registers<I>),
+    Ga100(Ga100FaultRegisters<I>),
+}
+
+impl<I> ArchFaultRegisters<I> {
+    pub fn for_arch(
+        arch: nv_rs_core::gpu::chip_arch::ArchFamily,
+        io: I,
+        fb_delta: u32,
+        variant: nv_rs_core::gpu::RuntimeVariant,
+        nonreplayable_vector: u32,
+    ) -> Result<Self, (NvStatus, I)> {
+        if arch.uses_gsp_rm() {
+            Ga100FaultRegisters::new(io, nonreplayable_vector).map(Self::Ga100)
+        } else {
+            Gv100Registers::new(io, fb_delta, variant).map(Self::Gv100)
+        }
+    }
+
+    pub fn into_io(self) -> I {
+        match self {
+            Self::Gv100(r) => r.into_io(),
+            Self::Ga100(r) => r.into_io(),
+        }
+    }
+}
+
+impl<I: nv_rs_core::gpu::registers::RegisterIo> FaultRegisters for ArchFaultRegisters<I> {
+    fn clear_nonreplayable_interrupt(&mut self) -> Result<(), NvStatus> {
+        match self {
+            Self::Gv100(r) => r.clear_nonreplayable_interrupt(),
+            Self::Ga100(r) => r.clear_nonreplayable_interrupt(),
+        }
+    }
+
+    fn publish_get(&mut self, index: u32) -> Result<(), NvStatus> {
+        match self {
+            Self::Gv100(r) => r.publish_get(index),
+            Self::Ga100(r) => r.publish_get(index),
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,

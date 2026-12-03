@@ -29,7 +29,8 @@ static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m
 static inline void *kzalloc(size_t n,int flags){(void)flags;return calloc(1,n);}
 static inline void kfree(void *p){free(p);}
 struct device {u64 *dma_mask,coherent_dma_mask;};
-struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed;};
+struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed;int needs_flr;};
+static inline void nv_rs_pci_mark_needs_flr(struct nv_rs_pci *p,int err){if(p&&!p->needs_flr)p->needs_flr=(err<0)?err:-EIO;}
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
 static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}

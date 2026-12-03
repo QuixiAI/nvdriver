@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <assert.h>
 #include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;typedef uint64_t u64;
 typedef int irqreturn_t;
 #define IRQ_NONE 0
@@ -67,4 +69,6 @@ static void synchronize_irq(int irq){(void)irq;syncs++;}
 static void free_irq(int irq,void*cookie){int i=irq-100;assert(handlers[i].used&&handlers[i].cookie==cookie);handlers[i].used=false;requested_handlers--;}
 static void enable_irq(int irq){assert(handlers[irq-100].used);enables++;}
 static void disable_irq(int irq){assert(handlers[irq-100].used);disables++;}
+static int thread_wakes;
+static void irq_wake_thread(int irq,void*cookie){assert(handlers[irq-100].used&&handlers[irq-100].cookie==cookie);thread_wakes++;}
 #endif
