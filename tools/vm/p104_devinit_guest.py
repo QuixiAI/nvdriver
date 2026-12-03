@@ -14,6 +14,9 @@ BDF = "0000:03:00.0"
 PCI_IDS = ("0x10de", "0x1b87", "0x10de", "0x1237")
 DRIVER = "nvidia_rs_gp104_cold"
 PMU_FBQ_MODES = ("pmu-prepare-fbq", "pmu-preserve-acr")
+PMU_MAPPING_MODES = ("pmu-bind-only", *PMU_FBQ_MODES)
+GP104_CONFIRMED_FB_MB = 8192
+GP104_LEGACY_FLOOR_MB = GP104_CONFIRMED_FB_MB - min(GP104_CONFIRMED_FB_MB // 8, 512)
 SIGNED_MODES = ("signed-only", "fecs-only", "pmu-only", "pmu-bind-only", *PMU_FBQ_MODES)
 RESERVATION_MODES = ("reserve-only", *SIGNED_MODES)
 OWNER_MODES = ("stage-only", *RESERVATION_MODES)
@@ -407,15 +410,21 @@ def reservation_parameters(parser, args):
             parser.error("scratch parameters require a reservation diagnostic mode")
         return []
     scratch, fb, limit = values
-    if None in values or not (0 < scratch < fb <= 0xffffffff and fb >= 512
-                              and 256 <= limit <= expected_reservation(args)[0]):
+    if None in values:
         parser.error("reservation requires an explicit scratch, confirmed VRAM and a bounded allocator limit")
+    start, end = expected_reservation(args)
+    # Mirror gp104_top_reservation::Plan: physical capacity comes from the exact
+    # 8 GiB CSTATUS value, and legacy_vram_window reserves the top 512 MiB.
+    if fb != GP104_CONFIRMED_FB_MB:
+        parser.error("reservation requires the captured 8 GiB GP104 capacity")
+    if not (0 < scratch < fb <= 0xffffffff and start >= GP104_LEGACY_FLOOR_MB
+            and 256 <= limit <= start):
+        parser.error("reservation must stay within the GP104 legacy VRAM window")
     if args.mode in SIGNED_MODES:
-        start, end = expected_reservation(args)
-        if fb != 8192 or not (start << 20 <= SIGNED_WPR[0] < SIGNED_WPR[1] <= end << 20):
+        if not (start << 20 <= SIGNED_WPR[0] < SIGNED_WPR[1] <= end << 20):
             parser.error("signed ACR requires the captured 8 GiB GP104 layout within scratch")
-        if args.mode in PMU_FBQ_MODES and start << 20 > PMU_TABLES:
-            parser.error("PMU FBQ preparation requires scratch covering the retained PMU tables")
+        if args.mode in PMU_MAPPING_MODES and start << 20 > PMU_TABLES:
+            parser.error("PMU mapping requires scratch covering the retained PMU tables")
     names = ("gp104_scratch_preflight_mb", "gp104_scratch_confirmed_fb_mb", "vram_limit_mb")
     return [f"{name}={value}" for name, value in zip(names, values, strict=True)]
 

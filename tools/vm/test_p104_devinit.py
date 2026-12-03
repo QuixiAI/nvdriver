@@ -314,6 +314,36 @@ class StageOnlyTests(unittest.TestCase):
         )
         emit.assert_called_once_with(guest.RESERVE_RESULT, flush=True)
 
+    def test_reservation_cli_matches_kernel_capacity_and_floor(self):
+        parser = argparse.ArgumentParser()
+        valid = argparse.Namespace(mode="reserve-only", scratch_mb=464,
+                                   confirmed_fb_mb=8192, vram_limit_mb=7680)
+        self.assertEqual(guest.reservation_parameters(parser, valid), [
+            "gp104_scratch_preflight_mb=464",
+            "gp104_scratch_confirmed_fb_mb=8192",
+            "vram_limit_mb=7680",
+        ])
+        invalid = (
+            argparse.Namespace(mode="reserve-only", scratch_mb=8,
+                               confirmed_fb_mb=8191, vram_limit_mb=8135),
+            argparse.Namespace(mode="reserve-only", scratch_mb=465,
+                               confirmed_fb_mb=8192, vram_limit_mb=7679),
+        )
+        for args in invalid:
+            with self.subTest(args=args), patch("sys.stderr"), self.assertRaises(SystemExit):
+                guest.reservation_parameters(parser, args)
+
+    def test_pmu_bind_requires_scratch_covering_retained_tables(self):
+        parser = argparse.ArgumentParser()
+        args = argparse.Namespace(mode="pmu-bind-only", scratch_mb=5,
+                                  confirmed_fb_mb=8192, vram_limit_mb=8139)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            guest.reservation_parameters(parser, args)
+        args.scratch_mb = 6
+        args.vram_limit_mb = 8138
+        self.assertIn("gp104_scratch_preflight_mb=6",
+                      guest.reservation_parameters(parser, args))
+
     def test_signed_requires_fresh_exact_wpr_bounds_and_distinct_stage(self):
         token = "fresh-signed-probe"
         prefix = "nvidia_rs 0000:03:00.0: bringup note "
@@ -639,6 +669,31 @@ class DigestTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--expected-sha256", result.stderr)
 
+    def test_both_clis_reject_invalid_reservation_geometry(self):
+        common = ["reserve-only", "--expected-sha256", "0" * 64,
+                  "--scratch-mb", "465", "--confirmed-fb-mb", "8192",
+                  "--vram-limit-mb", "7679"]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            out = root / "out"
+            commands = (
+                [sys.executable, "-B", guest.__file__, *common],
+                [sys.executable, "-B", prepare.__file__, "--mode", *common,
+                 "--out", str(out), "--qemu", str(root / "qemu")],
+            )
+            for command in commands:
+                with self.subTest(command=command):
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("legacy VRAM window", result.stderr)
+            self.assertFalse(out.exists())
+
+        wrong_capacity = argparse.Namespace(mode="reserve-only", scratch_mb=8,
+                                            confirmed_fb_mb=8191, vram_limit_mb=8135)
+        parser = argparse.ArgumentParser()
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            guest.reservation_parameters(parser, wrong_capacity)
+
     def test_preparer_rejects_mismatch_before_creating_output(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -763,12 +818,15 @@ class PlanTest(unittest.TestCase):
                 (pci / name).write_text(value)
             (pci / "driver").symlink_to(out / "vfio-pci")
             verdict = "P104_DEVINIT_RESULT inspect ok"
-            args = ["sh", "-c", f"echo '{verdict}'; echo '{verdict}'"]
+            invocations = out / "invocations"
+            args = ["sh", "-c", f"echo run >> {shlex.quote(str(invocations))}; "
+                    f"echo '{verdict}'; echo '{verdict}'"]
             launch = prepare.guarded_launcher(args, out, "inspect", pci_path=pci)
             result = subprocess.run(["sh", "-c", launch], capture_output=True)
             self.assertEqual(result.returncode, 2)
             result = subprocess.run(["sh", "-c", launch], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(invocations.read_text().splitlines(), ["run"])
 
 
 if __name__ == "__main__":
