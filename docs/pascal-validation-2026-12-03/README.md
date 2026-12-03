@@ -513,3 +513,19 @@ CRCs. A QEMU boot without PCI passthrough rejected the new option
 without signed ACR and when combined with bind-only; the test also
 confirmed that the module did not remain loaded. This did not exercise
 FBQ writes on a physical GPU. Module SHA-256 dbaeaeec0d2a30c3951c9ef129ac436f12d62cb30ef09d1766bbbed2c64d4e4a.
+
+## QuixiAI master synchronization, including PR 395
+
+The merge takes master 97a67df and includes PRs 395, 402, 420 and 421.
+The resolution preserves the upstream boolean TLB-invalidate result,
+Pascal diagnostics, and retention of UVM backing pages if the GPU
+mapping cannot be ruled out. Checked FB flush also rejects PRI sentinel
+reads before testing the completion bit. NVKMS and DRM linker roots
+are included alongside the Pascal entry points.
+
+Linux 7.0.0-44: 1365 Rust tests and 34 guest tool tests passed before
+the kernel-only sentinel follow-up. Six offline FB-flush cases tested
+the final function with simulated MMIO reads and writes. The final module
+build, static gate and UVM bridge passed, including 77/77 stock CRCs.
+The final module SHA-256 was 9a9b6cbbb5138bab0ea29681d1bf1fd9d6c5ea660bfdcd5aba508e07c72bb5f1.
+No physical GPU was switched for this verification.
