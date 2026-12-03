@@ -75,14 +75,15 @@ const ST_NOT_SUPPORTED: u32 = 0x56;
 const ST_OBJECT_NOT_FOUND: u32 = 0x57;
 const ST_OUT_OF_RANGE: u32 = 0x5b;
 
-/// Reserved high-VA region at the top of the 40-bit GR VA range (`960 GiB .. 1 TiB`) for
+/// Reserved high-VA region inside the 40-bit GR VA range (`960 GiB .. 1020 GiB`) for
 /// kernel-mapped GR context buffers (global buffers at `KERNEL_CTX_VA_START`, per-TSG buffers
 /// indexed by TSG slot at `KERNEL_CTX_TSG_VA_BASE`). Must stay within 40 bits because GR
-/// context-buffer registers truncate VAs to 40 bits; excluded from user virtual allocations
-/// and DMA map/unmap hooks.
+/// context-buffer registers truncate VAs to 40 bits, and stops below `0xff_0000_0000` so
+/// userspace (`libnvidia-eglcore.so`) can still reserve the top-of-40-bit guard page at
+/// `0x0000_00ff_ffff_0000`.
 pub(crate) const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
 pub(crate) const KERNEL_CTX_TSG_VA_BASE: u64 = 0x0000_00f1_0000_0000;
-pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00ff_ffff_ffff;
+pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00fe_ffff_ffff;
 
 #[derive(Clone, Copy)]
 struct Tsg {

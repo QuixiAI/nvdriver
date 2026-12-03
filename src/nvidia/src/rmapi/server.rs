@@ -973,6 +973,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         status::OK
     }
 
+    /// Inserts a lightweight mirror `Resource` for an object that GSP-RM already allocated
+    /// (e.g. R620 channel groups `0xa06c`, context shares `0x9067`, and GPFIFO channels
+    /// `0xc36f..=0xcb6f` whose R620 alloc-param sizes differ from R580's table) without
+    /// re-running R580 parameter-size validation or modifying user params.
+    pub fn insert_gsp_mirror(
+        &mut self,
+        caller: &Caller,
+        root: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> NvStatus {
+        let Some(descriptor) = resources::lookup(class).or_else(|| {
+            matches!(class, 0xc76f | 0xcb6f)
+                .then(|| resources::lookup(0xc56f))
+                .flatten()
+        }) else {
+            return status::INVALID_CLASS;
+        };
+        let Some(client_slot) = self.client_slot(root) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        let client = self.clients[client_slot].expect("client slot is live");
+        if client.owner != caller.owner {
+            return status::INVALID_CLIENT;
+        }
+        let Some(parent_obj) = self.object(root, parent) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if !descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class) {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if handle == 0 || handle == root || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&handle) {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        if self.object_exists(root, handle) {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        let Some(slot) = self.resources.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        self.resources[slot] = Some(Resource {
+            client: root,
+            handle,
+            parent: parent_obj.handle,
+            class,
+            internal_class: descriptor.internal_class,
+            high_priority: descriptor.free_priority != 0,
+            invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
+        });
+        status::OK
+    }
+
     fn list_len(&self) -> usize {
         self.order.len()
     }

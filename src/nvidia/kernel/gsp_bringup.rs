@@ -209,10 +209,14 @@ unsafe extern "C" {
     fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park(pci: *mut c_void);
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(not(test))]
     fn nv_rs_rm_api_lock();
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(not(test))]
     fn nv_rs_rm_api_unlock();
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_current_tgid() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -2203,6 +2207,7 @@ struct LiveGspSession {
     dma_journal: KernelVec<u64>,
     leaked_tmp_vas: KernelVec<(u32, u32)>,
     last_map_unconfirmed: bool,
+    event_slot: Option<usize>,
 }
 
 impl LiveGspSession {
@@ -2262,6 +2267,7 @@ impl LiveGspSession {
             dma_journal: KernelVec::new(),
             leaked_tmp_vas: KernelVec::new(),
             last_map_unconfirmed: false,
+            event_slot: None,
         }
     }
 
@@ -2364,8 +2370,35 @@ impl LiveGspSession {
             return;
         }
         let size = (bytes + 0xfff) & !0xfff;
-        if addr == self.vram_cursor {
-            self.vram_cursor = self.vram_cursor.saturating_add(size);
+        let mut base = addr;
+        let mut len = size;
+        if base != self.vram_cursor {
+            loop {
+                let mut merged = false;
+                for slot in self.vram_free_blocks.iter_mut() {
+                    if slot.1 != 0 {
+                        if slot.0.saturating_add(slot.1) == base {
+                            base = slot.0;
+                            len = len.saturating_add(slot.1);
+                            *slot = (0, 0);
+                            merged = true;
+                            break;
+                        }
+                        if base.saturating_add(len) == slot.0 {
+                            len = len.saturating_add(slot.1);
+                            *slot = (0, 0);
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+                if !merged {
+                    break;
+                }
+            }
+        }
+        if base == self.vram_cursor {
+            self.vram_cursor = self.vram_cursor.saturating_add(len);
             loop {
                 let mut merged = false;
                 for slot in self.vram_free_blocks.iter_mut() {
@@ -2383,21 +2416,8 @@ impl LiveGspSession {
             return;
         }
         for slot in self.vram_free_blocks.iter_mut() {
-            if slot.1 != 0 {
-                if slot.0 + slot.1 == addr {
-                    slot.1 += size;
-                    return;
-                }
-                if addr + size == slot.0 {
-                    slot.0 = addr;
-                    slot.1 += size;
-                    return;
-                }
-            }
-        }
-        for slot in self.vram_free_blocks.iter_mut() {
             if slot.1 == 0 {
-                *slot = (addr, size);
+                *slot = (base, len);
                 return;
             }
         }
@@ -2773,16 +2793,21 @@ impl LiveGspSession {
         client != 0 && self.registered_clients.contains(&client)
     }
 
-    fn record_client(&mut self, client: u32) {
-        if client == 0 || self.has_client(client) {
-            return;
+    #[cfg(test)]
+    fn record_client(&mut self, client: u32) -> bool {
+        if client == 0 {
+            return false;
+        }
+        if self.has_client(client) {
+            return true;
         }
         for slot in self.registered_clients.iter_mut() {
             if *slot == 0 {
                 *slot = client;
-                return;
+                return true;
             }
         }
+        false
     }
 
     fn remove_client(&mut self, client: u32) -> bool {
@@ -2811,6 +2836,9 @@ impl LiveGspSession {
         if client == 0 || self.has_client(client) {
             return Ok(());
         }
+        let Some(slot_idx) = self.registered_clients.iter().position(|&c| c == 0) else {
+            return Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES);
+        };
         if TOTAL_BYTES > ws.tx_payload.len() || TOTAL_BYTES > ws.rx_payload.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -2857,7 +2885,7 @@ impl LiveGspSession {
                 return Err(hdr_st);
             }
         }
-        self.record_client(client);
+        self.registered_clients[slot_idx] = client;
         Ok(())
     }
 
@@ -2905,6 +2933,10 @@ impl LiveGspSession {
 
     #[inline(never)]
     fn teardown(&mut self) {
+        #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+        if let Some(slot) = self.event_slot.take() {
+            crate::ga10x_events::stop_gsp_slot(slot);
+        }
         if self.active && !self.pci.is_null() && !self.workspace.is_null() {
             let ws = unsafe { &mut *self.workspace };
             let mut host = GspPciHost::with_ws(self.pci, ws);
@@ -3098,7 +3130,11 @@ impl LiveGspSession {
             if let Some(b) = self.wpr_dma.take() {
                 b.release(&mut dma);
             }
-            let _ = dma.close_in_place();
+            if dma.close_in_place().is_err() {
+                unsafe {
+                    let _ = dma.force_close();
+                }
+            }
         }
         drop(self.ucodes_radix3.take());
         drop(self.fw_radix3.take());
@@ -3210,87 +3246,103 @@ impl LiveGspSession {
 }
 
 #[inline(never)]
-fn host_pramin_write32(host: &mut GspPciHost, phys: u64, val: u32) {
-    let Ok(saved) = host.read32(PRAMIN_WIN_REG) else {
-        return;
-    };
-    if host.write32(PRAMIN_WIN_REG, (phys >> 16) as u32).is_err() {
+fn try_host_pramin_write32(host: &mut GspPciHost, phys: u64, val: u32) -> Result<(), NvStatus> {
+    let saved = host.read32(PRAMIN_WIN_REG)?;
+    if let Err(e) = host.write32(PRAMIN_WIN_REG, (phys >> 16) as u32) {
         let _ = host.write32(PRAMIN_WIN_REG, saved);
-        return;
+        return Err(e);
     }
-    let _ = host.write32(PRAMIN_BASE + (phys as u32 & 0xffff), val);
-    let _ = host.write32(PRAMIN_WIN_REG, saved);
+    let wr = host.write32(PRAMIN_BASE + (phys as u32 & 0xffff), val);
+    let restore = host.write32(PRAMIN_WIN_REG, saved);
+    wr?;
+    restore
+}
+
+#[inline(never)]
+fn host_pramin_write32(host: &mut GspPciHost, phys: u64, val: u32) {
+    let _ = try_host_pramin_write32(host, phys, val);
+}
+
+#[inline(never)]
+fn try_host_pramin_read32(host: &mut GspPciHost, phys: u64) -> Result<u32, NvStatus> {
+    let saved = host.read32(PRAMIN_WIN_REG)?;
+    if let Err(e) = host.write32(PRAMIN_WIN_REG, (phys >> 16) as u32) {
+        let _ = host.write32(PRAMIN_WIN_REG, saved);
+        return Err(e);
+    }
+    let rd = host.read32(PRAMIN_BASE + (phys as u32 & 0xffff));
+    let restore = host.write32(PRAMIN_WIN_REG, saved);
+    let val = rd?;
+    restore?;
+    Ok(val)
 }
 
 #[inline(never)]
 fn host_pramin_read32(host: &mut GspPciHost, phys: u64) -> u32 {
-    let Ok(saved) = host.read32(PRAMIN_WIN_REG) else {
-        return 0;
-    };
-    if host.write32(PRAMIN_WIN_REG, (phys >> 16) as u32).is_err() {
-        let _ = host.write32(PRAMIN_WIN_REG, saved);
-        return 0;
-    }
-    let val = host
-        .read32(PRAMIN_BASE + (phys as u32 & 0xffff))
-        .unwrap_or(0);
-    let _ = host.write32(PRAMIN_WIN_REG, saved);
-    val
+    try_host_pramin_read32(host, phys).unwrap_or(0)
 }
 
 #[inline(never)]
-fn host_pramin_write64(host: &mut GspPciHost, phys: u64, val: u64) {
-    host_pramin_write32(host, phys, val as u32);
-    host_pramin_write32(host, phys + 4, (val >> 32) as u32);
+fn try_host_pramin_write64(host: &mut GspPciHost, phys: u64, val: u64) -> Result<(), NvStatus> {
+    try_host_pramin_write32(host, phys, val as u32)?;
+    try_host_pramin_write32(host, phys + 4, (val >> 32) as u32)
 }
 
 #[inline(never)]
-fn host_pramin_zero(host: &mut GspPciHost, phys: u64, bytes: u64) {
-    let Ok(saved) = host.read32(PRAMIN_WIN_REG) else {
-        return;
-    };
+fn try_host_pramin_zero(host: &mut GspPciHost, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+    let saved = host.read32(PRAMIN_WIN_REG)?;
     let mut off = 0u64;
     let mut cur_win = u32::MAX;
+    let mut err: Option<NvStatus> = None;
     while off < bytes {
         let addr = phys + off;
         let win = (addr >> 16) as u32;
         if win != cur_win {
-            if host.write32(PRAMIN_WIN_REG, win).is_err() {
+            if let Err(e) = host.write32(PRAMIN_WIN_REG, win) {
+                err = Some(e);
                 break;
             }
             cur_win = win;
         }
-        if host
-            .write32(PRAMIN_BASE + (addr as u32 & 0xffff), 0)
-            .is_err()
-        {
+        if let Err(e) = host.write32(PRAMIN_BASE + (addr as u32 & 0xffff), 0) {
+            err = Some(e);
             break;
         }
         off += 4;
     }
-    let _ = host.write32(PRAMIN_WIN_REG, saved);
+    let restore = host.write32(PRAMIN_WIN_REG, saved);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    restore
+}
+
+#[inline(never)]
+fn host_pramin_zero(host: &mut GspPciHost, phys: u64, bytes: u64) {
+    let _ = try_host_pramin_zero(host, phys, bytes);
+}
+
+#[inline(never)]
+fn try_host_flush_bus(host: &mut GspPciHost) -> Result<(), NvStatus> {
+    for reg in [0x7_0010u32, 0x7_0004u32, UFLUSH_FB_FLUSH_REG] {
+        host.write32(reg, 1)?;
+        let mut idle = false;
+        for _ in 0..10_000 {
+            if (host.read32(reg)? & 3) == 0 {
+                idle = true;
+                break;
+            }
+        }
+        if !idle {
+            return Err(NvStatus(0x65));
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)]
 fn host_flush_bus(host: &mut GspPciHost) {
-    let _ = host.write32(0x7_0010, 1);
-    for _ in 0..10_000 {
-        if host.read32(0x7_0010).unwrap_or(0) & 3 == 0 {
-            break;
-        }
-    }
-    let _ = host.write32(0x7_0004, 1);
-    for _ in 0..10_000 {
-        if host.read32(0x7_0004).unwrap_or(0) & 3 == 0 {
-            break;
-        }
-    }
-    let _ = host.write32(UFLUSH_FB_FLUSH_REG, 1);
-    for _ in 0..10_000 {
-        if host.read32(UFLUSH_FB_FLUSH_REG).unwrap_or(0) & 3 == 0 {
-            break;
-        }
-    }
+    let _ = try_host_flush_bus(host);
 }
 
 #[inline(never)]
@@ -3460,6 +3512,7 @@ pub(crate) fn last_map_unconfirmed() -> bool {
 
 #[inline(never)]
 pub(crate) fn prepare_map_in_pdb(gpu_id: u32, pde3: u64, va_base: u64, size: u64) -> NvStatus {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -3479,6 +3532,7 @@ pub(crate) fn prepare_map_in_pdb(gpu_id: u32, pde3: u64, va_base: u64, size: u64
 
 #[inline(never)]
 pub(crate) fn allocated_vaspace_pdb(gpu_id: u32, client: u32, handle: u32) -> Option<u64> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let session = if gpu_id == 0 {
         pool.sessions.iter().find(|s| s.active)
@@ -3492,6 +3546,7 @@ pub(crate) fn allocated_vaspace_pdb(gpu_id: u32, client: u32, handle: u32) -> Op
 
 #[inline(never)]
 pub(crate) fn allocated_device_default_pdb(gpu_id: u32, client: u32, device: u32) -> Option<u64> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let session = if gpu_id == 0 {
         pool.sessions.iter().find(|s| s.active)
@@ -3509,6 +3564,7 @@ pub(crate) fn find_compute_object_chid(
     client: u32,
     handle: u32,
 ) -> Option<(u32, u32)> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     pool.sessions
         .iter()
@@ -3521,6 +3577,7 @@ pub(crate) fn find_compute_object_chid(
 
 #[inline(never)]
 pub(crate) fn gsp_bar1_identity_base(gpu_id: u32) -> u64 {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
@@ -3547,8 +3604,12 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
         return;
     }
     let bar1_inst = u64::from(bar1_blk & 0x0fff_ffff) << 12;
-    let pdb_lo = host_pramin_read32(&mut host, bar1_inst + 0x200);
-    let pdb_hi = host_pramin_read32(&mut host, bar1_inst + 0x204);
+    let Ok(pdb_lo) = try_host_pramin_read32(&mut host, bar1_inst + 0x200) else {
+        return;
+    };
+    let Ok(pdb_hi) = try_host_pramin_read32(&mut host, bar1_inst + 0x204) else {
+        return;
+    };
     let pde3 = if (pdb_lo & 0x3) == 0 {
         u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32)
     } else {
@@ -3574,14 +3635,19 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
                               entry_addr: u64,
                               bytes: u64|
      -> Option<u64> {
-        let existing = u64::from(host_pramin_read32(host, entry_addr))
-            | (u64::from(host_pramin_read32(host, entry_addr + 4)) << 32);
+        let lo = try_host_pramin_read32(host, entry_addr).ok()?;
+        let hi = try_host_pramin_read32(host, entry_addr + 4).ok()?;
+        let existing = u64::from(lo) | (u64::from(hi) << 32);
         if (existing & 0x6) == 2 {
             Some(((existing >> 8) & 0x0fff_ffff) << 12)
         } else {
             let page = session.alloc_vram(bytes, 0x1000)?;
-            host_pramin_zero(host, page, bytes);
-            host_pramin_write64(host, entry_addr, ((page >> 12) << 8) | 2);
+            if try_host_pramin_zero(host, page, bytes).is_err()
+                || try_host_pramin_write64(host, entry_addr, ((page >> 12) << 8) | 2).is_err()
+            {
+                session.free_vram(page, bytes);
+                return None;
+            }
             Some(page)
         }
     };
@@ -3619,14 +3685,21 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
             }
             let phys = va - id_base;
             let pte_lo = nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 0, bar1_kind, false, false);
-            host_pramin_write64(&mut host, pde0 + slot * 16, pte_lo);
-            host_pramin_write64(&mut host, pde0 + slot * 16 + 8, 0);
+            if try_host_pramin_write64(&mut host, pde0 + slot * 16, pte_lo).is_err()
+                || try_host_pramin_write64(&mut host, pde0 + slot * 16 + 8, 0).is_err()
+            {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            break;
         }
         dir_va += 1u64 << 29;
     }
-    host_flush_bus(&mut host);
-    let _ = host_flush_tlb_ga102(&mut host, pde3);
-    if complete {
+    let bus_ok = try_host_flush_bus(&mut host).is_ok();
+    let tlb_ok = host_flush_tlb_ga102(&mut host, pde3) == NvStatus::OK;
+    if complete && bus_ok && tlb_ok {
         session.bar1_identity_base = id_base;
     }
     unsafe {
@@ -3665,6 +3738,7 @@ pub(crate) fn map_vram_in_pdb_full(
     read_only: bool,
     volatile: bool,
 ) -> NvStatus {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -3715,6 +3789,7 @@ pub(crate) fn map_sysmem_in_pdb(
     page_count: u64,
 ) -> NvStatus {
     let default_kind = {
+        let _guard = GspSessionsGuard::acquire();
         let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
         let is_turing_plus = pool
             .sessions
@@ -3753,6 +3828,7 @@ pub(crate) fn map_sysmem_in_pdb_full(
     read_only: bool,
     volatile: bool,
 ) -> NvStatus {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -3795,6 +3871,7 @@ pub(crate) fn map_sysmem_in_pdb_full(
 
 #[inline(never)]
 pub(crate) fn unmap_in_pdb(gpu_id: u32, pde3: u64, va_base: u64, size: u64) -> NvStatus {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -3874,43 +3951,75 @@ impl GspSessionPool {
 }
 
 #[cfg(not(test))]
-struct NodeLockGuard;
+fn lock_gsp_sessions() {
+    unsafe { nv_rs_rm_api_lock() };
+}
 
 #[cfg(not(test))]
-impl NodeLockGuard {
-    #[inline]
+fn unlock_gsp_sessions() {
+    unsafe { nv_rs_rm_api_unlock() };
+}
+
+#[cfg(test)]
+static TEST_GSP_SESSIONS_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn lock_gsp_sessions() {
+    while TEST_GSP_SESSIONS_LOCK
+        .compare_exchange(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+fn unlock_gsp_sessions() {
+    TEST_GSP_SESSIONS_LOCK.store(false, core::sync::atomic::Ordering::Release);
+}
+
+struct GspSessionsGuard;
+
+impl GspSessionsGuard {
+    #[inline(never)]
     fn acquire() -> Self {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-        }
-        unsafe { nv_rs_rmapi_node_lock() };
+        lock_gsp_sessions();
         Self
     }
 }
 
-#[cfg(not(test))]
-impl Drop for NodeLockGuard {
-    #[inline]
+impl Drop for GspSessionsGuard {
+    #[inline(never)]
     fn drop(&mut self) {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_unlock();
-        }
-        unsafe { nv_rs_rmapi_node_unlock() };
+        unlock_gsp_sessions();
     }
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 
-pub fn has_active_session(gpu_id: u32) -> bool {
+/// # Safety
+/// Caller must already hold `nv_rs_rm_api_lock`.
+pub(crate) unsafe fn has_active_session_locked(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
+}
+
+pub fn has_active_session(gpu_id: u32) -> bool {
+    let _guard = GspSessionsGuard::acquire();
+    unsafe { has_active_session_locked(gpu_id) }
 }
 
 #[inline(never)]
 pub fn has_session_for(gpu_id: u32) -> bool {
+    let _guard = GspSessionsGuard::acquire();
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
 }
 
-<<<<<<< HEAD
 /// Returns the first `0x2080` subdevice handle tracked on an active legacy GSP session for
 /// `(client, gpu_id)`, if any.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3992,6 +4101,7 @@ fn is_legacy_gsp_gr_class(class: u32) -> bool {
 }
 
 pub fn session_abi_for(gpu_id: u32) -> Option<GspAbiVersion> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     if gpu_id == 0 {
         pool.sessions.iter().find(|s| s.active).map(|s| s.abi)
@@ -4005,10 +4115,12 @@ pub fn session_abi_for(gpu_id: u32) -> Option<GspAbiVersion> {
 
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
 pub fn any_active_session() -> bool {
+    let _guard = GspSessionsGuard::acquire();
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
 }
 
 pub fn static_info_uuid(gpu_id: u32) -> Option<[u8; 16]> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     pool.by_gpu_mut(gpu_id)
         .filter(|s| s.has_static_info)
@@ -4016,6 +4128,7 @@ pub fn static_info_uuid(gpu_id: u32) -> Option<[u8; 16]> {
 }
 
 pub fn static_info_name(gpu_id: u32) -> Option<[u8; 64]> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     pool.by_gpu_mut(gpu_id)
         .filter(|s| s.has_static_info)
@@ -4023,6 +4136,7 @@ pub fn static_info_name(gpu_id: u32) -> Option<[u8; 64]> {
 }
 
 pub fn static_info_short_name(gpu_id: u32) -> Option<[u8; 64]> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     pool.by_gpu_mut(gpu_id)
         .filter(|s| s.has_static_info)
@@ -4030,6 +4144,7 @@ pub fn static_info_short_name(gpu_id: u32) -> Option<[u8; 64]> {
 }
 
 pub fn static_info_subrevision(gpu_id: u32) -> Option<u8> {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     pool.by_gpu_mut(gpu_id)
         .filter(|s| s.has_static_info)
@@ -4041,6 +4156,7 @@ pub fn free_client_on_all_sessions(client: u32) {
     if client == 0 {
         return;
     }
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
         if session.active {
@@ -4049,8 +4165,10 @@ pub fn free_client_on_all_sessions(client: u32) {
     }
 }
 
+/// # Safety
+/// Caller must already hold `nv_rs_rm_api_lock`.
 #[inline(never)]
-pub fn teardown_gsp_rm(gpu_id: u32) {
+pub(crate) unsafe fn teardown_gsp_rm_locked(gpu_id: u32) {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
         session.teardown();
@@ -4058,7 +4176,14 @@ pub fn teardown_gsp_rm(gpu_id: u32) {
 }
 
 #[inline(never)]
+pub fn teardown_gsp_rm(gpu_id: u32) {
+    let _guard = GspSessionsGuard::acquire();
+    unsafe { teardown_gsp_rm_locked(gpu_id) };
+}
+
+#[inline(never)]
 pub fn teardown_all_gsp_sessions() {
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
         if session.active {
@@ -5765,7 +5890,10 @@ fn dispatch_gsp_rm_control(
             let Some(ch) = session.find_channel_mut(client, object).copied() else {
                 return nv_rs_core::rmapi::status::OBJECT_NOT_FOUND;
             };
-            let runlist_id = resolve_runlist_id(session, host, ws, client, ch.engine_type);
+            let runlist_id = match resolve_runlist_id(session, host, ws, client, ch.engine_type) {
+                Ok(id) => id,
+                Err(st) => return st,
+            };
             let out_chid = ch.chid;
             let token = ((runlist_id & 0x7f) << 16) | (out_chid & 0xfff);
             wr_u32_le(params, 0, token);
@@ -5913,7 +6041,7 @@ fn forward_gsp_rm_alloc_checked(
                     }
                 }
             }
-            (alloc_st, true)
+            (alloc_st, alloc_st != NvStatus(0x65))
         }
         Err((e, dispatched)) => (e, !dispatched),
     }
@@ -5955,32 +6083,44 @@ fn setup_split_vas_after_alloc(
         return NvStatus::OK;
     }
     let Some(pde3) = session.alloc_vram(0x1000, 0x1000) else {
+        let _ = send_gsp_free(session, host, ws, client, parent, h_vaspace);
         return nv_rs_core::rmapi::status::NO_MEMORY;
     };
     let Some(pde2) = session.alloc_vram(0x1000, 0x1000) else {
         session.free_vram(pde3, 0x1000);
+        let _ = send_gsp_free(session, host, ws, client, parent, h_vaspace);
         return nv_rs_core::rmapi::status::NO_MEMORY;
     };
     let Some(pde1) = session.alloc_vram(0x1000, 0x1000) else {
         session.free_vram(pde2, 0x1000);
         session.free_vram(pde3, 0x1000);
+        let _ = send_gsp_free(session, host, ws, client, parent, h_vaspace);
         return nv_rs_core::rmapi::status::NO_MEMORY;
     };
     let Some(pde0) = session.alloc_vram(0x2000, 0x1000) else {
         session.free_vram(pde1, 0x1000);
         session.free_vram(pde2, 0x1000);
         session.free_vram(pde3, 0x1000);
+        let _ = send_gsp_free(session, host, ws, client, parent, h_vaspace);
         return nv_rs_core::rmapi::status::NO_MEMORY;
     };
-    host_pramin_zero(host, pde3, 0x1000);
-    host_pramin_zero(host, pde2, 0x1000);
-    host_pramin_zero(host, pde1, 0x1000);
-    host_pramin_zero(host, pde0, 0x2000);
-    // Cover [0x1_0000_0000 .. 0x1_1fff_ffff]: i3=0, i2=0, i1=8.
-    host_pramin_write64(host, pde3, ((pde2 >> 12) << 8) | 2);
-    host_pramin_write64(host, pde2, ((pde1 >> 12) << 8) | 2);
-    host_pramin_write64(host, pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
-    host_flush_bus(host);
+    if try_host_pramin_zero(host, pde3, 0x1000).is_err()
+        || try_host_pramin_zero(host, pde2, 0x1000).is_err()
+        || try_host_pramin_zero(host, pde1, 0x1000).is_err()
+        || try_host_pramin_zero(host, pde0, 0x2000).is_err()
+        // Cover [0x1_0000_0000 .. 0x1_1fff_ffff]: i3=0, i2=0, i1=8.
+        || try_host_pramin_write64(host, pde3, ((pde2 >> 12) << 8) | 2).is_err()
+        || try_host_pramin_write64(host, pde2, ((pde1 >> 12) << 8) | 2).is_err()
+        || try_host_pramin_write64(host, pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2).is_err()
+        || try_host_flush_bus(host).is_err()
+    {
+        session.free_vram(pde0, 0x2000);
+        session.free_vram(pde1, 0x1000);
+        session.free_vram(pde2, 0x1000);
+        session.free_vram(pde3, 0x1000);
+        let _ = send_gsp_free(session, host, ws, client, parent, h_vaspace);
+        return NvStatus(0x40);
+    }
 
     // NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES (0x90f1_0106, 184 bytes)
     const COPY_PDES_BYTES: usize = 184;
@@ -6091,14 +6231,21 @@ fn setup_split_device_default_vas_after_alloc(
         session.free_vram(pde3, 0x1000);
         return nv_rs_core::rmapi::status::NO_MEMORY;
     };
-    host_pramin_zero(host, pde3, 0x1000);
-    host_pramin_zero(host, pde2, 0x1000);
-    host_pramin_zero(host, pde1, 0x1000);
-    host_pramin_zero(host, pde0, 0x2000);
-    host_pramin_write64(host, pde3, ((pde2 >> 12) << 8) | 2);
-    host_pramin_write64(host, pde2, ((pde1 >> 12) << 8) | 2);
-    host_pramin_write64(host, pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
-    host_flush_bus(host);
+    if try_host_pramin_zero(host, pde3, 0x1000).is_err()
+        || try_host_pramin_zero(host, pde2, 0x1000).is_err()
+        || try_host_pramin_zero(host, pde1, 0x1000).is_err()
+        || try_host_pramin_zero(host, pde0, 0x2000).is_err()
+        || try_host_pramin_write64(host, pde3, ((pde2 >> 12) << 8) | 2).is_err()
+        || try_host_pramin_write64(host, pde2, ((pde1 >> 12) << 8) | 2).is_err()
+        || try_host_pramin_write64(host, pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2).is_err()
+        || try_host_flush_bus(host).is_err()
+    {
+        session.free_vram(pde0, 0x2000);
+        session.free_vram(pde1, 0x1000);
+        session.free_vram(pde2, 0x1000);
+        session.free_vram(pde3, 0x1000);
+        return NvStatus(0x40);
+    }
 
     // Match `gvaspaceCopyServerRmReservedPdesToServerRm_IMPL` (`gpu_vaspace.c:3518`):
     // temporarily alloc `0x90f1` with `NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE` (3),
@@ -6142,7 +6289,7 @@ fn setup_split_device_default_vas_after_alloc(
         &mut va_params,
     );
     if alloc_st != NvStatus::OK {
-        if !alloc_confirmed {
+        if !alloc_confirmed || alloc_st == NvStatus(0x65) {
             let free_st = send_gsp_free(session, host, ws, client, h_device, tmp_vas);
             if free_st != NvStatus::OK && free_st != NvStatus(0x57) {
                 let _ = session.leaked_tmp_vas.push((client, tmp_vas));
@@ -6253,8 +6400,11 @@ fn resolve_runlist_id(
     ws: &mut GspWorkspace,
     client: u32,
     engine_type: u32,
-) -> u32 {
+) -> Result<u32, NvStatus> {
     let idx = engine_type as usize;
+    if idx < MAX_RM_ENGINE_TYPES && session.engine_runlists[idx] != RUNLIST_UNSET {
+        return Ok(session.engine_runlists[idx]);
+    }
     if !session.engine_runlists_loaded {
         #[cfg(not(nv_rs_edu_guest))]
         let target = unsafe { crate::rmapi_node::lookup_first_subdevice(client, session.gpu_id) }
@@ -6269,63 +6419,69 @@ fn resolve_runlist_id(
                 }
             });
         #[cfg(nv_rs_edu_guest)]
-        let target: Option<(u32, u32)> = None;
-        if let Some((q_client, q_subdev)) = target {
-            const DEVINFO_BYTES: usize = 3468;
-            const ENTRY_STRIDE: usize = 108;
-            let base = RM_CONTROL_HEADER_BYTES;
-            let mut base_index = 0u32;
-            while base_index < 256 {
-                zero_bytes_novec(&mut ws.tx_payload[base..base + DEVINFO_BYTES]);
-                wr_u32_le(&mut ws.tx_payload, base, base_index);
-                match send_gsp_rm_control_in_ws(
-                    session,
-                    host,
-                    ws,
-                    q_client,
-                    q_subdev,
-                    0x2080_1112,
-                    DEVINFO_BYTES,
-                ) {
-                    Ok((NvStatus::OK, rx_len)) if rx_len >= base + 12 => {
-                        let num = (rd_u32_le(&ws.rx_payload, base + 4) as usize).min(32);
-                        let b_more = ws.rx_payload[base + 8] != 0;
-                        for e in 0..num {
-                            let eoff = base + 12 + e * ENTRY_STRIDE;
-                            if eoff + 60 > rx_len {
-                                break;
-                            }
-                            let rm_eng = rd_u32_le(&ws.rx_payload, eoff + 8) as usize;
-                            let rl = rd_u32_le(&ws.rx_payload, eoff + 12);
-                            let rl_pri = rd_u32_le(&ws.rx_payload, eoff + 44);
-                            let chram_pri = rd_u32_le(&ws.rx_payload, eoff + 56);
-                            if rm_eng < MAX_RM_ENGINE_TYPES {
-                                session.engine_runlists[rm_eng] = rl;
-                            }
-                            if (rl as usize) < session.runlist_pri_bases.len() {
-                                if rl_pri != 0 {
-                                    session.runlist_pri_bases[rl as usize] = rl_pri;
-                                }
-                                if chram_pri != 0 {
-                                    session.chram_pri_bases[rl as usize] = chram_pri;
-                                }
-                            }
-                        }
-                        if !b_more || num == 0 {
-                            session.engine_runlists_loaded = true;
+        let target: Option<(u32, u32)> = {
+            let _ = client;
+            None
+        };
+        let Some((q_client, q_subdev)) = target else {
+            return Err(nv_rs_core::rmapi::status::OBJECT_NOT_FOUND);
+        };
+        const DEVINFO_BYTES: usize = 3468;
+        const ENTRY_STRIDE: usize = 108;
+        let base = RM_CONTROL_HEADER_BYTES;
+        let mut base_index = 0u32;
+        while base_index < 256 {
+            zero_bytes_novec(&mut ws.tx_payload[base..base + DEVINFO_BYTES]);
+            wr_u32_le(&mut ws.tx_payload, base, base_index);
+            match send_gsp_rm_control_in_ws(
+                session,
+                host,
+                ws,
+                q_client,
+                q_subdev,
+                0x2080_1112,
+                DEVINFO_BYTES,
+            ) {
+                Ok((NvStatus::OK, rx_len)) if rx_len >= base + 12 => {
+                    let num = (rd_u32_le(&ws.rx_payload, base + 4) as usize).min(32);
+                    let b_more = ws.rx_payload[base + 8] != 0;
+                    for e in 0..num {
+                        let eoff = base + 12 + e * ENTRY_STRIDE;
+                        if eoff + 60 > rx_len {
                             break;
                         }
-                        base_index = base_index.saturating_add(32);
+                        let rm_eng = rd_u32_le(&ws.rx_payload, eoff + 8) as usize;
+                        let rl = rd_u32_le(&ws.rx_payload, eoff + 12);
+                        let rl_pri = rd_u32_le(&ws.rx_payload, eoff + 44);
+                        let chram_pri = rd_u32_le(&ws.rx_payload, eoff + 56);
+                        if rm_eng < MAX_RM_ENGINE_TYPES {
+                            session.engine_runlists[rm_eng] = rl;
+                        }
+                        if (rl as usize) < session.runlist_pri_bases.len() {
+                            if rl_pri != 0 {
+                                session.runlist_pri_bases[rl as usize] = rl_pri;
+                            }
+                            if chram_pri != 0 {
+                                session.chram_pri_bases[rl as usize] = chram_pri;
+                            }
+                        }
                     }
-                    _ => break,
+                    if !b_more || num == 0 {
+                        session.engine_runlists_loaded = true;
+                        break;
+                    }
+                    base_index = base_index.saturating_add(32);
                 }
+                Ok((NvStatus::OK, _)) => return Err(NvStatus(0x25)),
+                Ok((st, _)) => return Err(st),
+                Err(e) => return Err(e),
             }
         }
     }
     if idx < MAX_RM_ENGINE_TYPES && session.engine_runlists[idx] != RUNLIST_UNSET {
-        session.engine_runlists[idx]
+        Ok(session.engine_runlists[idx])
     } else {
-        0
+        Err(nv_rs_core::rmapi::status::OBJECT_NOT_FOUND)
     }
 }
 
@@ -6370,27 +6526,26 @@ fn alloc_tsg_gsp(
     let (st, confirmed) =
         forward_gsp_rm_alloc_checked(session, host, ws, client, parent, object, class, params);
     if st != NvStatus::OK {
-        if confirmed {
+        let mut retired = confirmed && st != NvStatus(0x65);
+        if !retired {
+            let free_st = send_gsp_free(session, host, ws, client, parent, object);
+            retired = free_st == NvStatus::OK || free_st == NvStatus(0x57);
+        }
+        if retired {
             session.free_vram(mb0, mb_sz);
             session.free_vram(mb1, mb_sz);
         } else {
-            let free_st = send_gsp_free(session, host, ws, client, parent, object);
-            if free_st == NvStatus::OK || free_st == NvStatus(0x57) {
-                session.free_vram(mb0, mb_sz);
-                session.free_vram(mb1, mb_sz);
-            } else {
-                session.record_tsg(GspTsg {
-                    client,
-                    parent,
-                    handle: object,
-                    grp_id,
-                    engine_type: eng_type,
-                    mthdbuf: [mb0, mb1],
-                    mthdbuf_size: mb_sz,
-                    error_ctx: err_ctx,
-                    ecc_error_ctx: ecc_ctx,
-                });
-            }
+            session.record_tsg(GspTsg {
+                client,
+                parent,
+                handle: object,
+                grp_id,
+                engine_type: eng_type,
+                mthdbuf: [mb0, mb1],
+                mthdbuf_size: mb_sz,
+                error_ctx: err_ctx,
+                ecc_error_ctx: ecc_ctx,
+            });
         }
         unsafe { nv_rs_gsp_log(session.pci, 88, st.0, grp_id) };
         return st;
@@ -6586,21 +6741,35 @@ fn alloc_channel_gsp(
         (userd_tok_or_phys, 2u32, 1u32)
     } else {
         let mut dma = 0u64;
+        let page_idx = userd_off / 0x1000;
+        let page_off = userd_off & 0xfff;
         #[cfg(not(nv_rs_edu_guest))]
         let rc = unsafe {
-            nv_rs_rmapi_os_page_dma(
-                session.gpu_id,
-                userd_tok_or_phys,
-                userd_off / 0x1000,
-                &mut dma,
-            )
+            nv_rs_rmapi_os_page_dma(session.gpu_id, userd_tok_or_phys, page_idx, &mut dma)
         };
         #[cfg(nv_rs_edu_guest)]
         let rc = 1u32;
         if rc != 0 {
             return nv_rs_core::rmapi::status::INVALID_ADDRESS;
         }
-        (dma + (userd_off & 0xfff), 1u32, 0u32)
+        if page_off + 512 > 0x1000 {
+            let mut dma_next = 0u64;
+            #[cfg(not(nv_rs_edu_guest))]
+            let rc_next = unsafe {
+                nv_rs_rmapi_os_page_dma(
+                    session.gpu_id,
+                    userd_tok_or_phys,
+                    page_idx + 1,
+                    &mut dma_next,
+                )
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let rc_next = 1u32;
+            if rc_next != 0 || dma.checked_add(0x1000) != Some(dma_next) {
+                return nv_rs_core::rmapi::status::INVALID_ADDRESS;
+            }
+        }
+        (dma + page_off, 1u32, 0u32)
     };
 
     // Error notifier & ECC error notifier.
@@ -6794,8 +6963,16 @@ fn alloc_channel_gsp(
     wr_u32_le(params, 304, pid.max(1));
     wr_u32_le(params, 308, 0);
 
-    let st = forward_gsp_rm_alloc_raw(session, host, ws, client, parent, object, class, params);
-    if st == NvStatus::OK {
+    let (st, confirmed) =
+        forward_gsp_rm_alloc_checked(session, host, ws, client, parent, object, class, params);
+    let mut keep_reserved = false;
+    if st != NvStatus::OK && (!confirmed || st == NvStatus(0x65)) {
+        let free_st = send_gsp_free(session, host, ws, client, parent, object);
+        if free_st != NvStatus::OK && free_st != NvStatus(0x57) {
+            keep_reserved = true;
+        }
+    }
+    if st == NvStatus::OK || keep_reserved {
         if let Some(ch) = session.alloc_channel_slot_mut(client, object) {
             ch.client = client;
             ch.parent = parent;
@@ -6919,6 +7096,7 @@ pub fn forward_escape_with_gpu(
     if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
         return None;
     }
+    let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let session = pool.by_gpu_mut(gpu_id)?;
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
@@ -7370,6 +7548,33 @@ fn prepare_booter_dma_into(
 }
 
 #[inline(never)]
+fn release_fwsec_dma_after_exec(
+    regs: &mut impl RegisterIo,
+    dma: &mut LinuxDma,
+    fwsec_dma: DmaBuffer,
+    succeeded: bool,
+) {
+    if succeeded {
+        fwsec_dma.release(dma);
+        return;
+    }
+    // On failure/timeout, reset the GSP Falcon and verify its DMA engine is idle
+    // before unmapping/releasing the staging buffer. If reset or idle verification
+    // fails, leave the mapping intact until session teardown clears bus mastering
+    // and force-closes the DMA context.
+    let reset_ok = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
+        nv_rs_os_busy_us(us);
+    })
+    .is_ok();
+    let dma_idle = regs
+        .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD)
+        .is_ok_and(|v| (v & flcn_off::DMATRFCMD_IDLE) != 0);
+    if reset_ok && dma_idle {
+        fwsec_dma.release(dma);
+    }
+}
+
+#[inline(never)]
 fn ensure_wpr2_frts_ga102(
     pci: *mut c_void,
     dma: &mut LinuxDma,
@@ -7464,7 +7669,7 @@ fn ensure_wpr2_frts_ga102(
     let out = execute_hs_falcon_ga102(regs, FalconRegs::GA102_GSP, &exec, |us| unsafe {
         nv_rs_os_busy_us(us);
     });
-    fwsec_dma.release(dma);
+    release_fwsec_dma_after_exec(regs, dma, fwsec_dma, out.is_ok());
     let out = out.map_err(status_errno)?;
     let scratch_e = regs.read32(0x0000_1438).unwrap_or(0);
     unsafe { nv_rs_gsp_log(pci, 52, out.mailbox0, scratch_e) };
@@ -7553,7 +7758,7 @@ fn run_fwsec_sb_ga102(
     let out = execute_hs_falcon_ga102(regs, FalconRegs::GA102_GSP, &exec, |us| unsafe {
         nv_rs_os_busy_us(us);
     });
-    fwsec_dma.release(dma);
+    release_fwsec_dma_after_exec(regs, dma, fwsec_dma, out.is_ok());
     let out = out.map_err(status_errno)?;
     let s128 = regs.read32(0x0011_8128).unwrap_or(0);
     let s234 = regs.read32(0x0011_8234).unwrap_or(0);
@@ -8605,8 +8810,10 @@ fn run_ga102_boot_sequence(
 
         let s_dma = DmaBuffer::allocate(dma, signature.len() as u64)?;
         let s_addr = s_dma.mapping.address;
-        s_dma.write_all(dma, signature)?;
         sig_dma = Some(s_dma);
+        if let Some(ref b) = sig_dma {
+            b.write_all(dma, signature)?;
+        }
 
         let mut guard = unsafe { lease.lock_register_io() }?;
         maybe_unlock_ada_tensor(&mut guard, session.gpu_id);
@@ -8622,8 +8829,10 @@ fn run_ga102_boot_sequence(
         let boot_img = pack.section(k_bimg).ok_or(-22)?;
         let b_dma = DmaBuffer::allocate(dma, boot_img.len() as u64)?;
         let b_addr = b_dma.mapping.address;
-        b_dma.write_all(dma, boot_img)?;
         boot_dma = Some(b_dma);
+        if let Some(ref b) = boot_dma {
+            b.write_all(dma, boot_img)?;
+        }
 
         let meta_load =
             BooterPatchMeta::parse(pack.section(pack_kind::LOAD_PATCH_META).ok_or(-22)?)
@@ -8702,6 +8911,40 @@ fn run_ga102_boot_sequence(
         b.release(dma);
     }
     res
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[inline(never)]
+fn publish_gsp_session_facts(gpu_id: u32, usable_base: u64, video_end: u64) {
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let snap = {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = &*ptr::addr_of!(GSP_SESSIONS);
+            pool.sessions
+                .iter()
+                .find(|s| s.active && s.gpu_id == gpu_id)
+                .map(|s| {
+                    (
+                        s.has_static_info,
+                        s.static_info.gpu_uuid,
+                        s.static_info.gpu_name,
+                        s.static_info.gpu_short_name,
+                        s.static_info.chip_sub_rev,
+                    )
+                })
+        };
+        if let Some((has_static, uuid, name, short_name, sub_rev)) = snap {
+            if video_end > usable_base + 0x20_0000 {
+                crate::rmapi_node::set_gsp_video_region(gpu_id, usable_base, video_end - 1);
+            }
+            if has_static {
+                crate::rmapi_node::set_gpu_gsp_static_info_by_id(gpu_id, uuid, name);
+                crate::rmapi_node::set_gpu_gsp_extended_info_by_id(gpu_id, short_name, sub_rev);
+            }
+        }
+        nv_rs_rmapi_node_unlock();
+    }
 }
 
 /// Executes the Turing–Blackwell GSP-RM boot pipeline (R620 default, R580 fallback/compat)
@@ -8851,129 +9094,166 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     };
 
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    let session = match pool.acquire_slot(gpu_id) {
-        Ok(s) => s,
-        Err(e) => {
-            let mut sh = shared;
-            sh.free_now();
-            drop(ucodes_radix3);
-            drop(radix3);
-            let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
-            let _ = dma.close_in_place();
-            return Err(e);
-        }
-    };
-    session.gpu_id = gpu_id;
-    session.pci = pci;
-    session.family = family;
-    session.abi = resolved_abi;
-    session.shared = shared;
-    let radix3_lvl0 = radix3.lvl0_dma;
-    session.fw_radix3 = Some(radix3);
-    session.ucodes_radix3 = ucodes_radix3;
+    let keep_window = {
+        let _sessions_guard = GspSessionsGuard::acquire();
+        let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+        let session = match pool.acquire_slot(gpu_id) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut sh = shared;
+                sh.free_now();
+                drop(ucodes_radix3);
+                drop(radix3);
+                let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
+                let _ = dma.close_in_place();
+                return Err(e);
+            }
+        };
+        session.gpu_id = gpu_id;
+        session.pci = pci;
+        session.family = family;
+        session.abi = resolved_abi;
+        session.shared = shared;
+        let radix3_lvl0 = radix3.lvl0_dma;
+        session.fw_radix3 = Some(radix3);
+        session.ucodes_radix3 = ucodes_radix3;
 
-    let boot_res = run_ga102_boot_sequence(
-        lease,
-        pci,
-        &mut dma,
-        session,
-        ws.as_mut(),
-        &pack,
-        signature,
-        radix3_lvl0,
-        fwimage.len() as u64,
-        ucodes_lvl0,
-        ucodes_len,
-    );
+        let boot_res = run_ga102_boot_sequence(
+            lease,
+            pci,
+            &mut dma,
+            session,
+            ws.as_mut(),
+            &pack,
+            signature,
+            radix3_lvl0,
+            fwimage.len() as u64,
+            ucodes_lvl0,
+            ucodes_len,
+        );
 
-    // Release firmware file handles after init while keeping Radix3 DMA tables
-    // mapped until `session.teardown()`.
-    drop(loaded_ucodes);
-    drop(loaded_pack);
-    drop(loaded_gsp);
-    session.dma = Some(dma);
-    match boot_res {
-        Ok(_seq_cmds) => {
-            let non_wpr = if session.abi == GspAbiVersion::R620
-                && session.static_info_620.non_wpr_heap_offset != 0
-            {
-                session.static_info_620.non_wpr_heap_offset
-            } else {
-                ws.as_mut().wpr_meta.non_wpr_heap_offset
-            };
-            let (usable_base, usable_end) = if session.abi == GspAbiVersion::R620
-                && session.static_info_620.fb_region_count != 0
-            {
-                let mut best = (0u64, 0u64);
-                let n = usize::from(session.static_info_620.fb_region_count.min(16) as u8);
-                for r in &session.static_info_620.fb_regions[..n] {
-                    if r.reserved == 0 && r.limit > r.base {
-                        let r_end = r.limit.saturating_add(1);
-                        if r_end.saturating_sub(r.base) > best.1.saturating_sub(best.0) {
-                            best = (r.base, r_end);
+        // Release firmware file handles after init while keeping Radix3 DMA tables
+        // mapped until `session.teardown()`.
+        drop(loaded_ucodes);
+        drop(loaded_pack);
+        drop(loaded_gsp);
+        session.dma = Some(dma);
+        match boot_res {
+            Ok(_seq_cmds) => {
+                let non_wpr = if session.abi == GspAbiVersion::R620
+                    && session.static_info_620.non_wpr_heap_offset != 0
+                {
+                    session.static_info_620.non_wpr_heap_offset
+                } else {
+                    ws.as_mut().wpr_meta.non_wpr_heap_offset
+                };
+                let (usable_base, usable_end) = if session.abi == GspAbiVersion::R620
+                    && session.static_info_620.fb_region_count != 0
+                {
+                    let mut best = (0u64, 0u64);
+                    let n = usize::from(session.static_info_620.fb_region_count.min(16) as u8);
+                    for r in &session.static_info_620.fb_regions[..n] {
+                        if r.reserved == 0 && r.limit > r.base {
+                            let r_end = r.limit.saturating_add(1);
+                            if r_end.saturating_sub(r.base) > best.1.saturating_sub(best.0) {
+                                best = (r.base, r_end);
+                            }
                         }
                     }
-                }
-                if best.1 > best.0 + 0x500_0000 {
-                    best
+                    if best.1 > best.0 + 0x500_0000 {
+                        best
+                    } else {
+                        (0, non_wpr.saturating_sub(0x100_0000))
+                    }
                 } else {
                     (0, non_wpr.saturating_sub(0x100_0000))
+                };
+                let vram_top = usable_end & !0xfff;
+                let video_end = vram_top.saturating_sub(0x400_0000) & !0x1f_ffff;
+                if vram_top > video_end + 0x10_0000 && video_end > usable_base + 0x10_0000 {
+                    session.vram_floor = video_end;
+                    session.vram_cursor = vram_top;
                 }
-            } else {
-                (0, non_wpr.saturating_sub(0x100_0000))
-            };
-            let vram_top = usable_end & !0xfff;
-            let video_end = vram_top.saturating_sub(0x400_0000) & !0x1f_ffff;
-            if vram_top > video_end + 0x10_0000 && video_end > usable_base + 0x10_0000 {
-                session.vram_floor = video_end;
-                session.vram_cursor = vram_top;
-            }
-            let mut bar1_blk = 0u32;
-            let _ = unsafe { nv_rs_pci_read32(pci, 0x1704, &mut bar1_blk) };
-            unsafe {
-                nv_rs_gsp_log(pci, 85, bar1_blk, (video_end >> 20) as u32);
-                nv_rs_gsp_log(
-                    pci,
-                    99,
-                    (usable_base >> 12) as u32,
-                    (video_end >> 12) as u32,
-                );
-            }
-            session.active = true;
-            session.workspace = ws.into_raw();
-            setup_bar1_identity_gsp(session, video_end);
-            if level >= 9 {
-                #[cfg(not(nv_rs_edu_guest))]
+                let mut bar1_blk = 0u32;
+                let _ = unsafe { nv_rs_pci_read32(pci, 0x1704, &mut bar1_blk) };
                 unsafe {
-                    nv_rs_rm_api_lock();
-                    if video_end > usable_base + 0x20_0000 {
-                        crate::rmapi_node::set_gsp_video_region(gpu_id, usable_base, video_end - 1);
-                    }
-                    if session.has_static_info {
-                        crate::rmapi_node::set_gpu_gsp_static_info_by_id(
-                            gpu_id,
-                            session.static_info.gpu_uuid,
-                            session.static_info.gpu_name,
-                        );
-                        crate::rmapi_node::set_gpu_gsp_extended_info_by_id(
-                            gpu_id,
-                            session.static_info.gpu_short_name,
-                            session.static_info.chip_sub_rev,
-                        );
-                    }
-                    nv_rs_runtime_park(pci);
-                    nv_rs_rm_api_unlock();
+                    nv_rs_gsp_log(pci, 85, bar1_blk, (video_end >> 20) as u32);
+                    nv_rs_gsp_log(
+                        pci,
+                        99,
+                        (usable_base >> 12) as u32,
+                        (video_end >> 12) as u32,
+                    );
                 }
-            } else {
-                session.teardown();
+                session.active = true;
+                session.workspace = ws.into_raw();
+                setup_bar1_identity_gsp(session, video_end);
+                if level >= 9 {
+                    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+                    setup_gsp_nonstall_events(session);
+                    Some((usable_base, video_end))
+                } else {
+                    session.teardown();
+                    None
+                }
             }
-            Ok(())
+            Err(e) => {
+                session.active = false;
+                session.teardown();
+                return Err(e);
+            }
         }
-        Err(e) => {
-            session.active = false;
-            session.teardown();
-            Err(e)
+    };
+    if let Some((usable_base, video_end)) = keep_window {
+        #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+        {
+            publish_gsp_session_facts(gpu_id, usable_base, video_end);
+            let _park_guard = GspSessionsGuard::acquire();
+            unsafe { nv_rs_runtime_park(pci) };
+        }
+        #[cfg(any(nv_rs_edu_guest, test))]
+        let _ = (usable_base, video_end);
+    }
+    Ok(())
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[inline(never)]
+fn setup_gsp_nonstall_events(session: &mut LiveGspSession) {
+    let (ic, isub) = (
+        session.static_info_620.internal_client,
+        session.static_info_620.internal_subdevice,
+    );
+    if ic == 0 || isub == 0 || session.workspace.is_null() || session.pci.is_null() {
+        return;
+    }
+    let table_len = match session.abi {
+        GspAbiVersion::R620 => 0x850usize,
+        GspAbiVersion::R580 => 0x840usize,
+    };
+    let ws = unsafe { &mut *session.workspace };
+    let mut host = GspPciHost::with_ws(session.pci, ws);
+    let base = RM_CONTROL_HEADER_BYTES;
+    if base.saturating_add(table_len) > ws.tx_payload.len() {
+        return;
+    }
+    zero_bytes_novec(&mut ws.tx_payload[base..base + table_len]);
+    if let Ok((NvStatus::OK, rx_len)) = send_gsp_rm_control_in_ws(
+        session,
+        &mut host,
+        ws,
+        ic,
+        isub,
+        0x2080_0a5c, // NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE
+        table_len,
+    ) {
+        if rx_len >= RM_CONTROL_HEADER_BYTES + 4 {
+            let tbl = &ws.rx_payload[RM_CONTROL_HEADER_BYTES..rx_len];
+            if let Ok(slot) =
+                crate::ga10x_events::setup_and_arm_gsp(session.pci, session.gpu_id, tbl)
+            {
+                session.event_slot = Some(slot);
+            }
         }
     }
 }
@@ -9069,8 +9349,42 @@ mod tests {
         }
     }
 
+    static TEST_ABI_LOCK: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    struct GspAbiGuard {
+        prev: GspAbiVersion,
+    }
+
+    impl GspAbiGuard {
+        fn enter(abi: GspAbiVersion) -> Self {
+            while TEST_ABI_LOCK
+                .compare_exchange(
+                    false,
+                    true,
+                    core::sync::atomic::Ordering::Acquire,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            let prev = gsp_abi();
+            set_gsp_abi(abi);
+            Self { prev }
+        }
+    }
+
+    impl Drop for GspAbiGuard {
+        fn drop(&mut self) {
+            set_gsp_abi(self.prev);
+            TEST_ABI_LOCK.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+
     #[test]
     fn gsp_rpc_engine_end_to_end_and_continuation_roundtrip() {
+        let _abi_guard = GspAbiGuard::enter(GspAbiVersion::R580);
         let mut host = MockGspHost::new();
         let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 16);
         let mut cmdq = [0u8; TEST_RING_BYTES];
@@ -9981,5 +10295,107 @@ mod tests {
             0x8001,
         );
         assert_eq!(res_pub_to, Err((NvStatus(0x65), true)));
+    }
+
+    #[test]
+    fn gsp_rpc_engine_discards_stale_timed_out_reply_and_accepts_current_reply() {
+        let _abi_guard = GspAbiGuard::enter(GspAbiVersion::R580);
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 16);
+        let mut cmdq = [0u8; TEST_RING_BYTES];
+        let mut msgq = [0u8; TEST_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut msgq_head = 0u32;
+
+        // First call times out with no reply in msgq (tx sequence 0).
+        let err = eng
+            .alloc_root(
+                &mut host,
+                &mut cmdq,
+                &mut msgq,
+                &mut scratch,
+                &mut tx_buf,
+                &mut rx_buf,
+                0xc1d0_0001,
+                4242,
+                b"cuda",
+            )
+            .unwrap_err();
+        assert_eq!(err, NvStatus(0x65));
+
+        // Stale reply for sequence 0 arrives before the new request's sequence 1 reply.
+        let stale_reply = [0u8; ALLOC_ROOT_PAYLOAD_BYTES];
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::ALLOC_ROOT,
+            0,
+            0,
+            &stale_reply,
+        );
+        let cur_reply = [0u8; ALLOC_ROOT_PAYLOAD_BYTES];
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::ALLOC_ROOT,
+            1,
+            0,
+            &cur_reply,
+        );
+        let st = eng
+            .alloc_root(
+                &mut host,
+                &mut cmdq,
+                &mut msgq,
+                &mut scratch,
+                &mut tx_buf,
+                &mut rx_buf,
+                0xc1d0_0002,
+                4243,
+                b"cuda",
+            )
+            .unwrap();
+        assert_eq!(st, NvStatus::OK);
+    }
+
+    #[test]
+    fn free_vram_coalesces_adjacent_blocks_bridging_two_free_slots() {
+        let mut session = LiveGspSession::empty();
+        session.vram_floor = 0x10_0000;
+        session.vram_cursor = 0x11_0000;
+
+        let p1 = session.alloc_vram(0x1000, 0x1000).unwrap();
+        let p2 = session.alloc_vram(0x1000, 0x1000).unwrap();
+        let p3 = session.alloc_vram(0x1000, 0x1000).unwrap();
+        let p4 = session.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            (p1, p2, p3, p4),
+            (0x10_f000, 0x10_e000, 0x10_d000, 0x10_c000)
+        );
+
+        // Free T-3p (p3) and T-p (p1), then bridge them by freeing T-2p (p2)
+        // while p4 holds vram_cursor below them.
+        session.free_vram(p3, 0x1000);
+        session.free_vram(p1, 0x1000);
+        session.free_vram(p2, 0x1000);
+
+        // Exhaust cursor so only the coalesced 3-page free block can satisfy a 3-page alloc.
+        session.vram_floor = session.vram_cursor;
+        let combined = session.alloc_vram(0x3000, 0x1000);
+        assert_eq!(combined, Some(p3));
+    }
+
+    #[test]
+    fn record_client_rejects_when_capacity_exhausted() {
+        let mut session = LiveGspSession::empty();
+        for i in 1..=MAX_GSP_CLIENTS {
+            assert!(session.record_client(0xc1d0_0000 + i as u32));
+        }
+        assert!(!session.record_client(0xc1d0_9999));
+        assert!(!session.has_client(0xc1d0_9999));
     }
 }

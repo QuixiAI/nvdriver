@@ -806,6 +806,46 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let _ = self.server.free(&caller, client, object, &mut bound);
     }
 
+    /// Mirrors a GSP-RM-allocated channel hierarchy object (`0xa06c`, `0x9067`, `0xc36f..=0xcb6f`)
+    /// into `Server` and `GpuClasses` without R580 parameter-size validation so local CPU-RM
+    /// controls (such as `0x00da_0002` `BIND_CHANNEL` and `0x59` `RM_BIND_CONTEXT_DMA`)
+    /// recognize the channel handle and `RM_FREE` cascades cleanly.
+    pub fn mirror_gsp_placeholder(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> NvStatus {
+        if !self.classes.has_entry_room() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let st = self
+            .server
+            .insert_gsp_mirror(caller, client, parent, handle, class);
+        if st != status::OK {
+            return st;
+        }
+        let entry_st = self
+            .classes
+            .insert_gsp_placeholder(client, handle, parent, class);
+        if entry_st != status::OK {
+            let mut os = NoOs;
+            let mut engine = NoEngine;
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os: &mut os,
+                engine: &mut engine,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, client, handle, &mut bound);
+            return entry_st;
+        }
+        status::OK
+    }
+
     /// Runs the escape without an operating-system side for memory objects: system
     /// memory and user pages are unavailable.
     pub fn execute(

@@ -4143,16 +4143,29 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
     assert_eq!(word(&mapper_req, 40), status::OK.0);
 
-    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) rejects non-admin callers and succeeds for admin.
+    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) allows non-admin allocation (RS_FLAGS_ALLOC_NON_PRIVILEGED,
+    //    required by libEGL/libGLX/Vulkan) and enforces admin on CPU mapping (RM_MAP_MEMORY).
     assert_eq!(
         alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
-        status::INSUFFICIENT_PERMISSIONS.0
-    );
-    let admin = caller(0x9001, true, 1);
-    assert_eq!(
-        alloc_obj(&mut node, admin, cl, dev, 0x5000_003f, 0x3f, &[]),
         status::OK.0
     );
+    let mut map_priv = [0u8; 0x38];
+    map_priv[0..4].copy_from_slice(&cl.to_le_bytes());
+    map_priv[4..8].copy_from_slice(&dev.to_le_bytes());
+    map_priv[8..12].copy_from_slice(&0x5000_003fu32.to_le_bytes());
+    map_priv[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut empty_map = Vec::new();
+    let (_, map_r) = escape_call(
+        &mut node,
+        &Call {
+            caller: c,
+            escape: escape::RM_MAP_MEMORY,
+            control_node: true,
+        },
+        &map_priv,
+        &mut empty_map,
+    );
+    assert_eq!(word(&map_r, 40), status::INSUFFICIENT_PERMISSIONS.0);
 
     // 7. Duplicated FERMI_VASPACE_A (0x90f1) handles share ONE extent set so virtual allocations
     //    through the original and duplicate handles cannot overlap.
@@ -8501,7 +8514,8 @@ fn coderabbit_r2_security_va_sem_mapper_and_dma_fixes() {
         setup_dev_sub(&mut node, user, c_user);
         setup_dev_sub(&mut node, admin_c, c_admin);
 
-        // Non-admin alloc of 0x3f under device (0x1001) fails with INSUFFICIENT_PERMISSIONS.
+        // Non-admin alloc of 0x3f under device (0x1001) succeeds (RS_FLAGS_ALLOC_NON_PRIVILEGED),
+        // while non-admin CPU mapping is rejected with INSUFFICIENT_PERMISSIONS.
         let mut priv_req = [0u8; 0x30];
         priv_req[0..4].copy_from_slice(&c_user.to_le_bytes());
         priv_req[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
@@ -8518,9 +8532,26 @@ fn coderabbit_r2_security_va_sem_mapper_and_dma_fixes() {
             &priv_req,
             &mut empty_p,
         );
-        assert_eq!(word(&r, 40), status::INSUFFICIENT_PERMISSIONS.0);
+        assert_eq!(word(&r, 40), status::OK.0);
 
-        // Admin alloc of 0x3f succeeds.
+        let mut map_req = [0u8; 0x38];
+        map_req[0..4].copy_from_slice(&c_user.to_le_bytes());
+        map_req[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+        map_req[8..12].copy_from_slice(&0x3f01u32.to_le_bytes());
+        map_req[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        let (_, mr) = escape_call(
+            &mut node,
+            &Call {
+                caller: user,
+                escape: escape::RM_MAP_MEMORY,
+                control_node: true,
+            },
+            &map_req,
+            &mut empty_p,
+        );
+        assert_eq!(word(&mr, 40), status::INSUFFICIENT_PERMISSIONS.0);
+
+        // Admin alloc of 0x3f also succeeds.
         priv_req[0..4].copy_from_slice(&c_admin.to_le_bytes());
         let (_, r) = escape_call(
             &mut node,
@@ -11167,4 +11198,135 @@ fn coderabbit_r3_r4_dma_sem_mapper_and_fb_fixes() {
         assert_eq!(eng.unmaps, std::vec![(0x0020_0000, virt2_base, 0x2000)]);
         assert!(!os.live_toks.contains(&mapped_tok));
     }
+}
+
+#[test]
+fn ga106_live_opengl_vulkan_parity_fixes() {
+    use crate::rmapi::memory::{self, VideoRegion};
+    let mut node: ControlNode<8, 64> = ControlNode::new();
+    let mut gpu = v100(0);
+    let mut facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x10de_1543, 0xa1);
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: (1u64 << 30) - 1,
+    });
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let c = caller(0x9100, false, 1);
+    let cl = root(&mut node, &c);
+    let dev = 0x5000_0001u32;
+    let mut dev_req = [0u8; 0x30];
+    dev_req[0..4].copy_from_slice(&cl.to_le_bytes());
+    dev_req[4..8].copy_from_slice(&cl.to_le_bytes());
+    dev_req[8..12].copy_from_slice(&dev.to_le_bytes());
+    dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut dp = device_block(cl).to_vec();
+    dp[48] = 0; // SINGLE_VASPACE (default 40-bit VA space)
+    let (_, r) = escape_call(
+        &mut node,
+        &Call {
+            caller: c,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &dev_req,
+        &mut dp,
+    );
+    assert_eq!(word(&r, 40), status::OK.0);
+
+    // 1. Top-of-40-bit fixed virtual guard reservation (0x0000_00ff_ffff_0000, 64 KiB) used by
+    //    libnvidia-eglcore.so succeeds on GSP-RM VA spaces while kernel ctx VA [0xf0..0xfe] stays reserved.
+    let mut top_guard = [0u8; memory::PARAMS];
+    top_guard[0..4].copy_from_slice(&1u32.to_le_bytes());
+    top_guard[8..12].copy_from_slice(
+        &(memory::FLAG_VIRTUAL
+            | memory::FLAG_LAZY
+            | memory::FLAG_ALIGNMENT_FORCE
+            | memory::FLAG_FIXED)
+            .to_le_bytes(),
+    );
+    top_guard[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    top_guard[72..80].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    top_guard[80..88].copy_from_slice(&0x0000_00ff_ffff_0000u64.to_le_bytes());
+    let mut vreq = [0u8; 0x30];
+    vreq[0..4].copy_from_slice(&cl.to_le_bytes());
+    vreq[4..8].copy_from_slice(&dev.to_le_bytes());
+    vreq[8..12].copy_from_slice(&0x5000_0087u32.to_le_bytes());
+    vreq[12..16].copy_from_slice(&memory::CLASS_VIRTUAL.to_le_bytes());
+    vreq[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    vreq[24..28].copy_from_slice(&(top_guard.len() as u32).to_le_bytes());
+    let mut vp = top_guard.to_vec();
+    let (_, vr) = escape_call(
+        &mut node,
+        &Call {
+            caller: c,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &vreq,
+        &mut vp,
+    );
+    assert_eq!(word(&vr, 40), status::OK.0);
+    // And an allocation inside the kernel context VA reservation [0xf0_0000_0000..=0xfe_ffff_ffff] is rejected.
+    let mut kctx_clash = top_guard;
+    kctx_clash[80..88].copy_from_slice(&0x0000_00f0_0000_0000u64.to_le_bytes());
+    vreq[8..12].copy_from_slice(&0x5000_0089u32.to_le_bytes());
+    let mut kp = kctx_clash.to_vec();
+    let (_, kr) = escape_call(
+        &mut node,
+        &Call {
+            caller: c,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &vreq,
+        &mut kp,
+    );
+    assert_ne!(word(&kr, 40), status::OK.0);
+
+    // 2. Turing+ NVOS32_TYPE_DEPTH (1) with X8Z24 (attr=0x0022_2004) chooses S8Z24 (0x03).
+    let mut depth_vid = [0u8; memory::PARAMS];
+    depth_vid[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+    depth_vid[4..8].copy_from_slice(&1u32.to_le_bytes());
+    depth_vid[8..12].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+    depth_vid[24..28].copy_from_slice(&0x0022_2004u32.to_le_bytes());
+    depth_vid[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    vreq[8..12].copy_from_slice(&0x5000_0088u32.to_le_bytes());
+    vreq[12..16].copy_from_slice(&memory::CLASS_VIDEO.to_le_bytes());
+    let mut dp2 = depth_vid.to_vec();
+    let (_, dr) = escape_call(
+        &mut node,
+        &Call {
+            caller: c,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &vreq,
+        &mut dp2,
+    );
+    assert_eq!(word(&dr, 40), status::OK.0);
+    assert_eq!(
+        node.classes
+            .memory
+            .find(cl, 0x5000_0088)
+            .map(|m| match m.backing {
+                memory::Backing::Video { pte_kind, .. } => pte_kind,
+                _ => 0,
+            }),
+        Some(0x03)
+    );
+
+    // 3. GSP channel hierarchy placeholder mirroring allows BIND_CHANNEL (0x00da_0002).
+    assert_eq!(
+        node.mirror_gsp_placeholder(&c, cl, dev, 0x5000_0090, 0xa06c),
+        status::OK
+    );
+    assert_eq!(
+        node.mirror_gsp_placeholder(&c, cl, 0x5000_0090, 0x5000_0091, 0xc56f),
+        status::OK
+    );
+    assert!(node.classes.is_channel(cl, 0x5000_0091));
 }

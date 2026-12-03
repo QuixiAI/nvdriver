@@ -3722,25 +3722,94 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                         nested_slice,
                                     )
                                 {
-                                    // Mirror core hierarchy and BAR0/shared-data objects into ControlNode
-                                    // so CPU-RM queries (`0x0000_0d01`, `RM_MAP_MEMORY` / `mmap`) see them.
-                                    let mirror_alloc = escape == 0x2b
+                                    // Mirror GSP-RM channel groups, context shares, and GPFIFO channels
+                                    // as lightweight `Kind::BinaryApi` placeholders without R580 param-size
+                                    // checks (R620 uses 32 B / 16 B / 376 B vs R580 20 B / 12 B / 368 B).
+                                    let mirror_gsp_placeholder = escape == 0x2b
                                         && top.len() >= 0x20
                                         && gsp_st == nv_rs_abi::NvStatus::OK
                                         && matches!(
                                             u32::from_le_bytes([
                                                 top[12], top[13], top[14], top[15]
                                             ]),
-                                            0x80 | 0x2080
-                                                | 0x90f1
-                                                | 0xc361
-                                                | 0xc461
-                                                | 0xc561
-                                                | 0xc661
-                                                | 0xc761
-                                                | 0x90e6
-                                                | 0xde
+                                            0xa06c
+                                                | 0x9067
+                                                | 0xc36f
+                                                | 0xc46f
+                                                | 0xc56f
+                                                | 0xc76f
+                                                | 0xc86f
+                                                | 0xc96f
+                                                | 0xca6f
+                                                | 0xcb6f
                                         );
+                                    if mirror_gsp_placeholder {
+                                        let client = u32::from_le_bytes([
+                                            top[0], top[1], top[2], top[3],
+                                        ]);
+                                        let parent = u32::from_le_bytes([
+                                            top[4], top[5], top[6], top[7],
+                                        ]);
+                                        let object = u32::from_le_bytes([
+                                            top[8], top[9], top[10], top[11],
+                                        ]);
+                                        let class = u32::from_le_bytes([
+                                            top[12], top[13], top[14], top[15],
+                                        ]);
+                                        let mirror_st = (&mut *node).mirror_gsp_placeholder(
+                                            &caller, client, parent, object, class,
+                                        );
+                                        if mirror_st != nv_rs_abi::NvStatus::OK {
+                                            let mut free_top = [0u8; 16];
+                                            free_top[0..4].copy_from_slice(&client.to_le_bytes());
+                                            free_top[4..8].copy_from_slice(&parent.to_le_bytes());
+                                            free_top[8..12].copy_from_slice(&object.to_le_bytes());
+                                            let _ = crate::gsp_bringup::forward_escape_with_gpu(
+                                                handled_gpu,
+                                                0x29,
+                                                admin,
+                                                &mut free_top,
+                                                &mut [],
+                                                &mut [],
+                                            );
+                                            let status_off = if top.len() >= 0x30 { 40 } else { 28 };
+                                            let b = mirror_st.0.to_le_bytes();
+                                            top[status_off..status_off + 4].copy_from_slice(&b);
+                                        }
+                                        return 0;
+                                    }
+                                    // Mirror core hierarchy, BAR0/shared-data objects, and locally-parented
+                                    // OS events (`0x05`/`0x79`, e.g. subdevice non-stall GR0/CE notifiers)
+                                    // into ControlNode so CPU-RM queries, `mmap`, and `nv_rs_gpu_events`
+                                    // hardware MSI wakeups see them.
+                                    let mirror_alloc = escape == 0x2b
+                                        && top.len() >= 0x20
+                                        && gsp_st == nv_rs_abi::NvStatus::OK
+                                        && {
+                                            let cls = u32::from_le_bytes([
+                                                top[12], top[13], top[14], top[15],
+                                            ]);
+                                            matches!(
+                                                cls,
+                                                0x80 | 0x2080
+                                                    | 0x90f1
+                                                    | 0xc361
+                                                    | 0xc461
+                                                    | 0xc561
+                                                    | 0xc661
+                                                    | 0xc761
+                                                    | 0x90e6
+                                                    | 0xde
+                                            ) || (matches!(cls, 0x05 | 0x79) && {
+                                                let cl = u32::from_le_bytes([
+                                                    top[0], top[1], top[2], top[3],
+                                                ]);
+                                                let par = u32::from_le_bytes([
+                                                    top[4], top[5], top[6], top[7],
+                                                ]);
+                                                (&*node).server.object(cl, par).is_some()
+                                            })
+                                        };
                                     let mirror_free = escape == 0x29 && top.len() >= 0x10;
                                     let mirror_dup = escape == 0x34
                                         && top.len() >= 0x1c

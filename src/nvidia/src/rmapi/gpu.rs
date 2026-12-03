@@ -4473,8 +4473,35 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 || (e.kind == Kind::BinaryApi
                     && matches!(
                         e.instance,
-                        0xc36f | 0xc46f | 0xc56f | 0xc86f | 0xc96f | 0xca6f
+                        0xc36f | 0xc46f | 0xc56f | 0xc76f | 0xc86f | 0xc96f | 0xca6f | 0xcb6f
                     ))
+        })
+    }
+    /// Inserts a lightweight `Kind::BinaryApi` mirror entry for an object already
+    /// allocated in GSP-RM (channel group, context share, or GPFIFO channel).
+    pub fn insert_gsp_placeholder(
+        &mut self,
+        client: u32,
+        handle: u32,
+        parent: u32,
+        class: u32,
+    ) -> NvStatus {
+        let gpu_id = self.find(client, parent).map_or(0, |p| p.gpu_id);
+        self.insert(Entry {
+            client,
+            handle,
+            parent,
+            kind: Kind::BinaryApi,
+            gpu_id,
+            instance: class,
+            cache_instance: None,
+            watchdog: Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
         })
     }
     /// Duplicates a 0x90f1 `SpaceEntry` from `(src_client, src_handle)` into
@@ -5763,9 +5790,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let turing_plus = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let request = match memory::system(&mut reply) {
+        let request = match memory::system_for_arch(&mut reply, turing_plus) {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -5852,25 +5883,26 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        // Reserve `[0x0000_00f0_0000_0000, 0x0000_00ff_ffff_ffff]` at the top of the 40-bit GR VA
-        // range on kernel-managed GSP-RM VA spaces for per-TSG and global GR context buffers so
-        // user virtual allocations never collide with kernel context-buffer PTEs.
+        // Reserve `[0x0000_00f0_0000_0000, 0x0000_00fe_ffff_ffff]` inside the 40-bit GR VA
+        // range on kernel-managed GSP-RM VA spaces for per-TSG and global GR context buffers
+        // without clamping `heap.limit` below `0x0000_00ff_ffff_0000`, which `libnvidia-eglcore.so`
+        // reserves as a fixed-address guard page at the top of the 40-bit VA space.
         const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
+        const KERNEL_CTX_VA_END: u64 = 0x0000_00fe_ffff_ffff;
         let is_gsp_rm = self
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| f.is_gsp_rm());
-        let limit = if is_gsp_rm && !space.externally_owned && space.limit >= KERNEL_CTX_VA_START {
-            KERNEL_CTX_VA_START - 1
-        } else {
-            space.limit
-        };
-        if space.start > limit {
+        if is_gsp_rm
+            && !space.externally_owned
+            && space.start >= KERNEL_CTX_VA_START
+            && space.limit <= KERNEL_CTX_VA_END
+        {
             return status::NO_MEMORY;
         }
         let heap = memory::Heap {
             start: space.start,
-            limit,
+            limit: space.limit,
             externally_owned: space.externally_owned,
         };
         let reserves = memory::virtual_reserves(params);
@@ -5880,14 +5912,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
-        let gsp_reserved = if self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|f| f.is_gsp_rm())
-        {
+        let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
                 last: 0x1_1fff_ffff,
+            })
+        } else {
+            None
+        };
+        let kernel_ctx_reserved = if is_gsp_rm && !space.externally_owned {
+            Some(memory::Extent {
+                base: KERNEL_CTX_VA_START,
+                last: KERNEL_CTX_VA_END,
             })
         } else {
             None
@@ -5911,6 +5947,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             &mut reply,
             &heap,
             gsp_reserved,
+            kernel_ctx_reserved,
             turing_plus,
             |obj_client, obj_gpu, owner| {
                 if obj_gpu != device.gpu_id {
@@ -8651,11 +8688,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.system_memory(object, &mut synth)
             }
             // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): BAR0 register aperture handle.
-            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            // Stock OpenRM (`resource_list.h` `RS_FLAGS_ALLOC_NON_PRIVILEGED`, `regmemConstruct_IMPL`)
+            // allows non-admin allocation (required by libEGL/libGLX/Vulkan init) and enforces the
+            // admin check on CPU mapping (`RM_MAP_MEMORY`, `mapping_cpu.c`).
             memory::CLASS_LOCAL_PRIVILEGED => {
-                if !scope.caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
-                }
                 let bytes = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))

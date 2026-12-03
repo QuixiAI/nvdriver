@@ -305,17 +305,15 @@ fn requested_alignment(params: &Params) -> u64 {
 /// The attribute work of `memmgrAllocResources` and `memmgrAllocHal_GM107` for a request
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
-fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> {
-    resources_for_arch(params, space, false)
-}
-
 fn resources_for_arch(
     params: &mut Params,
     space: Space,
     turing_plus: bool,
 ) -> Result<(u64, u64), NvStatus> {
-    // A depth surface (type 1) needs a depth format, which a plain request has not.
-    if params.kind > 17 || params.kind == 1 {
+    // On pre-Turing (GV100), a depth surface (type 1) needs a depth format which a plain
+    // request has not; on Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16)
+    // select a Turing Z/S PTE kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`.
+    if params.kind > 17 || (!turing_plus && params.kind == 1) {
         return Err(status::INVALID_ARGUMENT);
     }
     match space {
@@ -368,9 +366,30 @@ fn resources_for_arch(
         params.attr2 = params.attr2 & !3 | 1;
     }
     // GV100 uses PITCH (0) or GENERIC_16BX2 (0xfe) with BLOCK_LINEAR (attr bit 17).
-    // Turing+ (`memmgrChooseKind_TU102`) retired PITCH/0xfe and uses
-    // `NV_MMU_PTE_KIND_GENERIC_MEMORY` (0x06) for all uncompressed surfaces.
-    params.format = if turing_plus {
+    // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102`) uses dedicated
+    // uncompressed Z/S kinds for DEPTH (1) / STENCIL (16) and `GENERIC_MEMORY` (0x06)
+    // for all other uncompressed surfaces.
+    params.format = if turing_plus && matches!(params.kind, 1 | 16) {
+        let depth = params.attr & 7;
+        let zformat = (params.attr >> 18) & 1;
+        let zspacking = (params.attr >> 19) & 7;
+        if zspacking == 0 && depth == 1 {
+            0x02 // NV_MMU_PTE_KIND_S8
+        } else if zformat == 0 {
+            match zspacking {
+                7 => 0x01,     // NV_MMU_PTE_KIND_Z16
+                1 | 4 => 0x03, // NV_MMU_PTE_KIND_S8Z24
+                0 | 3 => 0x05, // NV_MMU_PTE_KIND_Z24S8
+                _ => return Err(status::INVALID_ARGUMENT),
+            }
+        } else {
+            match zspacking {
+                2 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY (Z32F)
+                5 => 0x04, // NV_MMU_PTE_KIND_ZF32_X24S8
+                _ => return Err(status::INVALID_ARGUMENT),
+            }
+        }
+    } else if turing_plus {
         0x06
     } else if params.attr & 0x2_0000 != 0 {
         0xfe
@@ -1166,6 +1185,10 @@ pub struct System {
 
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
+    system_for_arch(block, false)
+}
+
+pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1179,7 +1202,7 @@ pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     } else {
         Space::System
     };
-    let (page, _) = resources(&mut params, space)?;
+    let (page, _) = resources_for_arch(&mut params, space, turing_plus)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -2186,6 +2209,7 @@ impl<A: RmAlloc> Table<A> {
             block,
             heap,
             reserved,
+            None,
             false,
             |obj_client, _, owner| obj_client == client && owner == space,
         )
@@ -2204,6 +2228,7 @@ impl<A: RmAlloc> Table<A> {
             block,
             heap,
             reserved,
+            None,
             turing_plus,
             |obj_client, _, owner| obj_client == client && owner == space,
         )
@@ -2218,12 +2243,18 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
         reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
         turing_plus: bool,
         same_space: impl Fn(u32, u32, u32) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
         if let Some(res) = reserved {
             if !self.scratch.try_push(res) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        if let Some(extra) = extra_reserved {
+            if !self.scratch.try_push(extra) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
