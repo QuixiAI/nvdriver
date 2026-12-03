@@ -915,3 +915,27 @@ the entry's super.type from the VBIOS object, not a `0x03` constant.
 `write_volt_device_pwm_entry` hardcodes `buf[0] = 0x03`. The firmware
 check at 0x25d80 is `byte == 2 -> continue, else exit`; changing the
 device super.type to `0x02` is the next one-byte test.
+
+## ICD map correction and the r12 probe (2026-12-03)
+
+The Falcon ICD index map (TSEC docs, same core): `0x00-0x0f` are r0-r15,
+`0x10` IV0, `0x11` IV1, `0x13` EV, `0x14` SP, `0x15` PC, `0x16` IMB,
+`0x17` DMB, `0x18` CSW, `0x19` CCR, `0x1a` SEC, `0x1b` CTX, `0x1c` EXCI,
+`0x1d-0x1f` SEC1/IMB1/DMB1. So the old "PC through ICD 0x0e = 0x560"
+was actually **r14**; the real halt PC is the 0x15 value 0x25d86. The
+OEM's own `_nv052476rm` writes `0x0e08`, i.e. it reads r14, not the PC;
+Scottcjn's 0x15 read is the PC.
+
+Probe on the VOLT halt:
+
+```
+r12 (ICD 0x0c)   = 0x00000528
+[0x528] via DMEM = 0x00000102   (low byte 0x02)
+```
+
+The handler at 0x25d80 loads the byte at [$r12] and branches to continue
+when it is 2. r12=0x528 with byte 2 should continue, yet the PC is the
+0x25d86 fall-through, so either the handler's r12 at fault time is not
+the halted r12, or the DMEM port needs the DMB base (ICD 0x17) added /
+a word-scaled address. Next probe would read DMB and DMB+r12; the
+reliable alternative is the stock VOLT bytes from the #136 dump offer.
