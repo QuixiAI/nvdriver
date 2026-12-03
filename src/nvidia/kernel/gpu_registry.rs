@@ -302,7 +302,12 @@ unsafe fn register(gpu: *mut KernelGpu, pci: *mut c_void, out: *mut Key, publish
             let Ok(id) = lease.pci_identity() else {
                 return -19;
             };
-            if (id.domain, id.bus, id.slot, id.function, id.is_virtfn) != (0, 3, 0, 0, false) {
+            let expected = match lease.boot() {
+                Ok(boot) if boot.boot0 == 0x1300_00a1 => (0, 1, 0, 0, false),
+                Ok(boot) if boot.boot0 == 0x1340_00a1 => (0, 3, 0, 0, false),
+                _ => return -19,
+            };
+            if (id.domain, id.bus, id.slot, id.function, id.is_virtfn) != expected {
                 return -19;
             }
         }

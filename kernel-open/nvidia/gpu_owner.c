@@ -24,6 +24,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
+    bool removal_retry;
     struct mutex operation;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
@@ -881,16 +882,33 @@ static void destroy_owner(void *opaque)
     if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
     kfree(owner);
 }
+static int remove_owner(struct nv_rs_gpu_owner *owner);
+static void queue_owner_retry(struct nv_rs_gpu_owner *owner, bool removal)
+{
+    WRITE_ONCE(owner->removal_retry, removal);
+    atomic_inc(&cleanup_retries);
+    queue_delayed_work(cleanup_queue, &owner->retry, msecs_to_jiffies(100));
+}
 static void schedule_retry(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
-    atomic_inc(&cleanup_retries);
     pr_warn_ratelimited("nvidia_rs: retaining removed GPU for cleanup retry\n");
-    queue_delayed_work(cleanup_queue, &owner->retry, msecs_to_jiffies(100));
+    queue_owner_retry(owner, false);
 }
 static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
+    if (READ_ONCE(owner->removal_retry)) {
+        int error;
+
+        WRITE_ONCE(owner->removal_retry, false);
+        error = remove_owner(owner);
+        if (error) {
+            pr_warn_ratelimited("nvidia_rs: retrying retained GPU retirement (%d)\n", error);
+            queue_owner_retry(owner, true);
+        }
+        return;
+    }
     /* This call may destroy owner and work; no access after handoff. */
     nv_rs_gpu_retry_cleanup(owner->gpu);
 }
@@ -984,6 +1002,39 @@ int nv_rs_gpu_owner_check_private(struct nv_rs_gpu_owner *owner,
     error = nv_rs_gpu_registry_check_private(pci, &owner->key);
     if (!error)
         *generation = owner->key.generation;
+    return error;
+}
+
+int nv_rs_gpu_owner_qualify_gp100(struct nv_rs_gpu_owner *owner, struct nv_rs_pci *pci,
+        u64 owner_cookie, const struct nv_rs_gp100_handoff_snapshot *first,
+        const struct nv_rs_gp100_handoff_snapshot *second, u64 *bytes)
+{
+    int error;
+
+    if (!owner || !owner->private_owner || owner->pci != pci ||
+        !first || !second || !bytes)
+        return -EINVAL;
+    error = lock_operation(owner);
+    if (error)
+        return error;
+    error = nv_rs_gpu_qualify_private_gp100_handoff(pci, owner->gpu,
+            owner_cookie, first, second, bytes);
+    unlock_operation(owner);
+    return error;
+}
+
+int nv_rs_gpu_owner_pre_acr_gp100(struct nv_rs_gpu_owner *owner, struct nv_rs_pci *pci,
+        struct nv_rs_gp100_pre_acr_sample *sample)
+{
+    int error;
+
+    if (!owner || !owner->private_owner || owner->pci != pci || !sample)
+        return -EINVAL;
+    error = lock_operation(owner);
+    if (error)
+        return error;
+    error = nv_rs_gpu_private_gp100_pre_acr_check(owner->gpu, pci, sample);
+    unlock_operation(owner);
     return error;
 }
 
@@ -1093,10 +1144,10 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     return error;
 }
 
-void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
+static int remove_owner(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
-        return;
+        return -EINVAL;
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
@@ -1108,7 +1159,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             /* A live slot may still reference this storage. Preserve its
              * driver base rather than releasing an inconsistent registration. */
             pr_err("nvidia_rs: retaining GPU after registry retirement error %d\n",error);
-            return;
+            return error;
         }
         owner->registered=false;
     }
@@ -1126,4 +1177,43 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);
+    return 0;
+}
+
+int nv_rs_gpu_owner_remove_retained(struct nv_rs_gpu_owner **retained)
+{
+    struct nv_rs_gpu_owner *owner;
+    int error;
+
+    if (!retained || !*retained)
+        return -EINVAL;
+    owner = *retained;
+    error = remove_owner(owner);
+    if (!error)
+        *retained = NULL;
+    return error;
+}
+
+void nv_rs_gpu_owner_remove_terminal(struct nv_rs_gpu_owner *owner)
+{
+    int error;
+
+    if (!owner)
+        return;
+    error = remove_owner(owner);
+    if (error) {
+        pr_err("nvidia_rs: terminal remove retained GPU after error %d\n", error);
+        queue_owner_retry(owner, true);
+    }
+}
+
+void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
+{
+    int error;
+
+    if (!owner)
+        return;
+    error = remove_owner(owner);
+    if (error)
+        pr_err("nvidia_rs: GPU owner removal retained after error %d\n", error);
 }

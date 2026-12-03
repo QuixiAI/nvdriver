@@ -166,6 +166,28 @@ impl Prepared {
     }
 
     fn new_kind(private: bool) -> Self {
+        if private {
+            return Self::new_private(0x1b87, 0x1237, 0x1340_00a1, 0x1340_0000, 3);
+        }
+        Self::new_prepared(false, 0x1db5, 0, 0x1400_00a1, 0x1400_0000, 26)
+    }
+
+    fn new_private_gp100(bus: u32) -> Self {
+        Self::new_private(0x15f8, 0x118f, 0x1300_00a1, 0x1300_0000, bus)
+    }
+
+    fn new_private(device: u16, subdevice: u16, boot0: u32, boot42: u32, bus: u32) -> Self {
+        Self::new_prepared(true, device, subdevice, boot0, boot42, bus)
+    }
+
+    fn new_prepared(
+        private: bool,
+        device: u16,
+        subdevice: u16,
+        boot0: u32,
+        boot42: u32,
+        bus: u32,
+    ) -> Self {
         unsafe {
             let pci = fixture_pci_create();
             assert!(!pci.is_null());
@@ -178,12 +200,12 @@ impl Prepared {
             }));
             let info = gpu::ProbeInfo {
                 vendor: 0x10de,
-                device: if private { 0x1b87 } else { 0x1db5 },
+                device,
                 subvendor: 0x10de,
-                subdevice: if private { 0x1237 } else { 0 },
-                boot0: if private { 0x1340_00a1 } else { 0x1400_00a1 },
+                subdevice,
+                boot0,
                 boot1: 0,
-                boot42: if private { 0x1340_0000 } else { 0x1400_0000 },
+                boot42,
             };
             let prepare = if private {
                 gpu::nv_rs_gpu_prepare_private_owned
@@ -205,7 +227,7 @@ impl Prepared {
             );
             assert_eq!(
                 if private {
-                    gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 3, 0, 0, 0)
+                    gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, bus, 0, 0, 0)
                 } else {
                     gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 7, 26, 3, 5, 0)
                 },
@@ -529,6 +551,29 @@ fn private_generation_is_invisible_and_requires_the_same_pci_lease() {
     );
     replacement.remove();
     public.remove();
+    assert_eq!(unsafe { fixture_module_pins() }, 0);
+}
+
+#[test]
+fn private_pascal_bdf_gate_is_exact_per_chip() {
+    let _lock = TEST_LOCK.lock().unwrap();
+
+    let mut gp100 = Prepared::new_private_gp100(1);
+    assert_eq!(gp100.reserve_private(), 0);
+    gp100.remove();
+
+    let mut gp100_wrong_slot = Prepared::new_private_gp100(3);
+    assert_eq!(gp100_wrong_slot.reserve_private(), -19);
+    gp100_wrong_slot.remove();
+
+    let mut gp104 = Prepared::new_kind(true);
+    assert_eq!(gp104.reserve_private(), 0);
+    gp104.remove();
+
+    let mut gp104_wrong_slot = Prepared::new_private(0x1b87, 0x1237, 0x1340_00a1, 0x1340_0000, 1);
+    assert_eq!(gp104_wrong_slot.reserve_private(), -19);
+    gp104_wrong_slot.remove();
+
     assert_eq!(unsafe { fixture_module_pins() }, 0);
 }
 

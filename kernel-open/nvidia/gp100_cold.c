@@ -18,6 +18,7 @@
 #include "gp100_cold.h"
 #include "gp100_cold_bounds.h"
 #include "gpu_bridge.h"
+#include "gpu_owner.h"
 #include "pci_adapter.h"
 
 #define GP100_DRIVER "nvidia_rs_gp100_cold"
@@ -72,7 +73,7 @@ struct gp100_cold_device {
     void __iomem *bar0;
     resource_size_t mapped_bytes;
     struct nv_rs_pci *pci;
-    void *gpu;
+    struct nv_rs_gpu_owner *private_gpu;
     bool resources_held;
     bool qualified;
 };
@@ -393,18 +394,26 @@ static int release_private_handoff(struct gp100_cold_device *cold)
 {
     int error;
 
-    if (!cold || !cold->resources_held || !cold->gpu || !cold->pci)
+    if (!cold || !cold->resources_held || !cold->private_gpu || !cold->pci)
         return -EINVAL;
-    error = nv_rs_gpu_close(cold->gpu);
+    error = nv_rs_gpu_owner_remove_retained(&cold->private_gpu);
     if (error)
         return error;
-    kfree(cold->gpu);
-    nv_rs_pci_put(cold->pci);
-    cold->gpu = NULL;
     cold->pci = NULL;
     cold->resources_held = false;
     cold->qualified = false;
     return 0;
+}
+
+static void terminal_private_handoff(struct gp100_cold_device *cold)
+{
+    struct nv_rs_gpu_owner *owner = cold->private_gpu;
+
+    cold->private_gpu = NULL;
+    cold->pci = NULL;
+    cold->resources_held = false;
+    cold->qualified = false;
+    nv_rs_gpu_owner_remove_terminal(owner);
 }
 
 static int prepare_private_handoff(struct gp100_cold_device *cold,
@@ -414,12 +423,11 @@ static int prepare_private_handoff(struct gp100_cold_device *cold,
     struct nv_rs_gp100_pre_acr_sample pre_acr = {};
     struct nv_rs_probe_info info = {};
     struct nv_rs_pci *pci = NULL;
-    void *gpu = NULL;
     int error;
 
     if (!cold)
         return -EINVAL;
-    if (cold->resources_held || cold->qualified || cold->pci || cold->gpu)
+    if (cold->resources_held || cold->qualified || cold->pci || cold->private_gpu)
         return -EBUSY;
     error = pci_snapshot(cold->pdev);
     if (error)
@@ -447,26 +455,17 @@ static int prepare_private_handoff(struct gp100_cold_device *cold,
         error = -EIO;
         goto out_pci;
     }
-    if (nv_rs_gpu_state_align() > ARCH_KMALLOC_MINALIGN ||
-        nv_rs_gpu_state_size() > 65536) {
-        error = -EINVAL;
-        goto out_pci;
-    }
-    gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
-    if (!gpu) {
-        error = -ENOMEM;
-        goto out_pci;
-    }
-    error = nv_rs_gpu_prepare_private_gp100_handoff(pci, &info, gpu,
-            (u64)(uintptr_t)cold, &first, &second, bytes);
+    error = nv_rs_gpu_owner_create_private(pci, &info, &cold->private_gpu);
     if (error)
-        goto out_gpu;
+        goto out_pci;
     cold->pci = pci;
-    cold->gpu = gpu;
     cold->resources_held = true;
-    error = pci_snapshot(cold->pdev);
+    error = nv_rs_gpu_owner_qualify_gp100(cold->private_gpu, pci,
+            (u64)(uintptr_t)cold, &first, &second, bytes);
     if (!error)
-        error = nv_rs_gpu_private_gp100_pre_acr_check(gpu, pci, &pre_acr);
+        error = pci_snapshot(cold->pdev);
+    if (!error)
+        error = nv_rs_gpu_owner_pre_acr_gp100(cold->private_gpu, pci, &pre_acr);
     if (!error)
         error = pci_snapshot(cold->pdev);
     if (error)
@@ -491,8 +490,6 @@ out_close_held:
         }
         return error;
     }
-out_gpu:
-    kfree(gpu);
 out_pci:
     nv_rs_pci_put(pci);
     return error;
@@ -687,14 +684,8 @@ static void gp100_cold_remove(struct pci_dev *pdev)
     void __iomem *bar0 = cold ? cold->bar0 : NULL;
 
     device_remove_file(&pdev->dev, &dev_attr_gp100_cold_devinit);
-    if (cold && cold->resources_held) {
-        if (release_private_handoff(cold)) {
-            dev_err(&pdev->dev,
-                    "cold DEVINIT: private handoff close failed; qualified=%u resources=retained\n",
-                    cold->qualified);
-            return;
-        }
-    }
+    if (cold && cold->resources_held)
+        terminal_private_handoff(cold);
     pci_set_drvdata(pdev, NULL);
     pci_iounmap(pdev, bar0);
     pci_release_selected_regions(pdev, BIT(0));

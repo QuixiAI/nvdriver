@@ -579,6 +579,11 @@ impl GpuLease {
         unsafe { (*self.raw.as_ptr()).private_owner }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_dma_for_test(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).dma.is_some() }
+    }
+
     pub fn matches_pci(&self, pci: *mut c_void) -> bool {
         self.pci_token() == pci
     }
@@ -1193,8 +1198,6 @@ unsafe fn prepare_owned(
     }
 }
 
-static GP100_HANDOFF_OWNER: AtomicU64 = AtomicU64::new(0);
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gp100_capture_handoff_snapshot(
     context: *mut c_void,
@@ -1226,9 +1229,8 @@ pub unsafe extern "C" fn nv_rs_gp100_capture_handoff_snapshot(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_prepare_private_gp100_handoff(
+pub unsafe extern "C" fn nv_rs_gpu_qualify_private_gp100_handoff(
     pci: *mut c_void,
-    info: *const ProbeInfo,
     storage: *mut KernelGpu,
     owner_cookie: u64,
     first: *const nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
@@ -1236,15 +1238,9 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_private_gp100_handoff(
     admitted_bytes: *mut u64,
 ) -> i32 {
     unsafe {
-        if !valid(info) || !valid(storage) || !valid(first) || !valid(second)
+        if !valid(storage) || !valid(first) || !valid(second)
             || admitted_bytes.is_null() || pci.is_null() || owner_cookie == 0 {
             return -22;
-        }
-        let probe = ptr::read(info);
-        if probe.vendor != 0x10de || probe.device != 0x15f8
-            || probe.subvendor != 0x10de || probe.subdevice != 0x118f
-            || probe.boot0 != nv_rs_core::gpu::gp100_runtime_handoff::GP100_BOOT0 {
-            return -19;
         }
         let evidence = match nv_rs_core::gpu::gp100_runtime_handoff::validate_pair(&*first, &*second) {
             Ok(evidence) => evidence,
@@ -1253,22 +1249,29 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_private_gp100_handoff(
         if evidence.owner_cookie != owner_cookie || evidence.pci_cookie != pci as usize as u64 {
             return -18;
         }
-        if GP100_HANDOFF_OWNER.compare_exchange(0, owner_cookie, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || gpu.cleanup.is_none()
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+            || gpu.boot.boot0 != nv_rs_core::gpu::gp100_runtime_handoff::GP100_BOOT0
+        {
+            return -18;
+        }
+        if gpu.gp100_handoff_vram.compare_exchange(
+            0, evidence.bytes, Ordering::AcqRel, Ordering::Acquire
+        ).is_err() {
             return -16;
         }
-        match KernelGpu::prepare_inner(pci, probe, true) {
-            Ok(gpu) => {
-                gpu.gp100_handoff_vram.store(evidence.bytes, Ordering::Release);
-                ptr::write(admitted_bytes, evidence.bytes);
-                gpu.write_into(storage);
-                0
-            }
-            Err(error) => error,
-        }
+        ptr::write(admitted_bytes, evidence.bytes);
+        0
     }
 }
 
 #[unsafe(no_mangle)]
+#[cfg(not(test))]
 pub unsafe extern "C" fn nv_rs_gpu_private_gp100_pre_acr_check(
     storage: *mut KernelGpu,
     pci: *mut c_void,

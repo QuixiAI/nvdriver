@@ -17,6 +17,8 @@
 #include "pci_driver.h"
 #include "gp104_cold.h"
 #include "gp100_cold.h"
+#include "cold_owner_lifecycle.h"
+#include "gpu_owner.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -207,6 +209,18 @@ static void drain_software_manager(void)
         msleep(20);
     }
 }
+static const struct nv_rs_cold_owner_lifecycle_ops gp104_cold_owner_ops = {
+    .queue_init = nv_rs_gpu_owner_queue_init,
+    .queue_destroy = nv_rs_gpu_owner_queue_destroy,
+    .driver_register = nv_rs_gp104_cold_register,
+    .driver_unregister = nv_rs_gp104_cold_unregister,
+};
+static const struct nv_rs_cold_owner_lifecycle_ops gp100_cold_owner_ops = {
+    .queue_init = nv_rs_gpu_owner_queue_init,
+    .queue_destroy = nv_rs_gpu_owner_queue_destroy,
+    .driver_register = nv_rs_gp100_cold_register,
+    .driver_unregister = nv_rs_gp100_cold_unregister,
+};
 static int __init nvidia_rs_init(void)
 {
     int status;
@@ -218,9 +232,9 @@ static int __init nvidia_rs_init(void)
     if (nv_rs_gp104_same_owner_enabled())
         return nv_rs_pci_gp104_probe_register();
     if (nv_rs_gp104_cold_enabled())
-        return nv_rs_gp104_cold_register();
+        return nv_rs_cold_owner_register(&gp104_cold_owner_ops);
     if (nv_rs_gp100_cold_enabled())
-        return nv_rs_gp100_cold_register();
+        return nv_rs_cold_owner_register(&gp100_cold_owner_ops);
     protocol_version = nv_rs_protocol_version();
     if (nv_rs_gpu_capabilities() != 0 || nv_rs_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_device_size() > 1048576 || nv_rs_file_size() > 65536)
@@ -271,11 +285,11 @@ static void __exit nvidia_rs_exit(void)
         return;
     }
     if (nv_rs_gp104_cold_enabled()) {
-        nv_rs_gp104_cold_unregister();
+        nv_rs_cold_owner_unregister(&gp104_cold_owner_ops);
         return;
     }
     if (nv_rs_gp100_cold_enabled()) {
-        nv_rs_gp100_cold_unregister();
+        nv_rs_cold_owner_unregister(&gp100_cold_owner_ops);
         return;
     }
     misc_deregister(&nv_rs_control);

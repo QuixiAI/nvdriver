@@ -55,8 +55,8 @@ int nv_rs_gpu_prepare_private_owned(struct nv_rs_pci *, const struct nv_rs_probe
         int (*lock)(void *), void (*unlock)(void *));
 int nv_rs_gp100_capture_handoff_snapshot(void *, int (*)(void *,u32,u32 *),
         u64,u64,struct nv_rs_gp100_handoff_snapshot *);
-int nv_rs_gpu_prepare_private_gp100_handoff(struct nv_rs_pci *,
-        const struct nv_rs_probe_info *,void *,u64,
+int nv_rs_gpu_qualify_private_gp100_handoff(struct nv_rs_pci *,
+        void *,u64,
         const struct nv_rs_gp100_handoff_snapshot *,
         const struct nv_rs_gp100_handoff_snapshot *,u64 *);
 int nv_rs_gpu_private_gp100_pre_acr_check(void *,struct nv_rs_pci *,
