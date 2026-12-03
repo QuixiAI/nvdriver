@@ -2864,7 +2864,7 @@ impl LiveEngine {
 
     fn read_invalidate_register(&self, reg: u64) -> Result<u32, TlbInvalidateError> {
         self.read_pci_checked(reg)
-            .filter(|&value| value != u32::MAX)
+            .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
             .ok_or(TlbInvalidateError::BusLost)
     }
 
