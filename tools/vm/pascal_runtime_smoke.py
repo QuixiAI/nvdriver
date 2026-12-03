@@ -115,6 +115,24 @@ def check_guest(card):
     return bdf
 
 
+def cuda_progress(stdout):
+    lines = stdout.splitlines()
+    last = "none"
+    for index, name in enumerate(CUDA_CALLS):
+        if index == len(lines):
+            return f"CUDA last successful call {last}; awaiting {name}"
+        try:
+            event = json.loads(lines[index])
+        except ValueError:
+            break
+        if not isinstance(event, dict) or event.get("call") != name or type(event.get("status")) is not int:
+            break
+        if event["status"] != 0:
+            return f"CUDA last successful call {last}; {name} returned {event['status']}"
+        last = name
+    return f"CUDA last successful call {last}"
+
+
 def run_capture(command, env, timeout, directory, label):
     with (directory / (label + ".out")).open("w+b") as out, \
          (directory / (label + ".log")).open("w+b") as log:
@@ -122,7 +140,11 @@ def run_capture(command, env, timeout, directory, label):
             rc = subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
                                 stdout=out, stderr=log, timeout=timeout).returncode
         except subprocess.TimeoutExpired as exc:
-            raise Refused(f"{label} timed out after {timeout} seconds") from exc
+            reason = f"{label} timed out after {timeout} seconds"
+            if label == "cuda":
+                out.seek(0)
+                reason += "; " + cuda_progress(out.read(8192).decode("utf-8", errors="replace"))
+            raise Refused(reason) from exc
         out.seek(0)
         log.seek(0)
         return rc, out.read().decode("utf-8"), log.read().decode("utf-8")
@@ -161,7 +183,10 @@ def run_guest(args):
         raise Refused("CUDA0 does not identify the selected guest card")
     rc, out, _ = run_capture([sys.executable, str(args.cuda_smoke.resolve())],
                              env, 15, args.output, "cuda")
-    check_cuda(rc, out)
+    try:
+        check_cuda(rc, out)
+    except (Refused, ValueError) as error:
+        raise Refused(f"{error}; {cuda_progress(out)}") from error
     binary = args.llama.resolve()
     env["LD_LIBRARY_PATH"] = str(binary.parent) + (
         ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""

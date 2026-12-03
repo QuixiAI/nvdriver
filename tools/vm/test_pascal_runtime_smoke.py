@@ -2,8 +2,11 @@
 
 import json
 import os
+import subprocess
+import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import pascal_runtime_smoke as smoke
 
@@ -68,6 +71,24 @@ class SmokeTests(unittest.TestCase):
         events.pop()
         with self.assertRaises(smoke.Refused):
             smoke.check_cuda(0, as_json())
+
+    def test_partial_cuda_trace_records_exact_call_or_timeout(self):
+        prefix = "\n".join(json.dumps({"call": name, "status": 0})
+                           for name in smoke.CUDA_CALLS[:2])
+        failure = json.dumps({"call": "cuDevicePrimaryCtxRetain", "status": 801})
+        self.assertIn("cuDevicePrimaryCtxRetain returned 801", smoke.cuda_progress(prefix + "\n" + failure))
+        self.assertIn("awaiting cuDevicePrimaryCtxRetain", smoke.cuda_progress(prefix))
+        self.assertEqual(smoke.cuda_progress('{"call":"cuDeviceGet","status":0}'),
+                         "CUDA last successful call none")
+
+        def time_out(*_args, stdout, **_kwargs):
+            stdout.write(prefix.encode())
+            stdout.flush()
+            raise subprocess.TimeoutExpired("cuda", 15)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(smoke.subprocess, "run", side_effect=time_out):
+            with self.assertRaisesRegex(smoke.Refused, "timed out.*awaiting cuDevicePrimaryCtxRetain"):
+                smoke.run_capture(["cuda"], {}, 15, Path(tmp), "cuda")
 
     @unittest.skipUnless(os.environ.get("PASCAL_STOCK_SMOKE"), "no stock log directory")
     def test_stock_captures_offline(self):
