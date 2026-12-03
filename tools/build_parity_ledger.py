@@ -574,12 +574,13 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
 
     # Per-command live FFI + dedicated Rust unit test verification map:
     # a command is marked PORTED only when its live C handler invokes the named
-    # Rust FFI symbol AND the corresponding dedicated unit test exists in nvkms/mod.rs.
+    # Rust FFI symbol, can reach a stock-compatible success path, AND the
+    # corresponding dedicated unit test exists in nvkms/mod.rs.
+    # (Commands 2 QUERY_DISP and 28 QUERY_FRAMELOCK remain PARTIAL until live
+    # display/framelock enumeration populates non-zero counts.)
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
-        2: ("nv_rs_nvkms_validate_query_disp(", "test_query_disp"),
-        28: ("nv_rs_nvkms_validate_query_framelock(", "test_query_framelock"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
         33: ("nv_rs_nvkms_validate_event_interest(", "test_declare_event_interest"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),

@@ -12,6 +12,8 @@ use nv_rs_abi::NvStatus;
 /// Maximum outputs tracked per display head group (matches `NVKMS_MAX_CONNECTORS_PER_DISP`).
 pub const MAX_BOARD_OUTPUTS: usize = 16;
 
+/// `NV_ERR_BUFFER_TOO_SMALL` (0x03) — DCB contains more outputs than `MAX_BOARD_OUTPUTS`.
+pub const NV_ERR_BUFFER_TOO_SMALL: NvStatus = NvStatus(0x03);
 /// `NV_ERR_INVALID_DATA` (0x25) — malformed DCB header, signature, or entry size.
 pub const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
 /// `NV_ERR_INVALID_OFFSET` (0x37) — DCB offset or table extends past the VBIOS image.
@@ -149,19 +151,20 @@ impl BoardOutputs {
             if entry.is_eol() {
                 break;
             }
-            if out.count < MAX_BOARD_OUTPUTS {
-                let conn = connectors
-                    .get(usize::from(entry.connector_index))
-                    .copied()
-                    .flatten();
-                out.outputs[out.count] = Some(DisplayOutput {
-                    entry,
-                    connector: conn,
-                });
-                out.count += 1;
-                if entry.connector_index < 16 {
-                    seen_conn_mask |= 1u16 << entry.connector_index;
-                }
+            if out.count >= MAX_BOARD_OUTPUTS {
+                return Err(NV_ERR_BUFFER_TOO_SMALL);
+            }
+            let conn = connectors
+                .get(usize::from(entry.connector_index))
+                .copied()
+                .flatten();
+            out.outputs[out.count] = Some(DisplayOutput {
+                entry,
+                connector: conn,
+            });
+            out.count += 1;
+            if entry.connector_index < 16 {
+                seen_conn_mask |= 1u16 << entry.connector_index;
             }
         }
         out.distinct_connectors = seen_conn_mask.count_ones() as usize;
@@ -191,6 +194,9 @@ fn parse_connector_table(
 ) -> [Option<DcbConnectorEntry>; MAX_BOARD_OUTPUTS] {
     let mut table = [None; MAX_BOARD_OUTPUTS];
     if conn_ptr == 0 || conn_ptr.saturating_add(4) > image.len() {
+        return table;
+    }
+    if image[conn_ptr] == 0 {
         return table;
     }
     let hdr_size = usize::from(image[conn_ptr + 1]);
@@ -321,5 +327,30 @@ mod tests {
         let mut two_head = DisplayProfile::for_family(ArchFamily::Volta);
         two_head.max_heads = 2;
         assert_eq!(board.validate_heads(&two_head), Err(NV_ERR_INVALID_STATE));
+    }
+
+    #[test]
+    fn rejects_output_table_overflow() {
+        let mut entries = [(0u32, 0u32); MAX_BOARD_OUTPUTS + 1];
+        for (i, slot) in entries.iter_mut().enumerate() {
+            *slot = (dcb_path(6, (i & 0xf) as u32, 0x1, 0, 0x1), 0x10);
+        }
+        let img = make_dcb41_image(&entries, &[]);
+        assert_eq!(
+            BoardOutputs::enumerate(&img, 64),
+            Err(NV_ERR_BUFFER_TOO_SMALL)
+        );
+    }
+
+    #[test]
+    fn ignores_disabled_connector_table_version_zero() {
+        let entries = [(dcb_path(6, 0, 0x1, 0, 0x1), 0x10), (0x0000_000f, 0)];
+        let conns = [0x0010_0046];
+        let mut img = make_dcb41_image(&entries, &conns);
+        // DCB 4.x spec: connector table version 0 disables the table.
+        img[320] = 0;
+        let board = BoardOutputs::enumerate(&img, 64).expect("valid DCB");
+        assert_eq!(board.output_count(), 1);
+        assert_eq!(board.get(0).unwrap().connector, None);
     }
 }
