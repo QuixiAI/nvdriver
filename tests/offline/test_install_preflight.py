@@ -15,6 +15,10 @@ SPEC.loader.exec_module(preflight)
 
 class PreflightTest(unittest.TestCase):
     def setUp(self):
+        env = mock.patch.dict(preflight.os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        preflight.os.environ.pop("RUSTC", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -158,13 +162,59 @@ class PreflightTest(unittest.TestCase):
                 compiler.chmod(0o600)
                 result = self.report(which=which)
                 self.assertFalse(result["command_overrides"]["rustc"])
-                self.assertIn("Required build/inspection command not found: rustc",
+                self.assertIn("Configured RUSTC override is not an executable command",
                               result["observed_build_blockers"])
             with mock.patch.dict(preflight.os.environ, {"RUSTC": ""}):
                 result = self.report(which=which)
                 self.assertFalse(result["command_overrides"]["rustc"])
-                self.assertIn("Required build/inspection command not found: rustc",
+                self.assertIn("Configured RUSTC override is not an executable command",
                               result["observed_build_blockers"])
+
+    def test_chipset_gsp_and_version_layouts_are_both_inventoried(self):
+        names = [
+            "nvidia/580.178.04/gsp_ga10x.bin.zst",
+            "nvidia/ga102/gsp/gsp-535.113.01.bin",
+            "nvidia/ad102/gsp/gsp-580.178.04.bin.xz",
+            "nvidia/ad102/gsp/bootloader-580.bin",
+            "nvidia-rs/580.178.04/gv100.fw.gz",
+        ]
+        for name in names:
+            self.put(self.fw, name)
+        self.put(self.fw, "nvidia/ga102/gsp/unrelated.bin")
+        self.put(self.fw, "nvidia/ga102/gsp/gsp-invalid.txt")
+        report = self.report()["firmware"]
+        self.assertEqual({f["file"] for f in report["files"]}, set(names))
+        self.assertEqual(report["visibility"]["nvidia/ga102/gsp"], "visible")
+        self.assertTrue(all(f["state"] == "readable" for f in report["files"]))
+
+    def test_inaccessible_chipset_gsp_is_reported_without_hiding_other_files(self):
+        nested = self.fw / "nvidia/ga102/gsp"
+        nested.mkdir(parents=True)
+        self.put(self.fw, "nvidia/580.178.04/gsp_ga10x.bin")
+        original = preflight.directory_entries
+        def entries(path):
+            return ([], "inaccessible") if path == nested else original(path)
+        with mock.patch.object(preflight, "directory_entries", side_effect=entries):
+            report = self.report()
+        self.assertEqual(report["firmware"]["visibility"]["nvidia/ga102/gsp"], "inaccessible")
+        self.assertEqual(len(report["firmware"]["files"]), 1)
+        self.assertTrue(any("Firmware inventory incomplete" in x for x in report["warnings"]))
+
+    def test_invalid_rust_override_takes_precedence_over_available_default(self):
+        self.prepared()
+        with mock.patch.object(preflight, "rust_fallback_available", return_value=True):
+            for value in (str(self.root / "missing-rustc"), ""):
+                with mock.patch.dict(preflight.os.environ, {"RUSTC": value}):
+                    result = self.report()
+                    self.assertTrue(result["commands_on_path"]["rustc"])
+                    self.assertTrue(result["command_fallbacks"]["rustc"])
+                    self.assertTrue(result["rustc_override_configured"])
+                    self.assertFalse(result["command_overrides"]["rustc"])
+                    self.assertIn("Configured RUSTC override is not an executable command",
+                                  result["observed_build_blockers"])
+            result = self.report()
+            self.assertFalse(result["rustc_override_configured"])
+            self.assertEqual(result["observed_build_blockers"], [])
 
     def test_missing_make_is_reported(self):
         result = self.report(which=lambda name: None if name == "make" else "/fake/tool")

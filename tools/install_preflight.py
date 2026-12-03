@@ -115,21 +115,36 @@ def pci_devices(sys_root):
 def firmware_inventory(firmware_root):
     found = []
     visibility = {}
-    for family, prefix in (("nvidia", "gsp_"), ("nvidia-rs", "")):
+    suffix = re.compile(r"\.(?:bin|fw)(?:\.(?:xz|zst|gz))?$")
+
+    def record(entry):
+        if suffix.search(entry.name):
+            found.append({
+                "file": entry.relative_to(firmware_root).as_posix(),
+                "state": file_state(entry),
+            })
+
+    for family in ("nvidia", "nvidia-rs"):
         versions, state = directory_entries(firmware_root / family)
         visibility[family] = state
         for version in versions:
             entries, state = directory_entries(version)
-            visibility[f"{family}/{version.name}"] = state
+            visibility[version.relative_to(firmware_root).as_posix()] = state
             for entry in entries:
-                if not entry.name.startswith(prefix):
-                    continue
-                if not re.search(r"\.(?:bin|fw)(?:\.(?:xz|zst|gz))?$", entry.name):
-                    continue
-                found.append({
-                    "file": f"{family}/{version.name}/{entry.name}",
-                    "state": file_state(entry),
-                })
+                if family == "nvidia" and entry.name == "gsp":
+                    # linux-firmware chipset layout, e.g.
+                    # nvidia/ga102/gsp/gsp-535.113.01.bin. Also inventory
+                    # the boot microcode emitted by extract_gsp_boot_ucode.py.
+                    gsp_entries, state = directory_entries(entry)
+                    visibility[entry.relative_to(firmware_root).as_posix()] = state
+                    for firmware in gsp_entries:
+                        if firmware.name.startswith((
+                            "gsp-", "gsp_", "bootloader-", "booter_load-",
+                            "booter_unload-", "scrubber-",
+                        )):
+                            record(firmware)
+                elif family == "nvidia-rs" or entry.name.startswith(("gsp_", "gsp-")):
+                    record(entry)
     return {"visibility": visibility, "files": found,
             "note": "Inventory only; firmware ABI and per-GPU compatibility are not verified."}
 
@@ -183,9 +198,16 @@ def collect(release, output, sys_root=Path("/sys"),
         warnings.append("Module.symvers not readable; verify external-module symbol availability")
     if config_source is None:
         warnings.append("Kernel configuration not readable; mitigation/compiler detection unverified")
-    for name in ("make", "rustc", "modinfo"):
-        if not (tools[name] or fallback_tools.get(name, False) or overrides.get(name, False)):
+    for name in ("make", "modinfo"):
+        if not (tools[name] or fallback_tools.get(name, False)):
             missing.append(f"Required build/inspection command not found: {name}")
+    # GNU make's RUSTC ?= preserves an explicitly defined value, even
+    # an empty one. A usable default cannot repair an invalid override.
+    if "RUSTC" in os.environ:
+        if not overrides["rustc"]:
+            missing.append("Configured RUSTC override is not an executable command")
+    elif not (tools["rustc"] or fallback_tools["rustc"]):
+        missing.append("Required build/inspection command not found: rustc")
     if config.get("CONFIG_CC_IS_CLANG") == "y" and not tools["clang"]:
         warnings.append("Target kernel uses Clang; ensure LLVM toolchain or explicit compiler overrides")
     sb = secure_boot(sys_root)
@@ -212,6 +234,7 @@ def collect(release, output, sys_root=Path("/sys"),
                          "flags": {flag: config.get(flag) for flag in KERNEL_FLAGS}},
         "commands_on_path": tools, "command_fallbacks": fallback_tools,
         "command_overrides": overrides,
+        "rustc_override_configured": "RUSTC" in os.environ,
         "secure_boot": sb,
         "runtime_lockdown": read_text(sys_root / "kernel/security/lockdown"),
         "runtime_signature_enforcement": read_text(sys_root / "module/module/parameters/sig_enforce"),
