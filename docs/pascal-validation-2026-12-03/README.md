@@ -397,3 +397,25 @@ also verified that all three combinations of conflicting module modes
 return EINVAL and leave the module unloaded. Both new images still
 require physical verification. The firmware and captured WPR input
 remain local diagnostic artifacts.
+
+## GP104 FECS live-reply diagnostic
+
+The fecs-only guest adds a context-size query on the same private PCI
+owner after signed SEC2 and retained WPR. It only issues the method when
+FECS and GPCCS report running, the FECS mailbox is ready, and the graphics
+front end is idle. Stage 13 requires fresh WPR and context-size evidence,
+plus a quiescent PCI function. Stage 12 preserves the reservation and
+reports the failing checkpoint. If a front-end register blocks the call,
+the report includes its offset and observed value. The probe does not
+acknowledge a pending FECS interrupt or start CUDA.
+
+An offline comparison confirmed that the captured GP104 WPR contains a
+different SEC2 image from the queue bootstrap used by upstream PR 358.
+The NVIDIA path to the GP104 LSF v2 graphics bootstrap still requires
+PMU readiness and registered WPR. No hardware FECS reply is claimed.
+
+Linux 7.0.0-44: 1341 Rust tests passed (153 ignored), 53 Pascal Python
+tests passed, and the two separate GP104 archive comparisons passed.
+Module static checks and the UVM bridge passed with 77/77 stock CRCs.
+The guest was prepared with module SHA-256
+cc706ff698f4dae95c2a5283623de91d2002e3035092df4c641b8c64c0edac1f.
