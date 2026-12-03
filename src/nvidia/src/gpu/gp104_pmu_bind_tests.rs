@@ -172,10 +172,10 @@ impl RegisterIo for Device {
         if offset == pmu::INSTANCE && !self.no_ack {
             if let Some(state) = self.stock_request {
                 self.regs.insert(pmu::BIND_STATE, state);
+                self.regs.insert(PMU_CTX_REQUEST, value);
+                self.regs.insert(PMU_IRQ_STATUS, pmu::IRQ_CONTEXT_SWITCH);
                 if self.stock_pending_instance {
                     self.regs.insert(pmu::INSTANCE, value | INSTANCE_PENDING);
-                    self.regs.insert(PMU_CTX_REQUEST, value);
-                    self.regs.insert(PMU_IRQ_STATUS, pmu::IRQ_CONTEXT_SWITCH);
                 }
             } else {
                 self.regs.insert(PMU_IRQ_STATUS, pmu::IRQ_CONTEXT_SWITCH);
@@ -579,7 +579,12 @@ fn reset_free_gp104_rejects_pending_without_the_fresh_owned_request() {
         io.change_on_write = Some((pmu::INSTANCE, reg, bad));
         let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
             .unwrap_err();
-        assert_eq!(error.stage, Stage::StockAfterInstance, "{reg:#x} = {bad:#x}");
+        let expected = match (reg, bad) {
+            (PMU_CTX_REQUEST | PMU_IRQ_STATUS, 0) => (Stage::StockWaitRequest, pmu::TIMEOUT),
+            (pmu::BIND_DONE | pmu::BIND_STATE, _) => (Stage::StockWaitRequest, pmu::INVALID_STATE),
+            _ => (Stage::StockAfterInstance, pmu::INVALID_STATE),
+        };
+        assert_eq!((error.stage, error.status), expected, "{reg:#x} = {bad:#x}");
         assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK || reg == pmu::IRQSCLR));
     }
 
@@ -615,5 +620,70 @@ fn reset_free_gp104_rejects_pending_or_unattached_completion_before_irq_clear() 
         assert_eq!(error.stage, stage);
         assert!(io.writes.contains(&(pmu::CTXACK, 2)));
         assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::IRQSCLR));
+    }
+}
+
+struct StaggeredRequest {
+    device: Device,
+    polls: Option<usize>,
+    busy_at_completion: bool,
+}
+
+impl RegisterIo for StaggeredRequest {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let value = self.device.read32(offset)?;
+        if let (pmu::BIND_STATE, Some(poll)) = (offset, self.polls) {
+            let regs = &mut self.device.regs;
+            let instance = regs[&pmu::INSTANCE] & !INSTANCE_PENDING;
+            match poll {
+                0 => regs.insert(pmu::BIND_STATE, STOCK_PENDING_STATE),
+                1 => regs.insert(PMU_CTX_REQUEST, instance),
+                2 => regs.insert(PMU_IRQ_STATUS, pmu::IRQ_CONTEXT_SWITCH),
+                // The first complete sample is followed by a partial recheck.
+                3 => regs.insert(PMU_CTX_REQUEST, 0),
+                4 => regs.insert(PMU_CTX_REQUEST, instance),
+                _ => None,
+            };
+            self.polls = Some(poll + 1);
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == pmu::CTXACK {
+            assert_eq!(self.polls, Some(7));
+            assert_eq!(self.device.regs[&pmu::IDLESTATE], 1);
+            self.polls = None;
+        }
+        self.device.write32(offset, value)?;
+        if offset == pmu::INSTANCE {
+            self.device.regs.insert(offset, value | INSTANCE_PENDING);
+            self.device.regs.insert(pmu::IDLESTATE, 1);
+            self.polls = Some(0);
+        }
+        if offset == pmu::CTXACK && !self.busy_at_completion {
+            self.device.regs.insert(pmu::IDLESTATE, 0);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn reset_free_gp104_waits_for_staggered_request_before_ack() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    for busy_at_completion in [false, true] {
+        let mut device = acr_stopped_device();
+        device.no_ack = true; // The wrapper publishes each field independently.
+        let mut io = StaggeredRequest { device, polls: None, busy_at_completion };
+        let result = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None);
+        let writes = &io.device.writes;
+        assert_eq!(writes.iter().filter(|&&(reg, _)| reg == pmu::CTXACK).count(), 1);
+        if busy_at_completion {
+            assert_eq!(result.unwrap_err().stage, Stage::StockBeforeIrqClear);
+            assert!(!writes.iter().any(|&(reg, _)| reg == pmu::IRQSCLR));
+        } else {
+            assert_eq!(result, Ok(place.instance()));
+            assert!(writes.contains(&(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)));
+        }
     }
 }

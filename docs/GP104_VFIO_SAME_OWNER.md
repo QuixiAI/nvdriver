@@ -804,3 +804,26 @@ requires the preserved tuple. Completion requires phase 0, the
 completion bit and exact unflagged INSTANCE and attached readbacks
 before IRQ clear. The final readback keeps those checks. Stage 20
 still ends with the PMU stopped.
+
+The physical `34f585a` rerun
+(`p104-pending-bind-34f585a/serial.log`, snapshot lines 687–705)
+stopped at substage 11 again. Its rejection-time reads match all
+the pending request fields above. The raw `4c47041c` value is
+`IDLESTATE=1`, while CPUCTL/SCTL/BOOTVEC/DMACTL/ENGINE_RESET keep
+the preserved values. The previous substage could have refused
+this busy bit before reaching its request reads. The later
+snapshot does not establish which individual check failed.
+
+After INSTANCE, the immediate check now verifies the owned
+instance encoding and absence of foreign state. Zero request
+or IRQ is allowed while the context is forming. The bounded
+request poll accepts the unchanged incomplete phase-zero
+sample from before the write or the captured phase-5 word.
+It rejects unavailable reads, a foreign address or IRQ,
+unexpected bind state, and completion before ACK. It requires
+two complete observations of the exact owned request, context
+IRQ alone, zero BIND_DONE and stock phase 5 before ACK. The
+observed IDLESTATE bit 0 is permitted during this interval.
+Admission, pre-clear completion, and final readback still
+require IDLESTATE zero, and completion still requires exact
+unflagged INSTANCE and attached readbacks. No START is issued.
