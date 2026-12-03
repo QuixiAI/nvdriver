@@ -722,3 +722,19 @@ and wildcard lookups. The final module passed static verification and
 77/77 stock UVM bridge CRCs. Both normal-runtime images and the GP100
 handoff guest were prepared using module SHA-256 df5c729f1d0d11434b3891e6abf719e5067b35dea16f063b6fc03bb878d18150.
 There was no physical CUDA run for this build.
+
+## GP100 ACR prerequisites and halt readback
+
+The GP100 HS ACR helper now checks all source ranges and alignment before
+writing firmware, requires the signature for the selected Falcon mode,
+and rejects unavailable reads and scrub or halt timeouts. Its return
+value now requires a checked HALTED observation before mailbox readback.
+The normal runtime caller still treats ACR as best effort, and the
+private GP100 owner does not yet invoke it. A valid mailbox read alone
+does not establish authenticated WPR or runtime readiness.
+
+Eight modeled poll cases passed, covering scrub, halt, timeouts,
+unavailable MMIO and the existing behavior for other chips. The kernel
+module and UVM bridge passed static checks with 77/77 stock CRCs.
+The normal-runtime images use module SHA-256 9fdb7c37b62b83808c2971266e45e5b976f8c22f3cd131763187cf59c753efee.
+No physical GPU was switched for this verification.
