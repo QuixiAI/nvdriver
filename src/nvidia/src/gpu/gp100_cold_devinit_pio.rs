@@ -248,7 +248,7 @@ impl<F: RegisterIo> Transport for Backend<F> {
         }
         let start = self
             .imem_next
-            .map_or(true, |(next, old)| next != destination || old != secure);
+            .is_none_or(|(next, old)| next != destination || old != secure);
         if start {
             let control = AINCW | destination | if secure { SECURE } else { 0 };
             self.write_checked(IMEMC, control)?;

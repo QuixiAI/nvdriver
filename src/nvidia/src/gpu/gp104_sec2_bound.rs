@@ -63,7 +63,7 @@ pub fn prepare<'a>(
         || shadow.start == 0
         || bytes == 0
         || shadow.end.checked_sub(shadow.start) != Some(bytes)
-        || (primary.start | shadow.start | bytes) % WPR_GRANULE != 0
+        || !(primary.start | shadow.start | bytes).is_multiple_of(WPR_GRANULE)
         || primary.start < shadow.end && shadow.start < primary.end
         || (primary.end.max(shadow.end) >> 8) > u64::from(u32::MAX)
     {

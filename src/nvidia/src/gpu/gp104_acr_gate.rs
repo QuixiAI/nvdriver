@@ -151,7 +151,7 @@ impl Layout {
         self.wpr.end - self.wpr.start == self.shadow.end - self.shadow.start
             && self.sec2_instance != 0
             && self.sec2_instance < 1 << 40
-            && self.sec2_instance % PAGE == 0
+            && self.sec2_instance.is_multiple_of(PAGE)
             && inside(
                 Range {
                     start: self.sec2_instance,
@@ -183,7 +183,7 @@ fn stable_wpr<Owner>(
 
 fn decode_wpr(words: [u32; 4]) -> Result<[Option<Range>; 2], Cause> {
     let mut regions = [None; 2];
-    for (index, pair) in words.chunks_exact(2).enumerate() {
+    for (index, pair) in words.as_chunks::<2>().0.iter().enumerate() {
         let selector = 2 + index as u32 * 2;
         if pair[0] & 15 != selector
             || pair[1] & 15 != selector + 1

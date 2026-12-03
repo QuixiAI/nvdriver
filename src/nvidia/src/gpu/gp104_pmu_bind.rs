@@ -221,8 +221,12 @@ pub struct PreAckSample {
 impl PreAckSample {
     fn new() -> Self {
         Self {
-            cause: PreAckCause::Incomplete, failed: 0, attempted: 0,
-            valid: 0, missing: 0, values: [u32::MAX; 12],
+            cause: PreAckCause::Incomplete,
+            failed: 0,
+            attempted: 0,
+            valid: 0,
+            missing: 0,
+            values: [u32::MAX; 12],
         }
     }
 }
@@ -230,14 +234,33 @@ impl PreAckSample {
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum AckField {
-    Control, Security, Boot, Idle, Dma, Reset,
-    Request, Attached, Instance, Irq, Done, State,
+    Control,
+    Security,
+    Boot,
+    Idle,
+    Dma,
+    Reset,
+    Request,
+    Attached,
+    Instance,
+    Irq,
+    Done,
+    State,
 }
 
 const ACK_REGS: [u32; 12] = [
-    pmu::CPUCTL, PMU_SCTL, pmu::BOOTVEC, pmu::IDLESTATE, pmu::DMACTL,
-    pmu::ENGINE_RESET, PMU_CTX_REQUEST, pmu::REG_10A050, pmu::INSTANCE,
-    PMU_IRQ_STATUS, pmu::BIND_DONE, pmu::BIND_STATE,
+    pmu::CPUCTL,
+    PMU_SCTL,
+    pmu::BOOTVEC,
+    pmu::IDLESTATE,
+    pmu::DMACTL,
+    pmu::ENGINE_RESET,
+    PMU_CTX_REQUEST,
+    pmu::REG_10A050,
+    pmu::INSTANCE,
+    PMU_IRQ_STATUS,
+    pmu::BIND_DONE,
+    pmu::BIND_STATE,
 ];
 
 struct BindChecks<'a, I> {
@@ -343,8 +366,10 @@ fn admission(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     let irq = unbound(io)?;
     let control = read(io, pmu::CPUCTL)?;
     require(
-        matches!(control, flcn::CPUCTL_HALTED | CPUCTL_RESET_STATE | CPUCTL_HALTED_ALIAS)
-            && read(io, pmu::IDLESTATE)? & 0xffff == 0
+        matches!(
+            control,
+            flcn::CPUCTL_HALTED | CPUCTL_RESET_STATE | CPUCTL_HALTED_ALIAS
+        ) && read(io, pmu::IDLESTATE)? & 0xffff == 0
             && (control == CPUCTL_RESET_STATE || read(io, pmu::DMACTL)? & 6 == 0),
     )?;
     if control == CPUCTL_HALTED_ALIAS {
@@ -380,7 +405,9 @@ fn preserved_acr_state(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
 // The idle sample is provisional. If it is 0x81, the caller must
 // prove the exact fresh phase-5 context in the same validation pass.
 fn check_pending_acr_state(checks: &mut BindChecks<'_, impl RegisterIo>) -> Result<u32, NvStatus> {
-    check_acr_state(checks, |idle| matches!(idle, 0 | 1 | STOCK_PHASE5_IDLESTATE))
+    check_acr_state(checks, |idle| {
+        matches!(idle, 0 | 1 | STOCK_PHASE5_IDLESTATE)
+    })
 }
 
 fn admit(io: &mut impl RegisterIo, policy: ResetPolicy) -> Result<u32, NvStatus> {
@@ -483,7 +510,10 @@ fn stock_request_ready(
     let (owned_request, context_irq) = stock_unattached(checks, word, require_pending)?;
     checks.check(AckField::Done, |value| value == 0)?;
     let state = checks.read(AckField::State)?;
-    checks.require(AckField::State, state == STOCK_PENDING_STATE || (state == before && state & 0x7002 == 0))?;
+    checks.require(
+        AckField::State,
+        state == STOCK_PENDING_STATE || (state == before && state & 0x7002 == 0),
+    )?;
     if let Some(sample) = checks.sample.as_mut() {
         sample.missing = u32::from(!owned_request)
             | (u32::from(!context_irq) << 1)
@@ -567,7 +597,10 @@ fn bind_preserved(
             let idle = check_pending_acr_state(&mut checks)?;
             if stock_request_ready(&mut checks, word, before, idle)? {
                 *stage = Stage::StockBeforeAck;
-                let mut checks = BindChecks { io, sample: Some(pre_ack.insert(PreAckSample::new())) };
+                let mut checks = BindChecks {
+                    io,
+                    sample: Some(pre_ack.insert(PreAckSample::new())),
+                };
                 let idle = check_pending_acr_state(&mut checks)?;
                 if stock_request_ready(&mut checks, word, before, idle)? {
                     *pre_ack = None;
@@ -604,7 +637,10 @@ pub struct ResidencySample {
 
 impl ResidencySample {
     fn read(io: &mut impl RegisterIo) -> Self {
-        let mut sample = Self { valid: 0, values: [u32::MAX; 6] };
+        let mut sample = Self {
+            valid: 0,
+            values: [u32::MAX; 6],
+        };
         for (index, register) in [
             pmu::CPUCTL,
             PMU_SCTL,
@@ -702,7 +738,11 @@ pub fn bind(
         status,
         pre_ack: if stage == Stage::StockBeforeAck
             || (stage == Stage::StockWaitRequest && status == pmu::TIMEOUT)
-        { pre_ack } else { None },
+        {
+            pre_ack
+        } else {
+            None
+        },
     })
 }
 

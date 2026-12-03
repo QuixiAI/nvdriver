@@ -389,17 +389,12 @@ pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
     Ok(out)
 }
 
-pub fn parse_authenticated_into<'a>(
-    rom: &'a [u8],
-    out: &mut LoadPlan<'a>,
-) -> Result<(), Error> {
+pub fn parse_authenticated_into<'a>(rom: &'a [u8], out: &mut LoadPlan<'a>) -> Result<(), Error> {
     if rom.len() != GP100_AUTHENTICATED_BYTES {
         return Err(Error::WrongAuthenticatedSpan);
     }
     parse_into(rom, out)?;
-    if out.declared_end != GP100_PCIR_CHAIN_BYTES
-        || out.source_end() > GP100_AUTHENTICATED_BYTES
-    {
+    if out.declared_end != GP100_PCIR_CHAIN_BYTES || out.source_end() > GP100_AUTHENTICATED_BYTES {
         return Err(Error::WrongAuthenticatedSpan);
     }
     Ok(())

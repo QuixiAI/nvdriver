@@ -94,7 +94,10 @@ fn gp104_fecs_does_not_send_to_a_halted_unavailable_or_busy_engine() {
     assert!(io.writes.is_empty());
     io.initial_mailbox = READY;
     io.frontend_busy = true;
-    assert_eq!(discover(&mut io, || {}), Err(Failure::Frontend(FECS_HOST_PENDING, 1)));
+    assert_eq!(
+        discover(&mut io, || {}),
+        Err(Failure::Frontend(FECS_HOST_PENDING, 1))
+    );
     assert!(io.writes.is_empty());
 }
 
@@ -139,9 +142,11 @@ fn gp104_fecs_stock_sec2_is_not_the_pr358_queue_firmware() {
     let word =
         |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
     let slot = wpr
-        .chunks_exact(WPR_HEADER_BYTES)
+        .as_chunks::<WPR_HEADER_BYTES>()
+        .0
+        .iter()
         .take(MAX_CLIENTS)
-        .find(|slot| word(slot, 0) as u32 == FALCON_SEC2)
+        .find(|slot| word(*slot, 0) as u32 == FALCON_SEC2)
         .unwrap();
     let lsb = word(slot, 4);
     let stock = Signature::parse(&wpr[lsb..lsb + 192]).unwrap();

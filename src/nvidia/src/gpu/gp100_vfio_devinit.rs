@@ -198,10 +198,7 @@ impl<T: OwnedBar0Transport> Attempt<T> {
         value.pcir_chain_bytes as usize == gp100_vbios_devinit::GP100_PCIR_CHAIN_BYTES
             && value.authenticated_bytes as usize == AUTHENTICATED_BYTES
             && Self::digest_equal(&value.pcir_chain_sha256, &EXPECTED_PCIR_CHAIN_SHA256)
-            && Self::digest_equal(
-                &value.authenticated_sha256,
-                &EXPECTED_AUTHENTICATED_SHA256,
-            )
+            && Self::digest_equal(&value.authenticated_sha256, &EXPECTED_AUTHENTICATED_SHA256)
     }
 
     fn provenance_equal(a: &PromProvenance, b: &PromProvenance) -> bool {
@@ -223,7 +220,10 @@ impl<T: OwnedBar0Transport> Attempt<T> {
             return Err(Error::WrongIdentity(id));
         }
         self.transport.read_prom(scratch).map_err(Error::Prom)?;
-        let provenance = self.transport.prom_provenance(scratch).map_err(Error::Prom)?;
+        let provenance = self
+            .transport
+            .prom_provenance(scratch)
+            .map_err(Error::Prom)?;
         if !Self::provenance_valid(&provenance) {
             return Err(Error::PromDigest(provenance.authenticated_sha256));
         }
@@ -232,7 +232,10 @@ impl<T: OwnedBar0Transport> Attempt<T> {
         gp100_vbios_devinit::parse_authenticated_into(authenticated, &mut plan)
             .map_err(Error::PromParse)?;
         self.transport.read_prom(scratch).map_err(Error::Prom)?;
-        let second = self.transport.prom_provenance(scratch).map_err(Error::Prom)?;
+        let second = self
+            .transport
+            .prom_provenance(scratch)
+            .map_err(Error::Prom)?;
         if !Self::provenance_equal(&second, &provenance) || !Self::provenance_valid(&second) {
             return Err(Error::PromDigest(second.authenticated_sha256));
         }

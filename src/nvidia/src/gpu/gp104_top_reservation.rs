@@ -78,7 +78,7 @@ impl Plan {
 
         // Match acr_wpr_region::read_region's 4-bit selectors and inclusive
         // upper granule, for both regions. Reversed bounds are disabled.
-        for (index, pair) in wpr.chunks_exact(2).enumerate() {
+        for (index, pair) in wpr.as_chunks::<2>().0.iter().enumerate() {
             let selector = 2 + 2 * index as u32;
             if pair[0] & 15 != selector
                 || pair[1] & 15 != selector + 1

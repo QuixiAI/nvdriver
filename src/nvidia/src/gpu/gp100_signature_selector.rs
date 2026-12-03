@@ -70,16 +70,19 @@ fn sample<B: RegisterIo>(io: &mut B) -> Result<Sample, Error> {
     let cpuctl = io.read32(PMU_CPUCTL).map_err(|_| Error::Transport)?;
     let dmactl = io.read32(PMU_DMACTL).map_err(|_| Error::Transport)?;
     let mut tap = SelectorTap { io, raw: None };
-    let debug_signature = firmware_signature::read_debug_fuse(&mut tap)
-        .map_err(|_| Error::Transport)? as u32;
+    let debug_signature =
+        firmware_signature::read_debug_fuse(&mut tap).map_err(|_| Error::Transport)? as u32;
     let selector = tap.raw.ok_or(Error::Transport)?;
-    if ![pmc_enable, cpuctl, dmactl, selector]
-        .into_iter()
-        .all(sane)
-    {
+    if ![pmc_enable, cpuctl, dmactl, selector].into_iter().all(sane) {
         return Err(Error::Sentinel);
     }
-    Ok(Sample { pmc_enable, cpuctl, dmactl, selector, debug_signature })
+    Ok(Sample {
+        pmc_enable,
+        cpuctl,
+        dmactl,
+        selector,
+        debug_signature,
+    })
 }
 
 /// Two complete, consecutive samples must match. No write operation is
@@ -118,7 +121,11 @@ mod tests {
     }
 
     fn fake(selector: u32) -> Fake {
-        Fake { values: [0x5c6c_f1e1, 0x20, 0x80, selector], reads: 0, writes: 0 }
+        Fake {
+            values: [0x5c6c_f1e1, 0x20, 0x80, selector],
+            reads: 0,
+            writes: 0,
+        }
     }
 
     #[test]
@@ -139,7 +146,11 @@ mod tests {
 
     #[test]
     fn signed_acr_tag_uses_verified_gp100_register_without_fallback() {
-        struct Selector { value: u32, reads: usize, writes: usize }
+        struct Selector {
+            value: u32,
+            reads: usize,
+            writes: usize,
+        }
         impl RegisterIo for Selector {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 assert_eq!(offset, PMU_DEBUG);
@@ -151,12 +162,20 @@ mod tests {
                 Ok(())
             }
         }
-        let mut production = Selector { value: 0x2, reads: 0, writes: 0 };
+        let mut production = Selector {
+            value: 0x2,
+            reads: 0,
+            writes: 0,
+        };
         assert_eq!(signed_acr_tag(&mut production), Ok(0x3d));
         assert_eq!(production.reads, 1);
         assert_eq!(production.writes, 0);
 
-        let mut debug = Selector { value: 1 << 20, reads: 0, writes: 0 };
+        let mut debug = Selector {
+            value: 1 << 20,
+            reads: 0,
+            writes: 0,
+        };
         assert_eq!(signed_acr_tag(&mut debug), Ok(0x39));
         assert_eq!(debug.reads, 1);
         assert_eq!(debug.writes, 0);
@@ -179,7 +198,9 @@ mod tests {
 
     #[test]
     fn signed_acr_tag_rejects_bad_selector_without_fallback() {
-        struct Bad { writes: usize }
+        struct Bad {
+            writes: usize,
+        }
         impl RegisterIo for Bad {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 assert_eq!(offset, PMU_DEBUG);
@@ -209,7 +230,9 @@ mod tests {
         struct Changing(Fake);
         impl RegisterIo for Changing {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                if self.0.reads == 7 { self.0.values[3] = 1 << 20; }
+                if self.0.reads == 7 {
+                    self.0.values[3] = 1 << 20;
+                }
                 self.0.read32(offset)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {

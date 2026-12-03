@@ -108,6 +108,12 @@ pub struct Bootstrap {
     transport: Transport,
 }
 
+impl Default for Bootstrap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Bootstrap {
     pub fn new() -> Self {
         Self {

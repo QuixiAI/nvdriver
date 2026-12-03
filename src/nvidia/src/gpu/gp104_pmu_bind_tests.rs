@@ -183,7 +183,8 @@ impl RegisterIo for Device {
         }
         if offset == pmu::CTXACK && value == 2 {
             if self.stock_request.is_none() {
-                self.regs.insert(pmu::REG_10A050, self.regs[&PMU_CTX_REQUEST]);
+                self.regs
+                    .insert(pmu::REG_10A050, self.regs[&PMU_CTX_REQUEST]);
             } else if self.stock_complete {
                 let instance = self.regs[&pmu::INSTANCE] & !INSTANCE_PENDING;
                 self.regs.insert(pmu::INSTANCE, instance);
@@ -207,7 +208,10 @@ impl RegisterIo for Device {
 fn archived_gp104_bind_is_bounded_and_leaves_the_exact_instance_stopped() {
     let place = Placement::from_reservation(RESERVATION).unwrap();
     let mut io = Device::new();
-    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None), Ok(place.instance()));
+    assert_eq!(
+        bind(&mut io, place, ResetPolicy::Existing, |_| {}, None),
+        Ok(place.instance())
+    );
     for (offset, value) in [
         (pmu::ENGINE_RESET, 1),
         (pmu::ENGINE_RESET, 0),
@@ -239,29 +243,44 @@ fn foreign_stale_and_partial_bind_never_produce_a_receipt() {
         let mut io = Device::new();
         io.regs.insert(reg, value);
         assert_eq!(
-            bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage,
+            bind(&mut io, place, ResetPolicy::Existing, |_| {}, None)
+                .unwrap_err()
+                .stage,
             Stage::Admission
         );
         assert!(io.writes.is_empty());
     }
     let mut io = Device::new();
     io.fail_write = Some(PMU_CTX_REQUEST);
-    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage, Stage::Bind);
+    assert_eq!(
+        bind(&mut io, place, ResetPolicy::Existing, |_| {}, None)
+            .unwrap_err()
+            .stage,
+        Stage::Bind
+    );
     assert_eq!(io.regs[&PMU_CTX_REQUEST], place.instance());
     assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::INSTANCE));
     let mut io = Device::new();
     io.no_ack = true;
     let mut waited = 0;
-    let error = bind(&mut io, place, ResetPolicy::Existing, |us| waited += us, None).unwrap_err();
+    let error = bind(
+        &mut io,
+        place,
+        ResetPolicy::Existing,
+        |us| waited += us,
+        None,
+    )
+    .unwrap_err();
     assert_eq!((error.stage, error.status), (Stage::Bind, pmu::TIMEOUT));
     assert!(waited <= 10 * (POLLS as u32 + 2));
     assert_eq!(io.regs[&pmu::INSTANCE], place.instance());
     assert_eq!(
-        bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage,
+        bind(&mut io, place, ResetPolicy::Existing, |_| {}, None)
+            .unwrap_err()
+            .stage,
         Stage::Admission
     );
 }
-
 
 #[test]
 fn halted_alias_requires_a_fresh_reset_before_flush_or_bind() {
@@ -271,17 +290,23 @@ fn halted_alias_requires_a_fresh_reset_before_flush_or_bind() {
     io.regs.insert(pmu::ENGINE_RESET, 0x100);
     assert_eq!(inspect(&mut io, ResetPolicy::Existing), Ok(()));
     assert!(io.writes.is_empty());
-    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None), Ok(place.instance()));
+    assert_eq!(
+        bind(&mut io, place, ResetPolicy::Existing, |_| {}, None),
+        Ok(place.instance())
+    );
     assert_eq!(
         &io.writes[..2],
         &[(pmu::ENGINE_RESET, 0x101), (pmu::ENGINE_RESET, 0x100)]
     );
     assert_eq!(io.regs[&pmu::CPUCTL], flcn::CPUCTL_HALTED);
-    assert!(!io
-        .writes
-        .iter()
-        .any(|&(reg, _)| [pmu::CPUCTL, pmu::CPUCTL_ALIAS, pmu::BOOTVEC, pmu::DMEMC, pmu::DMEMD]
-            .contains(&reg)));
+    assert!(!io.writes.iter().any(|&(reg, _)| [
+        pmu::CPUCTL,
+        pmu::CPUCTL_ALIAS,
+        pmu::BOOTVEC,
+        pmu::DMEMC,
+        pmu::DMEMD
+    ]
+    .contains(&reg)));
 }
 
 #[test]
@@ -305,8 +330,16 @@ fn halted_alias_rejects_unproven_admission_without_writes() {
         let mut io = Device::halted_alias();
         io.regs.insert(reg, value);
         assert!(inspect(&mut io, ResetPolicy::Existing).is_err());
-        assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, None).unwrap_err().stage, Stage::Admission);
-        assert!(io.writes.is_empty(), "unexpected write for {reg:#x}={value:#x}");
+        assert_eq!(
+            bind(&mut io, place, ResetPolicy::Existing, |_| {}, None)
+                .unwrap_err()
+                .stage,
+            Stage::Admission
+        );
+        assert!(
+            io.writes.is_empty(),
+            "unexpected write for {reg:#x}={value:#x}"
+        );
     }
 }
 
@@ -325,8 +358,18 @@ fn halted_alias_requires_reset_readbacks_scrub_completion_and_plain_halt() {
         io.ignored_reset_write = ignored_reset_write;
         let mut waited = 0;
         assert_eq!(
-            bind(&mut io, place, ResetPolicy::Existing, |us| waited += us, None),
-            Err(Failure { stage: Stage::Reset, status, pre_ack: None })
+            bind(
+                &mut io,
+                place,
+                ResetPolicy::Existing,
+                |us| waited += us,
+                None
+            ),
+            Err(Failure {
+                stage: Stage::Reset,
+                status,
+                pre_ack: None
+            })
         );
         assert!(waited <= 10 * (POLLS as u32 + 1));
         assert!(io.writes.iter().all(|&(reg, _)| reg == pmu::ENGINE_RESET));
@@ -344,12 +387,24 @@ fn residency_checkpoint_distinguishes_reset_epoch_without_changing_writes() {
         io
     };
     let mut baseline = setup();
-    assert_eq!(bind(&mut baseline, place, ResetPolicy::Existing, |_| {}, None), Ok(place.instance()));
+    assert_eq!(
+        bind(&mut baseline, place, ResetPolicy::Existing, |_| {}, None),
+        Ok(place.instance())
+    );
 
     let mut io = setup();
     let mut samples = Vec::new();
     let mut observe = |point, sample| samples.push((point, sample));
-    assert_eq!(bind(&mut io, place, ResetPolicy::Existing, |_| {}, Some(&mut observe)), Ok(place.instance()));
+    assert_eq!(
+        bind(
+            &mut io,
+            place,
+            ResetPolicy::Existing,
+            |_| {},
+            Some(&mut observe)
+        ),
+        Ok(place.instance())
+    );
     assert_eq!(io.writes, baseline.writes);
     let summary: Vec<_> = samples
         .into_iter()
@@ -378,18 +433,38 @@ fn residency_checkpoint_reports_no_local_reset_and_no_false_reset_success() {
     let mut io = Device::new();
     io.regs.insert(pmu::CPUCTL, flcn::CPUCTL_HALTED);
     let mut points = Vec::new();
-    bind(&mut io, place, ResetPolicy::Existing, |_| {}, Some(&mut |point, _| points.push(point))).unwrap();
+    bind(
+        &mut io,
+        place,
+        ResetPolicy::Existing,
+        |_| {},
+        Some(&mut |point, _| points.push(point)),
+    )
+    .unwrap();
     assert_eq!(
         points,
-        [ResidencyPoint::Admitted, ResidencyPoint::NoLocalReset, ResidencyPoint::Bound]
+        [
+            ResidencyPoint::Admitted,
+            ResidencyPoint::NoLocalReset,
+            ResidencyPoint::Bound
+        ]
     );
-    assert!(!io.writes.iter().any(|&(offset, _)| offset == pmu::ENGINE_RESET));
+    assert!(!io
+        .writes
+        .iter()
+        .any(|&(offset, _)| offset == pmu::ENGINE_RESET));
 
     let mut io = Device::halted_alias();
     io.ignored_reset_write = Some(true);
     points.clear();
-    let error = bind(&mut io, place, ResetPolicy::Existing, |_| {}, Some(&mut |point, _| points.push(point)))
-        .unwrap_err();
+    let error = bind(
+        &mut io,
+        place,
+        ResetPolicy::Existing,
+        |_| {},
+        Some(&mut |point, _| points.push(point)),
+    )
+    .unwrap_err();
     assert_eq!(error.stage, Stage::Reset);
     assert_eq!(points, [ResidencyPoint::Admitted]);
 }
@@ -409,7 +484,13 @@ fn reset_free_gp104_binds_only_the_owned_instance_and_preserves_acr_state() {
     let mut samples = Vec::new();
     let mut observe = |point, sample| samples.push((point, sample));
     assert_eq!(
-        bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, Some(&mut observe)),
+        bind(
+            &mut io,
+            place,
+            ResetPolicy::PreserveAcrState,
+            |_| {},
+            Some(&mut observe)
+        ),
         Ok(place.instance())
     );
     let (unchanged, bound) = samples.split_at(2);
@@ -419,18 +500,29 @@ fn reset_free_gp104_binds_only_the_owned_instance_and_preserves_acr_state() {
     assert_eq!(unchanged[0].1.values, [0x50, 0x7021, 0x5e00, 1, 0, 0]);
     assert_eq!(
         bound,
-        [(ResidencyPoint::Bound, ResidencySample {
-            valid: 0x3f,
-            values: [0x50, 0x7021, 0x5e00, 1, 0, place.instance()],
-        })]
+        [(
+            ResidencyPoint::Bound,
+            ResidencySample {
+                valid: 0x3f,
+                values: [0x50, 0x7021, 0x5e00, 1, 0, place.instance()],
+            }
+        )]
     );
-    let written_pmu_regs: Vec<_> = io.writes.iter()
+    let written_pmu_regs: Vec<_> = io
+        .writes
+        .iter()
         .filter(|&&(reg, _)| (pmu::PMU_BASE..pmu::PMU_BASE + 0x1000).contains(&reg))
         .map(|&(reg, _)| reg)
         .collect();
     assert_eq!(
         written_pmu_regs,
-        [pmu::ITFEN, pmu::DEBUG1, pmu::INSTANCE, pmu::CTXACK, pmu::IRQSCLR]
+        [
+            pmu::ITFEN,
+            pmu::DEBUG1,
+            pmu::INSTANCE,
+            pmu::CTXACK,
+            pmu::IRQSCLR
+        ]
     );
 }
 
@@ -454,7 +546,8 @@ fn reset_free_gp104_refuses_mismatched_entry_without_writes_or_fallback() {
         assert!(inspect(&mut io, ResetPolicy::PreserveAcrState).is_err());
         assert_eq!(
             bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-                .unwrap_err().stage,
+                .unwrap_err()
+                .stage,
             Stage::Admission
         );
         assert!(io.writes.is_empty());
@@ -476,11 +569,18 @@ fn reset_free_gp104_blocks_progress_when_acr_state_changes_mid_bind() {
         io.change_on_write = Some((trigger, PMU_SCTL, 0x3000));
         let mut points = Vec::new();
         let error = bind(
-            &mut io, place, ResetPolicy::PreserveAcrState, |_| {},
+            &mut io,
+            place,
+            ResetPolicy::PreserveAcrState,
+            |_| {},
             Some(&mut |point, _| points.push(point)),
-        ).unwrap_err();
+        )
+        .unwrap_err();
         assert_eq!(error.stage, expected);
-        assert_eq!(points, [ResidencyPoint::Admitted, ResidencyPoint::NoLocalReset]);
+        assert_eq!(
+            points,
+            [ResidencyPoint::Admitted, ResidencyPoint::NoLocalReset]
+        );
         assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::ENGINE_RESET));
         if !matches!(expected, Stage::StockBeforeIrqClear | Stage::Readback) {
             assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
@@ -494,10 +594,12 @@ fn reset_free_gp104_rejects_non_stock_or_foreign_request_before_ack() {
     for state in [0x008e_003f, 0x008e_a03d, 0xbadf_1301, u32::MAX] {
         let mut io = acr_stopped_device();
         io.stock_request = Some(state);
-        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-            .unwrap_err();
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
         assert_eq!(error.stage, Stage::StockWaitRequest);
-        assert!(io.writes.iter().all(|&(reg, _)| ![pmu::CTXACK, pmu::IRQSCLR, PMU_CTX_REQUEST].contains(&reg)));
+        assert!(io
+            .writes
+            .iter()
+            .all(|&(reg, _)| ![pmu::CTXACK, pmu::IRQSCLR, PMU_CTX_REQUEST].contains(&reg)));
     }
 
     for (reg, bad) in [
@@ -507,8 +609,7 @@ fn reset_free_gp104_rejects_non_stock_or_foreign_request_before_ack() {
     ] {
         let mut io = acr_stopped_device();
         io.change_on_write = Some((pmu::INSTANCE, reg, bad));
-        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-            .unwrap_err();
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
         assert_eq!(error.stage, Stage::StockAfterInstance);
         assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
     }
@@ -526,12 +627,22 @@ fn reset_free_gp104_bounds_waits_and_acknowledges_at_most_once() {
         io.stock_complete = false;
         let mut delays = 0;
         let error = bind(
-            &mut io, place, ResetPolicy::PreserveAcrState,
-            |usec| delays += usize::from(usec == 10), None,
-        ).unwrap_err();
+            &mut io,
+            place,
+            ResetPolicy::PreserveAcrState,
+            |usec| delays += usize::from(usec == 10),
+            None,
+        )
+        .unwrap_err();
         assert_eq!((error.stage, error.status), (expected, pmu::TIMEOUT));
         assert_eq!(delays, POLLS);
-        assert_eq!(io.writes.iter().filter(|&&(reg, _)| reg == pmu::CTXACK).count(), acks);
+        assert_eq!(
+            io.writes
+                .iter()
+                .filter(|&&(reg, _)| reg == pmu::CTXACK)
+                .count(),
+            acks
+        );
         assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::IRQSCLR));
     }
 }
@@ -548,15 +659,25 @@ fn reset_free_gp104_accepts_the_observed_pending_bit_only_for_ack() {
     assert_eq!(io.regs[&pmu::INSTANCE], place.instance());
     assert_eq!(io.regs[&pmu::REG_10A050], place.instance());
     assert_eq!(io.regs[&pmu::BIND_STATE], 0x008e_003f);
-    let bind_writes: Vec<_> = io.writes.iter().copied()
-        .filter(|&(offset, _)| (pmu::INSTANCE == offset) || offset == pmu::CTXACK
-            || offset == pmu::IRQSCLR || offset == PMU_CTX_REQUEST)
+    let bind_writes: Vec<_> = io
+        .writes
+        .iter()
+        .copied()
+        .filter(|&(offset, _)| {
+            (pmu::INSTANCE == offset)
+                || offset == pmu::CTXACK
+                || offset == pmu::IRQSCLR
+                || offset == PMU_CTX_REQUEST
+        })
         .collect();
-    assert_eq!(bind_writes, [
-        (pmu::INSTANCE, place.instance()),
-        (pmu::CTXACK, 2),
-        (pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH),
-    ]);
+    assert_eq!(
+        bind_writes,
+        [
+            (pmu::INSTANCE, place.instance()),
+            (pmu::CTXACK, 2),
+            (pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH),
+        ]
+    );
 }
 
 #[test]
@@ -578,24 +699,28 @@ fn reset_free_gp104_rejects_pending_without_the_fresh_owned_request() {
         let mut io = acr_stopped_device();
         io.stock_pending_instance = true;
         io.change_on_write = Some((pmu::INSTANCE, reg, bad));
-        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-            .unwrap_err();
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
         let expected = match (reg, bad) {
             (PMU_CTX_REQUEST | PMU_IRQ_STATUS, 0) => (Stage::StockWaitRequest, pmu::TIMEOUT),
             (pmu::BIND_DONE | pmu::BIND_STATE, _) => (Stage::StockWaitRequest, pmu::INVALID_STATE),
             _ => (Stage::StockAfterInstance, pmu::INVALID_STATE),
         };
         assert_eq!((error.stage, error.status), expected, "{reg:#x} = {bad:#x}");
-        assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK || reg == pmu::IRQSCLR));
+        assert!(!io
+            .writes
+            .iter()
+            .any(|&(reg, _)| reg == pmu::CTXACK || reg == pmu::IRQSCLR));
     }
 
     let mut io = acr_stopped_device();
     io.stock_pending_instance = true;
     io.regs.insert(pmu::BIND_STATE, STOCK_PENDING_STATE);
-    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-        .unwrap_err();
+    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
     assert_eq!(error.stage, Stage::StockAfterDebug);
-    assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::INSTANCE || reg == pmu::CTXACK));
+    assert!(!io
+        .writes
+        .iter()
+        .any(|&(reg, _)| reg == pmu::INSTANCE || reg == pmu::CTXACK));
 }
 
 #[test]
@@ -611,8 +736,7 @@ fn reset_free_gp104_rejects_pending_or_unattached_completion_before_irq_clear() 
         let mut io = acr_stopped_device();
         io.stock_pending_instance = true;
         io.change_on_write = Some((pmu::CTXACK, reg, bad));
-        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-            .unwrap_err();
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
         let stage = if reg == pmu::BIND_STATE {
             Stage::StockWaitComplete
         } else {
@@ -675,10 +799,20 @@ fn reset_free_gp104_waits_for_staggered_request_before_ack() {
     for busy_at_completion in [false, true] {
         let mut device = acr_stopped_device();
         device.no_ack = true; // The wrapper publishes each field independently.
-        let mut io = StaggeredRequest { device, polls: None, busy_at_completion };
+        let mut io = StaggeredRequest {
+            device,
+            polls: None,
+            busy_at_completion,
+        };
         let result = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None);
         let writes = &io.device.writes;
-        assert_eq!(writes.iter().filter(|&&(reg, _)| reg == pmu::CTXACK).count(), 1);
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|&&(reg, _)| reg == pmu::CTXACK)
+                .count(),
+            1
+        );
         if busy_at_completion {
             assert_eq!(result.unwrap_err().stage, Stage::StockBeforeIrqClear);
             assert!(!writes.iter().any(|&(reg, _)| reg == pmu::IRQSCLR));
@@ -732,31 +866,80 @@ fn reset_free_gp104_records_actual_second_check_failure_without_rereading() {
     let place = Placement::from_reservation(RESERVATION).unwrap();
     let transport = NvStatus(0x55);
     for (field, value, cause, attempted, valid) in [
-        (AckField::Control, Ok(0x10), PreAckCause::Predicate, 0x001, 0x001),
-        (AckField::Idle, Ok(0xbadf_1301), PreAckCause::Unavailable, 0x00f, 0x007),
-        (AckField::Idle, Ok(0x80), PreAckCause::Predicate, 0x00f, 0x00f),
-        (AckField::Idle, Ok(0x83), PreAckCause::Predicate, 0x00f, 0x00f),
-        (AckField::Request, Ok(place.instance() + 1), PreAckCause::Predicate, 0x3ff, 0x3ff),
-        (AckField::Done, Err(transport), PreAckCause::Transport, 0x7ff, 0x3ff),
-        (AckField::State, Ok(0x008e_003f), PreAckCause::Predicate, 0xfff, 0xfff),
+        (
+            AckField::Control,
+            Ok(0x10),
+            PreAckCause::Predicate,
+            0x001,
+            0x001,
+        ),
+        (
+            AckField::Idle,
+            Ok(0xbadf_1301),
+            PreAckCause::Unavailable,
+            0x00f,
+            0x007,
+        ),
+        (
+            AckField::Idle,
+            Ok(0x80),
+            PreAckCause::Predicate,
+            0x00f,
+            0x00f,
+        ),
+        (
+            AckField::Idle,
+            Ok(0x83),
+            PreAckCause::Predicate,
+            0x00f,
+            0x00f,
+        ),
+        (
+            AckField::Request,
+            Ok(place.instance() + 1),
+            PreAckCause::Predicate,
+            0x3ff,
+            0x3ff,
+        ),
+        (
+            AckField::Done,
+            Err(transport),
+            PreAckCause::Transport,
+            0x7ff,
+            0x3ff,
+        ),
+        (
+            AckField::State,
+            Ok(0x008e_003f),
+            PreAckCause::Predicate,
+            0xfff,
+            0xfff,
+        ),
     ] {
         let mut device = acr_stopped_device();
         device.stock_pending_instance = true;
         let register = ACK_REGS[field as usize];
         let mut io = SecondCheckFault {
-            device, fault: Some((register, value)), followup: None, persist: false,
+            device,
+            fault: Some((register, value)),
+            followup: None,
+            persist: false,
             clear_idle_on_ack: false,
-            instance_written: false, armed: false,
+            instance_written: false,
+            armed: false,
         };
-        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-            .unwrap_err();
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
         assert_eq!(error.stage, Stage::StockBeforeAck);
         assert_eq!(error.status, value.err().unwrap_or(pmu::INVALID_STATE));
         let sample = error.pre_ack.unwrap();
         assert_eq!((sample.cause, sample.failed), (cause, field as u32 + 1));
         assert_eq!((sample.attempted, sample.valid), (attempted, valid));
         assert_eq!(sample.values[field as usize], value.unwrap_or(u32::MAX));
-        assert_ne!(io.read32(register), value, "a later read cannot recover the failing value");
+        assert_ne!(
+            io.read32(register),
+            value,
+            "a later read cannot recover the failing value"
+        );
         assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
     }
 }
@@ -767,15 +950,24 @@ fn reset_free_gp104_returns_last_incomplete_second_check_on_request_timeout() {
     let mut device = acr_stopped_device();
     device.stock_pending_instance = true;
     let mut io = SecondCheckFault {
-        device, fault: Some((PMU_CTX_REQUEST, Ok(0))), followup: None, persist: true,
+        device,
+        fault: Some((PMU_CTX_REQUEST, Ok(0))),
+        followup: None,
+        persist: true,
         clear_idle_on_ack: false,
-        instance_written: false, armed: false,
+        instance_written: false,
+        armed: false,
     };
-    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-        .unwrap_err();
-    assert_eq!((error.stage, error.status), (Stage::StockWaitRequest, pmu::TIMEOUT));
+    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
+    assert_eq!(
+        (error.stage, error.status),
+        (Stage::StockWaitRequest, pmu::TIMEOUT)
+    );
     let sample = error.pre_ack.unwrap();
-    assert_eq!((sample.cause, sample.failed, sample.missing), (PreAckCause::Incomplete, 0, 1));
+    assert_eq!(
+        (sample.cause, sample.failed, sample.missing),
+        (PreAckCause::Incomplete, 0, 1)
+    );
     assert_eq!((sample.attempted, sample.valid), (0xfff, 0xfff));
     assert_eq!(sample.values[AckField::Request as usize], 0);
     assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
@@ -786,9 +978,13 @@ fn phase5_idle_pulse(followup: Option<(AckField, u32)>) -> SecondCheckFault {
     device.stock_pending_instance = true;
     device.change_on_write = Some((pmu::INSTANCE, pmu::IDLESTATE, 1));
     SecondCheckFault {
-        device, fault: Some((pmu::IDLESTATE, Ok(0x81))),
+        device,
+        fault: Some((pmu::IDLESTATE, Ok(0x81))),
         followup: followup.map(|(field, value)| (ACK_REGS[field as usize], Ok(value))),
-        persist: false, clear_idle_on_ack: true, instance_written: false, armed: false,
+        persist: false,
+        clear_idle_on_ack: true,
+        instance_written: false,
+        armed: false,
     }
 }
 
@@ -802,14 +998,23 @@ fn reset_free_gp104_accepts_exact_phase5_idle_pulse_and_requires_idle_after_ack(
     );
     assert!(io.fault.is_none());
     assert_eq!(io.device.regs[&pmu::IDLESTATE], 0);
-    assert_eq!(io.device.writes.iter().filter(|&&(reg, _)| reg == pmu::CTXACK).count(), 1);
-    assert!(io.device.writes.contains(&(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)));
+    assert_eq!(
+        io.device
+            .writes
+            .iter()
+            .filter(|&&(reg, _)| reg == pmu::CTXACK)
+            .count(),
+        1
+    );
+    assert!(io
+        .device
+        .writes
+        .contains(&(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)));
 
     let mut io = phase5_idle_pulse(None);
     io.clear_idle_on_ack = false;
     io.device.change_on_write = Some((pmu::CTXACK, pmu::IDLESTATE, 0x81));
-    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-        .unwrap_err();
+    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
     assert_eq!(error.stage, Stage::StockBeforeIrqClear);
     assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::IRQSCLR));
 }
@@ -819,21 +1024,55 @@ fn reset_free_gp104_phase5_idle_pulse_requires_owned_pending_context() {
     let place = Placement::from_reservation(RESERVATION).unwrap();
     for (field, value, failed, cause) in [
         (AckField::Request, 0, AckField::Idle, PreAckCause::Predicate),
-        (AckField::Request, place.instance() + 1, AckField::Request, PreAckCause::Predicate),
+        (
+            AckField::Request,
+            place.instance() + 1,
+            AckField::Request,
+            PreAckCause::Predicate,
+        ),
         (AckField::Irq, 0, AckField::Idle, PreAckCause::Predicate),
         (AckField::Irq, 0x48, AckField::Irq, PreAckCause::Predicate),
-        (AckField::Instance, place.instance(), AckField::Instance, PreAckCause::Predicate),
-        (AckField::Instance, place.instance() + 1, AckField::Instance, PreAckCause::Predicate),
-        (AckField::Attached, place.instance(), AckField::Attached, PreAckCause::Predicate),
+        (
+            AckField::Instance,
+            place.instance(),
+            AckField::Instance,
+            PreAckCause::Predicate,
+        ),
+        (
+            AckField::Instance,
+            place.instance() + 1,
+            AckField::Instance,
+            PreAckCause::Predicate,
+        ),
+        (
+            AckField::Attached,
+            place.instance(),
+            AckField::Attached,
+            PreAckCause::Predicate,
+        ),
         (AckField::Done, 1, AckField::Done, PreAckCause::Predicate),
-        (AckField::State, 0x008e_003f, AckField::State, PreAckCause::Predicate),
+        (
+            AckField::State,
+            0x008e_003f,
+            AckField::State,
+            PreAckCause::Predicate,
+        ),
         (AckField::State, 0, AckField::Idle, PreAckCause::Predicate),
-        (AckField::State, 0xbadf_1301, AckField::State, PreAckCause::Unavailable),
-        (AckField::Instance, u32::MAX, AckField::Instance, PreAckCause::Unavailable),
+        (
+            AckField::State,
+            0xbadf_1301,
+            AckField::State,
+            PreAckCause::Unavailable,
+        ),
+        (
+            AckField::Instance,
+            u32::MAX,
+            AckField::Instance,
+            PreAckCause::Unavailable,
+        ),
     ] {
         let mut io = phase5_idle_pulse(Some((field, value)));
-        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
-            .unwrap_err();
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None).unwrap_err();
         assert_eq!(error.stage, Stage::StockBeforeAck);
         let sample = error.pre_ack.unwrap();
         assert_eq!(sample.values[AckField::Idle as usize], 0x81);

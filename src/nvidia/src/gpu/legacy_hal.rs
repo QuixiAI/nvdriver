@@ -867,7 +867,10 @@ pub mod mmu_v2_pascal {
             });
             // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
             // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
-            Some((4 * Self::PAGE + 8 * ((self.va >> 12 & 0x1ff) + page), word & !(3 << 1)))
+            Some((
+                4 * Self::PAGE + 8 * ((self.va >> 12 & 0x1ff) + page),
+                word & !(3 << 1),
+            ))
         }
     }
 

@@ -4325,7 +4325,10 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         assert!(world.os.userd_calls.is_empty());
         put(&mut map, 4, SUBDEVICE);
         let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
-        assert_eq!((rc, word(&reply, 40), word(&reply, 44)), (0, 0, 0x0300_0000));
+        assert_eq!(
+            (rc, word(&reply, 40), word(&reply, 44)),
+            (0, 0, 0x0300_0000)
+        );
         put(&mut map, 4, DEVICE);
         assert_eq!(
             world.os.userd_calls,

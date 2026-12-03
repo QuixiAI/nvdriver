@@ -3969,7 +3969,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// A clean-owner diagnostic must not coexist with existing GPU-bound
     /// RM objects, including device-default and explicit address spaces.
     pub fn has_bound_objects(&self, gpu: u32) -> bool {
-        self.entries.iter().flatten().any(|entry| entry.gpu_id == gpu)
+        self.entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.gpu_id == gpu)
     }
 
     pub const fn new() -> Self {

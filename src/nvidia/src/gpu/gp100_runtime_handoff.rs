@@ -55,10 +55,8 @@ pub fn capture(
     let boot0 = read32(0).ok_or(Error::SnapshotMismatch)?;
     let post_status = read32(0x0002_240c).ok_or(Error::SnapshotMismatch)?;
     let cstatus = read32(0x0010_0ce0).ok_or(Error::SnapshotMismatch)?;
-    let mut records = [(
-        core::hint::black_box(0u32),
-        core::hint::black_box(0u32),
-    ); vram::GP100_FBPA_SNAPSHOT_MAX_RECORDS];
+    let mut records = [(core::hint::black_box(0u32), core::hint::black_box(0u32));
+        vram::GP100_FBPA_SNAPSHOT_MAX_RECORDS];
     let mut raw = vram::Gp100FbpaSnapshot::new(&mut records);
     vram::capture_gp100_fbpa_snapshot(&mut raw, &mut read32);
     if !raw.complete() || raw.records().len() != 29 {
@@ -168,6 +166,12 @@ pub struct Handoff {
     consumed: bool,
 }
 
+impl Default for Handoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Handoff {
     pub const fn new() -> Self {
         Self { consumed: false }
@@ -263,9 +267,7 @@ mod tests {
             0x0002_1d38 | 0x0002_1c14 => Some(0),
             0x0002_2450 | 0x0002_2458 => Some(2),
             0x0002_1d70..=0x0002_1d8c if (register - 0x0002_1d70) % 4 == 0 => Some(1),
-            0x0090_020c..=0x0093_c20c if (register - 0x0090_020c) % 0x4000 == 0 => {
-                Some(0x400)
-            }
+            0x0090_020c..=0x0093_c20c if (register - 0x0090_020c) % 0x4000 == 0 => Some(0x400),
             _ => None,
         })
         .unwrap();

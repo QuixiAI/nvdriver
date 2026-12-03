@@ -51,7 +51,11 @@ mod tests {
     use super::*;
 
     fn stock() -> Sample {
-        Sample { boot0: GP100_BOOT0, post: 2, cstatus: 0x209 }
+        Sample {
+            boot0: GP100_BOOT0,
+            post: 2,
+            cstatus: 0x209,
+        }
     }
 
     #[test]
@@ -61,9 +65,18 @@ mod tests {
         changed.cstatus = 0;
         assert_eq!(validate(stock(), changed, 16 << 30), Err(Error::Changed));
         for bad in [
-            Sample { post: u32::MAX, ..stock() },
-            Sample { post: 0xbadf_3002, ..stock() },
-            Sample { cstatus: 0xbadf_3000, ..stock() },
+            Sample {
+                post: u32::MAX,
+                ..stock()
+            },
+            Sample {
+                post: 0xbadf_3002,
+                ..stock()
+            },
+            Sample {
+                cstatus: 0xbadf_3000,
+                ..stock()
+            },
         ] {
             assert!(validate(bad, bad, 16 << 30).is_err());
         }

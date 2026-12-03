@@ -538,7 +538,9 @@ fn verify_graphics_payloads(wpr: &[u8]) {
     let mut graphics = 0;
     let mut terminated = false;
     for header in wpr
-        .chunks_exact(wpr_blob::WPR_HEADER_BYTES)
+        .as_chunks::<{ wpr_blob::WPR_HEADER_BYTES }>()
+        .0
+        .iter()
         .take(wpr_blob::MAX_CLIENTS + 1)
     {
         let id = word(header, 0);
@@ -725,7 +727,8 @@ fn gp104_signed_only_kernel_image_buffer_needs_private_tail() {
         )
         .unwrap();
         assert_eq!(prepared.image().len(), image_bytes);
-        let mut tables = vec![0; ((layout.sec2_tables.end - layout.sec2_tables.start) / 4) as usize];
+        let mut tables =
+            vec![0; ((layout.sec2_tables.end - layout.sec2_tables.start) / 4) as usize];
         bound::compose_tables(&prepared, &mut tables).unwrap();
     }
 }

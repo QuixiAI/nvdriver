@@ -644,7 +644,10 @@ mod tests {
         let raw = std::fs::read(rom_path).expect("read the captured board ROM");
         let program = vbios_devinit::parse_gp104_board_devinit(&raw).expect("parse board DEVINIT");
         // Board ROM PIO and the early stock host-DMA bootstrap are different paths.
-        assert_eq!((program.boot_dest, program.code_dest, program.entry), (0, 0x100, 0));
+        assert_eq!(
+            (program.boot_dest, program.code_dest, program.entry),
+            (0, 0x100, 0)
+        );
         assert_eq!((program.data_dest, program.args), (0, 0x58));
         assert_eq!(
             (program.boot.len(), program.code.len(), program.data.len()),
@@ -662,7 +665,11 @@ mod tests {
         // comparison. This fixture does not authorize either DMA or a launch.
         let image = vbios_devinit::parse_devinit_from_rom(&raw).expect("stock-format view");
         assert_eq!(
-            (image.ucode_rom_offset, image.tables_rom_off, image.scripts_rom_off),
+            (
+                image.ucode_rom_offset,
+                image.tables_rom_off,
+                image.scripts_rom_off
+            ),
             (0x29550, 0x4972, 0x8453),
         );
         let mut code = vec![0xa5; 0x3e00];

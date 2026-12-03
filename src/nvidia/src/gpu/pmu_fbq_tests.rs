@@ -745,7 +745,11 @@ fn gp104_stock_init_accepts_zero_based_command_heap() {
     assert_eq!(memory.release(0), Ok(()));
     assert_eq!(model.registers[&MSGQ_TAIL], 1);
     assert_eq!(
-        model.trace.iter().filter(|entry| entry.starts_with("w:")).count(),
+        model
+            .trace
+            .iter()
+            .filter(|entry| entry.starts_with("w:"))
+            .count(),
         1
     );
     assert!(model.gp104_commands.is_empty());
@@ -755,20 +759,22 @@ fn gp104_stock_init_accepts_zero_based_command_heap() {
 fn gp104_stock_init_rejects_bad_heap_or_stale_queue_without_ack() {
     for (offset, value, head, tail) in [
         (1, 0x40, 1, 0),    // Wrong element size.
-        (0x20, 1, 1, 0),   // Unaligned heap base.
-        (0x22, 1, 1, 0),   // Unaligned heap length.
-        (0x23, 0, 1, 0),   // Empty heap.
+        (0x20, 1, 1, 0),    // Unaligned heap base.
+        (0x22, 1, 1, 0),    // Unaligned heap length.
+        (0x23, 0, 1, 0),    // Empty heap.
         (0x23, 0x20, 1, 0), // Larger than the command allocator supports.
-        (0x26, 1, 1, 0),   // Firmware error.
-        (1, 0x3c, 0, 0),   // No fresh reply.
-        (1, 0x3c, 1, 1),   // Reply already consumed.
+        (0x26, 1, 1, 0),    // Firmware error.
+        (1, 0x3c, 0, 0),    // No fresh reply.
+        (1, 0x3c, 1, 1),    // Reply already consumed.
     ] {
         let mut model = gp104_model();
         let mut message = unhex(GP104_STOCK_INIT);
         message[offset] = value;
         model.surface[MSGQ_OFFSET as usize..MSGQ_OFFSET as usize + INIT_MESSAGE_BYTES]
             .copy_from_slice(&message);
-        model.registers.extend([(MSGQ_HEAD, head), (MSGQ_TAIL, tail)]);
+        model
+            .registers
+            .extend([(MSGQ_HEAD, head), (MSGQ_TAIL, tail)]);
         let mut transport = Transport::for_gp104();
         let result = transport.receive_init(&mut model);
         assert!(matches!(result, Ok(INVALID_STATE) | Err(INVALID_STATE)));
