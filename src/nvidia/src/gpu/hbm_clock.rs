@@ -286,27 +286,43 @@ fn program_coeff(
 pub fn unlock_gv100_hbm(
     io: &mut impl RegisterIo,
     target_ndiv: u8,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> HbmUnlockStatus {
-    if target_ndiv == 0 || !check_canary(io) {
-        return HbmUnlockStatus::Skipped;
+    unlock_gv100_hbm_noted(io, target_ndiv, delay_us).0
+}
+
+/// [`unlock_gv100_hbm`] plus the read that stopped it before any PLL write, when one did:
+/// with `Skipped` the failed `PMC_BOOT_0` canary, with `FailedRolledBack` the refused survey.
+/// `None` beside `FailedRolledBack` means the target was written and the rollback verified.
+/// Same register accesses in the same order as before; the fault is taken from them.
+fn unlock_gv100_hbm_noted(
+    io: &mut impl RegisterIo,
+    target_ndiv: u8,
+    mut delay_us: impl FnMut(u32),
+) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
+    if target_ndiv == 0 {
+        return (HbmUnlockStatus::Skipped, None);
+    }
+    if let Err(fault) = canary_fault(io) {
+        return (HbmUnlockStatus::Skipped, Some(fault));
     }
     let target = target_ndiv.min(MAX_SAFE_NDIV);
-    let Some(from) = survey_gv100_hbm(io) else {
-        return HbmUnlockStatus::FailedRolledBack;
+    let from = match survey_gv100_hbm_checked(io) {
+        Ok(from) => from,
+        Err(fault) => return (HbmUnlockStatus::FailedRolledBack, Some(fault)),
     };
     if from.mdiv() != STOCK_MDIV
         || from.pldiv() != STOCK_PLDIV
         || from.ndiv() < MIN_STOCK_NDIV
         || from.ndiv() > MAX_SAFE_NDIV
     {
-        return HbmUnlockStatus::Skipped;
+        return (HbmUnlockStatus::Skipped, None);
     }
     if from.ndiv() >= target {
-        return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
+        return (HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None);
     }
     let to = from.with_ndiv(target);
-    match program_coeff(io, to, &mut delay_us) {
+    let status = match program_coeff(io, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
             if program_coeff(io, from, &mut delay_us).is_some() {
@@ -315,7 +331,8 @@ pub fn unlock_gv100_hbm(
                 HbmUnlockStatus::FailedUnverified { from }
             }
         }
-    }
+    };
+    (status, None)
 }
 
 /// Restores a GV100 card's HBM2 clock back to `original` on driver teardown.
@@ -332,27 +349,38 @@ pub fn restore_gv100_hbm(
 pub fn set_gv100_hbm_ndiv(
     io: &mut impl RegisterIo,
     target_ndiv: u8,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> HbmUnlockStatus {
+    set_gv100_hbm_ndiv_noted(io, target_ndiv, delay_us).0
+}
+
+/// [`set_gv100_hbm_ndiv`] plus the survey fault that made it return `FailedRolledBack`
+/// before any PLL write; `None` there means the target was written and the rollback verified.
+fn set_gv100_hbm_ndiv_noted(
+    io: &mut impl RegisterIo,
+    target_ndiv: u8,
+    mut delay_us: impl FnMut(u32),
+) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
     if target_ndiv == 0 {
-        return HbmUnlockStatus::Skipped;
+        return (HbmUnlockStatus::Skipped, None);
     }
     let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
-    let Some(from) = survey_gv100_hbm(io) else {
-        return HbmUnlockStatus::FailedRolledBack;
+    let from = match survey_gv100_hbm_checked(io) {
+        Ok(from) => from,
+        Err(fault) => return (HbmUnlockStatus::FailedRolledBack, Some(fault)),
     };
     if from.mdiv() != STOCK_MDIV
         || from.pldiv() != STOCK_PLDIV
         || from.ndiv() < MIN_STOCK_NDIV
         || from.ndiv() > MAX_SAFE_NDIV
     {
-        return HbmUnlockStatus::Skipped;
+        return (HbmUnlockStatus::Skipped, None);
     }
     if from.ndiv() == target {
-        return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
+        return (HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None);
     }
     let to = from.with_ndiv(target);
-    match program_coeff(io, to, &mut delay_us) {
+    let status = match program_coeff(io, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
             if program_coeff(io, from, &mut delay_us).is_some() {
@@ -361,7 +389,8 @@ pub fn set_gv100_hbm_ndiv(
                 HbmUnlockStatus::FailedUnverified { from }
             }
         }
-    }
+    };
+    (status, None)
 }
 
 /// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
@@ -595,7 +624,8 @@ pub struct HbmSession {
     pub baseline: Option<HbmCoeff>,
     pub current_khz: u32,
     pub backoff: HbmAutoBackoff,
-    /// Why the baseline survey in [`HbmSession::begin`] refused the card, when it did.
+    /// The read that refused the card in the latest start or step, when one did: the
+    /// baseline survey, the step's own survey or canary, or the survey after a rollback.
     pub survey_fault: Option<HbmSurveyFault>,
 }
 
@@ -616,7 +646,8 @@ pub enum HbmOutcome {
     AlreadyAtTarget = 2,
     /// New NDIV programmed, locked and read back on every partition.
     Unlocked = 3,
-    /// Baseline survey refused the card; nothing was written and writes stay inhibited.
+    /// A survey refused the card before any PLL write (the baseline survey, or the one a
+    /// start or step runs first); nothing was written and writes stay inhibited.
     SurveyFailed = 4,
     /// PLL did not lock or read back at the target; verified back at the previous clock.
     RolledBack = 5,
@@ -624,6 +655,12 @@ pub enum HbmOutcome {
     ClockUnknown = 6,
     /// Request ignored because an earlier failure left the session write-inhibited.
     WriteInhibited = 7,
+    /// PLL did not lock or read back at the target and the rollback was verified, but the
+    /// survey after it failed; live clock unknown.
+    RolledBackSurveyLost = 8,
+    /// Target requested but `PMC_BOOT_0` did not read as GV100 just before the attempt;
+    /// clock untouched. Says nothing about the PLL coefficient.
+    CanaryFailed = 9,
 }
 
 impl HbmSession {
@@ -653,7 +690,7 @@ impl HbmSession {
         };
         let mut backoff = HbmAutoBackoff::new(base.ndiv());
         backoff.user_ndiv = target_ndiv;
-        let st = unlock_gv100_hbm(io, target_ndiv, &mut delay_us);
+        let (st, fault) = unlock_gv100_hbm_noted(io, target_ndiv, &mut delay_us);
         match st {
             HbmUnlockStatus::Unlocked { from, to, .. } => {
                 backoff.active_ndiv = to.ndiv();
@@ -687,14 +724,21 @@ impl HbmSession {
                     baseline: Some(base),
                     current_khz: base.khz(),
                     backoff,
-                    survey_fault: None,
+                    survey_fault: fault,
                 },
                 st,
             ),
             HbmUnlockStatus::FailedRolledBack => {
-                let (state, khz) = match survey_gv100_hbm(io) {
-                    Some(cur) => (HbmSessionState::RolledBack, cur.khz()),
-                    None => (HbmSessionState::ClockUnknown, 0),
+                let after = survey_gv100_hbm_checked(io);
+                let (state, khz, survey_fault) = match (fault, after) {
+                    // Refused before any write: not a rollback, whatever the survey after says.
+                    (Some(refused), Ok(cur)) => {
+                        (HbmSessionState::SurveyFailed, cur.khz(), Some(refused))
+                    }
+                    (Some(refused), Err(_)) => (HbmSessionState::SurveyFailed, 0, Some(refused)),
+                    (None, Ok(cur)) => (HbmSessionState::RolledBack, cur.khz(), None),
+                    // Rollback verified by the unlock, then lost sight of the clock.
+                    (None, Err(lost)) => (HbmSessionState::ClockUnknown, 0, Some(lost)),
                 };
                 (
                     Self {
@@ -702,7 +746,7 @@ impl HbmSession {
                         baseline: Some(base),
                         current_khz: khz,
                         backoff,
-                        survey_fault: None,
+                        survey_fault,
                     },
                     st,
                 )
@@ -735,7 +779,9 @@ impl HbmSession {
             HbmUnlockStatus::FailedUnverified { .. } => HbmOutcome::ClockUnknown,
             HbmUnlockStatus::FailedRolledBack => match self.state {
                 HbmSessionState::SurveyFailed => HbmOutcome::SurveyFailed,
-                HbmSessionState::ClockUnknown => HbmOutcome::ClockUnknown,
+                // `FailedRolledBack` means the rollback itself was verified (an unverified
+                // one is `FailedUnverified`); the clock was lost by the survey after it.
+                HbmSessionState::ClockUnknown => HbmOutcome::RolledBackSurveyLost,
                 HbmSessionState::Ready | HbmSessionState::RolledBack => HbmOutcome::RolledBack,
             },
             HbmUnlockStatus::Skipped => {
@@ -743,6 +789,8 @@ impl HbmSession {
                     HbmOutcome::WriteInhibited
                 } else if requested_ndiv == 0 {
                     HbmOutcome::Disabled
+                } else if self.survey_fault.is_some() {
+                    HbmOutcome::CanaryFailed
                 } else {
                     HbmOutcome::NonStockPll
                 }
@@ -761,7 +809,8 @@ impl HbmSession {
         if self.write_inhibited() {
             return HbmUnlockStatus::Skipped;
         }
-        let st = set_gv100_hbm_ndiv(io, target_ndiv, &mut delay_us);
+        let (st, fault) = set_gv100_hbm_ndiv_noted(io, target_ndiv, &mut delay_us);
+        self.survey_fault = fault;
         match st {
             HbmUnlockStatus::Unlocked { to, .. } => {
                 self.backoff.active_ndiv = to.ndiv();
@@ -771,17 +820,27 @@ impl HbmSession {
                 self.backoff.active_ndiv = current.ndiv();
                 self.current_khz = current.khz();
             }
-            HbmUnlockStatus::FailedRolledBack => match survey_gv100_hbm(io) {
-                Some(cur) => {
-                    self.state = HbmSessionState::RolledBack;
-                    self.backoff.active_ndiv = cur.ndiv();
-                    self.current_khz = cur.khz();
+            HbmUnlockStatus::FailedRolledBack => {
+                let after = survey_gv100_hbm_checked(io);
+                // Refused before any write: a survey failure, not a rollback.
+                self.state = match (fault, &after) {
+                    (Some(_), _) => HbmSessionState::SurveyFailed,
+                    (None, Ok(_)) => HbmSessionState::RolledBack,
+                    (None, Err(_)) => HbmSessionState::ClockUnknown,
+                };
+                match after {
+                    Ok(cur) => {
+                        self.backoff.active_ndiv = cur.ndiv();
+                        self.current_khz = cur.khz();
+                    }
+                    Err(lost) => {
+                        self.current_khz = 0;
+                        if fault.is_none() {
+                            self.survey_fault = Some(lost);
+                        }
+                    }
                 }
-                None => {
-                    self.state = HbmSessionState::ClockUnknown;
-                    self.current_khz = 0;
-                }
-            },
+            }
             HbmUnlockStatus::FailedUnverified { from } => {
                 if self.baseline.is_none() {
                     self.baseline = Some(from);
@@ -2127,6 +2186,174 @@ mod tests {
             .expect("step attempted");
         assert_eq!(sess.outcome(st, 80), HbmOutcome::RolledBack);
         assert_eq!(sess.current_khz, 877_500);
+    }
+
+    /// [`MockStubbornGv100`] that answers `bad_value` for reads number `bad_from..bad_until`
+    /// (counted from 1) of one watched register, to fail a chosen read of a session step.
+    struct MockGlitchGv100 {
+        gpu: MockStubbornGv100,
+        watch: u32,
+        watch_reads: usize,
+        bad_from: usize,
+        bad_until: usize,
+        bad_value: u32,
+    }
+
+    impl MockGlitchGv100 {
+        fn new(watch: u32, bad_from: usize, bad_until: usize, bad_value: u32) -> Self {
+            Self {
+                gpu: MockStubbornGv100::new(65),
+                watch,
+                watch_reads: 0,
+                bad_from,
+                bad_until,
+                bad_value,
+            }
+        }
+    }
+
+    impl RegisterIo for MockGlitchGv100 {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == self.watch {
+                self.watch_reads += 1;
+                if (self.bad_from..self.bad_until).contains(&self.watch_reads) {
+                    return Ok(self.bad_value);
+                }
+            }
+            self.gpu.read32(offset)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.gpu.write32(offset, value)
+        }
+    }
+
+    fn pll_unlocked(fbpa: u8) -> HbmSurveyFault {
+        HbmSurveyFault {
+            kind: HbmSurveyFaultKind::PllUnlocked,
+            fbpa,
+            value: 0x0000_0009,
+        }
+    }
+
+    #[test]
+    fn hbm_verified_rollback_survives_a_later_survey_failure() {
+        assert_eq!(HbmOutcome::RolledBackSurveyLost as u32, 8);
+
+        // A verified rollback stays a verified rollback when the survey after it fails.
+        // FBPA 5 cfg reads: 1 start survey, 2 unlock survey, 3 lock wait + 4 readback at
+        // NDIV 82 (refused), 5 lock wait + 6 readback of the rollback, 7 the survey after.
+        let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 7, usize::MAX, 0x0000_0009);
+        gpu.gpu.refuse_ndiv = Some(82);
+        let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(gpu.gpu.gpu.writes, 2);
+        assert_eq!(HbmCoeff(gpu.gpu.gpu.coeff[0]).ndiv(), 65);
+        assert_ne!(sess.outcome(st, 82), HbmOutcome::ClockUnknown);
+        assert_eq!(sess.outcome(st, 82), HbmOutcome::RolledBackSurveyLost);
+        assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
+        // The live clock is unknown after that later failure, and writes stay inhibited.
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::ClockUnknown, 0)
+        );
+
+        // A live step whose rollback is verified but whose survey after it fails.
+        // FBPA 5 cfg reads: 1 start, 2 step survey, 3-4 NDIV 80 refused, 5-6 rollback, 7 after.
+        let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 7, usize::MAX, 0x0000_0009);
+        let (mut sess, _) = HbmSession::begin(&mut gpu, 0, |_| {});
+        gpu.gpu.refuse_ndiv = Some(80);
+        let st = sess
+            .on_user_write(&mut gpu, 80, |_| {})
+            .expect("step attempted");
+        assert_eq!(gpu.gpu.gpu.writes, 2);
+        assert_ne!(sess.outcome(st, 80), HbmOutcome::ClockUnknown);
+        assert_eq!(sess.outcome(st, 80), HbmOutcome::RolledBackSurveyLost);
+        assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::ClockUnknown, 0)
+        );
+    }
+
+    #[test]
+    fn hbm_survey_refusal_before_a_write_is_not_a_rollback() {
+        // The survey inside the unlock refuses the card before any write. That is a survey
+        // failure, not a rollback, whether the survey after it passes (read 3 good) ...
+        let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 2, 3, 0x0000_0009);
+        let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(gpu.gpu.gpu.writes, 0);
+        assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::SurveyFailed, 877_500)
+        );
+        assert_eq!(sess.baseline, Some(HbmCoeff(0x0001_4102)));
+        assert!(sess.write_inhibited());
+        // ... or fails too.
+        let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 2, usize::MAX, 0x0000_0009);
+        let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(gpu.gpu.gpu.writes, 0);
+        assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::SurveyFailed, 0)
+        );
+
+        // Same for a live step: start (read 1) is fine, the step's survey (read 2) is not.
+        let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 2, 3, 0x0000_0009);
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        assert_eq!(sess.outcome(st, 0), HbmOutcome::Disabled);
+        let st = sess
+            .on_user_write(&mut gpu, 80, |_| {})
+            .expect("step attempted");
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(gpu.gpu.gpu.writes, 0);
+        assert_eq!(sess.outcome(st, 80), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::SurveyFailed, 877_500)
+        );
+    }
+
+    #[test]
+    fn hbm_skip_on_a_failed_canary_is_not_a_non_stock_pll() {
+        assert_eq!(HbmOutcome::CanaryFailed as u32, 9);
+        // The start survey reads a stock coefficient (canary reads 1 and 2), then the
+        // unlock's own canary read (3) fails. The PLL is stock; the skip is a canary failure.
+        let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 3, 4, u32::MAX);
+        let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!((gpu.watch_reads, gpu.gpu.gpu.writes), (3, 0));
+        assert_ne!(sess.outcome(st, 82), HbmOutcome::NonStockPll);
+        assert_eq!(sess.outcome(st, 82), HbmOutcome::CanaryFailed);
+        assert_eq!(
+            sess.survey_fault,
+            Some(HbmSurveyFault {
+                kind: HbmSurveyFaultKind::CanaryMismatch,
+                fbpa: HbmSurveyFault::NO_FBPA,
+                value: u32::MAX,
+            })
+        );
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::Ready, 877_500)
+        );
+
+        // A coefficient the unlock rejects is still NonStockPll, with no fault recorded, and
+        // a fault from an earlier step does not leak into the next one.
+        let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 3, 4, u32::MAX);
+        let (mut sess, _) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert!(sess.survey_fault.is_some());
+        gpu.gpu.gpu.coeff = [0x0001_4103; FBPA_COUNT];
+        let st = sess.step_to(&mut gpu, 80, |_| {});
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!(sess.outcome(st, 80), HbmOutcome::NonStockPll);
+        assert_eq!(sess.survey_fault, None);
     }
 
     #[test]
