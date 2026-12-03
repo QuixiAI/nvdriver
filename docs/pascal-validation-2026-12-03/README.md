@@ -267,3 +267,14 @@ NVIDIA 580.178.04 symbol CRCs. The staged P104 module SHA-256 was
 
 The new guest modes still need physical testing. CUDA and local model
 generation under nvdriver remain open on both Pascal cards.
+
+The P104 POST-only launcher now checks that the target is the sole
+function in its host IOMMU group. A shared-group fixture refused
+before starting QEMU. The P104 guest and launcher suite passed 26 tests.
+
+In two KVM guests with QEMU EDU in place of passthrough, the endpoint
+appeared at 0000:01:00.0 in the P100 topology and 0000:03:00.0 in the
+P104 topology. The P100 inspector rejected the mismatched PCI identity.
+The P104 guest stopped because no NVIDIA device was present. A [lifetime
+note](../GP104_VFIO_SAME_OWNER.md#failure-disposition-and-runtime-admission)
+records how to retain WPR for FECS and check retirement before reclaiming it.
