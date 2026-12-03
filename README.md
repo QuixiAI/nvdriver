@@ -9,6 +9,7 @@
 
 ## Why `nvdriver`?
 
+- **Ampere GA100 / CMP 170HX Physical Silicon Support (`GSP-RM 580` & `615`, PCIe Gen4 x16):** Live multi-GPU bring-up on 1x, 2x, and 4x 80 GiB CMP 170HX cards with an 8-lane hardware Copy Engine VRAM scrubber (`~216 GB/s`), >64 GiB two-tier BAR1 placement, bare-metal AMD EPYC static BAR1 PCIe P2P (`+14.8%` NCCL P2P AllReduce, `-15.1%` FlashInfer PCIe IPC latency), POSIX FD VMM IPC, VRAM-resident UVM page tables, opt-in HBM2e clock/DDLL tuning, and PCIe Gen4 x16 TP4 LLM serving (`+3.95%` 4.6K prefill, `+2.87%` 18.4K prefill, `-5.78%` B=1 TTFT, `8/8` exact greedy SHA-256 parity vs stock `615.71.09`).
 - **Drop-In Compatibility:** Runs unmodified `libcuda.so`, `libnvidia-ml.so`, `nvidia-smi`, `libnvidia-encode.so`, `libnvcuvid.so`, PyTorch, cuDNN, NCCL, and `llama.cpp` — plus unmodified stock `nvidia-uvm.ko` and `nvidia-modeset.ko` / `nvidia-drm.ko` via exact `CONFIG_MODVERSIONS` bridges.
 - **Unlocks Artificial Software Restrictions:** Removes NVIDIA's closed-driver product-tier and chipset gates — enabling **PCIe & Dynamic BAR1 P2P** (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1`, including optional PCIe P2P Atomics), **Resizable BAR1** by default, **Native Linux `dma-buf` + `P2PDMA` / GPUDirect RDMA**, unrestricted **NVENC** sessions/telemetry, **CMP Mining Card Full Compute Unlock** (`CMP 100-210`, `170HX`, `90HX`, `70HX`, `50HX`, `40HX`, `30HX`), **Ada Lovelace SM Speed-Select Tensor Unlock** (`unlock_ada_tensor=1`), **Unprivileged Hardware Profiling** (`unpriv_profiling=1` default for non-root `ncu`/`nsys`/CUPTI), **Zero-Reboot Dynamic ECC Toggle** (`disable_ecc=1`), and **vGPU / SR-IOV** without CPUID or GRID licensing timers.
 - **+26.2% Tesla V100 Memory Bandwidth Out of the Box (`1,041.7 GB/s` / `8.33 TB/s` on 8× V100):** Safely raises GV100 HBM2 clocks from the stock `877.5 MHz` cap to **`1107.0 MHz`** (`v100_hbm_ndiv=82`, V100S factory spec) with dynamic P0 boost (`1290 MHz` all-bin stable GPC / `1380 MHz` XBAR + 1 Hz thermal guard, `1425 MHz` configurable), live runtime-writable sysfs clocks (no module reload), per-partition lock verification, automatic rollback on error, and clean restore on unload — thanks to **[arikamidotnet](https://github.com/arikamidotnet)** and **[FBR-ROM/FBR-RAM-Downloader](https://github.com/FBR-ROM/FBR-RAM-Downloader)**.
@@ -17,6 +18,58 @@
 - **Maxwell Through Blackwell & Rubin in One Driver:** Supports pre-GSP GPUs (Maxwell, Pascal, Volta) natively in Rust alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell (`620.70.06` GSP-RM default, `580` compat), and Rubin (`GR100`).
 - **Built in `#![no_std]` Rust with Strict Kernel Hygiene:** Pure `#![no_std]` Rust core statically linked into a minimal Linux C shim, passing a `10/10` kernel ABI audit (zero GOT relocations, zero SIMD/x87, zero `memcpy`/`memset`/`memmove`, zero unwind sections, every stack frame `<= 1,024` bytes).
 - **Verified on Real 8-GPU Hardware:** Battle-tested side-by-side against stock NVIDIA `580.178.04` on **8× physical Tesla V100-SXM2-32GB (256 GiB VRAM)** — passing 77/77 CUDA Parity Suite checks, 8-GPU PyTorch/NCCL `AllReduce` (`59.71 GB/s` BusBW, `max_err = 0.0`), 8-GPU `8.33 TB/s` HBM2 STREAM Triad, multi-GPU FP16/FP32 GEMM & `llama.cpp`, 25.781 Gbps NVLink 2.0, H.264/HEVC NVENC & NVDEC, S3/S4 suspend/resume, and automatic Xid 31 fault recovery with clean module unload.
+
+---
+
+## Ampere GA100 (`CMP 170HX` / `A100`) Physical Silicon Bring-Up & Benchmarks
+
+This branch adds end-to-end physical silicon support for **Ampere GA100** GPUs (including **CMP 170HX** 8 GB, 10 GB, and expanded 48/80 GiB cards and **A100** PCIe) under both **GSP-RM `580.178.04`** (`gsp_abi=580`) and **GSP-RM `615.71.09`** (`gsp_abi=615`):
+
+- **Hardware Copy Engine VRAM Scrubber (`vram_scrub_ce=1`, `vram_scrub_bg=1`):** Parallel 8-lane LCE scrubbing (`~216 GB/s` aggregate, `~1.15 s` full 80 GiB initial zero sweep) with housekeeping/idle-CPU background worker placement.
+- **Static BAR1 PCIe P2P (`ga100_bar1_p2p=1`, `force_p2p=0x11`):** Bare-metal AMD EPYC static BAR1 peer mappings with zero GSP-RM dynamic P2P override keys required, paired with VMM/CUDA IPC (`gsp_vmm_ipc=1`) and FlashInfer PCIe IPC all-reduce across 4 GPUs.
+- **VRAM-Resident UVM Page Tables (`uvm_pt_vidmem=1`):** Eliminates host-memory page-table walk bottlenecks on large multi-GPU allocations while keeping full 4K/2M/512M UVM page-table management in Rust.
+- **PCIe Gen3 / Gen4 Link Transitions (`NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`):** Forwards `RMPcieLinkSpeed` and `RmForceEnableGen2` to GSP-RM alongside bare-metal `NVGMC_SI` hypervisor (`OS_HYPERVISOR_UNKNOWN`) and host-bridge/chipset identification so unlocked CMP 170HX cards transition cleanly to PCIe Gen3 and Gen4 x16.
+- **Opt-In HBM2e Clock & DDLL Controls (`ga100_hbm_ndiv`, `ga100_hbm_ddll`):** Guarded GA100 HBM2e PLL divider and DDLL helpers with per-GPU validation and rollback.
+
+### 4x 80 GiB CMP 170HX (GA100) Paired PCIe Gen4 x16 Benchmark (`GLM-5.3-Flash` W4A16 + DFlash2, TP4)
+
+Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkSta=1104`)** with identical vLLM container, `GPU_UTIL=0.75`, FlashInfer PCIe IPC all-reduce, and DFlash2 speculative decoding (`0` Xids, `0` kernel warnings, `0` PCIe AER uncorrectable errors, `12/12` BAR1 P2P pairs passing):
+
+| Workload (`4x 80 GiB GA100`, PCIe Gen4 x16, TP4 + DFlash2) | Stock `615.71.09` | **`nvidia_rs.ko`** | Delta |
+|---|---:|---:|---:|
+| **Greedy Output Parity (8/8 prompts: B=1, 4.6K, 18.4K)** | baseline | **8/8 exact SHA-256 match** | identical |
+| **B=1 Greedy Decode** | `248.64 tok/s` | **`248.89 tok/s`** | **+0.10% (parity)** |
+| **B=1 Greedy TTFT** | `70.57 ms` | **`66.49 ms`** | **-5.78% (faster)** |
+| **4.6K Prefill (`4,587` tok)** | `6,413.9 tok/s` (`716.8 ms`) | **`6,667.4 tok/s`** (`689.2 ms`) | **+3.95%** |
+| **18.4K Prefill (`18,370` tok)** | `6,926.5 tok/s` (`2,652.2 ms`) | **`7,125.1 tok/s`** (`2,578.2 ms`) | **+2.87%** |
+| **4.6K / 18.4K Post-Prefill Decode** | `322.8 / 275.3 tok/s` | **`320.6 / 274.3 tok/s`** | -0.68% / -0.36% |
+| **B=4 Concurrent (`4 x 1,088 -> 256`)** | `479.8` E2E / `700.3` sum dec | **`450.2` E2E / `664.5` sum dec** | -6.16% / -5.11% |
+| **B=8 Concurrent (`8 x 1,088 -> 256`)** | `595.5` E2E / `900.9` sum dec | **`571.8` E2E / `847.1` sum dec** | -3.97% / -5.97% |
+| **Model Weight Load (`163.87 GiB`, 4 GPUs)** | `114.66 s` | **`123.69 s`** | +7.9% |
+
+### Single-GPU & Multi-GPU Microbenchmarks (`GA100` / `CMP 170HX`, vs Stock Driver)
+
+- **VRAM churn (`cudaMalloc`/`cudaFree` + mmap, 580.178.04):** ~2.3x faster than stock (`~3.3 ms` vs `~7.7 ms` for 20x64 MiB alloc/touch/free cycles).
+- **Blocking sync wakeup latency (580.178.04):** `~155 us` p50 vs `~291 us` stock.
+- **Compute / HBM / PCIe parity (580.178.04):** GEMM, FlashAttention, `llama.cpp` (`Qwen3-14B Q4_K_M`), HBM streaming, and PCIe H2D/D2H match stock within ~0.5% with `uvm_pt_vidmem=1`.
+- **NCCL P2P AllReduce (4x 80 GiB, 64 MiB, `NCCL_CUMEM_ENABLE=1`, `NCCL_P2P_LEVEL=SYS`, PCIe Gen2 x16):** **`6.459 GB/s`** vs **`5.625 GB/s`** stock (`+14.8%` over stock, `+55.9%` over SHM).
+- **FlashInfer PCIe IPC AllReduce (`cudaIpc`, 4-GPU TP4, PCIe Gen2 x16):** **`22.31 us`** (B=2) / **`21.95 us`** (B=4) vs **`24.74 us`** / **`25.85 us`** stock (`-9.8%` / `-15.1%` latency).
+- **>64 GiB Late-IPC Placement & 16-Context Stress:** Verified filling 74 GiB (>64 GiB BAR1) before allocating a 4 MiB FlashInfer PCIe IPC workspace (lands below 64 GiB with zero warnings and bit-exact reductions) and 16 simultaneous CUDA + Managed contexts (`UVM_SET_RANGE_GROUP`) across 4 GPUs with zero leaks, warnings, or Xids.
+
+### Quick Start for GA100 / CMP 170HX
+
+```sh
+# Load nvidia_rs.ko for GA100 with GSP-RM 615.71.09 (use gsp_abi=580 for 580.178.04 userspace)
+sudo insmod kernel-open/nvidia_rs.ko \
+  pci_target="0000:81:00.0,0000:a1:00.0,0000:c1:00.0,0000:c2:00.0" \
+  bringup=9 runtime_engines=1 gsp_abi=615 \
+  ga100_bar1_p2p=1 gsp_vmm_ipc=1 uvm_pt_vidmem=1 force_p2p=0x11 \
+  unpriv_profiling=0 \
+  NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5"
+```
+
+> **Note on device permissions:** Keep `/dev/nvidia-rs-*` device nodes root-owned (`0600`, the default) on multi-user systems. Use `gsp_abi=580` when pairing with `580.178.04` firmware/userspace and `gsp_abi=615` when pairing with `615.71.09`.
+
 
 ---
 
@@ -48,50 +101,6 @@
 | **8-GPU Layer-Split `llama.cpp` (`-sm layer`, 256 GiB)** | **`30,169.8 tok/s` `pp512`**, **`492.28 tok/s` `tg128`** across all 8 GPUs |
 
 See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the complete 3-way benchmark breakdown (including stock-clock `877.5 MHz` vs. unlocked `1107 MHz` HBM2).
-
----
-
-## Ampere GA100 (`CMP 170HX` / `A100`) Physical Silicon Bring-Up & Benchmarks
-
-This branch adds end-to-end physical silicon support for **Ampere GA100** GPUs (including **CMP 170HX** 8 GB, 10 GB, and expanded 48/80 GiB cards and **A100** PCIe) under both **GSP-RM `580.178.04`** (`gsp_abi=580`) and **GSP-RM `615.71.09`** (`gsp_abi=615`):
-
-- **Hardware Copy Engine VRAM Scrubber (`vram_scrub_ce=1`, `vram_scrub_bg=1`):** Parallel 8-lane LCE scrubbing (`~216 GB/s` aggregate, `~1.15 s` full 80 GiB initial zero sweep) with housekeeping/idle-CPU background worker placement.
-- **Static BAR1 PCIe P2P (`ga100_bar1_p2p=1`, `force_p2p=0x11`):** Bare-metal AMD EPYC static BAR1 peer mappings with zero GSP-RM dynamic P2P override keys required, paired with VMM/CUDA IPC (`gsp_vmm_ipc=1`) and FlashInfer PCIe IPC all-reduce across 4 GPUs.
-- **VRAM-Resident UVM Page Tables (`uvm_pt_vidmem=1`):** Eliminates host-memory page-table walk bottlenecks on large multi-GPU allocations while keeping full 4K/2M/512M UVM page-table management in Rust.
-- **PCIe Gen3 / Gen4 Link Transitions (`NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`):** Forwards `RMPcieLinkSpeed` and `RmForceEnableGen2` to GSP-RM alongside bare-metal `NVGMC_SI` hypervisor (`OS_HYPERVISOR_UNKNOWN`) and host-bridge/chipset identification so unlocked CMP 170HX cards transition cleanly to PCIe Gen3 and Gen4 x16.
-- **Opt-In HBM2e Clock & DDLL Controls (`ga100_hbm_ndiv`, `ga100_hbm_ddll`):** Guarded GA100 HBM2e PLL divider and DDLL helpers with per-GPU validation and rollback.
-
-### 4x 80 GiB CMP 170HX (GA100) Paired PCIe Gen4 x16 Benchmark (`GLM-5.3-Flash` W4A16 + DFlash2, TP4)
-
-Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkSta=1104`)** with identical vLLM container, `GPU_UTIL=0.75`, FlashInfer PCIe IPC all-reduce, and DFlash2 speculative decoding (`0` Xids, `0` kernel warnings, `0` PCIe AER uncorrectable errors, `12/12` BAR1 P2P pairs passing):
-
-| Workload (`4x 80 GiB GA100`, PCIe Gen4 x16, TP4 + DFlash2) | Stock `615.71.09` | **`nvidia_rs.ko`** | Delta |
-|---|---:|---:|---:|
-| **Greedy Output Parity (8/8 prompts: B=1, 4.6K, 18.4K)** | baseline | **8/8 exact SHA-256 match** | identical |
-| **B=1 Greedy Decode** | `248.64 tok/s` | **`248.89 tok/s`** | **+0.10% (parity)** |
-| **B=1 Greedy TTFT** | `70.57 ms` | **`66.49 ms`** | **-5.78% (faster)** |
-| **4.6K Prefill (`4,587` tok)** | `6,413.9 tok/s` (`716.8 ms`) | **`6,667.4 tok/s`** (`689.2 ms`) | **+3.95%** |
-| **18.4K Prefill (`18,370` tok)** | `6,926.5 tok/s` (`2,652.2 ms`) | **`7,125.1 tok/s`** (`2,578.2 ms`) | **+2.87%** |
-| **4.6K / 18.4K Post-Prefill Decode** | `322.8 / 275.3 tok/s` | **`320.6 / 274.3 tok/s`** | -0.68% / -0.36% |
-| **B=4 Concurrent (`4 x 1,088 -> 256`)** | `479.8` E2E / `700.3` sum dec | **`450.2` E2E / `664.5` sum dec** | -6.16% / -5.11% |
-| **B=8 Concurrent (`8 x 1,088 -> 256`)** | `595.5` E2E / `900.9` sum dec | **`571.8` E2E / `847.1` sum dec** | -3.97% / -5.97% |
-| **Model Weight Load (`163.87 GiB`, 4 GPUs)** | `114.66 s` | **`123.69 s`** | +7.9% |
-
-*Single-GPU and dual-GPU GA100 (`CMP 170HX`) hardware runs also verify `llama.cpp` (`Qwen3-14B Q4_K_M`), PyTorch/cuBLAS FP16 GEMM, NCCL `AllReduce`, `cudaMemcpyPeer`, Triton, FlashInfer, CUDA Graphs, and `nvidia-smi` / NVML telemetry across both `580.178.04` and `615.71.09` userspace stacks.*
-
-### Quick Start for GA100 / CMP 170HX
-
-```sh
-# Load nvidia_rs.ko for GA100 with GSP-RM 615.71.09 (use gsp_abi=580 for 580.178.04 userspace)
-sudo insmod kernel-open/nvidia_rs.ko \
-  pci_target="0000:81:00.0,0000:a1:00.0,0000:c1:00.0,0000:c2:00.0" \
-  bringup=9 runtime_engines=1 gsp_abi=615 \
-  ga100_bar1_p2p=1 gsp_vmm_ipc=1 uvm_pt_vidmem=1 force_p2p=0x11 \
-  unpriv_profiling=0 \
-  NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5"
-```
-
-> **Note on device permissions:** Keep `/dev/nvidia-rs-*` device nodes root-owned (`0600`, the default) on multi-user systems. Use `gsp_abi=580` when pairing with `580.178.04` firmware/userspace and `gsp_abi=615` when pairing with `615.71.09`.
 
 ---
 
