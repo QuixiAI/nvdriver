@@ -234,3 +234,19 @@ INIT timing alone.
 
 Evidence: `/home/master/.cache/driver-qa/volt-window-20261203/`.
 Post-boot: stock `580.178.04` must probe GPU1; then restart OSS120.
+
+## 2026-12-03: the queue is not the difference
+
+The OEM trace table in `pmu-implementation-notes.md` (rows 17-19) shows the
+three OBJVOLT group posts are **LPQ**, `0x14` bytes each — the same
+`Queue::Low` our VOLT calls use. `_nv052461rm` is the generic submit
+(`rpc[4] = 0x1b`, zeroes `0xc..0xf`), and `_nv052463rm` is per-unit/function
+accounting, not a queue selector. So `Queue::High` is not the fix.
+
+The remaining difference is the **ordered INIT command list**: Perf 1-4,
+command 5, Pmgr 6-9, ..., VOLT 17-19, driven by `_nv053004rm` across the PMU
+init messages. `init_done` posts VOLT alone at the first message; the PMU's
+init state is at command 1, so it never services the VOLT RPC (timeout 0x65)
+and the teardown halts. The next port is the command list/scheduler: post the
+Pmgr 6-9 group surfaces (class IDs and surfaces known) in order before VOLT,
+then the Perf 1-4 groups, all inside the INIT handshake. No queue change.
