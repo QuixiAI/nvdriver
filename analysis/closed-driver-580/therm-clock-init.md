@@ -71,6 +71,34 @@ GPU/config; which one runs on a V100-PCIE-32GB is not yet known. The
 trace's #34 request length would settle it (ask Cool3reeze). Do not post
 class 5 until then.
 
+## Recovered RPC builders (2026-12-04)
+
+The non-group THERM/CLK commands are simple parameterized RPCs, not
+board-object groups. Builders recovered from the 580.178.04 object:
+
+| builder | unit | func | length | payload |
+|---|---|---|---|---|
+| `_nv059144rm` | `0x14` | 6 | `0x1c` | u32 at `+0x14` and `+0x18` |
+| `_nv016253rm` | `0x14` | `0x0a` | `0x14` | byte at `+0x10` |
+| `_nv016256rm` | `0x14` | 4 | `0x14` | byte at `+0x10` |
+| `_nv016252rm` | `0x14` | `0x0b` | `0x14` | byte at `+0x10` |
+| `_nv059147rm` | `0x14` | 2 | `0x14` | byte at `+0x10` |
+| `_nv059365rm` / `_nv059364rm` | `0x14` | 5 | `0x14` | byte at `+0x10` |
+| `_nv012583rm` / `_nv020698rm` | `0x0d` | `0x0a` | `0x20` | byte at `+0x10` |
+
+The two CLK func-0xa builders hard-code the byte: `5` in `_nv012583rm`
+and `6` in `_nv020698rm`. That matches the trace's two CLK func 0xa
+commands (#35/#36) exactly.
+
+The THERM func-6 word is `(*(obj+0x7738) - 1) << 8` when `obj+0x61` is
+set and `obj+0x34f` is clear; the client object is not ported yet, so
+`pmu_therm_clk` takes it as a parameter. The one-byte THERM values also
+come from the client.
+
+Still unlocated: THERM func 3 (#23) and CLK func 0x0b (#258). They may
+use a word-store header or a different builder range; the trace's
+non-zero fields would pin them.
+
 ## Missing payloads
 
 The trace gives the class IDs but not the bytes for:
