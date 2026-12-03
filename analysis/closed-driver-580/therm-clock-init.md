@@ -96,9 +96,13 @@ set and `obj+0x34f` is clear; the client object is not ported yet, so
 `pmu_therm_clk` takes it as a parameter. The one-byte THERM values also
 come from the client.
 
-Still unlocated: THERM func 3 (#23) and CLK func 0x0b (#258). They may
-use a word-store header or a different builder range; the trace's
-non-zero fields would pin them.
+Still unlocated: THERM func 3 (#23) and CLK func 0x0b (#258). A
+**CLK func 3** builder does exist: `_nv012608rm` at `0x19b57d` emits
+unit `0x0d`, func 3, length `0x24`, with payload bytes at `+0x10`/`+0x12`,
+u16 `2` at `+0x14`, and a u32 at `+0x18` from the client object. If
+#23 is CLK rather than THERM, this is the builder; ask Cool3reeze to
+confirm the unit of #23 (0x14 vs 0x0d) and #258 (0x0d vs 0x03). The
+`_nv053243rm` func-0xb RPC is unit `0x03`, not CLK.
 
 ## Negative: the raw ROM's `Bit 'P'` slots are not the clock tables
 

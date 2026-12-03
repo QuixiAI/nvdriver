@@ -77,9 +77,16 @@ Done today:
   constructor is `_nv020041rm` (`0x20220`) in all three `_nv020032rm`
   config branches. Class 5 uses `0x20220`.
 
+## 23:00 UTC — CLK func 3 found; unit ambiguity
+
+- `_nv012608rm+0xad` emits unit `0x0d` func 3, length `0x24` (payload
+  +0x10/+0x12 bytes, +0x14 u16=2, +0x18 u32).
+- The trace's #23 unit is ambiguous (0x14 vs 0x0d); ask Cool3reeze.
+- `_nv053243rm` func 0xb is unit 0x03, not CLK.
+
 ## Next
 
-1. Locate THERM func 3 / CLK func 0x0b via a generic helper (or trace).
+1. Confirm the #23/#258 units with the trace; then pin the builder.
 2. Annotate the remaining copy-out class-map entries as inferred.
 3. Keep the gate green; refresh the backup at 05:30.
 4. Morning #136 update.
