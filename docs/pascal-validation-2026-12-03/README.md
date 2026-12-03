@@ -962,3 +962,33 @@ The serial log SHA-256 was
 `bc49449acc530109bdaf96ace1eff9e9cabd88337ca59c56fe503adf3398bf61`.
 The module static check and UVM bridge checks passed, including all
 77 reference CRC matches against NVIDIA 580.178.04.
+
+### Physical GP100 DEVINIT and private handoff gate
+
+Two captures of the same GP100 board PROM differed in 1,412 bytes
+between offsets `0x38a80` and `0x3b780`. The two declared PCIR
+images and all DEVINIT inputs through exclusive end `0x2d46c`
+matched. The driver now checks the declared image chain and the
+full parser source span separately. Both raw reads within each
+attempt must still match. The parser sees only the authenticated
+prefix. Tests compare the decoded plans from both captures and
+reject altered bytes inside the authenticated range.
+
+On the exact `67e8e04` module, physical GP100 accepted the authenticated
+ROM and executed phases 0 through 9. Two in-run snapshots reached
+POST `0x2` and the stock CSTATUS checkpoint `0x209`. The final
+kernel line recorded `error=0 state=5 io=0 memory_ready=0`. The
+ABI reported `-EUCLEAN` before the private FBPA handoff was called
+because the guard consumed the as-yet-unset memory-ready result.
+The guest summary described the checkpoint as unconfirmed despite
+the matching kernel readbacks. No VRAM ownership or CUDA operation
+was demonstrated. The host reopened both GPUs under NVIDIA
+580.178.04 without reboot.
+
+The tested module SHA-256 was
+`0dd872ad4030c23d60dd524529a27ae5a6071927d99002e78e013f1cbf0be4b2`.
+The serial log SHA-256 was
+`ade9b2f11b067890e21d2d3ff56bfeb6c8492c5dba0be53ab8d257adec1752b7`.
+The GP100 source build passed its module static check, 18 focused
+Rust tests, 24 Python tests, and all 1,384 nv-rs-core tests
+with 155 ignored.
