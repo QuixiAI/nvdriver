@@ -142,6 +142,29 @@ class GuestTests(unittest.TestCase):
             self.invoke()
         self.assertEqual(self.actions, [])
 
+    def test_handoff_mode_requires_prepared_private_owner(self):
+        handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
+        self.results["run-once"] = (RUN, AFTER, handoff)
+        self.invoke("handoff-only")
+        self.assertEqual(self.actions, [("load", self.module), ("write", "inspect"), ("write", "run-once")])
+
+    def test_handoff_evidence_requires_fresh_ordered_capacity_and_blocked_runtime(self):
+        marker = "exact-handoff-marker"
+        handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
+        invalid = (
+            (RUN, AFTER), (RUN, handoff, AFTER), (RUN, AFTER, handoff, handoff),
+            (RUN, AFTER, handoff.replace(str(guest.HANDOFF_BYTES), "1")),
+            (RUN, AFTER, handoff.replace("runtime=blocked", "runtime=ready")),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            for records in invalid:
+                with self.subTest(records=records), self.assertRaises(guest.Unconfirmed):
+                    log = "\n".join((marker, *(guest.PREFIX + line for line in records)))
+                    guest.evidence(log, marker, "run", None, handoff=True)
+            log = "\n".join((marker, *(guest.PREFIX + line for line in (RUN, AFTER, handoff))))
+            with self.assertRaises(guest.Unconfirmed):
+                guest.evidence(log, marker, "run", None)
+
     def test_p100_plan_attaches_only_host_p100_under_first_root_port(self):
         args = prepare.qemu_plan(self.root, Path("/usr/bin/qemu"), card="p100")
         targets = [arg for arg in args if arg.startswith("vfio-pci,")]

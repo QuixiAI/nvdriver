@@ -18,6 +18,9 @@ PCI = {
 }
 DRIVER = "nvidia_rs_gp100_cold"
 RESULT = "P100_DEVINIT_RESULT"
+MODES = ("inspect", "run-once", "handoff-only")
+HANDOFF_RESULT = "P100_DEVINIT_RESULT handoff-only private-prepared"
+HANDOFF_BYTES = 16 << 30
 PREFIX = f"{DRIVER} {BDF}: cold DEVINIT "
 FIELDS = (
     r"(?P<action>inspect|run): error=(?P<error>\d+) state=(?P<state>\d+) "
@@ -49,7 +52,7 @@ def after_marker(log, marker):
     return messages[markers[0] + 1:]
 
 
-def evidence(log, marker, action, write_error):
+def evidence(log, marker, action, write_error, *, handoff=False):
     records = [
         line.removeprefix(PREFIX) for line in after_marker(log, marker)
         if line.startswith(PREFIX)
@@ -91,6 +94,14 @@ def evidence(log, marker, action, write_error):
     readback, mailbox = samples[0][1].groups()
     if readback != result["post"] or mailbox == "ffffffff" or mailbox.startswith("bad"):
         raise Unconfirmed("run read an inconsistent POST value or unavailable mailbox")
+    handoff_records = [(i, line) for i, line in enumerate(records) if line.startswith("handoff: ")]
+    if handoff:
+        expected = f"handoff: bytes={HANDOFF_BYTES} runtime=blocked"
+        if len(handoff_records) != 1 or handoff_records[0][0] <= samples[0][0] or handoff_records[0][1] != expected:
+            raise Unconfirmed("missing, duplicate or wrong private handoff after verified POST")
+        print(f"P100_DEVINIT_HANDOFF bytes={HANDOFF_BYTES} runtime=blocked", flush=True)
+    elif handoff_records:
+        raise Unconfirmed("private handoff observed outside handoff-only")
 
 
 def check_device(root, dev, *, bound):
@@ -134,7 +145,7 @@ def run_guest(mode, root, module, expected_sha, cmdline, load, mark, write, read
     attr = dev / "gp100_cold_devinit"
     if not attr.is_file():
         raise Refused("DEVINIT attribute is absent")
-    for action in (("inspect", "run") if mode == "run-once" else ("inspect",)):
+    for action in (("inspect",) if mode == "inspect" else ("inspect", "run")):
         check_device(root, dev, bound=True)
         marker = f"p100-devinit-{action}-{uuid.uuid4().hex}"
         mark(marker)
@@ -144,7 +155,7 @@ def run_guest(mode, root, module, expected_sha, cmdline, load, mark, write, read
         except OSError as exc:
             error = exc
         try:
-            evidence(read_log(), marker, action, error)
+            evidence(read_log(), marker, action, error, handoff=mode == "handoff-only" and action == "run")
         except (OSError, subprocess.SubprocessError) as exc:
             if action == "run":
                 raise Unconfirmed(f"run issued but kernel log is unavailable: {exc}") from exc
@@ -159,15 +170,18 @@ def run_guest(mode, root, module, expected_sha, cmdline, load, mark, write, read
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("inspect", "run-once"))
+    parser.add_argument("mode", choices=MODES)
     parser.add_argument("--expected-sha256", type=parse_sha256, required=True)
     args = parser.parse_args()
+    params = [f"gp100_vfio_target={BDF}"]
+    if args.mode == "handoff-only":
+        params.append("gp100_vfio_prepare_private=1")
     try:
         run_guest(
             args.mode, Path("/"), Path("/kmods/nvidia_rs.ko"), args.expected_sha256,
             Path("/proc/cmdline").read_text(),
             lambda module: subprocess.run(
-                ["/bin/insmod", str(module), f"gp100_vfio_target={BDF}"],
+                ["/bin/insmod", str(module), *params],
                 check=True, timeout=10,
             ),
             lambda marker: write_word(Path("/dev/kmsg"), "<5>" + marker),
@@ -180,7 +194,7 @@ def main():
     except (Refused, OSError, subprocess.SubprocessError) as error:
         print(f"{RESULT} refused {error}", flush=True)
         return 1
-    print(f"{RESULT} {args.mode} ok", flush=True)
+    print(HANDOFF_RESULT if args.mode == "handoff-only" else f"{RESULT} {args.mode} ok", flush=True)
     return 0
 
 

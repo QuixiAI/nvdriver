@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from p100_devinit_guest import PCI as P100_PCI, RESULT as P100_RESULT
+from p100_devinit_guest import HANDOFF_RESULT, MODES as P100_MODES, PCI as P100_PCI, RESULT as P100_RESULT
 from p104_devinit_guest import (
     BDF, FIRMWARE_ROOT, MODES, OWNER_MODES, PCI_IDS, RESERVATION_MODES, SIGNED_INPUTS, SIGNED_MODES,
     add_reservation_options, owner_result, parse_sha256, reservation_parameters, signed_input_valid,
@@ -46,7 +46,8 @@ def guarded_launcher(args, out, mode, *, card="p104", pci_path=None):
     serial = shlex.quote(str(out / 'serial.log'))
     stage_only = mode in OWNER_MODES
     prefix = P100_RESULT if card == "p100" else "P104_DEVINIT_RESULT"
-    verdict = shlex.quote(owner_result(mode) if stage_only else f"{prefix} {mode} ok")
+    result = HANDOFF_RESULT if card == "p100" and mode == "handoff-only" else f"{prefix} {mode} ok"
+    verdict = shlex.quote(owner_result(mode) if stage_only else result)
     result_filter = "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else f"grep '^{prefix} '"
     ids = tuple(P100_PCI[name] for name in PCI_FIELDS) if card == "p100" else PCI_IDS
     checks = [
@@ -80,8 +81,8 @@ def guarded_launcher(args, out, mode, *, card="p104", pci_path=None):
 
 
 def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservation=(), signed_inputs=()):
-    if card == "p100" and mode not in ("inspect", "run-once"):
-        raise SystemExit("refused: P100 supports inspect and run-once")
+    if mode not in (P100_MODES if card == "p100" else MODES):
+        raise SystemExit(f"refused: unsupported {card.upper()} diagnostic mode {mode}")
     signed = mode in SIGNED_MODES
     if (signed and len(signed_inputs) != len(SIGNED_INPUTS)) or (not signed and signed_inputs):
         raise SystemExit("refused: both firmware inputs are required for signed ACR modes only")
@@ -137,7 +138,7 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--card", choices=("p100", "p104"), default="p104")
-    parser.add_argument("--mode", required=True, choices=MODES)
+    parser.add_argument("--mode", required=True, choices=(*MODES, "handoff-only"))
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--qemu", required=True, type=Path)
     parser.add_argument("--module", type=Path, default=ROOT / "kernel-open/nvidia_rs.ko")
