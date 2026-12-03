@@ -2615,7 +2615,16 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
-    if (!dm->encoded[page_index]) {
+    if (dm->map_bytes) {
+        if (!dm->count || !dm->encoded[0] ||
+            page_index >= (dm->map_bytes >> PAGE_SHIFT)) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            *dma_out = (dm->encoded[0] - 1) + (page_index << PAGE_SHIFT);
+        }
+    } else if (page_index >= dm->count) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else if (!dm->encoded[page_index]) {
         dma = dma_map_page(dm->dev, alloc->pages[page_index], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
         if (dma_mapping_error(dm->dev, dma)) {
             rc = NV_RS_STATUS_NO_MEMORY;
