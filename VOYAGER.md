@@ -12,11 +12,11 @@ host's committed hardware policy instead of tracking upstream defaults.
 
 | | |
 |---|---|
-| Upstream base | `db720ba` (2026-12-02 07:25 UTC, includes the `3899321` safe HBM default and the clean-unload fixes) |
+| Upstream base | `ff5e757` (2026-12-02 23:17 -0800), merged as `c9c2bc1`; all 510 upstream commits since `db720ba` are in, including PR #227, the GV100 power-cap/idle-governor work and the HBM backoff fixes |
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
-| Commit | `0aa3265` (policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`, pmu-volt-bounds `79d2930`, pmu-scratch `16647a3`, halt-failfast `e13927e`, volt-failclosed `e1591e2`, volt-early `37f7aef`, vbios-tables `4b89c91`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `4b89c91dcc8f23ff3feae14ca9d861ba9424ec08587e706dfa05d39951b750f4` |
+| Commit | `c9c2bc1` (upstream merge; policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`, pmu-volt-bounds `79d2930`, pmu-scratch `16647a3`, halt-failfast `e13927e`, volt-failclosed `e1591e2`, volt-early `37f7aef`, vbios-tables `4b89c91`, init-hook `9a98525`) |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `f48bd82308b04f26d6c58e09aaffaae9d47774344f9815375b5caae9155bb67f` |
 
 ## Policy patch (commit `807ff51`)
 
@@ -179,3 +179,27 @@ place, `/v/backup-pre-nvdriver-20261202-1051.tar.zst` restores the full driver
 stack, and the GRUB `linux-cachyos-lts` entry is the fallback. Never run
 upstream `install.sh` on this host: it writes `install nvidia /bin/false` and
 autoloads `nvidia_rs` at boot.
+
+## 2026-12-03 upstream merge
+
+`c9c2bc1` merges `ff5e757` (510 commits since `db720ba`). The SM70/GV100
+gains now in the tree: PR #227 (VBIOS/VOLT bounds, video Falcon halt check,
+GSP ring safety), GV100 power-cap sync + activity-wake idle governor,
+HBM adaptive backoff and parsed-BDF fixes, P0 boost GR golden/bus-loss
+safety, VBIOS devinit bounds and the security hardening. Pascal/GA100/
+SR-IOV/tooling changes are present but inert on this host.
+
+The Voyager pins are unchanged: `v100_hbm_ndiv` 0 and the empty map stay
+read-only (`0444`), `v100_p0_gpc_ndiv` 184 (`0444`), `voyager_stock_turbo`
+0, the PCIe power range 100-250 W, and `voyager_deny_bdf` `02:00.0`. The
+hwmon cap now reads the live `power_cap_uw`; the 250 W limit comes from
+`thermal_power`'s PCIe policy, not a hardcoded hwmon constant.
+
+Host gates green: 1290 unit tests, modules, kernel-module gate, audit and
+live. The EDU guest fixture still fails after the merge: the new class DB
+recognizes `0x90e6`/`0x90e7`, and the fixture's allocation checks expect
+the pre-merge `0`/`0x56` statuses but receive `0x1f`. That is a guest
+fixture mismatch, not an SM70 host regression; keep it tracked.
+
+Pre-merge branch: `voyager/safe-pre-merge-20261203` (`d9ca8fc`), tag
+`voyager/pre-merge-20261203`.
