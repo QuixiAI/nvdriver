@@ -204,3 +204,33 @@ tables through `from_rom` before any group post.
    volt_groups=1` (the init hook posts inside INIT; `volt_early` stays 0).
 4. If `414300ff dead0007`: cold power off only.
 5. Success: `nvidia-smi` 1380 under load, ECC 0/0, no Xid; then restore.
+
+## 2026-12-03 window: INIT hook + corrected entry still halt the PMU
+
+First open on GPU1 (`0000:03:00.0`), module
+`5d4baa7b745caa5eeb58bc92596ddc73d9281cf878859ece1c388bba63be8d38`,
+`runtime_engines=1 v100_p0_volt_uv=768750 volt_groups=1`:
+
+```
+GV100 PMU CMDMEM gpu=0x00000300 present=1 blocks=64 largest_free=2048
+PMU CMDSTEP gpu=0x00000300 unit=0xe func=0x0 step=16 status=0x65
+GV100 PMU VOLT gpu=0x00000300 load=0xc0c0c065 get=0xc0 set=0xffff
+    uv=718750->768750 period=160 vid0_pwm1=0x00000043->0x00000043
+bringup note 414300ff dead0007
+```
+
+`load=0xc0c0c065` packs dev=0x65, rail=0xc0, pol=0xc0, load=0xc0. The
+failure is in `execute_with_scratch_data` at step 16, before a PMU reply;
+the later group/load calls see the transport already failed (`0xc0`). The
+first open then found no devices and the ACR unload logged
+`414300ff dead0007` — the PMU halted, same hazard as before. No stock
+rebind and no warm reboot; cold power off at the rocker.
+
+So the INIT-done placement and the corrected PWM entry are not sufficient:
+the first `VOLT_DEVICE` group still halts the PMU. The remaining difference
+from the OEM is the client loop/OBJVOLT object state (five constructors,
+`_nv053004rm` command list, Perf/Pmgr clients), not the entry bytes or the
+INIT timing alone.
+
+Evidence: `/home/master/.cache/driver-qa/volt-window-20261203/`.
+Post-boot: stock `580.178.04` must probe GPU1; then restart OSS120.
