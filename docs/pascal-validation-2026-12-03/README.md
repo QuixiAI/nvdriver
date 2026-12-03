@@ -805,3 +805,32 @@ and the UVM bridge check (77/77 stock CRCs) passed.
 
 The PR's class exposure will be testable on P104 once the channel
 allocation succeeds. This run used the PR as an isolated trial.
+
+## Cold P104 stock MMIO baseline
+
+A physical P104-100 was assigned to a single-vCPU Q35/KVM guest with
+NVIDIA 580.178.04. Stock modules loaded while trace capture was active.
+The guest passed CUDA context creation and verified a 4096-byte copy.
+POST and CSTATUS were both zero before module load and again before
+the CUDA workload. After the workload they were `2` and `0x208`.
+The guest trace reported zero overruns or dropped events. The framed
+gzip was 6,421,147 bytes, and its SHA-256 verified as
+`e9282fb5c70cd77609d235b6cc4bccdb246873f0c52a081360636ad3c21ee379`.
+
+In one trace time base, the first observed nonzero POST read was
+`2` at 5.960072 s, followed by CSTATUS `0x208` at 5.961946 s.
+This followed an early PMU launch with BOOTVEC `0x10000` and preceded
+the SEC2 BOOTVEC `0xfd00` at 8.780211 s. The later PMU launch
+programmed DMEM control `0x0100ffd0` and BOOTVEC `0x5e00` at
+8.822273 s. The trace shows CPU-visible DMEM accesses and FBQ
+cursor movement. Firmware-internal accesses and DMA payloads were
+outside the measurement.
+
+The stock trace's only `VPR_INFO` selector-2 read returned `0x22`
+at 7.911447 s, after the first valid capacity sample. The lock bit
+used by PR #433 was clear at that observation. The capture cannot
+establish its earlier state or the state under nvdriver.
+
+The P104 was detached from VFIO and reattached to stock NVIDIA
+in place. Both GPUs enumerated under NVIDIA 580.178.04 with the
+original host boot ID.
