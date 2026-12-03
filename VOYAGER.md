@@ -16,7 +16,7 @@ host's committed hardware policy instead of tracking upstream defaults.
 | Branch | `voyager/safe` |
 | Tag | `voyager/phase0` |
 | Commit | `eab88d4` (second upstream merge; first merge `c9c2bc1`; policy `807ff51`, docs `0d0c753`, deny `4f3e295`, stock-clock `0192d28`, stock-turbo `80c1d07`, vid-lock `e6abd70`, vf-decode `5c4d57c`, volt-rea `616ba2c`, cmdmemo-log `a570589`, volt-early `c6a1217`, rebind-hazard `0aa3265`, cmdstep `25ac4c6`, rxfail `76187cf`, pmu-volt-bounds `79d2930`, pmu-scratch `16647a3`, halt-failfast `e13927e`, volt-failclosed `e1591e2`, volt-early `37f7aef`, vbios-tables `4b89c91`, init-hook `9a98525`) |
-| Built module | `kernel-open/nvidia_rs.ko`, sha256 `bd50f3e1e7ca3b770b34751db0ac46bfdc7a441a376255ef7545dc67eb59add7` |
+| Built module | `kernel-open/nvidia_rs.ko`, sha256 `0bf2ddd701accf4b999dfe8ff891026247120071b8f32f8294080713353016bb` |
 
 ## Policy patch (commit `807ff51`)
 

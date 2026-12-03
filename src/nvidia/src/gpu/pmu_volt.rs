@@ -582,6 +582,25 @@ pub const GV100_VF_INIT_SEQUENCE: [VfInitStep; 10] = [
     }, // CLK_VF_POINT
 ];
 
+/// The frequency at which the PMU evaluates the VFE voltage curve.
+///
+/// `xmm2333/Tesla-v100-vbios-research/docs/notes.md` §4: the PMU looks the
+/// curve up at `target - A0 + |VFE offset|`, where `A0` is the factory
+/// clock offset (s32 kHz, 0 on this board) and the VFE offset is the
+/// constant-MHz equation linked from GPC root 9. A positive A0 shifts the
+/// lookup down (undervolt at the same clock); the offset compensates.
+#[inline]
+pub const fn vfe_lookup_mhz(target_mhz: u32, a0_mhz: i32, vfe_offset_mhz: i32) -> u32 {
+    let shifted = target_mhz as i64 - a0_mhz as i64 + (vfe_offset_mhz as i64).abs();
+    if shifted < 0 {
+        0
+    } else if shifted > u32::MAX as i64 {
+        u32::MAX
+    } else {
+        shifted as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,5 +790,15 @@ mod tests {
         assert_eq!(parsed.volt_policy_ptr, 0x3200);
         assert_eq!(GV100_VF_INIT_SEQUENCE.len(), 10);
         assert_eq!(GV100_VF_INIT_SEQUENCE[6].func_id, FUNC_VOLT_LOAD);
+    }
+
+    #[test]
+    fn vfe_lookup_applies_the_a0_and_offset_formula() {
+        // A0 = 0, offset = 0 on this board: lookup = target.
+        assert_eq!(vfe_lookup_mhz(1380, 0, 0), 1380);
+        // A0 shifts the lookup down; the VFE offset compensates.
+        assert_eq!(vfe_lookup_mhz(1380, 100, -150), 1430);
+        assert_eq!(vfe_lookup_mhz(1380, 100, 150), 1430);
+        assert_eq!(vfe_lookup_mhz(100, 200, 0), 0);
     }
 }

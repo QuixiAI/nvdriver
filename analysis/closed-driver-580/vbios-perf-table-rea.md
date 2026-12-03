@@ -62,3 +62,56 @@ The low 15 bits of each P-State word are MHz; bit 15 is the flag
 
 Sources: `analysis/v100-vbios-research/` (clone), `analysis/vbios/`
 (ROMs), `docs/03-时钟墙实测.md`, `derive_tables.py`.
+
+## VFE equation layer (2026-12-03)
+
+The PMU evaluates the voltage curve at a shifted frequency
+(`xmm2333/Tesla-v100-vbios-research/docs/notes.md` §4):
+
+    VFE lookup = target_frequency - A0 + |VFE offset|
+    Max Clocks = 1912 + A0          (firmware clamp; the Performance table sets the board max)
+
+`A0` is the factory clock offset (s32 kHz; 0 on this board), the VFE offset is
+the constant-MHz equation linked from GPC root 9. The equation itself is a
+clamped quadratic (`Panchovix/nvidia-vbios-vix-editor`, `vfe_constant_mhz`):
+
+    output = clamp(min, max, constant + slope*x + curvature*x²)
+
+Our V100 24-byte table: header `0x3200e`, equation base `0x3218f`, 150 slots.
+Slot 14 is `min=-FLT_MAX, max=+FLT_MAX, constant=1912.0, slope=0, curvature=0`
+(the clamp). Slot 0 is a voltage equation: `min=1,025,000`, `max=1,068,750`,
+`constant=1,139,843.75`, `slope=-1,093.75`, `curvature=0`, tail `0xff00_0402`.
+
+Rust: `vbios_tables::locate_vfe` / `VfeEquation` (raw f32 bits; no kernel f32
+arithmetic) and `pmu_volt::vfe_lookup_mhz`. Tests run the synthetic fixture and
+the real ROM through `NV_RS_VBIOS_ROM`. The 24-byte tail's
+type/variable/next/output mapping is the remaining decode before the driver can
+evaluate the exact 1380 voltage instead of the linear fit.
+
+### Correction: the 24-byte entry base and the decoded fields
+
+The equation table starts at **`0x3218c`**, not `0x3218f`. The 24-byte
+V100 entry is the Blackwell 25-byte layout minus the high link byte:
+
+    type (u8), var (u8), next (u8),
+    min f32, max f32, constant f32, slope f32, curvature f32, output (u8)
+
+with the fields at `+3/+7/+11/+15/+19/+23` and `output` 1 = MHz, 2 = µV.
+The old `0x3218f` base was the `min` field of slot 0; the 1912 at
+`0x322e7` is the `constant` field (`+11`) of slot 14.
+
+- slot 0: `type=1, var=14, next=0xff, output=2 (µV)`,
+  `min=1,025,000`, `max=1,068,750`, `constant=1,139,843.75`,
+  `slope=-1,093.75`, `curvature=0`. Variable 14 is **0..105 °C**, so this
+  is a temperature voltage equation:
+  `V = 1,139,843.75 - 1,093.75*T` µV, clamped to 1.025..1.06875 V.
+- slot 14: `type=1, var=0, next=0xff, output=1 (MHz)`,
+  `constant=1912.0`, unclamped min/max. Variable 0 is **1716.78..2199.4 MHz**,
+  so this is the firmware frequency clamp.
+- slot 42 (the GPC curve offset slot) is **free** (`type=0`): the default
+  A0/VFE offset is 0, matching this board.
+
+The VFE is a compare/quadratic tree: the GPC root selects the curve by
+frequency, the children compute voltage; the 1380 node is reached by
+traversing the root's compare/child links (the V100 type-3 child layout),
+not by reading slot 0 alone. Slot 0 is the temperature/VMAX equation.

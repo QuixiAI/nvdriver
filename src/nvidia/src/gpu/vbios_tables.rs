@@ -413,6 +413,141 @@ fn locate_pstate(image: &[u8], after: usize) -> Option<[u32; 4]> {
     None
 }
 
+/// One VFE equation as stored in the 24-byte V100 layout:
+/// `type, var, next, min, max, constant, slope, curvature, output`.
+///
+/// `type` is the equation kind (1 = quadratic on `var`, 2 = min/max,
+/// 3 = compare, 4/7 = the other reviewed kinds), `next` is the following
+/// equation (255 = none), and `output` is 1 for MHz or 2 for µV. The
+/// equation is `clamp(min, max, constant + slope*x + curvature*x²)` on
+/// the variable `var`. The floats stay as raw bits: the kernel must not
+/// evaluate f32 arithmetic (the module gate bans x87/SIMD).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfeEquation {
+    pub kind: u8,
+    pub var: u8,
+    pub next: u8,
+    pub min_bits: u32,
+    pub max_bits: u32,
+    pub constant_bits: u32,
+    pub slope_bits: u32,
+    pub curvature_bits: u32,
+    pub output: u8,
+}
+
+/// Where the VFE variable and equation tables live in the PROM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfeLayout {
+    pub header_offset: usize,
+    pub variables_offset: usize,
+    pub equations_offset: usize,
+    pub var_size: usize,
+    pub var_count: usize,
+    pub entry_size: usize,
+    pub equation_count: usize,
+}
+
+impl VfeLayout {
+    pub fn equation(&self, image: &[u8], index: usize) -> Option<VfeEquation> {
+        if index >= self.equation_count {
+            return None;
+        }
+        let at = self
+            .equations_offset
+            .checked_add(index.checked_mul(self.entry_size)?)?;
+        let entry = image.get(at..at.checked_add(self.entry_size)?)?;
+        if entry.len() < 24 {
+            return None;
+        }
+        let word = |offset: usize| {
+            u32::from_le_bytes([
+                entry[offset],
+                entry[offset + 1],
+                entry[offset + 2],
+                entry[offset + 3],
+            ])
+        };
+        Some(VfeEquation {
+            kind: entry[0],
+            var: entry[1],
+            next: entry[2],
+            min_bits: word(3),
+            max_bits: word(7),
+            constant_bits: word(11),
+            slope_bits: word(15),
+            curvature_bits: word(19),
+            output: entry[23],
+        })
+    }
+}
+
+/// Locate the VFE header (`0x30`, header 7) and the equation table. On the
+/// V100 the header is followed by 15 25-byte variables and the 24-byte
+/// equations; the 1912.0 MHz clamp is the constant field (offset +11) of
+/// equation 14, which fixes the otherwise ambiguous table base.
+pub fn locate_vfe(image: &[u8]) -> Option<VfeLayout> {
+    const CLAMP_BITS: u32 = 1912.0f32.to_bits();
+    for offset in 0..image.len().saturating_sub(6) {
+        if image[offset] != 0x30 {
+            continue;
+        }
+        let header_size = usize::from(image[offset + 1]);
+        let var_size = usize::from(image[offset + 2]);
+        let var_count = usize::from(image[offset + 3]);
+        let entry_size = usize::from(image[offset + 4]);
+        let equation_count = usize::from(image[offset + 5]);
+        if !(4..=32).contains(&header_size)
+            || !(8..=64).contains(&var_size)
+            || !(1..=64).contains(&var_count)
+            || !(16..=64).contains(&entry_size)
+            || !(1..=256).contains(&equation_count)
+            || entry_size < 24
+        {
+            continue;
+        }
+        let Some(variables_offset) = offset.checked_add(header_size) else {
+            continue;
+        };
+        let Some(var_bytes) = var_size.checked_mul(var_count) else {
+            continue;
+        };
+        let Some(equations_offset) = variables_offset.checked_add(var_bytes) else {
+            continue;
+        };
+        let Some(equation_bytes) = entry_size.checked_mul(equation_count) else {
+            continue;
+        };
+        let Some(end) = equations_offset.checked_add(equation_bytes) else {
+            continue;
+        };
+        if end > image.len() {
+            continue;
+        }
+        let Some(clamp_at) = equations_offset
+            .checked_add(14 * entry_size)
+            .and_then(|v| v.checked_add(11))
+        else {
+            continue;
+        };
+        let Some(bytes) = image.get(clamp_at..clamp_at + 4) else {
+            continue;
+        };
+        if u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != CLAMP_BITS {
+            continue;
+        }
+        return Some(VfeLayout {
+            header_offset: offset,
+            variables_offset,
+            equations_offset,
+            var_size,
+            var_count,
+            entry_size,
+            equation_count,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -592,5 +727,105 @@ mod tests {
             ndiv_to_khz(STOCK_GPC_NDIV) / 1000,
             clocks.performance_max_mhz
         );
+    }
+
+    fn vfe_fixture() -> [u8; 0x1000] {
+        let mut image = [0u8; 0x1000];
+        let header = 0x40usize;
+        image[header..header + 6].copy_from_slice(&[0x30, 7, 25, 15, 24, 150]);
+        let variables = header + 7;
+        let base = variables + 25 * 15;
+        // Slot 0: quadratic on variable 14, µV output, the real voltage curve.
+        let slot0 = base;
+        image[slot0..slot0 + 3].copy_from_slice(&[1, 14, 0xff]);
+        for (offset, value) in [
+            (3usize, 1_025_000.0f32),
+            (7, 1_068_750.0),
+            (11, 1_139_843.8),
+            (15, -1_093.75),
+            (19, 0.0),
+        ] {
+            image[slot0 + offset..slot0 + offset + 4]
+                .copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        image[slot0 + 23] = 2;
+        // Slot 14: constant MHz 1912 clamp, unclamped min/max.
+        let slot14 = base + 14 * 24;
+        image[slot14..slot14 + 3].copy_from_slice(&[1, 0, 0xff]);
+        for (offset, value) in [
+            (3usize, -f32::MAX),
+            (7, f32::MAX),
+            (11, 1912.0),
+            (15, 0.0),
+            (19, 0.0),
+        ] {
+            image[slot14 + offset..slot14 + offset + 4]
+                .copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        image[slot14 + 23] = 1;
+        image
+    }
+
+    #[test]
+    fn locates_the_vfe_and_reads_the_clamp_and_voltage_equations() {
+        let image = vfe_fixture();
+        let layout = locate_vfe(&image).expect("VFE layout");
+        assert_eq!(layout.equation_count, 150);
+        assert_eq!(layout.entry_size, 24);
+        let clamp = layout.equation(&image, 14).expect("slot 14");
+        assert_eq!(
+            (clamp.kind, clamp.var, clamp.next, clamp.output),
+            (1, 0, 0xff, 1)
+        );
+        assert_eq!(clamp.min_bits, (-f32::MAX).to_bits());
+        assert_eq!(clamp.max_bits, f32::MAX.to_bits());
+        assert_eq!(clamp.constant_bits, 1912.0f32.to_bits());
+        let voltage = layout.equation(&image, 0).expect("slot 0");
+        assert_eq!(
+            (voltage.kind, voltage.var, voltage.next, voltage.output),
+            (1, 14, 0xff, 2)
+        );
+        assert_eq!(voltage.min_bits, 1_025_000.0f32.to_bits());
+        assert_eq!(voltage.max_bits, 1_068_750.0f32.to_bits());
+        assert_eq!(voltage.constant_bits, 1_139_843.8f32.to_bits());
+        assert_eq!(voltage.slope_bits, (-1_093.75f32).to_bits());
+    }
+
+    #[test]
+    fn vfe_search_rejects_short_or_unmarked_images() {
+        assert_eq!(locate_vfe(&[]), None);
+        assert_eq!(locate_vfe(&[0u8; 32]), None);
+        let mut image = vfe_fixture();
+        let clamp = locate_vfe(&image).expect("layout").equations_offset + 14 * 24 + 11;
+        image[clamp] ^= 0xff;
+        assert_eq!(locate_vfe(&image), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn parses_the_real_vfe_when_nv_rs_vbios_rom_is_set() {
+        let Ok(path) = std::env::var("NV_RS_VBIOS_ROM") else {
+            return;
+        };
+        let image = std::fs::read(path).expect("rom");
+        let vfe = locate_vfe(&image).expect("real ROM VFE");
+        assert_eq!(vfe.header_offset, 0x3200e);
+        assert_eq!(vfe.equations_offset, 0x3218c);
+        assert_eq!(vfe.equation_count, 150);
+        let clamp = vfe.equation(&image, 14).expect("slot 14");
+        assert_eq!(
+            (clamp.kind, clamp.var, clamp.next, clamp.output),
+            (1, 0, 0xff, 1)
+        );
+        assert_eq!(clamp.constant_bits, 1912.0f32.to_bits());
+        let voltage = vfe.equation(&image, 0).expect("slot 0");
+        assert_eq!(
+            (voltage.kind, voltage.var, voltage.next, voltage.output),
+            (1, 14, 0xff, 2)
+        );
+        assert_eq!(voltage.min_bits, 1_025_000.0f32.to_bits());
+        assert_eq!(voltage.max_bits, 1_068_750.0f32.to_bits());
+        assert_eq!(voltage.constant_bits, 1_139_843.8f32.to_bits());
+        assert_eq!(voltage.slope_bits, (-1_093.75f32).to_bits());
     }
 }
