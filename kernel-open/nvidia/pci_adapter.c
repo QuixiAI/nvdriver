@@ -387,6 +387,7 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
             } else if (pci_is_pcie(p->pdev)) {
                 u16 devsta = 0;
                 unsigned int poll;
+                int rc;
                 for (poll = 0; poll < 500; poll++) {
                     if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta) != 0)
                         break;
@@ -394,8 +395,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
                         break;
                     udelay(100);
                 }
-                if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta) == 0 &&
-                    (devsta & PCI_EXP_DEVSTA_TRPND) != 0) {
+                rc = pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta);
+                if (rc != 0) {
+                    error = -EIO;
+                } else if ((devsta & PCI_EXP_DEVSTA_TRPND) != 0) {
                     error = -EBUSY;
                 }
             }

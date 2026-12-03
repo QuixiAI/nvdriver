@@ -6063,6 +6063,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
+            default_space_id: 0,
         })
         .unwrap();
     // Exact lookup for GPU 0 must NOT return GPU 1's subdevice.
@@ -6091,6 +6092,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
+            default_space_id: 0,
         })
         .unwrap();
     assert_eq!(

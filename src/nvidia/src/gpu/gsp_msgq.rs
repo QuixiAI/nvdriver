@@ -857,8 +857,7 @@ impl SysmemGspQueue {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
             if n_elements > avail && self.statq_avail_620(io)? < n_elements {
-                self.rx_broken = true;
-                return Err(NvStatus(0x2f));
+                continue;
             }
             if n_elements > avail {
                 sync_read();
@@ -902,6 +901,9 @@ impl SysmemGspQueue {
             io.write32(NV_PGSP_MSGQ_TAIL_0, self.rx_read_ptr)?;
             let nvdm_type = nvdm_header_type(nvdm_hdr);
             return Ok(Some((nvdm_type, nvdm_size)));
+        }
+        if self.statq_avail_620(io)? == 0 {
+            return Ok(None);
         }
         self.rx_broken = true;
         Err(NvStatus(0x2f))
@@ -1084,9 +1086,11 @@ impl SysmemGspQueue {
             ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
                 .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
         let mut total_pages = 0u32;
+        let mut total_packets = 0u32;
         while let Some((_, chunk)) = count_splitter.next_chunk() {
             let pkt_total = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + chunk.len();
             total_pages = total_pages.saturating_add(pkt_total.div_ceil(MSG_PAGE_BYTES) as u32);
+            total_packets = total_packets.saturating_add(1);
         }
         if total_pages <= self.cmdq_count.saturating_sub(1)
             && self.cmdq_free_slots(shared_mem) < total_pages
@@ -1109,7 +1113,7 @@ impl SysmemGspQueue {
             ) {
                 Ok(_) => {}
                 Err((e, published)) => {
-                    if packets > 0 {
+                    if packets > 0 || (published && total_packets > 1) {
                         self.tx_broken = true;
                         return Err((e, true));
                     }
@@ -2140,5 +2144,192 @@ mod tests {
             ),
             Err(NvStatus(0x40))
         );
+    }
+
+    #[test]
+    fn r620_recv_retries_transient_short_head_and_skips_16_seen_without_poisoning() {
+        #[derive(Clone, Copy)]
+        struct SequenceIo {
+            cmd_head: u32,
+            cmd_tail: u32,
+            msg_heads: [u32; 4],
+            msg_head_idx: usize,
+            msg_tail: u32,
+        }
+        impl RegisterIo for SequenceIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => Ok(self.cmd_head),
+                    NV_PGSP_CMDQ_TAIL_0 => Ok(self.cmd_tail),
+                    NV_PGSP_MSGQ_HEAD_0 => {
+                        let v = self.msg_heads[self.msg_head_idx.min(self.msg_heads.len() - 1)];
+                        self.msg_head_idx = (self.msg_head_idx + 1).min(self.msg_heads.len() - 1);
+                        Ok(v)
+                    }
+                    NV_PGSP_MSGQ_TAIL_0 => Ok(self.msg_tail),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => self.cmd_head = value,
+                    NV_PGSP_MSGQ_TAIL_0 => self.msg_tail = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = SequenceIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_heads: [1, 1, 2, 2],
+            msg_head_idx: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
+
+        // Write a 2-page valid R620 record (mctp_payload_size = MSG_PAGE_BYTES + 32).
+        let rec_off = q.statq_off + q.statq_entry_off;
+        let mctp_size = MSG_PAGE_BYTES + 32;
+        wr_u32_le(&mut shared, rec_off, MCTP_MAGIC);
+        wr_u32_le(&mut shared, rec_off + 4, mctp_size as u32);
+        wr_u32_le(&mut shared, rec_off + 8, MCTP_HEADER_VERSION_1);
+        wr_u32_le(
+            &mut shared,
+            rec_off + 12,
+            mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+        );
+        wr_u32_le(&mut shared, rec_off + 16, 32);
+
+        // First two reads see avail=1 < 2, third sees avail=2 -> succeeds without rx_broken.
+        let got = q
+            .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {})
+            .unwrap();
+        assert_eq!(got, Some((NVDM_TYPE_RM_RPC, 32)));
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 2);
+
+        // Exactly 16 MCTP_MAGIC_SEEN records consumed -> queue empty -> Ok(None), NOT rx_broken!
+        let mut dummy_io = DummyIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 18,
+            msg_tail: 2,
+        };
+        for slot in 2..18u32 {
+            let off = q.statq_off
+                + q.statq_entry_off
+                + ((slot % q.statq_count) as usize) * MSG_PAGE_BYTES;
+            wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
+            wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+            wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+            wr_u32_le(
+                &mut shared,
+                off + 12,
+                mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+            );
+            wr_u32_le(&mut shared, off + 16, 0);
+        }
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
+            Ok(None)
+        );
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 18);
+
+        // Queue remains usable afterwards, whereas 17 SEEN records (non-empty after budget) poisons RX.
+        dummy_io.msg_head = 18 + 17;
+        for slot in 18..(18 + 17u32) {
+            let off = q.statq_off
+                + q.statq_entry_off
+                + ((slot % q.statq_count) as usize) * MSG_PAGE_BYTES;
+            wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
+            wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+            wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+            wr_u32_le(
+                &mut shared,
+                off + 12,
+                mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+            );
+            wr_u32_le(&mut shared, off + 16, 0);
+        }
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert!(q.rx_broken);
+    }
+
+    #[test]
+    fn r580_split_request_marks_tx_broken_when_first_fragment_doorbell_fails() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq(&mut shared).unwrap();
+
+        // 1. Single-fragment doorbell failure: published=true, tx_broken stays false.
+        let single_err = q
+            .send_fragmented_580_tracked(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &[0x11u8; 64],
+                0,
+                256,
+                || Err(NvStatus(0x0f)),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(single_err, (NvStatus(0x0f), true));
+        assert!(!q.tx_broken);
+
+        // 2. Multi-fragment pre-publication failure (queue full): published=false, tx_broken=false.
+        q.init_cmdq(&mut shared).unwrap();
+        q.tx_write_ptr = q.cmdq_count - 2;
+        let pre_err = q
+            .send_fragmented_580_tracked(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &[0x22u8; 600],
+                0,
+                256,
+                || Ok(()),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(pre_err, (NvStatus(0x1a), false));
+        assert!(!q.tx_broken);
+
+        // 3. Multi-fragment first-fragment doorbell failure: published=true AND tx_broken=true!
+        q.init_cmdq(&mut shared).unwrap();
+        let split_err = q
+            .send_fragmented_580_tracked(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &[0x33u8; 600],
+                0,
+                256,
+                || Err(NvStatus(0x0f)),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(split_err, (NvStatus(0x0f), true));
+        assert!(q.tx_broken);
     }
 }

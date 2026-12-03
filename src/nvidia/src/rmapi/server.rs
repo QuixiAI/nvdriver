@@ -403,14 +403,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_owner(handle) == Some(caller.owner)
     }
-    /// Invokes `f` for every client handle allocated through `owner`.
-    pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
-        for client in self.clients.iter().flatten() {
-            if client.owner == owner {
-                f(client.handle);
-            }
-        }
-    }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
     /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the

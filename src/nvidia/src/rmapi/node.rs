@@ -5092,7 +5092,10 @@ mod version_negotiation_tests {
                 watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
                 va_mode: 0,
                 va_plain: false,
-                ctx_dma_offset: 0,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
             })
             .unwrap();
 

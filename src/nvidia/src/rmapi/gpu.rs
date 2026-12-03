@@ -4742,18 +4742,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             })
             .and_then(|entry| entry.default_pdb)
     }
-    /// Returns the first `Subdevice` handle belonging to `(client, gpu_id)`.
-    pub fn first_subdevice_for_gpu(&self, client: u32, gpu_id: u32) -> Option<u32> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|e| {
-                e.client == client
-                    && e.kind == Kind::Subdevice
-                    && (gpu_id == 0 || e.gpu_id == gpu_id)
-            })
-            .map(|e| e.handle)
-    }
     /// The page directory recorded for an address space (`None`: none, or no such space).
     pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.spaces

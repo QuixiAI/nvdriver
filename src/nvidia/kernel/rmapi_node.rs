@@ -1207,6 +1207,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
+            default_space_id: 0,
         });
     }
 }
@@ -1264,17 +1265,6 @@ pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.mark_client_free_pending(client);
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_client_free(client: u32) {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_client(client);
-            (&mut *ptr).classes.remove_client(client);
         }
     }
 }
@@ -3436,6 +3426,83 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_gsp_compute_map<const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<R, A>,
+    client: u32,
+    dma: u32,
+    handle: u32,
+    gpu_id: u32,
+    space_pdb: u64,
+    va: u64,
+    map_st: nv_rs_abi::NvStatus,
+    map_unconfirmed: bool,
+    mut unmap_fn: impl FnMut(u32, u64, u64, u64) -> nv_rs_abi::NvStatus,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    if map_st == nv_rs_abi::NvStatus::OK {
+        match classes.record_dma_map(nv_rs_core::rmapi::gpu::DmaMapRecord {
+            client,
+            dma,
+            memory: handle,
+            resolved_mem: handle,
+            gpu: gpu_id,
+            space_pdb,
+            va,
+            size: 0x1000,
+            phys_gpu: gpu_id,
+            phys_size: 0x1000,
+            phys_backing: None,
+            pending_cleanup: false,
+        }) {
+            Ok(_) => Ok(()),
+            Err(rec_st) => {
+                let undo = unmap_fn(gpu_id, space_pdb, va, 0x1000);
+                classes.cancel_dma_map(client, dma, va);
+                if undo != nv_rs_abi::NvStatus::OK {
+                    let _ = classes.record_dma_map(nv_rs_core::rmapi::gpu::DmaMapRecord {
+                        client: 0,
+                        dma: 0,
+                        memory: 0,
+                        resolved_mem: 0,
+                        gpu: gpu_id,
+                        space_pdb,
+                        va,
+                        size: 0x1000,
+                        phys_gpu: gpu_id,
+                        phys_size: 0x1000,
+                        phys_backing: None,
+                        pending_cleanup: true,
+                    });
+                    Err(undo)
+                } else {
+                    Err(rec_st)
+                }
+            }
+        }
+    } else {
+        classes.cancel_dma_map(client, dma, va);
+        if map_unconfirmed {
+            let _ = classes.record_dma_map(nv_rs_core::rmapi::gpu::DmaMapRecord {
+                client: 0,
+                dma: 0,
+                memory: 0,
+                resolved_mem: 0,
+                gpu: gpu_id,
+                space_pdb,
+                va,
+                size: 0x1000,
+                phys_gpu: gpu_id,
+                phys_size: 0x1000,
+                phys_backing: None,
+                pending_cleanup: true,
+            });
+        }
+        Err(map_st)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 unsafe fn execute_gsp_compute_map(node: *mut Node, caller: &Caller, top: &mut [u8]) -> bool {
     unsafe {
         let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
@@ -3517,6 +3584,7 @@ unsafe fn execute_gsp_compute_map(node: *mut Node, caller: &Caller, top: &mut [u
             {
                 st = r_st;
             } else {
+                crate::gsp_bringup::clear_last_map_unconfirmed(gpu_id);
                 st = crate::gsp_bringup::map_vram_in_pdb(
                     gpu_id,
                     space_pdb,
@@ -3525,39 +3593,28 @@ unsafe fn execute_gsp_compute_map(node: *mut Node, caller: &Caller, top: &mut [u
                     0x1000,
                     0x0f, // NV_MMU_PTE_KIND_SMSKED_MESSAGE
                 );
-                if st == nv_rs_abi::NvStatus::OK {
-                    match (&mut *node).classes.record_dma_map(
-                        nv_rs_core::rmapi::gpu::DmaMapRecord {
-                            client,
-                            dma,
-                            memory: handle,
-                            resolved_mem: handle,
-                            gpu: gpu_id,
-                            space_pdb,
-                            va,
-                            size: 0x1000,
-                            phys_gpu: gpu_id,
-                            phys_size: 0x1000,
-                            phys_backing: None,
-                            pending_cleanup: false,
-                        },
-                    ) {
-                        Ok(_) => {
-                            let va_b = va.to_le_bytes();
-                            top[0x30..0x38].copy_from_slice(&va_b);
-                        }
-                        Err(rec_st) => {
-                            let undo =
-                                crate::gsp_bringup::unmap_in_pdb(gpu_id, space_pdb, va, 0x1000);
-                            st = if undo != nv_rs_abi::NvStatus::OK {
-                                undo
-                            } else {
-                                rec_st
-                            };
-                        }
+                let map_unconfirmed = st != nv_rs_abi::NvStatus::OK
+                    && crate::gsp_bringup::take_last_map_unconfirmed(gpu_id);
+                let res = finish_gsp_compute_map(
+                    &mut (*node).classes,
+                    client,
+                    dma,
+                    handle,
+                    gpu_id,
+                    space_pdb,
+                    va,
+                    st,
+                    map_unconfirmed,
+                    |g, p, v, s| crate::gsp_bringup::unmap_in_pdb(g, p, v, s),
+                );
+                match res {
+                    Ok(()) => {
+                        let va_b = va.to_le_bytes();
+                        top[0x30..0x38].copy_from_slice(&va_b);
                     }
-                } else {
-                    (&mut *node).classes.cancel_dma_map(client, dma, va);
+                    Err(err_st) => {
+                        st = err_st;
+                    }
                 }
             }
         }
@@ -4422,6 +4479,7 @@ unsafe fn retry_retained_gsp_clients(node: *mut Node) {
                 if crate::gsp_bringup::client_active_on_any_session_or_dma_retained(client) {
                     continue;
                 }
+                crate::gsp_bringup::remove_client_tracking(client);
                 if (&mut *node).close_client_full(
                     &mut KernelOs,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -5370,5 +5428,171 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_copy_custom_comms(
         let n = (&*node).gpu_nice.copy_custom_desktop_comms(dst);
         ptr::write(out.add(n), 0);
         n
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod compute_map_rollback_tests {
+    extern crate std;
+    use super::finish_gsp_compute_map;
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::rmapi::gpu::{DmaMapRecord, GpuClasses};
+    use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
+    use std::vec::Vec;
+
+    struct TestAlloc;
+    struct TestSlots<T>(Vec<Option<T>>);
+    struct TestVec<T>(Vec<T>);
+
+    impl<T> SlotStorage<T> for TestSlots<T> {
+        const EMPTY: Self = Self(Vec::new());
+        fn as_slice(&self) -> &[Option<T>] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+            &mut self.0
+        }
+        fn push_none(&mut self) -> Option<usize> {
+            let idx = self.0.len();
+            self.0.push(None);
+            Some(idx)
+        }
+    }
+
+    impl<T> VecStorage<T> for TestVec<T> {
+        const EMPTY: Self = Self(Vec::new());
+        fn as_slice(&self) -> &[T] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [T] {
+            &mut self.0
+        }
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+        fn try_push(&mut self, value: T) -> bool {
+            self.0.push(value);
+            true
+        }
+    }
+
+    impl RmAlloc for TestAlloc {
+        type Slots<T> = TestSlots<T>;
+        type Vec<T> = TestVec<T>;
+    }
+
+    #[test]
+    fn finish_gsp_compute_map_retains_va_when_rollback_unconfirmed() {
+        let mut classes = GpuClasses::<8, TestAlloc>::new();
+        let client = 0xc1d0_0001u32;
+        let dma = 0x0002_0001u32;
+        let handle = 0x00c0_0001u32;
+        let gpu_id = 0x0007_0000u32;
+        let space_pdb = 0x0010_0000u64;
+
+        let va1 = classes.alloc_dma_va(gpu_id, space_pdb, 0x1000, 0x1_0000);
+        classes
+            .reserve_dma_map(client, dma, handle, gpu_id, space_pdb, va1, 0x1000)
+            .unwrap();
+
+        // Map fails with unconfirmed rollback -> VA stays reserved in pending_cleanup.
+        let res = finish_gsp_compute_map(
+            &mut classes,
+            client,
+            dma,
+            handle,
+            gpu_id,
+            space_pdb,
+            va1,
+            NvStatus(0x65),
+            true,
+            |_, _, _, _| NvStatus::OK,
+        );
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert_ne!(
+            classes.alloc_dma_va(gpu_id, space_pdb, 0x1000, 0x1_0000),
+            va1
+        );
+        assert_eq!(
+            classes.reserve_dma_map(client, dma, handle, gpu_id, space_pdb, va1, 0x1000),
+            Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT)
+        );
+
+        // Confirmed rollback cancels the reservation so va2 can be reused.
+        let va2 = classes.alloc_dma_va(gpu_id, space_pdb, 0x1000, 0x1_0000);
+        classes
+            .reserve_dma_map(client, dma, handle, gpu_id, space_pdb, va2, 0x1000)
+            .unwrap();
+        let res2 = finish_gsp_compute_map(
+            &mut classes,
+            client,
+            dma,
+            handle,
+            gpu_id,
+            space_pdb,
+            va2,
+            NvStatus(0x65),
+            false,
+            |_, _, _, _| NvStatus::OK,
+        );
+        assert_eq!(res2, Err(NvStatus(0x65)));
+        assert_eq!(
+            classes.alloc_dma_va(gpu_id, space_pdb, 0x1000, 0x1_0000),
+            va2
+        );
+    }
+
+    #[test]
+    fn finish_gsp_compute_map_retains_va_when_record_fails_and_unmap_fails() {
+        let mut classes = GpuClasses::<8, TestAlloc>::new();
+        let client = 0xc1d0_0001u32;
+        let dma = 0x0002_0001u32;
+        let handle = 0x00c0_0001u32;
+        let gpu_id = 0x0007_0000u32;
+        let space_pdb = 0x0010_0000u64;
+        let va = 0x40_0000_0000u64;
+
+        // First insert an overlapping active mapping at `va` under another handle so
+        // `record_dma_map(pending_cleanup: false)` for `(client, dma, va)` fails with
+        // INVALID_ARGUMENT while `pending_cleanup: true` still records the failed unmap.
+        classes
+            .record_dma_map(DmaMapRecord {
+                client,
+                dma: dma + 1,
+                memory: handle,
+                resolved_mem: handle,
+                gpu: gpu_id,
+                space_pdb,
+                va,
+                size: 0x1000,
+                phys_gpu: gpu_id,
+                phys_size: 0x1000,
+                phys_backing: None,
+                pending_cleanup: false,
+            })
+            .unwrap();
+
+        let mut unmap_called = false;
+        let res = finish_gsp_compute_map(
+            &mut classes,
+            client,
+            dma,
+            handle,
+            gpu_id,
+            space_pdb,
+            va,
+            NvStatus::OK,
+            false,
+            |_, _, _, _| {
+                unmap_called = true;
+                NvStatus(0x65)
+            },
+        );
+        assert!(unmap_called);
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert_ne!(
+            classes.alloc_dma_va(gpu_id, space_pdb, 0x1000, 0x1_0000),
+            va
+        );
     }
 }
