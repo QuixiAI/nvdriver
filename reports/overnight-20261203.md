@@ -57,7 +57,7 @@ the unit `0x0e/0x0d/0x14` commands between #39 and #259.
 
 `tools/validate_all.sh --offline` with the project toolchain: all PASS,
 **1334 tests, 0 failed**, 3 expected SKIPs. Module
-`716591f2b7f81d47d3e9ab03a6ab1ee8c10d5b5696d69f7f917ca8278b4f4358`.
+`c9c4b584e1bca7adf60746ef90565b82db841f17707c5dc6e85da34800b08619`.
 
 Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
 1,668,320,394 bytes, 0 SHA256 mismatches.

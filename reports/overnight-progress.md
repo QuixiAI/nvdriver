@@ -19,7 +19,7 @@ Done today:
 - Perf classes corrected to `0x1c,0x1b,0x19,0x1a`; class map for 105
   groups; THERM/CLK surfaces documented; INIT node callbacks resolved.
 - Gate: 1331 tests / 0 failed, module
-  `716591f2b7f81d47d3e9ab03a6ab1ee8c10d5b5696d69f7f917ca8278b4f4358`.
+  `c9c4b584e1bca7adf60746ef90565b82db841f17707c5dc6e85da34800b08619`.
 - Backup `/v/backups/voyager-stack-20261203-2109` (1.6 G, mirrored).
 
 ## Next
@@ -44,7 +44,7 @@ Done today:
   `0x0d` func 0xa, with byte-exact tests. The CLK domain bytes 5/6 match
   the trace's two #35/#36 commands.
 - Gate: **1334 tests / 0 failed**, module
-  `716591f2b7f81d47d3e9ab03a6ab1ee8c10d5b5696d69f7f917ca8278b4f4358`.
+  `c9c4b584e1bca7adf60746ef90565b82db841f17707c5dc6e85da34800b08619`.
 - Still missing: THERM func 3 (#23), CLK func 0x0b (#258).
 
 ## 22:05 UTC — builder sweep
@@ -64,6 +64,12 @@ Done today:
   the stock three SETs. Tests pin 737,500/756,250/768,750.
 - Raw-ROM `Bit 'P'` slots are packed, not u32 pointers; recorded as a
   negative in `therm-clock-init.md`.
+
+## 23:50 UTC — sanity step + gate
+
+- Func-5 sanity now carries the first ramp step (737,500 uV), matching
+  #257 before #259.
+- Gate: **1334 tests / 0 failed**, module `c9c4b584...`.
 
 ## Next
 
