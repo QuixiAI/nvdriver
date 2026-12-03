@@ -232,6 +232,13 @@ static void nv_rs_semsurf_drain_waits(struct nv_rs_drm_gem_object *ctx)
             }
         }
     } while (progressed);
+    /* If close() ran while a wait callback was in flight, reap any disarmed waits now. */
+    if (ctx->sem_closing) {
+        list_for_each_entry_safe(w, wtmp, &ctx->sem_waits, link) {
+            if (!w->cb_armed)
+                list_move_tail(&w->link, &done_waits);
+        }
+    }
     nv_rs_semsurf_collect_signaled_locked(ctx, &done_fences);
     spin_unlock_irqrestore(&ctx->sem_lock, flags);
 
