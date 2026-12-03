@@ -563,3 +563,37 @@ Port order, now backed by the handler set:
 3. `_nv053004rm` client loop over the `PMU+0x18d8` list (next pointer `+0x88`,
    vtable `+0x68`);
 4. only then the VOLT groups, LOAD and SET (the existing writers).
+
+## 2026-12-03 public cross-check
+
+Checked the finding against public sources:
+
+- **Unit `0x13` is PERF** — confirmed. The newer nvgpu PMU ABI defines
+  `PMU_UNIT_PERF = 0x13`; the GB202 control-logic REA (loong0x00.com,
+  2026-07-25) shows both the RM message bytes `00 13` and the converted
+  Falcon queue header `{unit_id=0x13, size=0x10, ctrl=0, seq=0}`
+  (`RM_FLCN_QUEUE_HDR` from the public R610 `flcnifcmn.h`). This matches the
+  task-stack fix in `4d00624`.
+- **Queue model** — confirmed. Nouveau `nvfw/pmu.h` has
+  `NV_PMU_UNIT_INIT 0x07`, `NV_PMU_UNIT_ACR 0x0a`, and the init message
+  carries `queue_info[5]` (size/offset/index) plus the sw-managed area;
+  `nvkm/subdev/pmu/gm20b.c` initializes HPQ=0, LPQ=1, MSGQ=4 from it. The
+  nvswitch `flcnqueue_fb_nvswitch.c` header states queues are always
+  allocated in the **Super Surface in FB**.
+- **Transport envelope** — consistent. Our `request[0]` queue/flags byte,
+  `request[1]` unit and the command-element header mirror the public
+  message → `RM_FLCN_QUEUE_HDR` conversion (unit moves to header byte 0).
+- **Halt signature** — corroborated as a real PMU crash: a public RTX 2060
+  "PMU HALTED" log shows `EXCI 0x11`, `CPUCTL 0x50`, `IRQSTAT 0x11` — the
+  same values we read (`0x10a100 = 0x50`). Per the Falcon EXCI layout the
+  value decodes as EXPC=0x11 / EXCAUSE=0 (TRAP0), not an instruction fault;
+  the PC we log is a separate register (`0x10a20c`). Treat EXCI 0x11 as a
+  firmware assertion/crash signature.
+- **Not public**: `unit 0x0e = VOLT` (our evidence is the OEM constructor
+  `obj+0xa0 = 0x0e` and the `0e 00 03` LOAD envelope), the driver-side
+  constructor/client-list split, and the super-surface offsets
+  `0x1e4b50/0x1e5360/0x1e5770`. Those remain OEM-REA facts.
+
+The public data therefore supports the transport/unit model but does not
+provide a shortcut around the OBJVOLT construction; the port order above
+stands.
