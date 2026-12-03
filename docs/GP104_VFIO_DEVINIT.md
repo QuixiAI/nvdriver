@@ -44,8 +44,10 @@ recovery decision after any consumed attempt.
 
 ## Offline validation
 
-Run the core suite, the exact captured ROM fixture, and the module
-static gate through `make modules` on a matching kernel.
+Before launching on hardware, pass the full `tools/validate_all.sh`
+gate on the exact revision in a quiet tree. Also run the board-specific
+captured ROM fixture and the module static gate through `make modules`
+on the matching kernel. The focused checks below can be run separately.
 
     cargo test --offline -p nv-rs-core
     NV_RS_P104_BOARD_ROM=/absolute/path/to/board.rom cargo test --offline -p nv-rs-core gpu::gp104_devinit::tests::p104_board_rom_offline -- --ignored --exact
@@ -77,9 +79,12 @@ operator must independently verify IOMMU group isolation, group
 membership and absence of other users before invoking it.
 The launcher preserves the three-port q35 topology from the stock
 control, uses the matching host kernel and stages the pinned module.
-It needs KVM, access to the VFIO group, sudo -n for the QEMU command,
-and the existing read-only /usr share for guest Python. No ROM file
-override is supplied. The live PROM must pass the driver's hash check.
+It needs KVM, access to the VFIO group, and the existing read-only
+`/usr` share for guest Python. Before using the one-use launcher,
+verify noninteractive authorization for the generated command
+`sudo -n /usr/bin/timeout -k 5s 90s /absolute/path/qemu-system-x86_64 ...`.
+The launcher supplies no ROM override. The live PROM must pass the
+driver's hash check.
 
 The inspect image sends only inspect. The run-once image repeats
 inspect in its own guest and proceeds only after a new successful

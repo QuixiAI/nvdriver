@@ -50,7 +50,7 @@ mod adapter_start {
 use core::{ffi::c_void, mem::MaybeUninit, ptr};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Barrier, Mutex,
+    mpsc, Arc, Mutex,
 };
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 unsafe extern "C" {
@@ -78,12 +78,19 @@ static REGISTERS: Mutex<Registers> = Mutex::new(Registers {
 });
 
 unsafe extern "C" {
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn mock_pci_read32(pci: *mut c_void, offset: u64, out: *mut u32) -> i32;
     fn mock_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, out: *mut u32) -> i32 {
+    if pci.is_null() || out.is_null() {
+        return -22;
+    }
+    if unsafe { nv_rs_pci_is_removed(pci) } {
+        return -19;
+    }
     let value = match offset {
         POST => nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT,
         CSTATUS => 0x208, // exact P104 post-DEVINIT measurement
@@ -96,6 +103,12 @@ unsafe extern "C" fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, out: *mut u
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32 {
+    if pci.is_null() {
+        return -22;
+    }
+    if unsafe { nv_rs_pci_is_removed(pci) } {
+        return -19;
+    }
     if offset != WPR {
         return unsafe { mock_pci_write32(pci, offset, value) };
     }
@@ -411,22 +424,35 @@ fn acquired_worker_lease_outlives_unpublication_and_base_release() {
     let mut p = Prepared::new();
     assert_eq!(p.publish(), 0);
     let key = p.key;
-    let acquired = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let (a, b) = (acquired.clone(), release.clone());
-    let worker = std::thread::spawn(move || {
-        let lease = unsafe { registry::acquire(key) }.unwrap();
-        a.wait();
-        b.wait();
-        assert_eq!(lease.identity(), Err(-19));
-        drop(lease);
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = scope.spawn(move || {
+            let lease = unsafe { registry::acquire(key) };
+            if ready_tx
+                .send(lease.as_ref().map(|_| ()).map_err(|&err| err))
+                .is_err()
+            {
+                return;
+            }
+            if let Ok(lease) = lease
+                && release_rx.recv().is_ok()
+            {
+                assert_eq!(lease.identity(), Err(-19));
+            }
+        });
+        ready_rx
+            .recv()
+            .expect("worker exited before reporting acquisition")
+            .unwrap();
+        p.remove();
+        assert_eq!(p.destroyed.load(Ordering::SeqCst), 0);
+        assert!(unsafe { registry::acquire(key) }.is_err());
+        release_tx
+            .send(())
+            .expect("worker exited before retirement");
+        worker.join().unwrap();
     });
-    acquired.wait();
-    p.remove();
-    assert_eq!(p.destroyed.load(Ordering::SeqCst), 0);
-    assert!(unsafe { registry::acquire(key) }.is_err());
-    release.wait();
-    worker.join().unwrap();
     assert_eq!(p.destroyed.load(Ordering::SeqCst), 1);
     assert_eq!(unsafe { fixture_module_pins() }, 0);
 }
@@ -636,28 +662,66 @@ fn private_retirement_rejects_new_leases_and_drains_an_in_flight_lease() {
     assert_eq!(private.reserve_private(), 0);
     let key = private.key;
     let pci = private.pci as usize;
-    let acquired = Arc::new(Barrier::new(2));
-    let retired = Arc::new(Barrier::new(2));
-    let (a, r) = (acquired.clone(), retired.clone());
-    let worker = std::thread::spawn(move || {
-        let pci = pci as *mut c_void;
-        let lease = unsafe { registry::acquire_private(key, pci) }.unwrap();
-        a.wait();
-        r.wait();
-        assert_eq!(lease.identity(), Err(-19));
-        assert_eq!(
-            unsafe { registry::acquire_private(key, pci) }.err(),
-            Some(-19)
-        );
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (retired_tx, retired_rx) = mpsc::channel();
+        let worker = scope.spawn(move || {
+            let pci = pci as *mut c_void;
+            let lease = unsafe { registry::acquire_private(key, pci) };
+            if ready_tx
+                .send(lease.as_ref().map(|_| ()).map_err(|&err| err))
+                .is_err()
+            {
+                return;
+            }
+            if let Ok(lease) = lease
+                && retired_rx.recv().is_ok()
+            {
+                assert_eq!(lease.identity(), Err(-19));
+                assert_eq!(
+                    unsafe { registry::acquire_private(key, pci) }.err(),
+                    Some(-19)
+                );
+            }
+        });
+        ready_rx
+            .recv()
+            .expect("worker exited before reporting acquisition")
+            .unwrap();
+        private.remove();
+        assert_eq!(private.destroyed.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { fixture_module_pins() }, 1);
+        retired_tx
+            .send(())
+            .expect("worker exited before retirement");
+        worker.join().unwrap();
     });
-    acquired.wait();
-    private.remove();
-    assert_eq!(private.destroyed.load(Ordering::SeqCst), 0);
-    assert_eq!(unsafe { fixture_module_pins() }, 1);
-    retired.wait();
-    worker.join().unwrap();
     assert_eq!(private.destroyed.load(Ordering::SeqCst), 1);
     assert_eq!(unsafe { fixture_module_pins() }, 0);
+}
+
+#[test]
+fn gp104_register_overrides_reject_a_removed_pci_lease() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let p = Prepared::new_kind(true);
+    unsafe {
+        let mut sample = 0;
+        assert_eq!(nv_rs_pci_read32(p.pci, CSTATUS, &mut sample), 0);
+        assert_eq!(sample, 0x208);
+        fixture_pci_remove(p.pci);
+        for offset in [POST, CSTATUS, WPR] {
+            sample = u32::MAX;
+            assert_eq!(nv_rs_pci_read32(p.pci, offset, &mut sample), -19);
+            assert_eq!(sample, u32::MAX);
+        }
+        let (selector, count) = {
+            let regs = REGISTERS.lock().unwrap();
+            (regs.selector, regs.select_count)
+        };
+        assert_eq!(nv_rs_pci_write32(p.pci, WPR, selector ^ 1), -19);
+        let regs = REGISTERS.lock().unwrap();
+        assert_eq!((regs.selector, regs.select_count), (selector, count));
+    }
 }
 
 #[test]

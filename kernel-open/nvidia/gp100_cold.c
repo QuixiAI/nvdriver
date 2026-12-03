@@ -141,7 +141,7 @@ static bool target_matches(struct pci_dev *pdev)
 
 static bool link_usable(struct pci_dev *pdev)
 {
-    return !pci_dev_is_disconnected(pdev) && !pci_channel_offline(pdev) &&
+    return READ_ONCE(pdev->error_state) == pci_channel_io_normal &&
            pdev->current_state == PCI_D0;
 }
 

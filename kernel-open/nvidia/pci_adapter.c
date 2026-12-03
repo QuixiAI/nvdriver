@@ -93,9 +93,19 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
 }
+/* Match the PCI core's permanent-disconnect predicate on older headers too.
+ * A frozen channel is recoverable and must not retire the PCI wrapper. */
+static bool nv_rs_pci_device_disconnected(struct pci_dev *pdev)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    return pci_dev_is_disconnected(pdev);
+#else
+    return READ_ONCE(pdev->error_state) == pci_channel_io_perm_failure;
+#endif
+}
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
-    return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
+    return !p || READ_ONCE(p->removed) || nv_rs_pci_device_disconnected(p->pdev);
 }
 int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes)
 {
@@ -469,7 +479,7 @@ int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
         target = pci_get_domain_bus_and_slot((int)domain, bus,
                                              PCI_DEVFN(slot, function));
         if (target) {
-            *present = !pci_dev_is_disconnected(target);
+            *present = !nv_rs_pci_device_disconnected(target);
             pci_dev_put(target);
         }
     }
@@ -491,7 +501,7 @@ int nv_rs_pci_read_config32(struct nv_rs_pci *p, u32 domain, u32 bus,
     if (nv_rs_pci_is_removed(p)) { error = -ENODEV; goto unlock; }
     target = pci_get_domain_bus_and_slot((int)domain, bus, PCI_DEVFN(slot, function));
     if (!target) { error = -ENOENT; goto unlock; }
-    if (pci_dev_is_disconnected(target)) error = -ENODEV;
+    if (nv_rs_pci_device_disconnected(target)) error = -ENODEV;
     else if (pci_read_config_dword(target, offset, &result) != PCIBIOS_SUCCESSFUL)
         error = -EIO;
     else *value = result;
