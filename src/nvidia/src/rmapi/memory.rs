@@ -37,6 +37,14 @@ pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
 /// 0xc361 `VOLTA_USERMODE_A`: BAR0+0x810000 (64 KiB write-only doorbell region; `_nv059710rm`).
 pub const CLASS_USERMODE: u32 = 0xc361;
+/// 0xc461 `TURING_USERMODE_A`: BAR0+0xbb0000 (`NV_VIRTUAL_FUNCTION`, 64 KiB).
+pub const CLASS_USERMODE_TURING: u32 = 0xc461;
+/// 0xc561 `AMPERE_USERMODE_A`: BAR0+0xbb0000 (`NV_VIRTUAL_FUNCTION`, 64 KiB).
+pub const CLASS_USERMODE_AMPERE: u32 = 0xc561;
+/// 0xc661 `HOPPER_USERMODE_A`: BAR0+0xbb0000 (`NV_VIRTUAL_FUNCTION`, 64 KiB).
+pub const CLASS_USERMODE_HOPPER: u32 = 0xc661;
+/// 0xc761 `BLACKWELL_USERMODE_A`: BAR0+0xbb0000 (`NV_VIRTUAL_FUNCTION`, 64 KiB, `clc761.h`).
+pub const CLASS_USERMODE_BLACKWELL: u32 = 0xc761;
 /// 0x90e6 `GF100_SUBDEVICE_MASTER`: BAR0+0 (4 KiB read-only PMC page; `_nv029257rm`).
 pub const CLASS_SUBDEVICE_MASTER: u32 = 0x90e6;
 /// `NV_MEMORY_ALLOCATION_PARAMS`.
@@ -1247,10 +1255,18 @@ pub trait OsMemory {
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    /// `tag` carries the RM object handle for evict diagnostics (L-4).
+    fn flush_gpu_cache(&mut self, gpu: u32, tag: u32) -> bool;
+    /// Records `pages` 4 KiB pages quarantined because GPU L2 sysmem eviction failed (L-1).
+    fn note_quarantined_pages(&mut self, _gpu: u32, _pages: u64) {}
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
+        None
+    }
+    /// `osGetSecurityToken` of the calling process (effective uid, thread-group id), for
+    /// the share-policy rules of `NV_ESC_RM_DUP_OBJECT`; `None` when unknown.
+    fn caller_identity(&self) -> Option<crate::rmapi::server::CallerIdentity> {
         None
     }
     /// Hardware: a CPU mapping of video memory through BAR1 (`kbusMapFbAperture`); the
@@ -1264,6 +1280,10 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus>;
     /// Hardware: the end of such a mapping.
     fn unmap_video(&mut self, gpu: u32, address: u64);
+    /// The video memory `[offset, offset + bytes)` of `gpu` (the offset `map_video` takes)
+    /// was freed: every user mapping of it is revoked (`nv_revoke_gpu_mappings`), so it can
+    /// be handed to another owner. Hosts without user mappings do nothing.
+    fn revoke_video(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
     /// IO mapping context to `descriptor` (the device-node file).
@@ -1344,7 +1364,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32, _: u32) -> bool {
+        true
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -1414,11 +1436,20 @@ pub struct Mapping {
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoPin {
+    gpu: u32,
+    offset: u64,
+    bytes: u64,
+    pins: u32,
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     pub mappings: Slab<Mapping, 0, A>,
     scratch: DynVec<Extent, A>,
+    video_pins: DynVec<VideoPin, A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1433,6 +1464,7 @@ impl<A: RmAlloc> Table<A> {
             objects: Slab::new(),
             mappings: Slab::new(),
             scratch: DynVec::new(),
+            video_pins: DynVec::new(),
         }
     }
     /// Allocates a video-memory extent in O(N log N) using `self.scratch`.
@@ -1512,6 +1544,35 @@ impl<A: RmAlloc> Table<A> {
             })
             .and_then(Option::take)
     }
+    /// Returns `true` if any remaining live memory handle still references the same
+    /// OS system-page token, pinned user-page lock, or GPU VRAM region, preventing UAF
+    /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` alias.
+    pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
+        self.objects
+            .iter()
+            .flatten()
+            .any(|obj| match (backing, obj.backing) {
+                (Backing::System { pages: a, .. }, Backing::System { pages: b, .. }) => {
+                    a != 0 && a == b
+                }
+                (Backing::UserPages { lock: a, .. }, Backing::UserPages { lock: b, .. }) => {
+                    a != 0 && a == b
+                }
+                (
+                    Backing::Video {
+                        offset: a,
+                        bytes: ab,
+                        ..
+                    },
+                    Backing::Video {
+                        offset: b,
+                        bytes: bb,
+                        ..
+                    },
+                ) => obj.gpu == gpu && a == b && ab == bb,
+                _ => false,
+            })
+    }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
     pub fn drop_orphans(&mut self, client: u32, space: u32) {
@@ -1525,6 +1586,15 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
+    /// Whether a client object (a duplicate) still names the video memory at `offset` of
+    /// `gpu`; a channel's orphaned USERD frames (handle 0) do not count.
+    pub fn video_held(&self, gpu: u32, offset: u64) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.gpu == gpu
+                && object.handle != 0
+                && matches!(object.backing, Backing::Video { offset: base, .. } if base == offset)
+        })
+    }
     /// Forgets the video memory range at `offset` that no object holds any more (the
     /// frames a channel kept for its USERD after their object was freed).
     pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
@@ -1537,6 +1607,58 @@ impl<A: RmAlloc> Table<A> {
                 *slot = None;
             }
         }
+    }
+    /// Increments an external UVM/dup pin on a local video-memory extent `(gpu, offset)`.
+    pub fn pin_video(&mut self, gpu: u32, offset: u64) -> bool {
+        for pin in self.video_pins.as_mut_slice() {
+            if pin.gpu == gpu && pin.offset == offset && pin.pins > 0 {
+                pin.pins = pin.pins.saturating_add(1);
+                return true;
+            }
+        }
+        let Some(bytes) = self.objects.iter().flatten().find_map(|object| match object.backing {
+            Backing::Video { offset: base, bytes, .. } if object.gpu == gpu && base == offset => {
+                Some(bytes)
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        for pin in self.video_pins.as_mut_slice() {
+            if pin.pins == 0 {
+                *pin = VideoPin { gpu, offset, bytes, pins: 1 };
+                return true;
+            }
+        }
+        self.video_pins.try_push(VideoPin { gpu, offset, bytes, pins: 1 })
+    }
+    /// Whether `(gpu, offset)` currently has at least one active external UVM/dup pin.
+    pub fn video_is_pinned(&self, gpu: u32, offset: u64) -> bool {
+        self.video_pins
+            .as_slice()
+            .iter()
+            .any(|p| p.gpu == gpu && p.offset == offset && p.pins > 0)
+    }
+    /// Drops one external UVM/dup pin on `(gpu, offset)`. When the last pin drops and no RM
+    /// handle still names the extent, removes the orphan reservation and returns `Some(bytes)`
+    /// so the caller revokes any lingering BAR1 user mappings.
+    pub fn unpin_video(&mut self, gpu: u32, offset: u64) -> Option<u64> {
+        let mut released_bytes = None;
+        for pin in self.video_pins.as_mut_slice() {
+            if pin.gpu == gpu && pin.offset == offset && pin.pins > 0 {
+                pin.pins -= 1;
+                if pin.pins == 0 {
+                    released_bytes = Some(pin.bytes);
+                }
+                break;
+            }
+        }
+        let bytes = released_bytes?;
+        if !self.video_held(gpu, offset) {
+            self.drop_video_orphan(gpu, offset);
+            return Some(bytes);
+        }
+        None
     }
     /// Total bytes of video memory currently allocated on `gpu`.
     pub fn video_allocated_bytes(&self, gpu: u32) -> u64 {
@@ -1646,10 +1768,18 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
             }
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
+            let evict_ok = if gpu_cacheable {
+                os.flush_gpu_cache(object.gpu, object.handle)
+            } else {
+                true
+            };
+            // Quarantine backing pages if L2 sysmem evict failed so dirty GPU lines cannot
+            // corrupt host memory reused by Linux.
+            if evict_ok {
+                os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
+            } else {
+                os.note_quarantined_pages(object.gpu, object.size / PAGE_4K);
             }
-            os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
         }
         Backing::UserPages {
             lock,
@@ -1721,6 +1851,32 @@ mod tests {
 
     fn none(_: usize) -> Option<Extent> {
         None
+    }
+
+    #[test]
+    fn video_held_ignores_orphaned_userd_frames() {
+        let video = |handle: u32, offset: u64| Object {
+            client: 0xc1d0_0001,
+            handle,
+            gpu: 0xb300,
+            size: 0x20_0000,
+            backing: Backing::Video {
+                offset,
+                bytes: 0x20_0000,
+                page: 0x1000,
+                pte_kind: 0,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        let mut table: Table = Table::new();
+        table.insert(video(0, 0x40_0000)).unwrap();
+        table.insert(video(0xcaf0_0001, 0x80_0000)).unwrap();
+        // A channel's orphaned frames (handle 0) do not keep user mappings alive.
+        assert!(!table.video_held(0xb300, 0x40_0000));
+        assert!(table.video_held(0xb300, 0x80_0000));
+        assert!(!table.video_held(0xb400, 0x80_0000));
+        assert!(!table.video_held(0xb300, 0xc0_0000));
     }
 
     #[test]
@@ -1818,5 +1974,138 @@ mod tests {
             os_descriptor(0x4000_1010, 0x7f00_0020_0000, u64::MAX),
             Err(status::INVALID_LIMIT)
         );
+    }
+
+    #[test]
+    fn video_pin_keeps_orphan_until_unpin() {
+        let mut tbl: Table = Table::new();
+        let obj = Object {
+            client: 1,
+            handle: 0x40,
+            gpu: 0x100,
+            size: 0x1_0000,
+            backing: Backing::Video {
+                offset: 0x20_0000,
+                bytes: 0x1_0000,
+                page: PAGE_64K,
+                pte_kind: 0,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        assert!(tbl.insert(obj).is_ok());
+        assert!(tbl.pin_video(0x100, 0x20_0000));
+        assert!(tbl.pin_video(0x100, 0x20_0000));
+        assert!(tbl.video_is_pinned(0x100, 0x20_0000));
+
+        // Simulate RM handle removal leaving orphan while pinned.
+        let removed = tbl.remove(1, 0x40).unwrap();
+        assert!(!tbl.video_held(0x100, 0x20_0000));
+        let mut orphan = removed;
+        orphan.client = 0;
+        orphan.handle = 0;
+        orphan.duped = true;
+        assert!(tbl.insert(orphan).is_ok());
+        assert_eq!(tbl.video_allocated_bytes(0x100), 0x1_0000);
+
+        // First unpin keeps orphan alive; second unpin drops orphan and returns bytes.
+        assert_eq!(tbl.unpin_video(0x100, 0x20_0000), None);
+        assert_eq!(tbl.video_allocated_bytes(0x100), 0x1_0000);
+        assert_eq!(tbl.unpin_video(0x100, 0x20_0000), Some(0x1_0000));
+        assert_eq!(tbl.video_allocated_bytes(0x100), 0);
+        assert!(!tbl.video_is_pinned(0x100, 0x20_0000));
+    }
+
+    #[test]
+    fn has_backing_ref_tracks_shared_system_user_and_video_orphan_across_dup() {
+        let mut tbl: Table = Table::new();
+        let sys = Backing::System {
+            pages: 0x42,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+        };
+        let orig = Object {
+            client: 1,
+            handle: 0x10,
+            gpu: 0x100,
+            size: PAGE_4K,
+            backing: sys,
+            p2p: 0,
+            duped: false,
+        };
+        let dup = Object {
+            client: 2,
+            handle: 0x20,
+            duped: true,
+            ..orig
+        };
+        tbl.insert(orig).unwrap();
+        tbl.insert(dup).unwrap();
+        // Removing original first leaves the dup still referencing token 0x42.
+        let removed_orig = tbl.remove(1, 0x10).unwrap();
+        assert!(tbl.has_backing_ref(removed_orig.gpu, removed_orig.backing));
+        // Removing the final alias drops the last reference.
+        let removed_dup = tbl.remove(2, 0x20).unwrap();
+        assert!(!tbl.has_backing_ref(removed_dup.gpu, removed_dup.backing));
+
+        let up = Backing::UserPages {
+            lock: 0x77,
+            pages: 0x88,
+            writable: true,
+        };
+        tbl.insert(Object { client: 1, handle: 0x11, backing: up, ..orig }).unwrap();
+        tbl.insert(Object { client: 2, handle: 0x21, backing: up, duped: true, ..orig }).unwrap();
+        let r1 = tbl.remove(1, 0x11).unwrap();
+        assert!(tbl.has_backing_ref(r1.gpu, r1.backing));
+        let r2 = tbl.remove(2, 0x21).unwrap();
+        assert!(!tbl.has_backing_ref(r2.gpu, r2.backing));
+
+        // Video memory dup + external pin: freeing original before dup keeps extent held,
+        // freeing dup while pinned leaves an orphan reservation, and unpin drops it cleanly.
+        let vid = Backing::Video {
+            offset: 0x40_0000,
+            bytes: 0x1_0000,
+            page: PAGE_64K,
+            pte_kind: 0,
+        };
+        let v_orig = Object {
+            client: 1,
+            handle: 0x40,
+            gpu: 0x100,
+            size: 0x1_0000,
+            backing: vid,
+            p2p: 0,
+            duped: false,
+        };
+        let v_dup = Object {
+            client: 2,
+            handle: 0x41,
+            duped: true,
+            ..v_orig
+        };
+        tbl.insert(v_orig).unwrap();
+        tbl.insert(v_dup).unwrap();
+        assert!(tbl.pin_video(0x100, 0x40_0000));
+        // Free original handle first: dup still holds the VRAM extent.
+        let rv_orig = tbl.remove(1, 0x40).unwrap();
+        assert!(tbl.video_held(0x100, 0x40_0000));
+        assert!(tbl.has_backing_ref(rv_orig.gpu, rv_orig.backing));
+        // Free dup while pinned: insert orphan so VRAM remains reserved until unpin.
+        let rv_dup = tbl.remove(2, 0x41).unwrap();
+        assert!(!tbl.video_held(0x100, 0x40_0000));
+        assert!(tbl.video_is_pinned(0x100, 0x40_0000));
+        let mut orphan = rv_dup;
+        orphan.client = 0;
+        orphan.handle = 0;
+        orphan.duped = true;
+        tbl.insert(orphan).unwrap();
+        assert!(tbl.has_backing_ref(0x100, vid));
+        assert_eq!(tbl.video_allocated_bytes(0x100), 0x1_0000);
+        // Unpin drops orphan and releases the reservation.
+        assert_eq!(tbl.unpin_video(0x100, 0x40_0000), Some(0x1_0000));
+        assert!(!tbl.has_backing_ref(0x100, vid));
+        assert_eq!(tbl.video_allocated_bytes(0x100), 0);
     }
 }

@@ -325,10 +325,22 @@ pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
         ArchFamily::Ampere => (0xc56f, 0xc6b5, 0xc7c0, 1),
         ArchFamily::Ada => (0xc56f, 0xc8b5, 0xc9c0, 1),
         ArchFamily::Hopper => (0xc86f, 0xc8b5, 0xcbc0, 1),
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            (0xc96f, 0xc9b5, 0xcdc0, 2)
-        }
+        ArchFamily::Blackwell1 => (0xc96f, 0xc9b5, 0xcdc0, 2),
+        ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xca6f, 0xcab5, 0xcec0, 2),
     }
+}
+
+/// Chip-exact variant of `arch_uvm_classes` distinguishing GA100 (`0x170`/`0x0`,
+/// `AMPERE_COMPUTE_A = 0xc6c0`) from GA102+ (`AMPERE_COMPUTE_B = 0xc7c0`).
+pub const fn arch_uvm_classes_for_chip(
+    family: ArchFamily,
+    gpu_arch: u32,
+    gpu_implementation: u32,
+) -> (u32, u32, u32, u32) {
+    if matches!(family, ArchFamily::Ampere) && gpu_arch == 0x170 && gpu_implementation == 0 {
+        return (0xc56f, 0xc6b5, 0xc6c0, 1);
+    }
+    arch_uvm_classes(family)
 }
 
 #[cfg(test)]
@@ -350,8 +362,24 @@ mod tests {
             (0xc96f, 0xc9b5, 0xcdc0, 2)
         );
         assert_eq!(
+            arch_uvm_classes(ArchFamily::Blackwell2),
+            (0xca6f, 0xcab5, 0xcec0, 2)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Blackwell2, 0x1b0, 0x2),
+            (0xca6f, 0xcab5, 0xcec0, 2)
+        );
+        assert_eq!(
             arch_uvm_classes(ArchFamily::Maxwell1),
             (0xb06f, 0xb0b5, 0xb0c0, 0)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Ampere, 0x170, 0x0),
+            (0xc56f, 0xc6b5, 0xc6c0, 1)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Ampere, 0x170, 0x2),
+            (0xc56f, 0xc6b5, 0xc7c0, 1)
         );
     }
 

@@ -18,7 +18,21 @@ pub const PAGE_2M: u64 = 1 << 21;
 pub const PAGE_512M: u64 = 1 << 29;
 pub const PAGE_256G: u64 = 1 << 38;
 
+pub const PTE_64K_ENTRIES: usize = 32;
+pub const PTE_64K_TABLE_BYTES: u64 = 256;
+pub const PTE_4K_ENTRIES: usize = 512;
+pub const PTE_4K_PER_64K: usize = 16;
+
 pub const NUM_VA_BITS: u32 = 57;
+/// Root `PDE4` entry count (`VA[56:56]`, 1 bit -> 2 entries x 64 PB = 128 PB).
+pub const ROOT_PDE4_ENTRIES: u32 = 2;
+
+/// `NV_MMU_VER3_PDE_IS_PTE_TRUE` / `NV_MMU_VER3_DUAL_PDE_IS_PTE_TRUE` (bit 0 = 1 for leaf PTE).
+pub const PDE_IS_PTE_TRUE: u64 = 1 << 0;
+/// 40-bit shifted physical address mask (`NV_MMU_VER3_PTE_ADDRESS` / `PDE_ADDRESS` bits 51:12).
+pub const ADDR_4K_MASK: u64 = 0x00ff_ffff_ffff;
+/// 44-bit shifted physical address mask (`NV_MMU_VER3_DUAL_PDE_ADDRESS_BIG` bits 51:8).
+pub const DUAL_PDE_ADDR_BIG_MASK: u64 = 0x0fff_ffff_ffff;
 
 /// `NV_MMU_VER3_PTE_APERTURE_*` (bits 2:1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +161,19 @@ pub const fn va_indices_4k(va: u64) -> (u16, u16, u16, u16, u16, u16) {
     )
 }
 
+/// Extracts the 5-bit `PTE_64K` index (`va[20:16]`, `0..32`) for `va` (`uvm_hopper_mmu.c:32`).
+#[inline]
+pub const fn va_index_64k(va: u64) -> u16 {
+    ((va >> 16) & 0x1f) as u16
+}
+
+/// Returns `true` when a `PDE2`, `PDE1`, low-64-bit `PDE0`, or `PTE` word is a valid leaf PTE
+/// (`NV_MMU_VER3_PDE_IS_PTE_TRUE` / `NV_MMU_VER3_PTE_VALID_TRUE`).
+#[inline]
+pub const fn is_leaf_pte(entry: u64) -> bool {
+    (entry & PDE_IS_PTE_TRUE) != 0
+}
+
 /// Exact `pte_pcf` (`uvm_hopper_mmu.c:129-172`).
 #[inline]
 pub const fn pte_pcf(prot: Protection, cached: bool, access_counters_enabled: bool) -> u64 {
@@ -166,6 +193,39 @@ pub const fn pte_pcf(prot: Protection, cached: bool, access_counters_enabled: bo
     }
 }
 
+/// Exact MMU V3 leaf PTE encoder (`uvm_hopper_mmu.c:174-218`, `kern_gmmu_fmt_gh10x.c:160-181`,
+/// `hopper/gh100/dev_mmu.h:130-188`) with explicit 4-bit `NV_MMU_PTE_KIND_*` (`bits 11:8`) and
+/// full 52-bit physical address (`NV_MMU_VER3_PTE_ADDRESS` bits `51:12`) across all apertures.
+#[inline]
+pub const fn make_pte_kind(
+    aperture: Aperture,
+    phys: u64,
+    prot: Protection,
+    cached: bool,
+    access_counters_enabled: bool,
+    kind: u64,
+) -> u64 {
+    let ap_bits: u64 = match aperture {
+        Aperture::Video => 0,
+        Aperture::Peer(_) => 1,
+        Aperture::SystemCoherent => 2,
+        Aperture::SystemNonCoherent => 3,
+    };
+    let pcf = pte_pcf(prot, cached, access_counters_enabled);
+    // NV_MMU_VER3_PTE_ADDRESS 51:12 (40 bits, full 52-bit PA for vidmem/sysmem/peer).
+    let addr_bits = ((phys >> 12) & ADDR_4K_MASK) << 12;
+    let peer_bits = match aperture {
+        Aperture::Peer(id) => ((id as u64) & 0x7) << 61,
+        _ => 0,
+    };
+    PTE_VALID_TRUE
+        | (ap_bits << 1)
+        | (pcf << 3)
+        | ((kind & 0xf) << 8)
+        | addr_bits
+        | peer_bits
+}
+
 /// Exact `make_pte_hopper` (`uvm_hopper_mmu.c:174-218`), shared by Hopper and Blackwell.
 #[inline]
 pub const fn make_pte(
@@ -175,32 +235,115 @@ pub const fn make_pte(
     cached: bool,
     access_counters_enabled: bool,
 ) -> u64 {
-    let ap_bits: u64 = match aperture {
-        Aperture::Video => 0,
-        Aperture::Peer(_) => 1,
-        Aperture::SystemCoherent => 2,
-        Aperture::SystemNonCoherent => 3,
+    make_pte_kind(
+        aperture,
+        phys,
+        prot,
+        cached,
+        access_counters_enabled,
+        PTE_KIND_GENERIC_MEMORY,
+    )
+}
+
+/// 4 KiB SMALL leaf PTE (`PTE_4K` at depth 5), matching stock `uvm_mem.c:1020` (`ACE` enabled).
+#[inline]
+pub const fn make_pte_4k_kind(
+    phys: u64,
+    is_video: bool,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    let ap = if is_video {
+        Aperture::Video
+    } else {
+        Aperture::SystemCoherent
     };
-    let pcf = pte_pcf(prot, cached, access_counters_enabled);
-    let shifted = phys >> 12;
-    let addr_bits = match aperture {
-        // NV_MMU_VER3_PTE_ADDRESS_VID 39:12 (28 bits)
-        Aperture::Video => (shifted & 0x0fff_ffff) << 12,
-        // NV_MMU_VER3_PTE_ADDRESS_SYS / PEER 51:12 (40 bits)
-        Aperture::Peer(_) | Aperture::SystemCoherent | Aperture::SystemNonCoherent => {
-            (shifted & 0x00ff_ffff_ffff) << 12
-        }
-    };
-    let peer_bits = match aperture {
-        Aperture::Peer(id) => ((id as u64) & 0x7) << 61,
-        _ => 0,
-    };
-    PTE_VALID_TRUE
-        | (ap_bits << 1)
-        | (pcf << 3)
-        | (PTE_KIND_GENERIC_MEMORY << 8)
-        | addr_bits
-        | peer_bits
+    make_pte_kind(ap, phys, prot, cached, true, kind)
+}
+
+/// 4 KiB peer leaf PTE (`NV_MMU_VER3_PTE_APERTURE_PEER_MEMORY`, `PEER_ID` bits `63:61`).
+#[inline]
+pub const fn make_pte_peer_4k_kind(
+    phys: u64,
+    peer_id: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    make_pte_kind(Aperture::Peer(peer_id), phys, prot, cached, true, kind)
+}
+
+/// 64 KiB BIG leaf PTE (`PTE_64K` at depth 5, aligned to 64 KiB).
+#[inline]
+pub const fn make_pte_64k_kind(
+    phys: u64,
+    is_video: bool,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    make_pte_4k_kind(phys & !(PAGE_64K - 1), is_video, prot, cached, kind)
+}
+
+/// 64 KiB peer BIG leaf PTE (`PTE_64K` at depth 5, aligned to 64 KiB).
+#[inline]
+pub const fn make_pte_peer_64k_kind(
+    phys: u64,
+    peer_id: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    make_pte_peer_4k_kind(phys & !(PAGE_64K - 1), peer_id, prot, cached, kind)
+}
+
+/// 2 MiB leaf PTE (`PDE0` low 64 bits at depth 4 with `IS_PTE=1`, high 64 bits = 0).
+#[inline]
+pub const fn make_pte_2m_kind(
+    phys: u64,
+    is_video: bool,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    make_pte_4k_kind(phys & !(PAGE_2M - 1), is_video, prot, cached, kind)
+}
+
+/// 2 MiB peer leaf PTE (`PDE0` low 64 bits at depth 4, aligned to 2 MiB).
+#[inline]
+pub const fn make_pte_peer_2m_kind(
+    phys: u64,
+    peer_id: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    make_pte_peer_4k_kind(phys & !(PAGE_2M - 1), peer_id, prot, cached, kind)
+}
+
+/// 512 MiB HUGE leaf PTE (`PDE1` at depth 3 with `IS_PTE=1`, aligned to 512 MiB).
+#[inline]
+pub const fn make_pte_512m_kind(
+    phys: u64,
+    is_video: bool,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    make_pte_4k_kind(phys & !(PAGE_512M - 1), is_video, prot, cached, kind)
+}
+
+/// 256 GiB leaf PTE (`PDE2` at depth 2 on Blackwell discrete with `IS_PTE=1`, aligned to 256 GiB).
+#[inline]
+pub const fn make_pte_256g_kind(
+    phys: u64,
+    is_video: bool,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    make_pte_4k_kind(phys & !(PAGE_256G - 1), is_video, prot, cached, kind)
 }
 
 /// Exact `make_sked_reflected_pte_hopper` (`uvm_hopper_mmu.c:220-231`):
@@ -241,15 +384,31 @@ pub const fn poisoned_pte() -> u64 {
         | (((POISON_ADDR >> 12) & 0x0fff_ffff) << 12)
 }
 
-/// Exact `single_pde_hopper` (`uvm_hopper_mmu.c:367-401`) for PDE4, PDE3, PDE2, PDE1.
+/// Exact `NV_MMU_VER3_PDE_PCF_*` / `DUAL_PDE_PCF_*` (`kern_gmmu_gh100.c:215-262`,
+/// `gmmu_walk.c:750-755`): `cached = true` (`VOL=0`) enables GPU L2 caching on vidmem page
+/// tables (`uvm_pt_vidmem=2`), while `cached = false` (`VOL=1`) matches stock UVM uncached PDEs
+/// (`uvm_pt_vidmem=0|1`).
 #[inline]
-pub const fn make_single_pde(phys: Option<(u64, bool)>, ats_allowed: bool) -> u64 {
-    let pcf = match (phys.is_some(), ats_allowed) {
-        (true, true) => PDE_PCF_VALID_UNCACHED_ATS_ALLOWED,
-        (true, false) => PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED,
-        (false, true) => PDE_PCF_INVALID_ATS_ALLOWED,
-        (false, false) => PDE_PCF_INVALID_ATS_NOT_ALLOWED,
-    };
+pub const fn pde_pcf(valid: bool, cached: bool, ats_allowed: bool) -> u64 {
+    match (valid, cached, ats_allowed) {
+        (true, true, true) => PDE_PCF_VALID_CACHED_ATS_ALLOWED,
+        (true, false, true) => PDE_PCF_VALID_UNCACHED_ATS_ALLOWED,
+        (true, true, false) => PDE_PCF_VALID_CACHED_ATS_NOT_ALLOWED,
+        (true, false, false) => PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED,
+        (false, _, true) => PDE_PCF_INVALID_ATS_ALLOWED,
+        (false, _, false) => PDE_PCF_INVALID_ATS_NOT_ALLOWED,
+    }
+}
+
+/// Exact MMU V3 single PDE (`NV_MMU_VER3_PDE_*`) for PDE4, PDE3, PDE2, PDE1 with explicit
+/// `cached` PCF control (`gmmu_walk.c:750-755`, `uvm_hopper_mmu.c:367-401`).
+#[inline]
+pub const fn make_single_pde_cached(
+    phys: Option<(u64, bool)>,
+    cached: bool,
+    ats_allowed: bool,
+) -> u64 {
+    let pcf = pde_pcf(phys.is_some(), cached, ats_allowed);
     let mut bits = pcf << 3;
     if let Some((addr, is_video)) = phys {
         let ap = if is_video {
@@ -258,12 +417,97 @@ pub const fn make_single_pde(phys: Option<(u64, bool)>, ats_allowed: bool) -> u6
             PDE_APERTURE_SYSTEM_COHERENT_MEMORY
         };
         // IS_PTE=0 (bit 0 = 0), ADDRESS 51:12
-        bits |= ap | (((addr >> 12) & 0x00ff_ffff_ffff) << 12);
+        bits |= ap | (((addr >> 12) & ADDR_4K_MASK) << 12);
     }
     bits
 }
 
-/// Exact `make_pde_hopper` dual PDE (depth 4 / PDE0, `uvm_hopper_mmu.c:403-501`).
+/// Exact `single_pde_hopper` (`uvm_hopper_mmu.c:367-401`, uncached) for PDE4, PDE3, PDE2, PDE1.
+#[inline]
+pub const fn make_single_pde(phys: Option<(u64, bool)>, ats_allowed: bool) -> u64 {
+    make_single_pde_cached(phys, false, ats_allowed)
+}
+
+/// Non-ATS MMU V3 single PDE mirroring `mmu_v2::make_single_pde_vol`: `volatile = true` sets
+/// `PCF_VALID_UNCACHED_ATS_ALLOWED (1)`, `volatile = false` sets `PCF_VALID_CACHED_ATS_ALLOWED (0)`.
+#[inline]
+pub const fn make_single_pde_vol(phys: u64, is_video: bool, volatile: bool) -> u64 {
+    make_single_pde_cached(Some((phys, is_video)), !volatile, true)
+}
+
+/// Exact MMU V3 dual PDE big half (`PDE0` low 64 bits, 256-byte aligned `ADDRESS_BIG 51:8`)
+/// with explicit `cached` and `ats_allowed` PCF bits (`uvm_hopper_mmu.c:403-439`).
+#[inline]
+pub const fn make_dual_pde_big_cached(
+    big: Option<(u64, bool)>,
+    cached: bool,
+    ats_allowed: bool,
+) -> u64 {
+    let pcf = pde_pcf(big.is_some(), cached, ats_allowed);
+    let mut bits = pcf << 3;
+    if let Some((addr, is_video)) = big {
+        let ap = if is_video {
+            PDE_APERTURE_VIDEO_MEMORY
+        } else {
+            PDE_APERTURE_SYSTEM_COHERENT_MEMORY
+        };
+        // IS_PTE=0 (bit 0 = 0), NV_MMU_VER3_DUAL_PDE_ADDRESS_BIG 51:8 (shift = 8).
+        bits |= ap | (((addr >> 8) & DUAL_PDE_ADDR_BIG_MASK) << 8);
+    }
+    bits
+}
+
+/// Exact MMU V3 dual PDE small half (`PDE0` high 64 bits, 4 KiB aligned `ADDRESS_SMALL 115:76`)
+/// with explicit `cached` and `ats_allowed` PCF bits (`uvm_hopper_mmu.c:441-477`).
+#[inline]
+pub const fn make_dual_pde_small_cached(
+    small: Option<(u64, bool)>,
+    cached: bool,
+    ats_allowed: bool,
+) -> u64 {
+    let pcf = pde_pcf(small.is_some(), cached, ats_allowed);
+    let mut bits = pcf << 3;
+    if let Some((addr, is_video)) = small {
+        let ap = if is_video {
+            PDE_APERTURE_VIDEO_MEMORY
+        } else {
+            PDE_APERTURE_SYSTEM_COHERENT_MEMORY
+        };
+        // NV_MMU_VER3_DUAL_PDE_ADDRESS_SMALL 115:76 -> [51:12] in upper u64.
+        bits |= ap | (((addr >> 12) & ADDR_4K_MASK) << 12);
+    }
+    bits
+}
+
+/// Non-ATS MMU V3 dual PDE big half mirroring `mmu_v2::make_dual_pde_big_vol`.
+#[inline]
+pub const fn make_dual_pde_big_vol(phys: u64, is_video: bool, volatile: bool) -> u64 {
+    make_dual_pde_big_cached(Some((phys, is_video)), !volatile, true)
+}
+
+/// Non-ATS MMU V3 dual PDE small half mirroring `mmu_v2::make_dual_pde_small_vol`.
+#[inline]
+pub const fn make_dual_pde_small_vol(phys: u64, is_video: bool, volatile: bool) -> u64 {
+    make_dual_pde_small_cached(Some((phys, is_video)), !volatile, true)
+}
+
+/// Exact MMU V3 dual PDE (depth 4 / PDE0) with per-half `cached` PCF control.
+/// Returns `[big_64k_half, small_4k_half]`.
+#[inline]
+pub const fn make_dual_pde_cached(
+    big: Option<(u64, bool)>,
+    big_cached: bool,
+    small: Option<(u64, bool)>,
+    small_cached: bool,
+    ats_allowed: bool,
+) -> [u64; 2] {
+    [
+        make_dual_pde_big_cached(big, big_cached, ats_allowed),
+        make_dual_pde_small_cached(small, small_cached, ats_allowed),
+    ]
+}
+
+/// Exact `make_pde_hopper` dual PDE (depth 4 / PDE0, uncached, `uvm_hopper_mmu.c:403-501`).
 /// Returns `[big_64k_half, small_4k_half]`.
 #[inline]
 pub const fn make_dual_pde(
@@ -271,41 +515,7 @@ pub const fn make_dual_pde(
     small: Option<(u64, bool)>,
     ats_allowed: bool,
 ) -> [u64; 2] {
-    let big_pcf = match (big.is_some(), ats_allowed) {
-        (true, true) => PDE_PCF_VALID_UNCACHED_ATS_ALLOWED,
-        (true, false) => PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED,
-        (false, true) => PDE_PCF_INVALID_ATS_ALLOWED,
-        (false, false) => PDE_PCF_INVALID_ATS_NOT_ALLOWED,
-    };
-    let mut big_bits = big_pcf << 3;
-    if let Some((addr, is_video)) = big {
-        let ap = if is_video {
-            PDE_APERTURE_VIDEO_MEMORY
-        } else {
-            PDE_APERTURE_SYSTEM_COHERENT_MEMORY
-        };
-        // NV_MMU_VER3_DUAL_PDE_ADDRESS_BIG 51:8 (shift = 8!)
-        big_bits |= ap | (((addr >> 8) & 0x0fff_ffff_ffff) << 8);
-    }
-
-    let small_pcf = match (small.is_some(), ats_allowed) {
-        (true, true) => PDE_PCF_VALID_UNCACHED_ATS_ALLOWED,
-        (true, false) => PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED,
-        (false, true) => PDE_PCF_INVALID_ATS_ALLOWED,
-        (false, false) => PDE_PCF_INVALID_ATS_NOT_ALLOWED,
-    };
-    let mut small_bits = small_pcf << 3;
-    if let Some((addr, is_video)) = small {
-        let ap = if is_video {
-            PDE_APERTURE_VIDEO_MEMORY
-        } else {
-            PDE_APERTURE_SYSTEM_COHERENT_MEMORY
-        };
-        // NV_MMU_VER3_DUAL_PDE_ADDRESS_SMALL 115:76 -> [51:12] in upper u64
-        small_bits |= ap | (((addr >> 12) & 0x00ff_ffff_ffff) << 12);
-    }
-
-    [big_bits, small_bits]
+    make_dual_pde_cached(big, false, small, false, ats_allowed)
 }
 
 #[cfg(test)]
@@ -388,5 +598,447 @@ mod tests {
         // 57-bit VA split
         let (i4, i3, i2, i1, i0, ip) = va_indices_4k(0x0100_0000_0000_0000);
         assert_eq!((i4, i3, i2, i1, i0, ip), (1, 0, 0, 0, 0, 0));
+        assert_eq!(va_index_64k(0x0100_0000_001f_0000), 31);
+        assert_eq!(ROOT_PDE4_ENTRIES, 2);
+    }
+
+    /// Exact golden hex vectors from stock 580.178.04 MIT
+    /// `kernel-open/nvidia-uvm/uvm_page_tree_test.c:2086-2285` (`entry_test_hopper` /
+    /// `entry_test_blackwell`), exercising 52-bit PAs (`0x9999999999000` / `0x9999999999900`),
+    /// dual PDE big/small 256B/4K alignment, ATS allowed/not-allowed, and cached vs uncached PDEs.
+    #[test]
+    fn stock_580_entry_test_hopper_blackwell_golden_vectors() {
+        const SYS_52B: u64 = 0x0009_9999_9999_9000;
+        const SYS_BIG_52B: u64 = 0x0009_9999_9999_9900;
+        const VID_PA: u64 = 0x0000_00bb_bbbb_b000;
+        const VID_BIG_PA: u64 = 0x0000_00bb_bbbb_bb00;
+
+        // Cleared PDEs (single and dual).
+        assert_eq!(make_single_pde(None, true), 0);
+        assert_eq!(make_single_pde(None, false), 0x10);
+        assert_eq!(make_dual_pde(None, None, true), [0, 0]);
+
+        // Single PDEs: uncached ATS allowed & ATS not allowed, plus L2-cached vidmem (mode 2).
+        assert_eq!(make_single_pde(Some((SYS_52B, false)), true), 0x0009_9999_9999_900c);
+        assert_eq!(make_single_pde(Some((SYS_52B, false)), false), 0x0009_9999_9999_901c);
+        assert_eq!(make_single_pde(Some((VID_PA, true)), true), 0x0000_00bb_bbbb_b00a);
+        assert_eq!(make_single_pde_vol(SYS_52B, false, true), 0x0009_9999_9999_900c);
+        assert_eq!(make_single_pde_vol(VID_PA, true, true), 0x0000_00bb_bbbb_b00a);
+        assert_eq!(make_single_pde_vol(VID_PA, true, false), 0x0000_00bb_bbbb_b002);
+        assert_eq!(make_single_pde_cached(Some((VID_PA, true)), true, false), 0x0000_00bb_bbbb_b012);
+
+        // Dual PDEs: [big_sys, small_vid] and [big_vid, small_sys].
+        assert_eq!(
+            make_dual_pde(Some((SYS_BIG_52B, false)), Some((VID_PA, true)), true),
+            [0x0009_9999_9999_990c, 0x0000_00bb_bbbb_b00a]
+        );
+        assert_eq!(
+            make_dual_pde(Some((SYS_BIG_52B, false)), Some((VID_PA, true)), false),
+            [0x0009_9999_9999_991c, 0x0000_00bb_bbbb_b01a]
+        );
+        assert_eq!(
+            make_dual_pde(Some((VID_BIG_PA, true)), Some((SYS_52B, false)), true),
+            [0x0000_00bb_bbbb_bb0a, 0x0009_9999_9999_900c]
+        );
+        assert_eq!(
+            make_dual_pde(Some((VID_BIG_PA, true)), Some((SYS_52B, false)), false),
+            [0x0000_00bb_bbbb_bb1a, 0x0009_9999_9999_901c]
+        );
+        // L2-cached vidmem dual halves (uvm_pt_vidmem=2 -> VOL=0 -> PCF_VALID_CACHED_ATS_ALLOWED=0).
+        assert_eq!(make_dual_pde_big_vol(VID_BIG_PA, true, false), 0x0000_00bb_bbbb_bb02);
+        assert_eq!(make_dual_pde_small_vol(VID_PA, true, false), 0x0000_00bb_bbbb_b002);
+        assert_eq!(make_dual_pde_big_vol(SYS_BIG_52B, false, true), 0x0009_9999_9999_990c);
+        assert_eq!(make_dual_pde_small_vol(SYS_52B, false, true), 0x0009_9999_9999_900c);
+
+        // Exact PTE vectors from uvm_page_tree_test.c:2220-2274.
+        assert_eq!(
+            make_pte(Aperture::SystemCoherent, SYS_52B, Protection::ReadWriteAtomic, false, false),
+            0x0009_9999_9999_968d
+        );
+        assert_eq!(
+            make_pte(Aperture::SystemCoherent, SYS_52B, Protection::ReadWriteAtomic, true, false),
+            0x0009_9999_9999_9685
+        );
+        assert_eq!(
+            make_pte(Aperture::SystemCoherent, SYS_52B, Protection::ReadWriteAtomic, true, true),
+            0x0009_9999_9999_9605
+        );
+        assert_eq!(
+            make_pte(Aperture::SystemCoherent, SYS_52B, Protection::ReadWrite, true, true),
+            0x0009_9999_9999_9645
+        );
+        assert_eq!(
+            make_pte(Aperture::SystemCoherent, SYS_52B, Protection::ReadOnly, true, true),
+            0x0009_9999_9999_9665
+        );
+        assert_eq!(
+            make_pte(Aperture::Video, VID_PA, Protection::ReadOnly, true, true),
+            0x0000_00bb_bbbb_b661
+        );
+        assert_eq!(
+            make_pte(Aperture::Peer(1), VID_PA, Protection::ReadOnly, true, true),
+            0x2000_00bb_bbbb_b663
+        );
+        assert_eq!(make_sparse_pte(), 0x8);
+        assert_eq!(make_sked_reflected_pte(), 0xf0f);
+        assert_eq!(unmapped_pte(PAGE_4K), 0);
+        assert_eq!(unmapped_pte(PAGE_64K), 0x18);
+        assert_eq!(unmapped_pte(PAGE_2M), 0);
+        assert_eq!(unmapped_pte(PAGE_512M), 0);
+        assert_eq!(unmapped_pte(PAGE_256G), 0);
+    }
+
+    /// Verifies 52-bit physical addresses (`> 0x0001_0000_0000_0000`, up to `0x000f_ffff_ffff_f000`)
+    /// survive lossless encoding/decoding across MMU V3 PDEs/PTEs, RAMIN `SC_PDB`, and MMIO TLB
+    /// invalidation (`0x00B8_30A0` / `0x00B8_30A4`, `UPPER_PDB_ADDR_MASK = 0x000f_ffff`).
+    #[test]
+    fn blackwell_52bit_pa_roundtrip_across_pde_pte_ramin_and_tlb_mmio() {
+        use crate::gpu::gsp_cuda_mem_580::{
+            ga100_mmio_pdb_reg_vals, ramin_pdb_to_tlb_target, MMU_INVALIDATE_PDB_APERTURE_SYS_MEM,
+            MMU_INVALIDATE_PDB_APERTURE_VID_MEM, MMU_INVALIDATE_UPPER_PDB_ADDR_MASK,
+        };
+
+        let pa_4k = 0x000f_fedc_ba98_7000u64;
+        let pa_big_256 = 0x000f_fedc_ba98_7900u64;
+        let pa_64k = 0x000d_4321_8765_0000u64;
+        let pa_2m = 0x000e_1234_5660_0000u64;
+        let pa_512m = 0x000a_8000_0000_0000u64;
+        let pa_256g = 0x000c_0000_0000_0000u64;
+
+        // Single PDE, dual PDE BIG (256B), dual PDE SMALL (4K) preserve all 52 PA bits.
+        let spde = make_single_pde_vol(pa_4k, false, true);
+        assert_eq!(spde & (ADDR_4K_MASK << 12), pa_4k);
+        let bpde = make_dual_pde_big_vol(pa_big_256, true, false);
+        assert_eq!(bpde & (DUAL_PDE_ADDR_BIG_MASK << 8), pa_big_256);
+        let smpde = make_dual_pde_small_vol(pa_4k, true, false);
+        assert_eq!(smpde & (ADDR_4K_MASK << 12), pa_4k);
+
+        // Leaf PTEs (4K/64K/2M/512M/256G + peer) preserve all 52 PA bits and 3-bit PEER_ID.
+        for (pte, expected_pa) in [
+            (make_pte_4k_kind(pa_4k, false, Protection::ReadWriteAtomic, false, PTE_KIND_GENERIC_MEMORY), pa_4k),
+            (make_pte_4k_kind(pa_4k, true, Protection::ReadWriteAtomic, true, PTE_KIND_GENERIC_MEMORY), pa_4k),
+            (make_pte_64k_kind(pa_64k + 0x3000, true, Protection::ReadWriteAtomic, true, PTE_KIND_GENERIC_MEMORY), pa_64k),
+            (make_pte_2m_kind(pa_2m + 0x1_0000, false, Protection::ReadWriteAtomic, false, PTE_KIND_GENERIC_MEMORY), pa_2m),
+            (make_pte_512m_kind(pa_512m + 0x20_0000, true, Protection::ReadWriteAtomic, true, PTE_KIND_GENERIC_MEMORY), pa_512m),
+            (make_pte_256g_kind(pa_256g + 0x2000_0000, true, Protection::ReadWriteAtomic, true, PTE_KIND_GENERIC_MEMORY), pa_256g),
+        ] {
+            assert!(is_leaf_pte(pte));
+            assert_eq!(pte & (ADDR_4K_MASK << 12), expected_pa);
+            assert_eq!((pte >> 8) & 0xf, PTE_KIND_GENERIC_MEMORY);
+        }
+
+        let peer_pte = make_pte_peer_4k_kind(pa_4k, 7, Protection::ReadWrite, false, PTE_KIND_GENERIC_MEMORY);
+        assert_eq!(peer_pte & (ADDR_4K_MASK << 12), pa_4k);
+        assert_eq!((peer_pte >> 61) & 0x7, 7);
+        assert_eq!((peer_pte >> 1) & 0x3, 1);
+
+        // RAMIN PAGE_DIR_BASE / SC_PDB[0] + MMIO TLB invalidation register pair round-trip at 52-bit PA.
+        let ramin_sys = pa_4k | 0x0c06; // TARGET=SYS_MEM_COHERENT(2) | VOL(4) | VER/BIG_64K
+        let (decoded_pa, is_vid) = ramin_pdb_to_tlb_target(ramin_sys);
+        assert_eq!((decoded_pa, is_vid), (pa_4k, false));
+        let (lo, hi) = ga100_mmio_pdb_reg_vals(decoded_pa, is_vid);
+        assert_eq!(lo & 0x2, MMU_INVALIDATE_PDB_APERTURE_SYS_MEM);
+        assert_eq!(hi & !MMU_INVALIDATE_UPPER_PDB_ADDR_MASK, 0);
+        let reconstructed = ((u64::from(hi) << 28) | u64::from(lo >> 4)) << 12;
+        assert_eq!(reconstructed, pa_4k);
+
+        let ramin_vid = pa_4k | 0x0c00; // TARGET=VID_MEM(0)
+        let (decoded_vid, is_vid2) = ramin_pdb_to_tlb_target(ramin_vid);
+        assert_eq!((decoded_vid, is_vid2), (pa_4k, true));
+        let (lo_v, hi_v) = ga100_mmio_pdb_reg_vals(decoded_vid, is_vid2);
+        assert_eq!(lo_v & 0x2, MMU_INVALIDATE_PDB_APERTURE_VID_MEM);
+        assert_eq!(((u64::from(hi_v) << 28) | u64::from(lo_v >> 4)) << 12, pa_4k);
+    }
+
+    /// Host-runnable 6-level 57-bit MMU V3 hardware page-tree simulation verifying:
+    /// - Full 6-level walk `PDE4 -> PDE3 -> PDE2 (256G) -> PDE1 (512M) -> PDE0 (2M / dual 64K+4K) -> PTE`
+    /// - High 57-bit VAs (`>= 1 << 49` under `PDE4[0]`, bit 56 = 1 under `PDE4[1]`, canonical upper VAs)
+    /// - 52-bit PAs (`> 0x0001_0000_0000_0000`) at EVERY directory and leaf level
+    /// - Mixed 4K + 64K dual-`PDE0` coexistence (`0` fallthrough and `0x18` `NO_VALID_4KB_PAGE` mask)
+    /// - Mixed VRAM cached (`uvm_pt_vidmem=2`, PCF=0) + sysmem uncached (`uvm_pt_vidmem=0`, PCF=1)
+    /// - 2 MiB and 512 MiB VA-slot unpoisoning with TLB-safe deferred PT reclamation
+    #[test]
+    fn mmu_v3_6level_57bit_hardware_walk_unpoisoning_mixed_dual_pde0_and_deferred_free() {
+        const PHYS_BASE_52B: u64 = 0x000a_5000_0000_0000;
+
+        struct MockMmuV3 {
+            mem: [[u64; 512]; 24],
+            in_use: [bool; 24],
+            pending_free: [bool; 24],
+            next: usize,
+        }
+
+        impl MockMmuV3 {
+            fn new() -> Self {
+                Self {
+                    mem: [[0u64; 512]; 24],
+                    in_use: [false; 24],
+                    pending_free: [false; 24],
+                    next: 1,
+                }
+            }
+
+            fn alloc(&mut self) -> usize {
+                let idx = self.next;
+                self.next += 1;
+                self.mem[idx] = [0u64; 512];
+                self.in_use[idx] = true;
+                self.pending_free[idx] = false;
+                idx
+            }
+
+            fn phys(idx: usize) -> u64 {
+                PHYS_BASE_52B + (idx as u64) * PAGE_4K
+            }
+
+            fn idx_of(phys: u64) -> usize {
+                ((phys - PHYS_BASE_52B) / PAGE_4K) as usize
+            }
+
+            fn defer_free(&mut self, idx: usize) {
+                self.pending_free[idx] = true;
+            }
+
+            fn flush_tlb(&mut self) {
+                for i in 0..self.in_use.len() {
+                    if self.pending_free[i] {
+                        self.pending_free[i] = false;
+                        self.in_use[i] = false;
+                        self.mem[i] = [0xdead_beef_dead_beef; 512];
+                    }
+                }
+            }
+
+            /// Exact hardware 6-level 57-bit MMU V3 walker (`PDE4 -> PDE3 -> PDE2 -> PDE1 -> PDE0 -> PTE`).
+            fn hw_walk(&self, root: usize, va: u64) -> Option<(u64, u64)> {
+                let (i4, i3, i2, i1, i0, ip4k) = va_indices_4k(va);
+                let ib64k = va_index_64k(va);
+
+                let e4 = self.mem[root][usize::from(i4)];
+                if (e4 & 0x6) == 0 || is_leaf_pte(e4) {
+                    return None;
+                }
+                let p3 = Self::idx_of(e4 & (ADDR_4K_MASK << 12));
+                assert!(self.in_use[p3], "walked freed PDE3");
+
+                let e3 = self.mem[p3][usize::from(i3)];
+                if (e3 & 0x6) == 0 || is_leaf_pte(e3) {
+                    return None;
+                }
+                let p2 = Self::idx_of(e3 & (ADDR_4K_MASK << 12));
+                assert!(self.in_use[p2], "walked freed PDE2");
+
+                let e2 = self.mem[p2][usize::from(i2)];
+                if is_leaf_pte(e2) {
+                    let pa = (e2 & (ADDR_4K_MASK << 12)) | (va & (PAGE_256G - 1));
+                    return Some((pa, PAGE_256G));
+                }
+                if (e2 & 0x6) == 0 {
+                    return None;
+                }
+                let p1 = Self::idx_of(e2 & (ADDR_4K_MASK << 12));
+                assert!(self.in_use[p1], "walked freed PDE1");
+
+                let e1 = self.mem[p1][usize::from(i1)];
+                if is_leaf_pte(e1) {
+                    let pa = (e1 & (ADDR_4K_MASK << 12)) | (va & (PAGE_512M - 1));
+                    return Some((pa, PAGE_512M));
+                }
+                if (e1 & 0x6) == 0 {
+                    return None;
+                }
+                let p0 = Self::idx_of(e1 & (ADDR_4K_MASK << 12));
+                assert!(self.in_use[p0], "walked freed PDE0");
+
+                let e0_lo = self.mem[p0][usize::from(i0) * 2];
+                let e0_hi = self.mem[p0][usize::from(i0) * 2 + 1];
+                if is_leaf_pte(e0_lo) {
+                    let pa = (e0_lo & (ADDR_4K_MASK << 12)) | (va & (PAGE_2M - 1));
+                    return Some((pa, PAGE_2M));
+                }
+                if (e0_lo & 0x6) != 0 {
+                    let big_phys = e0_lo & (DUAL_PDE_ADDR_BIG_MASK << 8);
+                    let big_pt = Self::idx_of(big_phys);
+                    assert!(self.in_use[big_pt], "walked freed PTE_64K");
+                    let pte_big = self.mem[big_pt][usize::from(ib64k)];
+                    if is_leaf_pte(pte_big) {
+                        let pa = (pte_big & (ADDR_4K_MASK << 12)) | (va & (PAGE_64K - 1));
+                        return Some((pa, PAGE_64K));
+                    }
+                    // MMU V3: VALID=0 | PCF=NO_VALID_4KB_PAGE (0x18) suppresses 4K lookup.
+                    if ((pte_big >> 3) & 0x1f) == PTE_PCF_NO_VALID_4KB_PAGE {
+                        return None;
+                    }
+                }
+                if (e0_hi & 0x6) != 0 {
+                    let small_phys = e0_hi & (ADDR_4K_MASK << 12);
+                    let small_pt = Self::idx_of(small_phys);
+                    assert!(self.in_use[small_pt], "walked freed PTE_4K");
+                    let pte_small = self.mem[small_pt][usize::from(ip4k)];
+                    if is_leaf_pte(pte_small) {
+                        let pa = (pte_small & (ADDR_4K_MASK << 12)) | (va & (PAGE_4K - 1));
+                        return Some((pa, PAGE_4K));
+                    }
+                }
+                None
+            }
+        }
+
+        let mut mmu = MockMmuV3::new();
+        let root = mmu.alloc(); // PDE4 (2 entries: bit 56 = 0 and bit 56 = 1)
+        let p3_hi = mmu.alloc(); // PDE3 under PDE4[1]
+        let p2_hi = mmu.alloc();
+        let p1_hi = mmu.alloc();
+        let p0_hi = mmu.alloc();
+
+        // High 57-bit VA (bit 56 = 1, PDE3 index = 3, 512 MiB-aligned) -> exercises all 6 levels!
+        let va_hi = (1u64 << 56) | (3u64 << 47) | 0x0000_0040_0000_0000u64;
+        let (i4, i3, i2, i1, i0, _) = va_indices_4k(va_hi);
+        assert_eq!((i4, i3), (1, 3));
+
+        // Mix cached vidmem PDEs (uvm_pt_vidmem=2 -> vol=false -> PCF=0) and sysmem PDEs (vol=true -> PCF=1).
+        mmu.mem[root][usize::from(i4)] = make_single_pde_vol(MockMmuV3::phys(p3_hi), true, false);
+        mmu.mem[p3_hi][usize::from(i3)] = make_single_pde_vol(MockMmuV3::phys(p2_hi), false, true);
+        mmu.mem[p2_hi][usize::from(i2)] = make_single_pde_vol(MockMmuV3::phys(p1_hi), true, false);
+        mmu.mem[p1_hi][usize::from(i1)] = make_single_pde_vol(MockMmuV3::phys(p0_hi), true, true);
+        assert_eq!((mmu.mem[root][usize::from(i4)] >> 3) & 0x7, PDE_PCF_VALID_CACHED_ATS_ALLOWED);
+        assert_eq!((mmu.mem[p3_hi][usize::from(i3)] >> 3) & 0x7, PDE_PCF_VALID_UNCACHED_ATS_ALLOWED);
+
+        // 1) Mixed 64K BIG + 4K SMALL inside the same 2 MiB PDE0 slot with 52-bit PAs.
+        let big_pt = mmu.alloc();
+        let small_pt = mmu.alloc();
+        mmu.mem[p0_hi][usize::from(i0) * 2] = make_dual_pde_big_vol(MockMmuV3::phys(big_pt), true, false);
+        mmu.mem[p0_hi][usize::from(i0) * 2 + 1] = make_dual_pde_small_vol(MockMmuV3::phys(small_pt), false, true);
+
+        let pa_64k = 0x000b_1000_0000_0000u64;
+        let pa_4k = 0x000c_2000_0000_3000u64;
+        mmu.mem[big_pt][0] = make_pte_64k_kind(
+            pa_64k,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        mmu.mem[small_pt][19] = make_pte_4k_kind(
+            pa_4k,
+            false,
+            Protection::ReadWriteAtomic,
+            false,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        // Chunk 0 resolves via 64K BIG; chunk 1 subpage 3 falls through PTE_64K[1]==0 to 4K SMALL.
+        assert_eq!(mmu.hw_walk(root, va_hi + 0x1234), Some((pa_64k + 0x1234, PAGE_64K)));
+        assert_eq!(mmu.hw_walk(root, va_hi + PAGE_64K + 0x3456), Some((pa_4k + 0x456, PAGE_4K)));
+        assert_eq!(mmu.hw_walk(root, va_hi + PAGE_64K), None);
+
+        // Canonical upper 57-bit VA (bits 63:57 all 1s) maps to the exact same PDE4[1] slot.
+        let va_canon = va_hi | 0xfe00_0000_0000_0000u64;
+        assert_eq!(mmu.hw_walk(root, va_canon + 0x1234), Some((pa_64k + 0x1234, PAGE_64K)));
+
+        // Writing unmapped_pte(PAGE_64K) = 0x18 (NO_VALID_4KB_PAGE) blocks fallthrough to PTE_4K[19].
+        mmu.mem[big_pt][1] = unmapped_pte(PAGE_64K);
+        assert_eq!(mmu.hw_walk(root, va_hi + PAGE_64K + 0x3456), None);
+        mmu.mem[big_pt][1] = 0;
+        assert_eq!(mmu.hw_walk(root, va_hi + PAGE_64K + 0x3456), Some((pa_4k + 0x456, PAGE_4K)));
+
+        // 2) Unmap 64K -> clear PDE0_BIG only, PDE0_SMALL stays live, big_pt deferred until flush_tlb.
+        mmu.mem[big_pt][0] = 0;
+        mmu.mem[p0_hi][usize::from(i0) * 2] = 0;
+        mmu.defer_free(big_pt);
+        assert!(mmu.in_use[big_pt], "PTE_64K must not be freed before TLB flush");
+        assert_eq!(mmu.hw_walk(root, va_hi + PAGE_64K + 0x3456), Some((pa_4k + 0x456, PAGE_4K)));
+        mmu.flush_tlb();
+        assert!(!mmu.in_use[big_pt]);
+
+        // 3) Unmap 4K -> clear PDE0_SMALL -> unpoison 2 MiB VA slot -> install 2 MiB leaf with 52-bit PA.
+        mmu.mem[small_pt][19] = 0;
+        mmu.mem[p0_hi][usize::from(i0) * 2 + 1] = 0;
+        mmu.defer_free(small_pt);
+        assert!(mmu.in_use[small_pt], "PTE_4K must not be freed before TLB flush");
+        mmu.flush_tlb();
+        assert!(!mmu.in_use[small_pt]);
+
+        let pa_2m = 0x000d_4000_0000_0000u64;
+        mmu.mem[p0_hi][usize::from(i0) * 2] = make_pte_2m_kind(
+            pa_2m,
+            false,
+            Protection::ReadWriteAtomic,
+            false,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        mmu.mem[p0_hi][usize::from(i0) * 2 + 1] = 0;
+        assert_eq!(mmu.hw_walk(root, va_hi + 0x12_3456), Some((pa_2m + 0x12_3456, PAGE_2M)));
+
+        // 4) Unmap 2 MiB leaf -> PDE0 empty -> unlink PDE0 from PDE1 -> flush TLB -> 512 MiB leaf succeeds!
+        mmu.mem[p0_hi][usize::from(i0) * 2] = 0;
+        mmu.mem[p1_hi][usize::from(i1)] = 0;
+        mmu.defer_free(p0_hi);
+        assert!(mmu.in_use[p0_hi], "PDE0 must remain live until TLB flush");
+        mmu.flush_tlb();
+        assert!(!mmu.in_use[p0_hi]);
+
+        let pa_512m = 0x000e_8000_0000_0000u64;
+        mmu.mem[p1_hi][usize::from(i1)] = make_pte_512m_kind(
+            pa_512m,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(mmu.hw_walk(root, va_hi + 0x1234_5678), Some((pa_512m + 0x1234_5678, PAGE_512M)));
+
+        // 5) Independent PDE4[0] branch (VA >= 1<<49, above V2 49-bit ceiling) with 256 GiB leaf in PDE2.
+        let p3_lo = mmu.alloc();
+        let p2_lo = mmu.alloc();
+        let va_256g = (1u64 << 50) | (5u64 << 38); // PDE4[0], PDE3[8], PDE2[5]
+        let (l4, l3, l2, _, _, _) = va_indices_4k(va_256g);
+        assert_eq!((l4, l3, l2), (0, 8, 5));
+        mmu.mem[root][usize::from(l4)] = make_single_pde_vol(MockMmuV3::phys(p3_lo), true, false);
+        mmu.mem[p3_lo][usize::from(l3)] = make_single_pde_vol(MockMmuV3::phys(p2_lo), true, false);
+        let pa_256g = 0x000c_0000_0000_0000u64;
+        mmu.mem[p2_lo][usize::from(l2)] = make_pte_256g_kind(
+            pa_256g,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+            PTE_KIND_GENERIC_MEMORY,
+        );
+        assert_eq!(
+            mmu.hw_walk(root, va_256g + 0x12_3456_7890),
+            Some((pa_256g + 0x12_3456_7890, PAGE_256G))
+        );
+        // PDE4[1] 512M mapping remained undisturbed.
+        assert_eq!(mmu.hw_walk(root, va_hi + 0x1234_5678), Some((pa_512m + 0x1234_5678, PAGE_512M)));
+    }
+
+    #[test]
+    fn blackwell_and_hopper_gpu_properties_and_57bit_va_space() {
+        use super::super::va_space::GpuProperties;
+
+        let bw = GpuProperties::blackwell(0, [0xbb; 16]);
+        assert_eq!(bw.va_bits, 57);
+        assert_eq!(bw.max_channel_va, 1u64 << 57);
+        assert!(bw.plc_supported);
+        assert_eq!(bw.page_sizes, BLACKWELL_PAGE_SIZES);
+        assert_eq!(bw.default_pte_kind, PTE_KIND_GENERIC_MEMORY as u8);
+        assert!(bw.uses_mmu_v3());
+
+        let hopper = GpuProperties::hopper(1, [0x90; 16]);
+        assert_eq!(hopper.va_bits, 57);
+        assert_eq!(hopper.max_channel_va, 1u64 << 57);
+        assert!(hopper.plc_supported);
+        assert_eq!(hopper.page_sizes, HOPPER_PAGE_SIZES);
+        assert_eq!(hopper.default_pte_kind, PTE_KIND_GENERIC_MEMORY as u8);
+        assert!(hopper.uses_mmu_v3());
+
+        let ga100 = GpuProperties::ampere_ga100(2, [0x17; 16]);
+        assert_eq!(ga100.va_bits, 49);
+        assert_eq!(ga100.default_pte_kind, PTE_KIND_GENERIC_MEMORY as u8);
+        assert!(!ga100.uses_mmu_v3());
+
+        let gv100 = GpuProperties::volta(3, [0x14; 16]);
+        assert_eq!(gv100.va_bits, 49);
+        assert_eq!(gv100.default_pte_kind, 0);
+        assert!(!gv100.uses_mmu_v3());
     }
 }

@@ -1,22 +1,21 @@
-//! Async VRAM & ECC Scrubber (`OBJMEMSCRUB`).
+//! Async VRAM & ECC Scrubber (`OBJMEMSCRUB`) bookkeeping.
 //!
-//! Implements CE-backed asynchronous zeroing/scrubbing of freed VRAM ranges
-//! (`RMDisableAsyncMemScrub`, `RMDisableScrubOnFree`, `RMNoECCFBScrub`) using
-//! Volta/Ampere/Hopper Copy Engine (`0xc3b5`) `REMAP_CONST_A=0` memset methods,
-//! plus a CPU fallback (`_memmgrScrubMemoryCpu_GM107`) for small/boot ranges.
+//! Queue of freed VRAM ranges awaiting a CE scrub (`RMDisableAsyncMemScrub`,
+//! `RMDisableScrubOnFree`, `RMNoECCFBScrub`). The pushbuffer methods come from the
+//! physical-mode CE memset encoder of stock CeUtils,
+//! [`crate::uvm::pushbuffer::encode_ce_phys_memset`]; the live kernel channel that submits them
+//! is `kernel/ce_scrub.rs`.
 
+use crate::uvm::pushbuffer::{
+    encode_ce_phys_memset, CePhysMemset, CE_MAX_BYTES_PER_LINE, CE_PHYS_MEMSET_MAX_WORDS,
+};
 use nv_rs_abi::NvStatus;
 
-/// Copy Engine (`0xc3b5`) method offsets for hardware VRAM zeroing (memset).
-pub const CE_OFFSET_OUT_UPPER: u32 = 0x0408;
-pub const CE_OFFSET_OUT_LOWER: u32 = 0x040c;
-pub const CE_LINE_LENGTH_IN: u32 = 0x0418;
-pub const CE_SET_REMAP_CONST_A: u32 = 0x0700;
-pub const CE_SET_REMAP_COMPONENTS: u32 = 0x0708;
-pub const CE_LAUNCH_DMA: u32 = 0x0300;
-
-/// `LAUNCH_DMA` flags: `NON_PIPELINED | PITCH_OUT | REMAP_ENABLE | FLUSH_ENABLE`.
-pub const CE_LAUNCH_DMA_MEMSET_FLAGS: u32 = 0x0000_0582;
+/// Copy Engine method offsets for hardware VRAM zeroing (memset), as in `clc6b5.h`.
+pub use crate::uvm::pushbuffer::{
+    CE_LAUNCH_DMA, CE_LINE_LENGTH_IN, CE_OFFSET_OUT_LOWER, CE_OFFSET_OUT_UPPER,
+    CE_SET_DST_PHYS_MODE, CE_SET_REMAP_COMPONENTS, CE_SET_REMAP_CONST_A,
+};
 
 /// One pending or completed asynchronous VRAM scrub job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,24 +84,36 @@ impl MemScrubber {
         Err(NvStatus(0x28)) // NV_ERR_INSUFFICIENT_RESOURCES
     }
 
-    /// Encodes the exact GV100+ Copy Engine (`0xc3b5`) pushbuffer method stream to
-    /// zero/fill `job` into `out` (12 dwords = 48 bytes).
-    pub fn encode_ce_memset_methods(job: &ScrubJob, out: &mut [u32; 12]) -> usize {
-        let len32 = (job.size_bytes.min(u32::MAX as u64)) as u32;
-        // Method headers use standard Type-1 non-incrementing/incrementing encoding: (1 << 29) | (count << 16) | (method >> 2)
-        out[0] = (1 << 29) | (2 << 16) | (CE_OFFSET_OUT_UPPER >> 2);
-        out[1] = (job.phys_base >> 32) as u32;
-        out[2] = job.phys_base as u32;
-        out[3] = (1 << 29) | (1 << 16) | (CE_LINE_LENGTH_IN >> 2);
-        out[4] = len32;
-        out[5] = (1 << 29) | (1 << 16) | (CE_SET_REMAP_CONST_A >> 2);
-        out[6] = job.pattern;
-        out[7] = (1 << 29) | (1 << 16) | (CE_SET_REMAP_COMPONENTS >> 2);
-        out[8] = 0x0003_0000; // 4-byte component size, DST_X = CONST_A
-        out[9] = (1 << 29) | (1 << 16) | (CE_LAUNCH_DMA >> 2);
-        out[10] = CE_LAUNCH_DMA_MEMSET_FLAGS;
-        out[11] = 0;
-        11
+    /// Encodes `job` as one physical-mode CE memset block of stock CeUtils
+    /// (`channelFillCePb` + `channelAddHostSema`): `SET_OBJECT class_engine_id`, a 1-byte
+    /// `REMAP_CONST_A` memset of local FB with `DST_TYPE_PHYSICAL`, a flushed one-word release
+    /// of `payload` at `ce_sema_va`, and the host semaphore `host_payload` at `host_sema_va`.
+    /// Returns the number of words written, or 0 when the job does not fit one launch
+    /// (`size_bytes` above `CE_MAX_BYTES_PER_LINE`) or a field is out of range; split larger
+    /// ranges with [`crate::uvm::pushbuffer::ce_memset_launch`].
+    pub fn encode_ce_memset_methods(
+        job: &ScrubJob,
+        class_engine_id: u32,
+        ce_sema_va: u64,
+        payload: u32,
+        host_sema_va: u64,
+        host_payload: u32,
+        out: &mut [u32; CE_PHYS_MEMSET_MAX_WORDS],
+    ) -> usize {
+        if job.size_bytes == 0 || job.size_bytes > CE_MAX_BYTES_PER_LINE {
+            return 0;
+        }
+        let m = CePhysMemset {
+            class_engine_id,
+            dst_pa: job.phys_base,
+            bytes: job.size_bytes as u32,
+            pattern: job.pattern,
+            pipelined: false,
+            finish: Some((ce_sema_va, payload)),
+            host_sema_va,
+            host_payload,
+        };
+        encode_ce_phys_memset(&m, out).unwrap_or(0)
     }
 
     /// Retires all scrub jobs with `seq_id <= completed_seq` after CE semaphore release.
@@ -142,6 +153,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[rustfmt::skip]
     fn async_scrubber_enqueues_encodes_and_retires_jobs() {
         let mut scrubber = MemScrubber::new();
         let s1 = scrubber.enqueue_scrub(0x1000_0000, 0x20_0000, 0).unwrap();
@@ -149,12 +161,39 @@ mod tests {
         assert!(scrubber.is_range_clean(0x2000_0000, 0x1000));
 
         let job = scrubber.jobs[0].unwrap();
-        let mut methods = [0u32; 12];
-        let n = MemScrubber::encode_ce_memset_methods(&job, &mut methods);
-        assert_eq!(n, 11);
-        assert_eq!(methods[2], 0x1000_0000);
-        assert_eq!(methods[4], 0x20_0000);
-        assert_eq!(methods[10], CE_LAUNCH_DMA_MEMSET_FLAGS);
+        let mut methods = [0u32; CE_PHYS_MEMSET_MAX_WORDS];
+        let n = MemScrubber::encode_ce_memset_methods(
+            &job,
+            0xc6b5,
+            0x1_2000_4440,
+            3,
+            0x1_2000_4400,
+            0,
+            &mut methods,
+        );
+        assert_eq!(n, 24);
+        assert_eq!(
+            methods,
+            [
+                0x2001_0000, 0x0000_c6b5, // SET_OBJECT AMPERE_DMA_COPY_A
+                0x2001_01c0, 0x0000_0000, // SET_REMAP_CONST_A = pattern
+                0x2001_01c2, 0x0000_0004, // DST_X CONST_A, 1-byte element
+                0x2001_0099, 0x0000_0000, // SET_DST_PHYS_MODE LOCAL_FB
+                0x2002_0102, 0x0000_0000, 0x1000_0000, // OFFSET_OUT
+                0x2001_0106, 0x0020_0000, // LINE_LENGTH_IN = bytes
+                0x2003_0090, 0x0000_0001, 0x2000_4440, 0x0000_0003, // CE semaphore
+                0x2001_00c0, 0x0400_258e, // LAUNCH_DMA physical, flush, one-word sema
+                0x2004_0004, 0x0000_0001, 0x2000_4400, 0x0000_0000, 0x0110_0002, // host sema
+            ]
+        );
+        let huge = ScrubJob {
+            size_bytes: 1 << 32,
+            ..job
+        };
+        assert_eq!(
+            MemScrubber::encode_ce_memset_methods(&huge, 0xc6b5, 0, 1, 0, 0, &mut methods),
+            0
+        );
 
         assert_eq!(scrubber.complete_through(s1), 1);
         assert!(scrubber.is_range_clean(0x1000_0000, 0x1000));

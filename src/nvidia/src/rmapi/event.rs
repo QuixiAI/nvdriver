@@ -75,6 +75,8 @@ pub struct Event {
     pub notify_index: u32,
     /// The OS event record the event posts to.
     pub record: u64,
+    /// The open file owner (`nv_rs_rmapi_file.owner`) to wake when this event fires.
+    pub file: u64,
     /// With `NONSTALL_INTR`: the event is also on the non-stall list of an engine.
     pub nonstall: bool,
 }
@@ -267,6 +269,11 @@ impl<A: RmAlloc> Table<A> {
                 purged += 1;
             }
         }
+        for ev in self.events.iter_mut().flatten() {
+            if ev.file == file {
+                ev.file = 0;
+            }
+        }
         purged
     }
 
@@ -326,6 +333,67 @@ impl<A: RmAlloc> Table<A> {
             source: source_handle,
             notify_index,
             record: record.serial,
+            file: record.file,
+            nonstall,
+        });
+        status::OK
+    }
+
+    /// Registers an OS event (`0x79` / `0x05`) whose notifier parent (`0xc56f`, `0xa06c`,
+    /// etc.) lives exclusively on GSP-RM rather than in local `ControlNode` tables.
+    pub fn register_gsp_event(
+        &mut self,
+        client: u32,
+        handle: u32,
+        source_handle: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> NvStatus {
+        if params.len() < PARAMS {
+            return status::INVALID_ARGUMENT;
+        }
+        match class {
+            CLASS_OS_EVENT => {}
+            CLASS_KERNEL_CALLBACK | CLASS_KERNEL_CALLBACK_EX => return status::ILLEGAL_ACTION,
+            _ => return status::INVALID_CLASS,
+        }
+        let notifier_client = word(params, 0);
+        let notify_index = word(params, 12);
+        if notifier_client != 0 && notifier_client != client {
+            return status::NOT_SUPPORTED;
+        }
+        let fd = u64::from_le_bytes([
+            params[16], params[17], params[18], params[19],
+            params[20], params[21], params[22], params[23],
+        ]);
+        let (serial, file) = if fd == 0 {
+            (0, 0)
+        } else {
+            let Some(record) = u32::try_from(fd)
+                .ok()
+                .and_then(|d| self.record(client, d))
+            else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            let b = record.serial.to_le_bytes();
+            let mut i = 0;
+            while i < 8 {
+                params[16 + i] = b[i];
+                i += 1;
+            }
+            (record.serial, record.file)
+        };
+        let nonstall = notify_index & FLAG_NONSTALL_INTR != 0;
+        let Some(slot) = self.events.ensure_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        *slot = Some(Event {
+            client,
+            handle,
+            source: source_handle,
+            notify_index,
+            record: serial,
+            file,
             nonstall,
         });
         status::OK

@@ -48,6 +48,9 @@ struct Recorder {
     bytes: BTreeMap<u64, u64>,
     events: Vec<String>,
     flushes: usize,
+    last_flush_tag: u32,
+    quarantined_pages: u64,
+    fail_flush: bool,
     context_status: u32,
     lock_status: u32,
 }
@@ -194,8 +197,13 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {
+    fn flush_gpu_cache(&mut self, _: u32, tag: u32) -> bool {
         self.flushes += 1;
+        self.last_flush_tag = tag;
+        !self.fail_flush
+    }
+    fn note_quarantined_pages(&mut self, _: u32, pages: u64) {
+        self.quarantined_pages += pages;
     }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
@@ -304,6 +312,7 @@ fn original_memory_record() {
                     owner: 0xffff,
                     pid: 0,
                     admin: true,
+                    nice: false,
                     gpu_access: 0,
                     pinned: false,
                 };
@@ -350,6 +359,7 @@ fn original_memory_record() {
                     owner: 0x1000 + owner,
                     pid: 0,
                     admin: false,
+                    nice: false,
                     gpu_access: 1,
                     pinned: false,
                 };
@@ -486,4 +496,59 @@ fn original_memory_record() {
         counts["D"],
         counts["G"]
     );
+}
+
+
+#[test]
+fn release_quarantines_cacheable_sysmem_when_l2_evict_fails() {
+    use crate::rmapi::memory::{release, Backing, Object};
+    const PAGE_4K: u64 = 0x1000;
+    let obj_cached = Object {
+        client: 0xc1d0_0001,
+        handle: 0x5c00_0001,
+        gpu: 0x5401,
+        size: 2 * PAGE_4K,
+        backing: Backing::System {
+            pages: 0xaa00,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: true,
+            kernel_mapped: false,
+        },
+        p2p: 0,
+        duped: false,
+    };
+    let mut os_fail = Recorder {
+        fail_flush: true,
+        ..Default::default()
+    };
+    release(&obj_cached, &mut os_fail);
+    assert_eq!(os_fail.flushes, 1);
+    assert_eq!(os_fail.last_flush_tag, 0x5c00_0001);
+    assert_eq!(os_fail.quarantined_pages, 2);
+    assert!(
+        os_fail.events.is_empty(),
+        "failed L2 evict must quarantine host pages: {:?}",
+        os_fail.events
+    );
+
+    let mut os_ok = Recorder::default();
+    release(&obj_cached, &mut os_ok);
+    assert_eq!(os_ok.flushes, 1);
+    assert_eq!(os_ok.last_flush_tag, 0x5c00_0001);
+    assert_eq!(os_ok.quarantined_pages, 0);
+    assert_eq!(os_ok.events.len(), 1);
+    assert!(os_ok.events[0].starts_with("os free-pages "));
+
+    let mut obj_uncached = obj_cached;
+    if let Backing::System { gpu_cacheable, .. } = &mut obj_uncached.backing {
+        *gpu_cacheable = false;
+    }
+    let mut os_uncached = Recorder {
+        fail_flush: true,
+        ..Default::default()
+    };
+    release(&obj_uncached, &mut os_uncached);
+    assert_eq!(os_uncached.flushes, 0);
+    assert_eq!(os_uncached.events.len(), 1);
 }

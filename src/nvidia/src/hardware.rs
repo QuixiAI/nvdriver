@@ -41,6 +41,20 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         route: Route::Proprietary,
     },
     Product {
+        device: 0x2082,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 170HX (GA100)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x20c2,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 170HX 80GB (GA100)",
+        route: Route::BothGsp,
+    },
+    Product {
         device: 0x20b9,
         subvendor: None,
         subdevice: None,
@@ -460,7 +474,7 @@ mod tests {
     #[test]
     fn cmp_mining_cards_admitted_and_named() {
         for device in [
-            0x1db8u16, 0x20b9u16, 0x1e09u16, 0x220du16, 0x220au16, 0x1f0bu16, 0x1f0cu16,
+            0x1db8u16, 0x2082u16, 0x20c2u16, 0x20b9u16, 0x1e09u16, 0x220du16, 0x220au16, 0x1f0bu16, 0x1f0cu16,
         ] {
             assert!(
                 pci_admitted(3, 2, 0x10de, device, 0x10de, 0),

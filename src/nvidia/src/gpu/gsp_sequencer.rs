@@ -5,6 +5,7 @@
 //! `GSP_SEQ_BUF_OPCODE_*` commands for the CPU host to execute privileged BAR0
 //! register writes, read-modify-writes, polls, delays, and Falcon/RISC-V core
 //! reset/start/halt/resume operations.
+use crate::gpu::gsp_falcon_hs::GPU_TIMEOUT_DEFAULT_US;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -127,10 +128,190 @@ pub trait SequencerHost: RegisterIo {
     fn delay_us(&mut self, us: u32);
     fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus>;
     fn core_op(&mut self, op: u32) -> Result<(), NvStatus>;
+    /// Monotonic time in nanoseconds that REG_POLL deadlines run on. `None` (the default, for
+    /// hosts without a clock) makes a poll count the delays it requests instead. A poll also
+    /// counts them while the clock shows less, so a clock that stalls or steps back cannot keep
+    /// a wait from ending.
+    fn poll_time_ns(&mut self) -> Option<u64> {
+        None
+    }
+    /// One OS timer tick in nanoseconds (`osGetMonotonicTickResolutionNs`, one jiffy on Linux):
+    /// the padding stock's `timeoutSet` adds to an OS-timer deadline. nvidia_rs pads every
+    /// REG_POLL timeout but 0 by it (see [`reg_poll_budget_ns`]).
+    fn os_tick_ns(&mut self) -> u64 {
+        REG_POLL_FALLBACK_TICK_NS
+    }
+}
+
+/// `NV_ERR_TIMEOUT`.
+const NV_ERR_TIMEOUT: NvStatus = NvStatus(0x65);
+/// [`SequencerHost::os_tick_ns`] of a host that does not know its tick: one jiffy at `HZ=1000`,
+/// the shortest Linux tick (and the tick of the 6.8 kernels this driver is built for).
+pub const REG_POLL_FALLBACK_TICK_NS: u64 = 1_000_000;
+/// Longest REG_POLL wait in microseconds, before the tick padding: what a timeout of 0 waits
+/// (`GPU_TIMEOUT_DEFAULT_US`, as nouveau r535's `timeout ?: 4000000`), and where a longer explicit
+/// timeout is cut. Stock bounds both by the thread-state deadline instead (`timeoutCheck`): the
+/// default timeout outside device init, but at least 60 s while GSP-RM boots
+/// (`DEVICE_INIT_TIMEOUT_MS`, `thread_state.c`), so a boot poll that needs more than 4 s passes
+/// on stock and fails here. GSP-RM's boot polls finish in well under a millisecond, and a stuck
+/// one fails the boot in 4 s instead of a minute.
+pub const REG_POLL_MAX_TIMEOUT_US: u32 = GPU_TIMEOUT_DEFAULT_US;
+/// Busy-wait step between REG_POLL reads for the first [`REG_POLL_FINE_US`] of a wait, so a
+/// condition that turns true is seen within about a microsecond plus one register read.
+pub const REG_POLL_FINE_STEP_US: u32 = 1;
+/// How long a REG_POLL keeps [`REG_POLL_FINE_STEP_US`], in microseconds.
+pub const REG_POLL_FINE_US: u32 = 1_000;
+/// Busy-wait step after that, up to [`REG_POLL_SPIN_US`]. Both busy steps are below the kernel
+/// hosts' sleep threshold (`GSP_SLEEP_THRESHOLD_US`, 200 us), so they spin.
+pub const REG_POLL_COARSE_STEP_US: u32 = 20;
+/// How long a REG_POLL spins at all, in microseconds.
+pub const REG_POLL_SPIN_US: u32 = 10_000;
+/// Step after that: the kernel hosts' sleep threshold, so a longer wait sleeps between reads
+/// (`usleep_range`) instead of holding the CPU for up to 4 s. Stock spins and yields the CPU
+/// every 2 s (`threadStateYieldCpuIfNecessary`). The kernel runs this executor in process
+/// context holding only mutexes, where its DELAY_US and core ops can already sleep.
+pub const REG_POLL_SLEEP_STEP_US: u32 = 200;
+
+/// Wait budget of a REG_POLL in nanoseconds, from just after its first read (where
+/// `kgspExecuteSequencerBuffer` calls `gpuSetTimeout(pGpu, regPoll.timeout, &timeout, 0)`):
+/// - `timeout_us == 0` waits `GPU_TIMEOUT_DEFAULT_US`, 4 s, as nouveau r535 does
+///   (`timeout ?: 4000000`). Stock's `timeoutSet` maps 0 to the default timeout (padded by a
+///   tick like any OS-timer deadline) but also sets `GPU_TIMEOUT_FLAGS_USE_THREAD_STATE`, so the
+///   thread-state deadline governs it: at least 60 s during device init, where GSP-RM's boot
+///   buffers run.
+/// - Any other timeout waits `timeout_us`, cut to [`REG_POLL_MAX_TIMEOUT_US`], plus one OS tick,
+///   as `timeoutSet` pads an OS-timer deadline (`timeoutNs += osGetMonotonicTickResolutionNs()`):
+///   stock's OS timer is jiffies, so a short poll that starts late in a tick must not expire
+///   early, and even a 1 us poll waits about a tick, not one read.
+pub const fn reg_poll_budget_ns(timeout_us: u32, tick_ns: u64) -> u64 {
+    if timeout_us == 0 {
+        GPU_TIMEOUT_DEFAULT_US as u64 * 1_000
+    } else {
+        let us = if timeout_us > REG_POLL_MAX_TIMEOUT_US {
+            REG_POLL_MAX_TIMEOUT_US
+        } else {
+            timeout_us
+        };
+        (us as u64 * 1_000).saturating_add(tick_ns)
+    }
+}
+
+/// What one REG_POLL did, as [`execute_rpc_sequencer_observed`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegPollReport {
+    /// Ordinal of the command in its buffer (0 = the first command): a command count, not a
+    /// dword offset like the header's `cmdIndex` or stock's `current_cmd_index`.
+    pub cmd_ordinal: u32,
+    pub addr: u32,
+    pub mask: u32,
+    pub val: u32,
+    /// The command's `timeout` field in microseconds (0 = the default timeout).
+    pub timeout_us: u32,
+    /// The command's `error` field. Stock only prints it; a timeout fails with `NV_ERR_TIMEOUT`.
+    pub error: u32,
+    /// First and last values read (0 while no read has succeeded).
+    pub first: u32,
+    pub last: u32,
+    /// Successful reads, the matching one and the last read after the deadline included.
+    pub reads: u32,
+    /// Microseconds from just after the first read (where stock starts its timeout) to the
+    /// outcome, the last read included: host clock time, or the delays the poll requested when
+    /// the host has no clock (or its clock shows less). 0 when the first read matched.
+    pub waited_us: u32,
+    /// `NvStatus::OK` when the condition held, `NV_ERR_TIMEOUT` when the budget ran out, or the
+    /// error of a failed read.
+    pub status: NvStatus,
+}
+
+/// How long a poll has waited: the host clock since `start_ns`, but never less than the delays it
+/// requested (`udelay` and `usleep_range` wait at least that long), so the wait ends even when the
+/// clock stalls or steps back.
+#[inline]
+fn poll_elapsed_ns(host: &mut impl SequencerHost, start_ns: Option<u64>, requested_ns: u64) -> u64 {
+    let clock_ns = match start_ns {
+        Some(t0) => host.poll_time_ns().map_or(0, |now| now.saturating_sub(t0)),
+        None => 0,
+    };
+    clock_ns.max(requested_ns)
+}
+
+/// Delay before the next REG_POLL read, `elapsed_ns` into the wait.
+#[inline]
+fn reg_poll_step_us(elapsed_ns: u64) -> u32 {
+    if elapsed_ns < REG_POLL_FINE_US as u64 * 1_000 {
+        REG_POLL_FINE_STEP_US
+    } else if elapsed_ns < REG_POLL_SPIN_US as u64 * 1_000 {
+        REG_POLL_COARSE_STEP_US
+    } else {
+        REG_POLL_SLEEP_STEP_US
+    }
+}
+
+#[inline]
+fn ns_to_us(ns: u64) -> u32 {
+    let us = ns / 1_000;
+    if us > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        us as u32
+    }
+}
+
+/// `GSP_SEQ_BUF_OPCODE_REG_POLL` as `kgspExecuteSequencerBuffer` runs it: read, start the timeout
+/// (`gpuSetTimeout(regPoll.timeout)`), then until `(value & mask) == val` check the timeout, wait
+/// and read again. The deadline is [`reg_poll_budget_ns`] on the host clock; the wait steps 1 us
+/// for the first millisecond, 20 us up to 10 ms, then 200 us. Once the deadline has passed the
+/// register is read one last time before the poll fails, as stock's `timeoutCondWait` does for
+/// exactly this reason: a CPU stalled right after a failing read (an interrupt, an SMI) must not
+/// fail a condition that holds by then. Fills in `rep` as it goes.
+fn reg_poll(host: &mut impl SequencerHost, rep: &mut RegPollReport) -> Result<(), NvStatus> {
+    let value = host.read32(rep.addr)?;
+    rep.first = value;
+    rep.last = value;
+    rep.reads = 1;
+    if value & rep.mask == rep.val {
+        return Ok(());
+    }
+    let budget_ns = reg_poll_budget_ns(rep.timeout_us, host.os_tick_ns());
+    let start_ns = host.poll_time_ns();
+    let mut requested_ns = 0u64;
+    loop {
+        let elapsed_ns = poll_elapsed_ns(host, start_ns, requested_ns);
+        let expired = elapsed_ns >= budget_ns;
+        if !expired {
+            let step_us = reg_poll_step_us(elapsed_ns);
+            host.delay_us(step_us);
+            requested_ns += u64::from(step_us) * 1_000;
+        }
+        let outcome = match host.read32(rep.addr) {
+            Err(st) => Some(Err(st)),
+            Ok(value) => {
+                rep.reads = rep.reads.saturating_add(1);
+                rep.last = value;
+                if value & rep.mask == rep.val {
+                    Some(Ok(()))
+                } else if expired {
+                    Some(Err(NV_ERR_TIMEOUT))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(res) = outcome {
+            rep.waited_us = ns_to_us(poll_elapsed_ns(host, start_ns, requested_ns));
+            return res;
+        }
+    }
 }
 
 /// Executes one decoded sequencer command matching `_nv041260rm` (`kgspRunCpuSequencer`).
-fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), NvStatus> {
+/// `cmd_ordinal` is the command's ordinal in its buffer; `on_reg_poll` sees every REG_POLL.
+fn execute_command<H: SequencerHost>(
+    host: &mut H,
+    cmd: Command,
+    cmd_ordinal: u32,
+    on_reg_poll: &mut impl FnMut(&mut H, &RegPollReport),
+) -> Result<(), NvStatus> {
     match cmd {
         Command::RegWrite { addr, val } => host.write32(addr, val)?,
         Command::RegModify { addr, mask, val } => {
@@ -143,21 +324,29 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             mask,
             val,
             timeout_us,
-            error: _,
+            error,
         } => {
-            // Exact `_nv041260rm` semantics: `(mask & cur) == val`; timeout always returns 0x65.
-            let max_iters = timeout_us.clamp(1, 1_000_000);
-            let mut matched = false;
-            for _ in 0..max_iters {
-                if (host.read32(addr)? & mask) == val {
-                    matched = true;
-                    break;
-                }
-                host.delay_us(1);
+            // Exact `_nv041260rm` semantics: `(mask & cur) == val`; a timeout returns 0x65
+            // whatever `error` says.
+            let mut rep = RegPollReport {
+                cmd_ordinal,
+                addr,
+                mask,
+                val,
+                timeout_us,
+                error,
+                first: 0,
+                last: 0,
+                reads: 0,
+                waited_us: 0,
+                status: NvStatus::OK,
+            };
+            let res = reg_poll(host, &mut rep);
+            if let Err(st) = res {
+                rep.status = st;
             }
-            if !matched {
-                return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
-            }
+            on_reg_poll(host, &rep);
+            res?;
         }
         Command::DelayUs { val } => host.delay_us(val),
         Command::RegStore { addr, index } => {
@@ -187,7 +376,7 @@ pub fn execute_stream(
     while executed < cmd_count && offset < stream.len() {
         let (cmd, consumed) = Command::decode(&stream[offset..])?;
         offset += consumed;
-        execute_command(host, cmd)?;
+        execute_command(host, cmd, executed, &mut |_, _| {})?;
         executed += 1;
     }
     Ok(executed)
@@ -204,6 +393,16 @@ pub fn execute_stream(
 pub fn execute_rpc_sequencer(
     host: &mut impl SequencerHost,
     payload: &[u8],
+) -> Result<u32, NvStatus> {
+    execute_rpc_sequencer_observed(host, payload, &mut |_, _| {})
+}
+
+/// [`execute_rpc_sequencer`], calling `on_reg_poll` after every REG_POLL (matched, timed out or
+/// failed on a read) with what it did, before the next command runs.
+pub fn execute_rpc_sequencer_observed<H: SequencerHost>(
+    host: &mut H,
+    payload: &[u8],
+    on_reg_poll: &mut impl FnMut(&mut H, &RegPollReport),
 ) -> Result<u32, NvStatus> {
     if payload.len() < SEQUENCER_HEADER_BYTES {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
@@ -231,7 +430,7 @@ pub fn execute_rpc_sequencer(
     while offset < stream.len() {
         let (cmd, consumed) = Command::decode(&stream[offset..])?;
         offset += consumed;
-        execute_command(host, cmd)?;
+        execute_command(host, cmd, executed, on_reg_poll)?;
         executed += 1;
     }
     Ok(executed)
@@ -249,6 +448,25 @@ mod tests {
         stored: BTreeMap<u32, u32>,
         core_ops: Vec<u32>,
         delays: u32,
+        /// Delays asked for, by length in us.
+        steps: BTreeMap<u32, u32>,
+        /// Reads made per register.
+        reads: BTreeMap<u32, u32>,
+        /// Fake monotonic clock in ns; `None` is a host without a clock.
+        now_ns: Option<u64>,
+        /// The clock never moves (a stalled time source).
+        frozen: bool,
+        /// Clock time one register read takes, in ns.
+        read_ns: u64,
+        tick_ns: u64,
+        /// `(addr, n, value)`: from its `n`-th read on, `addr` reads `value`.
+        flip_after_reads: Option<(u32, u32, u32)>,
+        /// `(addr, t_ns, value)`: once the clock has reached `t_ns`, `addr` reads `value`.
+        flip_at_ns: Option<(u32, u64, u32)>,
+        /// `(addr, n)`: the `n`-th read of `addr` fails.
+        fail_read: Option<(u32, u32)>,
+        /// `(addr, n, ns)`: the CPU stalls for `ns` right after the `n`-th read of `addr`.
+        stall_after_read: Option<(u32, u32, u64)>,
     }
 
     impl FakeHost {
@@ -258,12 +476,64 @@ mod tests {
                 stored: BTreeMap::new(),
                 core_ops: Vec::new(),
                 delays: 0,
+                steps: BTreeMap::new(),
+                reads: BTreeMap::new(),
+                now_ns: None,
+                frozen: false,
+                read_ns: 0,
+                tick_ns: REG_POLL_FALLBACK_TICK_NS,
+                flip_after_reads: None,
+                flip_at_ns: None,
+                fail_read: None,
+                stall_after_read: None,
+            }
+        }
+
+        /// A clock starting at 0 that advances by every delay and by `read_ns` per read.
+        fn with_clock(read_ns: u64, tick_ns: u64) -> Self {
+            Self {
+                now_ns: Some(0),
+                read_ns,
+                tick_ns,
+                ..Self::new()
+            }
+        }
+
+        fn advance(&mut self, ns: u64) {
+            if let (Some(now), false) = (self.now_ns.as_mut(), self.frozen) {
+                *now += ns;
             }
         }
     }
 
     impl RegisterIo for FakeHost {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.advance(self.read_ns);
+            let n = {
+                let n = self.reads.entry(offset).or_insert(0);
+                *n += 1;
+                *n
+            };
+            // A 4 s poll reads about 21k times; far more means its wait never ends.
+            assert!(n < 1_000_000, "runaway poll of {offset:#x}");
+            if let Some((addr, at, ns)) = self.stall_after_read {
+                if addr == offset && n == at {
+                    self.advance(ns);
+                }
+            }
+            if self.fail_read == Some((offset, n)) {
+                return Err(NvStatus(0xffff));
+            }
+            if let Some((addr, after, value)) = self.flip_after_reads {
+                if addr == offset && n >= after {
+                    self.regs.insert(addr, value);
+                }
+            }
+            if let (Some((addr, at, value)), Some(now)) = (self.flip_at_ns, self.now_ns) {
+                if addr == offset && now >= at {
+                    self.regs.insert(addr, value);
+                }
+            }
             Ok(self.regs.get(&offset).copied().unwrap_or(0))
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -275,6 +545,8 @@ mod tests {
     impl SequencerHost for FakeHost {
         fn delay_us(&mut self, us: u32) {
             self.delays += us;
+            *self.steps.entry(us).or_insert(0) += 1;
+            self.advance(u64::from(us) * 1_000);
         }
         fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
             self.stored.insert(index, value);
@@ -284,6 +556,66 @@ mod tests {
             self.core_ops.push(op);
             Ok(())
         }
+        fn poll_time_ns(&mut self) -> Option<u64> {
+            self.now_ns
+        }
+        fn os_tick_ns(&mut self) -> u64 {
+            self.tick_ns
+        }
+    }
+
+    /// A host with only the required callbacks: no clock, the fallback tick.
+    struct NoClock(FakeHost);
+
+    impl RegisterIo for NoClock {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.0.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.0.write32(offset, value)
+        }
+    }
+
+    impl SequencerHost for NoClock {
+        fn delay_us(&mut self, us: u32) {
+            self.0.delay_us(us);
+        }
+        fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+            self.0.store_reg(index, value)
+        }
+        fn core_op(&mut self, op: u32) -> Result<(), NvStatus> {
+            self.0.core_op(op)
+        }
+    }
+
+    fn push_words(buf: &mut Vec<u8>, words: &[u32]) {
+        for w in words {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    fn reg_poll_cmd(addr: u32, mask: u32, val: u32, timeout_us: u32, error: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        push_words(
+            &mut buf,
+            &[opcode::REG_POLL, addr, mask, val, timeout_us, error],
+        );
+        buf
+    }
+
+    /// Runs `cmds` as a `GSP_RUN_CPU_SEQUENCER` payload, collecting the REG_POLL reports.
+    fn run_observed(
+        host: &mut FakeHost,
+        cmds: &[u8],
+    ) -> (Result<u32, NvStatus>, Vec<RegPollReport>) {
+        let dwords = (cmds.len() / 4) as u32;
+        let mut payload = Vec::new();
+        push_words(&mut payload, &[dwords + 1, dwords]);
+        push_words(&mut payload, &[0; REG_SAVE_AREA_LEN]);
+        payload.extend_from_slice(cmds);
+        let mut seen = Vec::new();
+        let res = execute_rpc_sequencer_observed(host, &payload, &mut |_, rep| seen.push(*rep));
+        (res, seen)
     }
 
     #[test]
@@ -328,14 +660,191 @@ mod tests {
 
     #[test]
     fn poll_timeout_always_returns_nv_err_timeout() {
-        let mut buf = Vec::new();
         // Even with non-zero error=0x40 in the command, `_nv041260rm` returns 0x65 (NV_ERR_TIMEOUT).
-        for w in [opcode::REG_POLL, 0x110040, 1, 1, 3, 0x40] {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-        let mut host = FakeHost::new();
+        let buf = reg_poll_cmd(0x110040, 1, 1, 3, 0x40);
+        let mut host = NoClock(FakeHost::new());
+        assert_eq!(host.poll_time_ns(), None);
+        assert_eq!(host.os_tick_ns(), REG_POLL_FALLBACK_TICK_NS);
         assert_eq!(execute_stream(&mut host, &buf, 1), Err(NvStatus(0x65)));
-        assert_eq!(host.delays, 3);
+        // No host clock: the poll counts the delays it asks for. Its budget is 3 us plus one
+        // 1 ms tick: 1000 steps of 1 us, then one 20 us step that crosses 1003 us, then the
+        // last read after the deadline.
+        assert_eq!(host.0.delays, 1_020);
+        assert_eq!(host.0.reads[&0x110040], 1_003);
+    }
+
+    #[test]
+    fn reg_poll_budget_is_nouveau_default_or_timeout_plus_tick() {
+        // 0 waits 4 s flat, as nouveau r535 does (`timeout ?: 4000000`); stock would let the
+        // thread-state deadline (60 s or more during device init) bound it instead.
+        assert_eq!(reg_poll_budget_ns(0, 1_000_000), 4_000_000_000);
+        assert_eq!(reg_poll_budget_ns(0, 4_000_000), 4_000_000_000);
+        // Anything else: the timeout plus one OS tick, as stock's `timeoutSet` pads it.
+        assert_eq!(reg_poll_budget_ns(1, 1_000_000), 1_001_000);
+        assert_eq!(reg_poll_budget_ns(2, 4_000_000), 4_002_000);
+        assert_eq!(reg_poll_budget_ns(4_000_000, 1_000_000), 4_001_000_000);
+        // Longer timeouts are cut to 4 s before the padding.
+        assert_eq!(reg_poll_budget_ns(u32::MAX, 1_000_000), 4_001_000_000);
+    }
+
+    #[test]
+    fn poll_timeout_zero_waits_until_the_register_flips() {
+        // GSP-RM sends timeout 0. The register only reads the wanted value on its 7th read:
+        // a single-read poll fails here, stock and nouveau wait.
+        let mut host = FakeHost::with_clock(1_000, 1_000_000);
+        host.flip_after_reads = Some((0x110040, 7, 0x8000_0000));
+        let mut cmds = Vec::new();
+        push_words(&mut cmds, &[opcode::REG_WRITE, 0x110044, 5]);
+        cmds.extend_from_slice(&reg_poll_cmd(0x110040, 0xffff_ffff, 0x8000_0000, 0, 0));
+        push_words(&mut cmds, &[opcode::REG_WRITE, 0x110048, 6]);
+        let (res, seen) = run_observed(&mut host, &cmds);
+        assert_eq!(res, Ok(3));
+        assert_eq!(host.regs[&0x110048], 6, "the commands after the poll ran");
+        assert_eq!(
+            seen,
+            [RegPollReport {
+                cmd_ordinal: 1,
+                addr: 0x110040,
+                mask: 0xffff_ffff,
+                val: 0x8000_0000,
+                timeout_us: 0,
+                error: 0,
+                first: 0,
+                last: 0x8000_0000,
+                reads: 7,
+                // Six 1 us steps and six 1 us reads after the first read.
+                waited_us: 12,
+                status: NvStatus::OK,
+            }]
+        );
+        assert_eq!(host.delays, 6);
+    }
+
+    #[test]
+    fn poll_sees_a_flip_within_one_step() {
+        // Up to 10 ms the poll spins in 20 us steps, after that it sleeps 200 us between reads:
+        // a condition that turns true is seen within one step and one read.
+        for (flip_us, step_us) in [
+            (5_000u32, REG_POLL_COARSE_STEP_US),
+            (50_000, REG_POLL_SLEEP_STEP_US),
+        ] {
+            let mut host = FakeHost::with_clock(1_000, 1_000_000);
+            host.flip_at_ns = Some((0x110040, u64::from(flip_us) * 1_000, 0x13));
+            let (res, seen) = run_observed(&mut host, &reg_poll_cmd(0x110040, 0xff, 0x13, 0, 0));
+            assert_eq!(res, Ok(1));
+            assert_eq!(seen[0].status, NvStatus::OK);
+            assert_eq!(seen[0].last, 0x13);
+            assert!(
+                (flip_us - 1..=flip_us + step_us + 1).contains(&seen[0].waited_us),
+                "{:?}",
+                seen[0]
+            );
+        }
+    }
+
+    #[test]
+    fn poll_small_timeout_gets_one_tick_of_padding() {
+        // A 2 us poll whose condition holds 600 us in still passes: the tick covers it.
+        let mut host = FakeHost::with_clock(1_000, 1_000_000);
+        host.flip_at_ns = Some((0x110040, 600_000, 1));
+        let (res, seen) = run_observed(&mut host, &reg_poll_cmd(0x110040, 1, 1, 2, 0));
+        assert_eq!(res, Ok(1));
+        assert!(seen[0].waited_us >= 599, "{:?}", seen[0]);
+
+        // One that never matches fails once 2 us plus the host's tick have passed (at most one
+        // 20 us step and the last read later).
+        for tick_ns in [1_000_000u64, 4_000_000] {
+            let mut host = FakeHost::with_clock(1_000, tick_ns);
+            let (res, seen) = run_observed(&mut host, &reg_poll_cmd(0x110040, 1, 1, 2, 0x40));
+            assert_eq!(res, Err(NvStatus(0x65)));
+            let budget_us = (2_000 + tick_ns) / 1_000;
+            let waited = u64::from(seen[0].waited_us);
+            assert!(
+                waited > budget_us && waited <= budget_us + 22,
+                "{:?}",
+                seen[0]
+            );
+            assert_eq!(seen[0].status, NvStatus(0x65));
+        }
+    }
+
+    #[test]
+    fn poll_reads_once_more_after_a_stall_past_the_deadline() {
+        // The CPU stalls 1.5 ms right after the 3rd read of a 2 us poll (budget 1.002 ms): when
+        // it checks again the deadline has passed, but the condition holds by then.
+        let mut host = FakeHost::with_clock(1_000, 1_000_000);
+        host.flip_after_reads = Some((0x110040, 4, 1));
+        host.stall_after_read = Some((0x110040, 3, 1_500_000));
+        let (res, seen) = run_observed(&mut host, &reg_poll_cmd(0x110040, 1, 1, 2, 0));
+        assert_eq!(res, Ok(1));
+        assert_eq!(
+            (seen[0].status, seen[0].reads, seen[0].last),
+            (NvStatus::OK, 4, 1)
+        );
+        // The last read came right after the stall, without another step.
+        assert_eq!(host.delays, 2);
+        assert_eq!(seen[0].waited_us, 1_505);
+    }
+
+    #[test]
+    fn poll_never_matching_fails_after_the_default_timeout() {
+        let mut host = FakeHost::with_clock(1_000, 1_000_000);
+        let (res, seen) = run_observed(&mut host, &reg_poll_cmd(0x110040, 1, 1, 0, 0x40));
+        // The error field does not change the status.
+        assert_eq!(res, Err(NvStatus(0x65)));
+        let rep = seen[0];
+        assert_eq!(
+            (rep.status, rep.error, rep.timeout_us),
+            (NvStatus(0x65), 0x40, 0)
+        );
+        assert!(rep.waited_us > GPU_TIMEOUT_DEFAULT_US, "{rep:?}");
+        assert!(rep.waited_us <= GPU_TIMEOUT_DEFAULT_US + 202, "{rep:?}");
+        assert_eq!(rep.reads, host.reads[&0x110040]);
+        assert!(host.now_ns.unwrap() >= u64::from(GPU_TIMEOUT_DEFAULT_US) * 1_000);
+        // It spun 1 us, then 20 us steps, and slept 200 us steps from 10 ms on.
+        assert_eq!(
+            host.steps.keys().copied().collect::<Vec<_>>(),
+            [
+                REG_POLL_FINE_STEP_US,
+                REG_POLL_COARSE_STEP_US,
+                REG_POLL_SLEEP_STEP_US
+            ]
+        );
+        assert!(
+            host.steps[&REG_POLL_SLEEP_STEP_US] > 19_000,
+            "{:?}",
+            host.steps
+        );
+    }
+
+    #[test]
+    fn poll_ends_when_the_host_clock_stalls() {
+        // A clock that never moves cannot keep the wait going: the poll counts the delays it
+        // asked for, which are 4 s exactly: 1000 x 1 us, 450 x 20 us, then 19950 x 200 us.
+        let mut host = FakeHost::with_clock(1_000, 1_000_000);
+        host.frozen = true;
+        let (res, seen) = run_observed(&mut host, &reg_poll_cmd(0x110040, 1, 1, 0, 0));
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert_eq!(host.delays, GPU_TIMEOUT_DEFAULT_US);
+        assert_eq!(seen[0].waited_us, GPU_TIMEOUT_DEFAULT_US);
+        let steps: Vec<(u32, u32)> = host.steps.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(steps, [(1, 1_000), (20, 450), (200, 19_950)]);
+        // The first read, one per step, and the last one after the deadline.
+        assert_eq!(seen[0].reads, 1 + 1_000 + 450 + 19_950 + 1);
+    }
+
+    #[test]
+    fn poll_read_error_stops_the_buffer_and_is_reported() {
+        let mut host = FakeHost::with_clock(1_000, 1_000_000);
+        host.fail_read = Some((0x110040, 3));
+        let mut cmds = reg_poll_cmd(0x110040, 1, 1, 0, 0);
+        push_words(&mut cmds, &[opcode::REG_WRITE, 0x110048, 6]);
+        let (res, seen) = run_observed(&mut host, &cmds);
+        assert_eq!(res, Err(NvStatus(0xffff)));
+        assert_eq!((seen[0].status, seen[0].reads), (NvStatus(0xffff), 2));
+        // Two 1 us steps and the two reads after the first, the failed one included.
+        assert_eq!(seen[0].waited_us, 4);
+        assert!(!host.regs.contains_key(&0x110048));
     }
 
     #[test]

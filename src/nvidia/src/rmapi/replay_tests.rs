@@ -220,7 +220,7 @@ impl OsMemory for CaptureOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         NvStatus(0)
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32, _: u32) -> bool { true }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Ok(self.address)
     }
@@ -348,6 +348,7 @@ fn replay(path: &str, tally: &mut Tally) {
         owner: 1,
         pid: 0,
         admin: false,
+        nice: false,
         // libcuda holds the device node of every GPU open (strace of the capture run).
         gpu_access: 0xff,
         pinned: false,

@@ -457,6 +457,7 @@ pub fn compose_gv100(
 
 /// `compose_gv100` with the description written through `composed` (see
 /// `compose_into`).
+#[inline(never)]
 pub fn compose_gv100_into(
     pack: &Pack<'_>,
     inputs: &Gv100Inputs,
@@ -497,45 +498,54 @@ pub fn compose_gv100_into(
     .map_err(Error::Netlist)?;
     let images = Images::from_selected(&netlist, gv100::NETLIST_SLOT, Architecture::Falcon)
         .map_err(Error::Images)?;
-    let fecs = Plan::selected_gv100(
+    let fecs = build_gv100_gr_plan(
+        pack,
         &images,
         Kind::Fecs,
-        Assets {
-            bootloader: fecs_bootloader,
-            metadata: stored(pack, gv100::FECS_METADATA, 24)?,
-            signature: stored(pack, gv100::FECS_SIGNATURE, 192)?,
-        },
-        1,
-        false,
-    )
-    .map_err(Error::Image)?;
-    let gpccs = Plan::selected_gv100(
+        fecs_bootloader,
+        gv100::FECS_METADATA,
+        gv100::FECS_SIGNATURE,
+    )?;
+    let gpccs = build_gv100_gr_plan(
+        pack,
         &images,
         Kind::Gpccs,
+        gpccs_bootloader,
+        gv100::GPCCS_METADATA,
+        gv100::GPCCS_SIGNATURE,
+    )?;
+
+    let parts = Gv100Parts {
+        nvdec_segments,
+        pmu_loader,
+        sec2_loader,
+        fecs: &fecs,
+        gpccs: &gpccs,
+    };
+    gv100_clients(pack, inputs, &parts, workspace, output, composed)
+}
+
+#[inline(never)]
+fn build_gv100_gr_plan<'a>(
+    pack: &Pack<'a>,
+    images: &Images<'a>,
+    kind: Kind,
+    bootloader: &'a [u8],
+    metadata_id: u32,
+    signature_id: u32,
+) -> Result<Plan<'a>, Error> {
+    Plan::selected_gv100(
+        images,
+        kind,
         Assets {
-            bootloader: gpccs_bootloader,
-            metadata: stored(pack, gv100::GPCCS_METADATA, 24)?,
-            signature: stored(pack, gv100::GPCCS_SIGNATURE, 192)?,
+            bootloader,
+            metadata: stored(pack, metadata_id, 24)?,
+            signature: stored(pack, signature_id, 192)?,
         },
         1,
         false,
     )
-    .map_err(Error::Image)?;
-
-    gv100_clients(
-        pack,
-        inputs,
-        Gv100Parts {
-            nvdec_segments,
-            pmu_loader,
-            sec2_loader,
-            fecs: &fecs,
-            gpccs: &gpccs,
-        },
-        workspace,
-        output,
-        composed,
-    )
+    .map_err(Error::Image)
 }
 
 /// What the client stage of `compose_gv100_into` takes from the stage
@@ -554,7 +564,7 @@ struct Gv100Parts<'a> {
 fn gv100_clients(
     pack: &Pack<'_>,
     inputs: &Gv100Inputs,
-    parts: Gv100Parts<'_>,
+    parts: &Gv100Parts<'_>,
     workspace: &mut Workspace,
     output: &mut [u8],
     composed: &mut Composed,

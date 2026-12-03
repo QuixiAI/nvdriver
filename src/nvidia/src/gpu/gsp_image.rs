@@ -9,6 +9,8 @@ use super::gsp_rpc::GspAbiVersion;
 
 /// Expected `.fwversion` string embedded in NVIDIA 580.178.04 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION: &str = "580.178.04";
+/// Expected `.fwversion` string embedded in NVIDIA 615.71.09 GSP-RM ELF containers.
+pub const EXPECTED_FW_VERSION_615: &str = "615.71.09";
 /// Expected `.fwversion` string embedded in NVIDIA 620.70.06 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION_620: &str = "620.70.06";
 
@@ -16,6 +18,7 @@ pub const EXPECTED_FW_VERSION_620: &str = "620.70.06";
 pub const fn expected_fw_version(abi: GspAbiVersion) -> &'static str {
     match abi {
         GspAbiVersion::R580 => EXPECTED_FW_VERSION,
+        GspAbiVersion::R615 => EXPECTED_FW_VERSION_615,
         GspAbiVersion::R620 => EXPECTED_FW_VERSION_620,
     }
 }
@@ -36,6 +39,12 @@ pub const fn firmware_filename_for_abi(
             GspFirmwareChipFamily::Tu10x
             | GspFirmwareChipFamily::Tu11x
             | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R615,
+        ) => Some("nvidia/615.71.09/gsp_tu10x.bin"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
             GspAbiVersion::R620,
         ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
         (
@@ -48,6 +57,16 @@ pub const fn firmware_filename_for_abi(
             | GspFirmwareChipFamily::Gb20y,
             GspAbiVersion::R580,
         ) => Some("nvidia/580.178.04/gsp_ga10x.bin"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R615,
+        ) => Some("nvidia/615.71.09/gsp_ga10x.bin"),
         (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
@@ -78,6 +97,12 @@ pub const fn firmware_filename_cstr_for_abi(
             GspFirmwareChipFamily::Tu10x
             | GspFirmwareChipFamily::Tu11x
             | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R615,
+        ) => Some(b"nvidia/615.71.09/gsp_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
             GspAbiVersion::R620,
         ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
         (
@@ -90,6 +115,16 @@ pub const fn firmware_filename_cstr_for_abi(
             | GspFirmwareChipFamily::Gb20y,
             GspAbiVersion::R580,
         ) => Some(b"nvidia/580.178.04/gsp_ga10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R615,
+        ) => Some(b"nvidia/615.71.09/gsp_ga10x.bin\0"),
         (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
@@ -112,6 +147,102 @@ pub const fn firmware_filename(family: GspFirmwareChipFamily) -> Option<&'static
 /// Returns the NUL-terminated firmware path for direct C `request_firmware` FFI (580.178.04 compat).
 pub const fn firmware_filename_cstr(family: GspFirmwareChipFamily) -> Option<&'static [u8]> {
     firmware_filename_cstr_for_abi(family, GspAbiVersion::R580)
+}
+
+/// Returns the Linux `request_firmware` relative path for the companion `ucodes_*.bin`
+/// external bindata container required by 615.71.09 (`NV_FIRMWARE_TYPE_UCODES`, `nv-firmware.h`).
+/// Returns `None` for 580.178.04 (monolithic `gsp_*.bin`) and GB10Y (`osinit.c:1928`).
+pub const fn ucodes_filename_for_abi(
+    family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+) -> Option<&'static str> {
+    match (family, abi) {
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R615,
+        ) => Some("nvidia/615.71.09/ucodes_tu10x.bin"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R615,
+        ) => Some("nvidia/615.71.09/ucodes_ga10x.bin"),
+        _ => None,
+    }
+}
+
+/// Returns the NUL-terminated `ucodes_*.bin` path for direct C `request_firmware` FFI.
+pub const fn ucodes_filename_cstr_for_abi(
+    family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+) -> Option<&'static [u8]> {
+    match (family, abi) {
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R615,
+        ) => Some(b"nvidia/615.71.09/ucodes_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R615,
+        ) => Some(b"nvidia/615.71.09/ucodes_ga10x.bin\0"),
+        _ => None,
+    }
+}
+
+/// `BINDATA_UCODES_BIN_MAGIC` (`"NVUCODES"` in little-endian, `bin_data_pvt.h:88`).
+pub const BINDATA_UCODES_BIN_MAGIC: u64 = 0x5345_444f_4355_564e;
+/// `BINDATA_UCODES_BIN_VERSION` (`bin_data_pvt.h:96`).
+pub const BINDATA_UCODES_BIN_VERSION: u32 = 1;
+/// `sizeof(BINDATA_UCODES_BIN_HEADER)` (`bin_data_pvt.h:84-114`, 24 bytes).
+pub const BINDATA_UCODES_BIN_HEADER_BYTES: usize = 24;
+
+/// Parsed 24-byte `BINDATA_UCODES_BIN_HEADER` of `ucodes_tu10x.bin` / `ucodes_ga10x.bin` (`615.71.09`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UcodesBinHeader {
+    pub magic: u64,
+    pub version: u32,
+    pub num_entries: u32,
+    pub fingerprint: u64,
+}
+
+impl UcodesBinHeader {
+    /// Parses and validates the `NVUCODES` v1 container header.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() < BINDATA_UCODES_BIN_HEADER_BYTES {
+            return Err(Error::TooShort);
+        }
+        let magic = u64_le(bytes, 0);
+        if magic != BINDATA_UCODES_BIN_MAGIC {
+            return Err(Error::BadMagic);
+        }
+        let version = u32_le(bytes, 8);
+        if version != BINDATA_UCODES_BIN_VERSION {
+            return Err(Error::UnsupportedElf);
+        }
+        let num_entries = u32_le(bytes, 12);
+        let fingerprint = u64_le(bytes, 16);
+        if num_entries == 0 {
+            return Err(Error::BadSectionTable);
+        }
+        Ok(Self {
+            magic,
+            version,
+            num_entries,
+            fingerprint,
+        })
+    }
 }
 
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
@@ -415,5 +546,62 @@ mod tests {
             signature_section_name(&gh100, true),
             Some(".fwsignature_cc_gh100")
         );
+    }
+
+    #[test]
+    fn ucodes_615_paths_and_header_parser() {
+        assert_eq!(expected_fw_version(GspAbiVersion::R580), "580.178.04");
+        assert_eq!(expected_fw_version(GspAbiVersion::R615), "615.71.09");
+        assert_eq!(
+            firmware_filename_for_abi(GspFirmwareChipFamily::Ga100, GspAbiVersion::R580),
+            Some("nvidia/580.178.04/gsp_tu10x.bin")
+        );
+        assert_eq!(
+            firmware_filename_for_abi(GspFirmwareChipFamily::Ga100, GspAbiVersion::R615),
+            Some("nvidia/615.71.09/gsp_tu10x.bin")
+        );
+        assert_eq!(
+            ucodes_filename_for_abi(GspFirmwareChipFamily::Ga100, GspAbiVersion::R580),
+            None
+        );
+        assert_eq!(
+            ucodes_filename_for_abi(GspFirmwareChipFamily::Ga100, GspAbiVersion::R615),
+            Some("nvidia/615.71.09/ucodes_tu10x.bin")
+        );
+        assert_eq!(
+            ucodes_filename_cstr_for_abi(GspFirmwareChipFamily::Ga100, GspAbiVersion::R615),
+            Some(b"nvidia/615.71.09/ucodes_tu10x.bin\0".as_slice())
+        );
+
+        let mut hdr_bytes = [0u8; 32];
+        hdr_bytes[0..8].copy_from_slice(&BINDATA_UCODES_BIN_MAGIC.to_le_bytes());
+        hdr_bytes[8..12].copy_from_slice(&BINDATA_UCODES_BIN_VERSION.to_le_bytes());
+        hdr_bytes[12..16].copy_from_slice(&496u32.to_le_bytes());
+        hdr_bytes[16..24].copy_from_slice(&0x8d19_90ab_6b98_ae2bu64.to_le_bytes());
+        let hdr = UcodesBinHeader::parse(&hdr_bytes).unwrap();
+        assert_eq!(hdr.version, 1);
+        assert_eq!(hdr.num_entries, 496);
+        assert_eq!(hdr.fingerprint, 0x8d19_90ab_6b98_ae2b);
+
+        assert_eq!(UcodesBinHeader::parse(&hdr_bytes[..16]), Err(Error::TooShort));
+        hdr_bytes[0] = 0;
+        assert_eq!(UcodesBinHeader::parse(&hdr_bytes), Err(Error::BadMagic));
+    }
+
+    #[test]
+    fn real_615_firmware_blobs_parse_if_present() {
+        let gsp_path = "/tmp/fw615-inspect/lib/firmware/nvidia/615.71.09/gsp_tu10x.bin";
+        let uc_path = "/tmp/fw615-inspect/lib/firmware/nvidia/615.71.09/ucodes_tu10x.bin";
+        let (Ok(gsp_raw), Ok(uc_raw)) = (std::fs::read(gsp_path), std::fs::read(uc_path)) else {
+            return;
+        };
+        let fw = GspFirmware::parse(&gsp_raw).expect("parse real 615 gsp_tu10x.bin");
+        assert!(fw.validate_version(EXPECTED_FW_VERSION_615));
+        assert!(fw.fwimage().expect(".fwimage").len() > 20_000_000);
+        let ga100 = profile_for(0x17, 0x0).unwrap();
+        assert_eq!(fw.signature_for(&ga100, false).expect(".fwsignature_ga100").len(), 0x1000);
+        let uch = UcodesBinHeader::parse(&uc_raw).expect("parse real 615 ucodes_tu10x.bin");
+        assert_eq!(uch.version, 1);
+        assert_eq!(uch.num_entries, 496);
     }
 }

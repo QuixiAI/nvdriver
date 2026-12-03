@@ -7,14 +7,14 @@
 
 use crate::gpu::chip_arch::{ArchFamily, BootId, ChipProfile};
 use crate::gpu::gsp_boot::{
-    bootstrap_riscv_os_early, calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-    init_wpr_meta_tu102, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily, GspFwWprMeta,
-    GspRadix3Layout, GspRiscvBootstrapArgs, Tu102WprInputs,
+    bootstrap_riscv_os_early, calculate_wpr_heap_size, init_wpr_meta_ga100, init_wpr_meta_gb10b,
+    init_wpr_meta_gh100, init_wpr_meta_tu102, Ga100WprInputs, Gh100WprInputs, GspBootstrapClass,
+    GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, GspRiscvBootstrapArgs, Tu102WprInputs,
 };
-use crate::gpu::gsp_image::{GspFirmware, EXPECTED_FW_VERSION};
+use crate::gpu::gsp_image::{expected_fw_version, GspFirmware};
 use crate::gpu::gsp_rpc::{
     cmdq_head_reg, event, func, msgq_head_reg, pack_message, pack_message_620, unpack_message,
-    unpack_message_620, BootPhase, ContinuationAssembler, ContinuationSplitter, Error,
+    unpack_message_620, BootPhase, ContinuationAssembler, ContinuationSplitter, Error, GspAbiVersion,
     GspPostNocatRecord, RpcHeader, MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES, MSG_PAGE_BYTES,
     NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0,
     RPC_HEADER_BYTES,
@@ -489,9 +489,16 @@ pub struct GspBootConfig {
     pub radix3_elf_dma: u64,
     pub bootloader_dma: u64,
     pub bootloader_size: u64,
+    /// `RM_RISCV_UCODE_DESC` `monitorCodeOffset` / `monitorDataOffset` / `manifestOffset` of
+    /// the boot binary at `bootloader_dma`.
+    pub bootloader_code_offset: u64,
+    pub bootloader_data_offset: u64,
+    pub bootloader_manifest_offset: u64,
     pub signature_dma: u64,
     pub crash_report_dma: u64,
     pub crash_report_size: u32,
+    /// Lower bound of the VBIOS MMU-locked region when it is valid (`memmgrReadMmuLock`).
+    pub mmu_lock_lo: Option<u64>,
     pub ring_pages: u32,
     pub max_poll_iters: u32,
     pub confidential_compute: bool,
@@ -525,6 +532,17 @@ pub fn prepare_gsp_boot(
     cfg: &GspBootConfig,
     wpr_meta_out: &mut GspFwWprMeta,
 ) -> Result<GspBootPlan, NvStatus> {
+    prepare_gsp_boot_for_abi(fw_bytes, cfg, GspAbiVersion::R580, wpr_meta_out)
+}
+
+/// ABI-parameterized version of [`prepare_gsp_boot`] validating `.fwversion` against `abi`.
+#[inline(never)]
+pub fn prepare_gsp_boot_for_abi(
+    fw_bytes: &[u8],
+    cfg: &GspBootConfig,
+    abi: GspAbiVersion,
+    wpr_meta_out: &mut GspFwWprMeta,
+) -> Result<GspBootPlan, NvStatus> {
     let profile = cfg.boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
     if !profile.family.uses_gsp_rm() || !profile.gsp_supported {
         return Err(NvStatus::NOT_SUPPORTED);
@@ -534,7 +552,7 @@ pub fn prepare_gsp_boot(
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
-    if !fw.validate_version(EXPECTED_FW_VERSION) {
+    if !fw.validate_version(expected_fw_version(abi)) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
     let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;
@@ -547,6 +565,25 @@ pub fn prepare_gsp_boot(
     let gsp_fw_heap_size = calculate_wpr_heap_size(cfg.fb_size, 0, 64, 512, u32::MAX, 0, 0);
 
     *wpr_meta_out = match profile.family {
+        // GA100 runs `kgspPopulateWprMeta_TU102` with its own HAL values (no FRTS, libos2
+        // heap sizing, no sysmem CrashCat queue); see `init_wpr_meta_ga100`.
+        ArchFamily::Ampere if fw_family == GspFirmwareChipFamily::Ga100 => {
+            init_wpr_meta_ga100(&Ga100WprInputs {
+                fb_size: cfg.fb_size,
+                mmu_lock_lo: cfg.mmu_lock_lo,
+                sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
+                size_of_radix3_elf: fwimage_bytes,
+                sysmem_addr_of_bootloader: cfg.bootloader_dma,
+                size_of_bootloader: cfg.bootloader_size,
+                bootloader_code_offset: cfg.bootloader_code_offset,
+                bootloader_data_offset: cfg.bootloader_data_offset,
+                bootloader_manifest_offset: cfg.bootloader_manifest_offset,
+                sysmem_addr_of_signature: cfg.signature_dma,
+                // `_kgspCreateSignatureMemdesc` rounds the section up to 256 bytes.
+                size_of_signature: signature_bytes.next_multiple_of(256),
+            })
+            .ok_or(NvStatus(0x25))?
+        }
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => {
             let inp = Tu102WprInputs {
                 fb_size: cfg.fb_size,
@@ -1091,9 +1128,13 @@ mod tests {
             radix3_elf_dma: 0x0000_0002_0000_0000,
             bootloader_dma: 0x0000_0002_1000_0000,
             bootloader_size: 0x1_0000,
+            bootloader_code_offset: 0,
+            bootloader_data_offset: 0,
+            bootloader_manifest_offset: 0,
             signature_dma: 0x0000_0002_2000_0000,
             crash_report_dma: 0x0000_0002_3000_0000,
             crash_report_size: 0x4000,
+            mmu_lock_lo: None,
             ring_pages: RING_PAGES,
             max_poll_iters: 16,
             confidential_compute: false,
@@ -1253,9 +1294,13 @@ mod tests {
             radix3_elf_dma: 0x2000_0000,
             bootloader_dma: 0x2100_0000,
             bootloader_size: 0x1_0000,
+            bootloader_code_offset: 0,
+            bootloader_data_offset: 0,
+            bootloader_manifest_offset: 0,
             signature_dma: 0x2200_0000,
             crash_report_dma: 0x2300_0000,
             crash_report_size: 0x4000,
+            mmu_lock_lo: None,
             ring_pages: 4,
             max_poll_iters: 4,
             confidential_compute: false,

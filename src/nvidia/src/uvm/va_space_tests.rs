@@ -36,6 +36,12 @@ struct Mock {
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
+    /// Bases `managed_unmap` was called with (kept out of `log`).
+    managed_unmaps: Vec<u64>,
+    /// Live external GPU leaves `(token, leaf_start, leaf_size)` simulated for split checks.
+    ext_leaves: Vec<(u64, u64, u64)>,
+    /// When true, `can_enable_peer_access` denies `UVM_ENABLE_PEER_ACCESS` (`0x1d`).
+    deny_peer_access: bool,
 }
 
 impl Mock {
@@ -52,6 +58,9 @@ impl Mock {
 }
 
 impl Backend for Mock {
+    fn can_enable_peer_access(&mut self, _: u8, _: u8) -> Result<bool, Unavailable> {
+        Ok(!self.deny_peer_access)
+    }
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
@@ -124,7 +133,22 @@ impl Backend for Mock {
             ),
         ))
     }
+    fn external_unmap_cuts_leaf(&self, token: u64, base: u64, length: u64) -> bool {
+        let Some(end_excl) = base.checked_add(length) else {
+            return true;
+        };
+        self.ext_leaves.iter().any(|&(t, ls, sz)| {
+            if t != token || sz <= 0x1000 {
+                return false;
+            }
+            let le = ls.saturating_add(sz);
+            (ls < base && base < le) || (ls < end_excl && end_excl < le)
+        })
+    }
     fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
+        let end_excl = base.saturating_add(length);
+        self.ext_leaves
+            .retain(|&(t, ls, sz)| !(t == token && ls >= base && ls.saturating_add(sz) <= end_excl));
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
         Ok(())
@@ -251,10 +275,19 @@ impl Backend for Mock {
             format!("managed_prefetch_gpu {token:x} {base:x} {length:x}"),
         ))
     }
-    fn managed_unmap_gpu(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
+    fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
+        self.managed_unmaps.push(base);
+        Ok(())
+    }
+    fn managed_unmap_gpu(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
         self.log
             .push(format!("managed_unmap_gpu {token:x} {base:x} {length:x}"));
-        Ok(())
+        Ok(status::OK)
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
@@ -1517,6 +1550,36 @@ fn resource(id: u32, alignment: u64, size: u64, page_size: u64) -> ChannelResour
     }
 }
 
+/// A retain the backend fails with NO_MEMORY, as the kernel backend does when a GSP context
+/// buffer of the channel cannot be recorded: no buffer of the channel is mapped
+/// or bound, no range is left, and there is no retained channel to release. Once the retain
+/// succeeds, the same registration maps and binds the buffer.
+#[test]
+fn a_failed_retain_maps_and_binds_nothing() {
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+    mock.fail = Some(("retain_channel", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x2_0560_0000, 0x10_0000),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(mock.taken(), ["retain_channel 101 60"]);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    mock.fail = None;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x2_0560_0000, 0x10_0000),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 60",
+            "map_channel_resource 101 0 205600000",
+            "bind_channel 9060 0@205600000",
+        ]
+    );
+}
+
 #[test]
 fn channels_follow_uvm_register_channel() {
     let (mut file, mut mock) = ready();
@@ -1996,6 +2059,9 @@ fn ioctl_layout_matches_the_public_headers() {
         ("UVM_UNREGISTER_GPU", "gpu_uuid", 0, 16),
         ("UVM_CREATE_RANGE_GROUP", "rangeGroupId", 0, 8),
         ("UVM_DESTROY_RANGE_GROUP", "rangeGroupId", 0, 8),
+        ("UVM_SET_RANGE_GROUP", "rangeGroupId", 0, 8),
+        ("UVM_SET_RANGE_GROUP", "requestedBase", 8, 8),
+        ("UVM_SET_RANGE_GROUP", "length", 0x10, 8),
         ("UVM_REGISTER_GPU_VASPACE", "gpuUuid", 0, 16),
         ("UVM_REGISTER_GPU_VASPACE", "rmCtrlFd", 0x10, 4),
         ("UVM_REGISTER_GPU_VASPACE", "hClient", 0x14, 4),
@@ -2410,10 +2476,11 @@ fn pageable_on_gpu_atomics_and_maintenance_ioctls_match_580() {
         ),
         0
     );
+    // UVM_SET_RANGE_GROUP_PARAMS: rangeGroupId@0, requestedBase@8, length@0x10.
     let mut set_rg = vec![0u8; 0x20];
-    put64(&mut set_rg, 0, 0x10000);
-    put64(&mut set_rg, 8, 0x1000);
-    put64(&mut set_rg, 16, 999);
+    put64(&mut set_rg, 0, 999);
+    put64(&mut set_rg, 8, 0x10000);
+    put64(&mut set_rg, 0x10, 0x1000);
     assert_eq!(
         run(
             &mut file,
@@ -2423,7 +2490,7 @@ fn pageable_on_gpu_atomics_and_maintenance_ioctls_match_580() {
         ),
         status::OBJECT_NOT_FOUND.0
     );
-    put64(&mut set_rg, 16, rg_id);
+    put64(&mut set_rg, 0, rg_id);
     assert_eq!(
         run(
             &mut file,
@@ -2444,6 +2511,16 @@ fn pageable_on_gpu_atomics_and_maintenance_ioctls_match_580() {
     let mut peer = vec![0u8; 0x24];
     peer[0..16].copy_from_slice(&UUID_A);
     peer[16..32].copy_from_slice(&UUID_B);
+    mock.deny_peer_access = true;
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_ENABLE_PEER_ACCESS, &mut peer),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_DISABLE_PEER_ACCESS, &mut peer),
+        status::INVALID_DEVICE.0
+    );
+    mock.deny_peer_access = false;
     assert_eq!(
         run(
             &mut file,
@@ -2933,10 +3010,11 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
         0
     );
     let rg_id = u64::from_le_bytes(rg[0..8].try_into().unwrap());
+    // UVM_SET_RANGE_GROUP_PARAMS: rangeGroupId@0, requestedBase@8, length@0x10.
     let mut set_rg = vec![0u8; 0x20];
-    put64(&mut set_rg, 0, 0x4000_0000);
-    put64(&mut set_rg, 8, 0x2_0000);
-    put64(&mut set_rg, 16, rg_id);
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x4000_0000);
+    put64(&mut set_rg, 0x10, 0x2_0000);
     assert_eq!(
         run(
             &mut file,
@@ -2970,4 +3048,975 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
         .unwrap()
         .ranges()
         .all(|r| !matches!(r.kind, RangeKind::Managed { .. })));
+}
+
+/// `vm_ops->close` of the kernel node frees a managed range only for the VMA that covers
+/// exactly the extent `mmap` mapped (splits and moves are refused in `uvm_node.c`).
+#[test]
+fn kernel_file_vma_close_frees_a_managed_range_only_when_whole() {
+    const START: u64 = 0x4000_0000;
+    const END: u64 = 0x4020_0000;
+    const EADDRINUSE: i32 = 98;
+    let vma = Vma {
+        start: START,
+        end: END,
+        offset: START,
+        shared_rw: true,
+        same_mm: true,
+    };
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<64, 40>::new();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_INITIALIZE, &mut init, false, None),
+        Ok(0)
+    );
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+
+    // A piece of a split VMA, or a VMA of another extent at the same base: nothing is freed.
+    file.vma_closed(&mut mock, START + 0x1000, END);
+    file.vma_closed(&mut mock, START, END - 0x1000);
+    file.vma_closed(&mut mock, START, END + 0x1000);
+    assert!(mock.managed_unmaps.is_empty());
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(-EADDRINUSE));
+
+    // The whole VMA: the range goes and its base is free again.
+    file.vma_closed(&mut mock, START, END);
+    assert_eq!(mock.managed_unmaps, [START]);
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+}
+
+/// `KernelFile::init_from_zeroed` reproduces `KernelFile::new()` field-for-field and
+/// `MmState::Uninitialized` has discriminant 0 so zero-backed `kvzalloc` storage is valid
+/// immediately without a 571 KiB `.rodata` copy.
+#[test]
+fn kernel_file_init_from_zeroed_matches_new_field_for_field() {
+    assert_eq!(MmState::Uninitialized as u8, 0);
+    let reference = KernelFile::<64, 40>::new();
+    let mut in_place = KernelFile::<64, 40>::new();
+    in_place.init_from_zeroed();
+    in_place.assert_eq_fields(&reference);
+    assert!(!in_place.is_va_space());
+
+    let mut mock = Mock::default();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        in_place.ioctl(&ENV, &mut mock, ioctl::UVM_INITIALIZE, &mut init, false, None),
+        Ok(0)
+    );
+    assert!(in_place.is_va_space());
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4020_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(in_place.mmap(&ENV, &mut mock, &vma), Ok(0));
+    in_place.vma_closed(&mut mock, 0x4000_0000, 0x4020_0000);
+    assert_eq!(mock.managed_unmaps, [0x4000_0000]);
+}
+
+#[test]
+fn partial_managed_2m_migrate_to_cpu_unmaps_only_subrange() {
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<64, 40>::new();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_INITIALIZE, &mut init, false, None),
+        Ok(0)
+    );
+    let mut reg_gpu = vec![0u8; 0x28];
+    reg_gpu[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_gpu, false, None),
+        Ok(0)
+    );
+    let mut reg_vas = vec![0u8; 0x20];
+    reg_vas[..16].copy_from_slice(&UUID_A);
+    put32(&mut reg_vas, 16, 0xc1d0_0001);
+    put32(&mut reg_vas, 20, 0xbeef_0001);
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_REGISTER_GPU_VASPACE, &mut reg_vas, false, None),
+        Ok(0)
+    );
+
+    // Map a 2 MiB-aligned managed allocation [0x4000_0000, 0x4020_0000).
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4020_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    let _ = mock.taken();
+
+    // Migrate sub-range [4 KiB .. 1 MiB) to CPU.
+    let mut mig = vec![0u8; 0x50];
+    put64(&mut mig, 0, 0x4000_1000);
+    put64(&mut mig, 8, 0x000f_f000); // 1 MiB - 4 KiB
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    put32(&mut mig, 52, (-1i32) as u32);
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_MIGRATE, &mut mig, false, None),
+        Ok(0)
+    );
+    assert_eq!(mock.taken(), vec!["managed_unmap_gpu 101 40001000 ff000"]);
+    // Whole 2 MiB backing range remains live (not torn down).
+    assert!(mock.managed_unmaps.is_empty());
+
+    // Subsequent partial prefetch back to GPU covers only the requested sub-range.
+    mig[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_MIGRATE, &mut mig, false, None),
+        Ok(0)
+    );
+    assert_eq!(mock.taken(), vec!["managed_prefetch_gpu 101 40001000 ff000"]);
+
+    // Full VMA close unmaps the 2 MiB managed range cleanly.
+    file.vma_closed(&mut mock, 0x4000_0000, 0x4020_0000);
+    assert_eq!(mock.managed_unmaps, [0x4000_0000]);
+}
+
+#[test]
+fn external_unmap_rejects_live_leaf_cuts_and_allows_sysmem_4k_splits() {
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<64, 40>::new();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_INITIALIZE, &mut init, false, None),
+        Ok(0)
+    );
+    let mut reg_gpu = vec![0u8; 0x28];
+    reg_gpu[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_gpu, false, None),
+        Ok(0)
+    );
+    let mut reg_vas = vec![0u8; 0x20];
+    reg_vas[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, ioctl::UVM_REGISTER_GPU_VASPACE, &mut reg_vas, false, None),
+        Ok(0)
+    );
+    let _ = mock.taken();
+
+    let map_ext = |file: &mut KernelFile<64, 40>, mock: &mut Mock, base: u64, len: u64| {
+        let mut cr = vec![0u8; 0x18];
+        put64(&mut cr, 0, base);
+        put64(&mut cr, 8, len);
+        assert_eq!(
+            file.ioctl(&ENV, mock, ioctl::UVM_CREATE_EXTERNAL_RANGE, &mut cr, false, None),
+            Ok(0)
+        );
+        let mut map_blk = vec![0u8; 0x2430];
+        put64(&mut map_blk, 0, base);
+        put64(&mut map_blk, 8, len);
+        map_blk[0x18..0x28].copy_from_slice(&UUID_A);
+        put64(&mut map_blk, 0x2418, 1);
+        put32(&mut map_blk, 0x2420, 3);
+        put32(&mut map_blk, 0x2424, 0xc1d0_0001);
+        put32(&mut map_blk, 0x2428, 0x5c00_0052);
+        assert_eq!(
+            file.ioctl(&ENV, mock, ioctl::UVM_MAP_EXTERNAL_ALLOCATION, &mut map_blk, false, None),
+            Ok(0)
+        );
+        assert_eq!(u32::from_le_bytes(map_blk[0x242c..0x2430].try_into().unwrap()), status::OK.0);
+        let _ = mock.taken();
+    };
+    let unmap_ext = |file: &mut KernelFile<64, 40>, mock: &mut Mock, base: u64, len: u64| -> u32 {
+        let mut unmap = vec![0u8; 0x28];
+        put64(&mut unmap, 0, base);
+        put64(&mut unmap, 8, len);
+        unmap[0x10..0x20].copy_from_slice(&UUID_A);
+        assert_eq!(
+            file.ioctl(&ENV, mock, ioctl::UVM_UNMAP_EXTERNAL, &mut unmap, false, None),
+            Ok(0)
+        );
+        u32::from_le_bytes(unmap[0x20..0x24].try_into().unwrap())
+    };
+
+    // 1) 68 KiB vidmem map (64K leaf + 4K leaf at 64K alignment):
+    //    cutting the 64K leaf at 4K returns INVALID_ADDRESS with zero unmap calls;
+    //    exact [base, base+64K) and [base+64K, base+68K) succeed.
+    let b68k = 0x1_0000_0000u64;
+    map_ext(&mut file, &mut mock, b68k, 0x1_1000);
+    mock.ext_leaves.push((0x101, b68k, 0x1_0000));
+    mock.ext_leaves.push((0x101, b68k + 0x1_0000, 0x1000));
+    assert_eq!(unmap_ext(&mut file, &mut mock, b68k, 0x1000), status::INVALID_ADDRESS.0);
+    assert!(mock.taken().is_empty());
+    assert_eq!(unmap_ext(&mut file, &mut mock, b68k, 0x1_0000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 100000000 10000"]);
+    assert_eq!(unmap_ext(&mut file, &mut mock, b68k + 0x1_0000, 0x1000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 100010000 1000"]);
+
+    // 2) 3 MiB vidmem map (2M leaf + 16 x 64K leaves at 2M alignment):
+    //    cutting the 2M leaf at 64K returns INVALID_ADDRESS; [base, +2M) and [base+2M, +1M) succeed.
+    let b3m = 0x2_0000_0000u64;
+    map_ext(&mut file, &mut mock, b3m, 0x30_0000);
+    mock.ext_leaves.push((0x101, b3m, 0x20_0000));
+    for i in 0..16u64 {
+        mock.ext_leaves.push((0x101, b3m + 0x20_0000 + i * 0x1_0000, 0x1_0000));
+    }
+    assert_eq!(unmap_ext(&mut file, &mut mock, b3m, 0x1_0000), status::INVALID_ADDRESS.0);
+    assert!(mock.taken().is_empty());
+    assert_eq!(unmap_ext(&mut file, &mut mock, b3m, 0x20_0000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 200000000 200000"]);
+    assert_eq!(unmap_ext(&mut file, &mut mock, b3m + 0x20_0000, 0x10_0000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 200200000 100000"]);
+
+    // 3) 512 MiB + 2 MiB vidmem map (512M leaf + 2M leaf at 512M alignment):
+    //    cutting the 512M leaf at 2M returns INVALID_ADDRESS; [base+512M, +2M) and [base, +512M) succeed.
+    let b514m = 0x4_0000_0000u64;
+    map_ext(&mut file, &mut mock, b514m, 0x2020_0000);
+    mock.ext_leaves.push((0x101, b514m, 0x2000_0000));
+    mock.ext_leaves.push((0x101, b514m + 0x2000_0000, 0x20_0000));
+    assert_eq!(unmap_ext(&mut file, &mut mock, b514m, 0x20_0000), status::INVALID_ADDRESS.0);
+    assert!(mock.taken().is_empty());
+    assert_eq!(unmap_ext(&mut file, &mut mock, b514m + 0x2000_0000, 0x20_0000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 420000000 200000"]);
+    assert_eq!(unmap_ext(&mut file, &mut mock, b514m, 0x2000_0000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 400000000 20000000"]);
+
+    // 4) 2 MiB-aligned sysmem map (all 4K PTEs): 4K partial unmap succeeds (P2 fix).
+    let bsys = 0x6_0000_0000u64;
+    map_ext(&mut file, &mut mock, bsys, 0x20_0000);
+    for k in 0..512u64 {
+        mock.ext_leaves.push((0x101, bsys + k * 0x1000, 0x1000));
+    }
+    assert_eq!(unmap_ext(&mut file, &mut mock, bsys, 0x1000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 600000000 1000"]);
+    assert_eq!(unmap_ext(&mut file, &mut mock, bsys + 0x1000, 0x1f_f000), status::OK.0);
+    assert_eq!(mock.taken(), vec!["unmap_external 101 600001000 1ff000"]);
+}
+
+/// GCC-verified 615.71.09 UVM userspace ioctl ABI compatibility (`uvm_ioctl.h` / `uvm.c`),
+/// while keeping 580.178.04 routes and handlers 100% intact.
+#[test]
+fn abi_615_uvm_ioctl_routes_and_handlers() {
+    // 1. Verify route size / rmStatus offset switching between 580 and 615.
+    let changed: &[(u32, (usize, usize), (usize, usize))] = &[
+        (ioctl::UVM_FREE, (0x18, 0x10), (0x10, 0x08)),
+        (ioctl::UVM_UNREGISTER_CHANNEL, (0x1c, 0x18), (0x0c, 0x08)),
+        (ioctl::UVM_ADD_SESSION, (0x18, 0x14), (0x08, 0x04)),
+        (ioctl::UVM_ENABLE_COUNTERS, (0x38c, 0x388), (0x388, 0x384)),
+        (ioctl::UVM_MAP_COUNTER, (0x30, 0x28), (0x28, 0x20)),
+        (ioctl::UVM_CREATE_EVENT_QUEUE, (0x20, 0x1c), (0x28, 0x24)),
+        (ioctl::UVM_REMOVE_EVENT_QUEUE, (0x0c, 0x08), (0x08, 0x04)),
+        (ioctl::UVM_EVENT_CTRL, (0x14, 0x10), (0x10, 0x0c)),
+    ];
+    for &(cmd, (s5, o5), (s6, o6)) in changed {
+        let r5 = ioctl::route_of_for_abi(cmd, false).expect("580 route");
+        let r6 = ioctl::route_of_for_abi(cmd, true).expect("615 route");
+        assert_eq!((r5.size, r5.status), (s5, o5), "580 mismatch for {cmd:#x}");
+        assert_eq!((r6.size, r6.status), (s6, o6), "615 mismatch for {cmd:#x}");
+    }
+
+    // 2. New 615 ioctls exist only on 615; removed 580 ioctls return None (-ENOSYS) on 615.
+    let added: &[(u32, usize, usize)] = &[
+        (ioctl::UVM_QUERY_RESIDENCY, 0x50, 0x4c),
+        (ioctl::UVM_IS_DMA_BUF_IMPORT_SUPPORTED, 0x08, 0x04),
+        (ioctl::UVM_IMPORT_DMA_BUF, 0x18, 0x14),
+        (ioctl::UVM_MAP_DMA_BUF, 0x28, 0x20),
+        (ioctl::UVM_UNMAP_DMA_BUF, 0x28, 0x20),
+    ];
+    for &(cmd, sz, st) in added {
+        assert!(ioctl::route_of_for_abi(cmd, false).is_none());
+        let r6 = ioctl::route_of_for_abi(cmd, true).expect("615 added route");
+        assert_eq!((r6.size, r6.status), (sz, st));
+    }
+    for &removed in &[
+        ioctl::UVM_CREATE_RANGE_GROUP,
+        ioctl::UVM_DESTROY_RANGE_GROUP,
+        ioctl::UVM_SET_RANGE_GROUP,
+        ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS,
+        ioctl::UVM_ALLOW_MIGRATION_RANGE_GROUPS,
+        ioctl::UVM_MIGRATE_RANGE_GROUP,
+        ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS,
+        ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS,
+        ioctl::UVM_REGISTER_MPS_SERVER,
+        ioctl::UVM_REGISTER_MPS_CLIENT,
+        ioctl::UVM_REMOVE_SESSION,
+        ioctl::UVM_RUN_TEST,
+    ] {
+        assert!(ioctl::route_of_for_abi(removed, false).is_some());
+        assert!(ioctl::route_of_for_abi(removed, true).is_none());
+    }
+
+    // 3. UVM_INITIALIZE flags: bit 2 (DISABLE_PAGEABLE_ACCESS = 0x4) rejected on 580, accepted on 615.
+    let mut mock = Mock::default();
+    let mut f580 = File::<64, 40>::open();
+    let mut init_f = [0u8; 0x10];
+    ioctl::put64(&mut init_f, 0, ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS);
+    assert_eq!(
+        f580.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_INITIALIZE, &mut init_f, MmTarget::NotUvm, false),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&init_f, 8), status::INVALID_ARGUMENT.0);
+
+    let mut kf = KernelFile::<64, 40>::new();
+    kf.init_from_zeroed();
+    let mut init615 = [0u8; 0x10];
+    ioctl::put64(&mut init615, 0, ioctl::INIT_FLAGS_MASK_615);
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_INITIALIZE, &mut init615, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&init615, 8), status::OK.0);
+    assert!(kf.is_va_space());
+
+    // Pageable mem access reports 0 when DISABLE_PAGEABLE_ACCESS is set (even on pageable env).
+    let pageable_env = Environment {
+        pageable_memory: true,
+        va_space_mm: true,
+        ..ENV
+    };
+    let mut pma = [0xffu8; 0x08];
+    assert_eq!(
+        kf.ioctl_for_abi(&pageable_env, &mut mock, ioctl::UVM_PAGEABLE_MEM_ACCESS, &mut pma, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&pma, 4), status::OK.0);
+    assert_eq!(pma[0], 0);
+
+    // 4. 615 16-byte UVM_FREE frees external range by base alone and writes rmStatus@8.
+    let mut ext = [0u8; 0x18];
+    ioctl::put64(&mut ext, 0, 0x2_0000_0000);
+    ioctl::put64(&mut ext, 8, 0x20_0000);
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_CREATE_EXTERNAL_RANGE, &mut ext, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&ext, 0x10), status::OK.0);
+
+    let mut free615 = [0u8; 0x10];
+    ioctl::put64(&mut free615, 0, 0x2_0000_0000);
+    ioctl::put32(&mut free615, 8, 0xdead_beef);
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_FREE, &mut free615, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&free615, 8), status::OK.0);
+
+    // Re-freeing the same base fails with INVALID_ADDRESS at offset 8.
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_FREE, &mut free615, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&free615, 8), status::INVALID_ADDRESS.0);
+
+    // 5. 615 12-byte UVM_UNREGISTER_CHANNEL reads hClient@0, hChannel@4, writes rmStatus@8.
+    let mut unreg615 = [0u8; 0x0c];
+    ioctl::put32(&mut unreg615, 0, 0xc1d0_0001);
+    ioctl::put32(&mut unreg615, 4, 0x5c00_0001);
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_UNREGISTER_CHANNEL, &mut unreg615, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&unreg615, 8), status::INVALID_CHANNEL.0);
+
+    // 6. 615 DMA-BUF & residency ioctls.
+    let mut dmabuf_sup = [0xffu8; 0x08];
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_IS_DMA_BUF_IMPORT_SUPPORTED, &mut dmabuf_sup, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(dmabuf_sup[0], 0);
+    assert_eq!(ioctl::get32(&dmabuf_sup, 4), status::OK.0);
+
+    let mut dmabuf_imp = [0u8; 0x18];
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_IMPORT_DMA_BUF, &mut dmabuf_imp, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&dmabuf_imp, 0x14), status::NOT_SUPPORTED.0);
+
+    let mut res_bad = [0u8; 0x50];
+    ioctl::put64(&mut res_bad, 0, 0x123); // unaligned
+    ioctl::put64(&mut res_bad, 8, 0x1000);
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_QUERY_RESIDENCY, &mut res_bad, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&res_bad, 0x4c), status::INVALID_ADDRESS.0);
+
+    let mut res_ok = [0u8; 0x50];
+    ioctl::put64(&mut res_ok, 0, 0x1000_0000);
+    ioctl::put64(&mut res_ok, 8, 0x1000);
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_QUERY_RESIDENCY, &mut res_ok, false, None, true),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&res_ok, 0x4c), status::NOT_SUPPORTED.0);
+
+    // Removed range-group ioctl returns -ENOSYS on 615.
+    let mut rg = [0u8; 0x10];
+    assert_eq!(
+        kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut rg, false, None, true),
+        Ok(-ioctl::errno::ENOSYS)
+    );
+}
+
+/// UVM_FREE of a dynamic-parallelism (SKED reflected) range unmaps the whole range under both
+/// ABIs. 615's 16-byte UVM_FREE frees by base alone (`uvm_api_free` destroys the range found at
+/// `base`), so the unmap takes the range's own length, which under 580 is the length asked.
+/// The ranges are the 4 KiB one libcuda creates and a 2 MiB one; the map ioctl is the same
+/// under both ABIs.
+#[test]
+fn free_unmaps_a_whole_sked_reflected_range_under_580_and_615() {
+    let ranges: [(u64, u64); 2] = [(0x7f8d_fac0_0000, 0x1000), (0x20_0000, 0x20_0000)];
+    for is_615 in [false, true] {
+        let (mut file, mut mock) = ready();
+        let run = |file: &mut TestFile, mock: &mut Mock, command: u32, fill: &[(usize, u64)]| {
+            let route = ioctl::route_of_for_abi(command, is_615).unwrap();
+            let mut block = vec![0u8; route.size];
+            put32(&mut block, route.status, 0xdead_beef);
+            for &(offset, value) in fill {
+                put64(&mut block, offset, value);
+            }
+            if command == ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION {
+                block[0x10..0x20].copy_from_slice(&UUID_A);
+            }
+            assert_eq!(
+                file.ioctl_for_abi(&ENV, mock, command, &mut block, MmTarget::NotUvm, is_615),
+                Ok(0)
+            );
+            (block.len(), ioctl::get32(&block, route.status))
+        };
+        for &(base, length) in &ranges {
+            let map = run(&mut file, &mut mock, ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION, &[(0, base), (8, length)]);
+            assert_eq!(map, (0x28, 0), "615 {is_615}: map {base:x} {length:x}");
+        }
+        assert_eq!(
+            mock.taken(),
+            ["map_sked 101 7f8dfac00000 1000", "map_sked 101 200000 200000"]
+        );
+        for &(base, length) in &ranges {
+            // 580: base and length (24 bytes); 615: base only (16 bytes), status at 8.
+            let fill: &[(usize, u64)] = if is_615 { &[(0, base)] } else { &[(0, base), (8, length)] };
+            let free = run(&mut file, &mut mock, ioctl::UVM_FREE, fill);
+            assert_eq!(free, (if is_615 { 0x10 } else { 0x18 }, 0), "615 {is_615}: free {base:x}");
+            assert_eq!(
+                mock.taken(),
+                [format!("unmap_sked 101 {base:x} {length:x}")],
+                "615 {is_615}: the free unmaps the whole range"
+            );
+            // The range is gone: a second free finds nothing and unmaps nothing.
+            let again = run(&mut file, &mut mock, ioctl::UVM_FREE, fill);
+            assert_eq!(again.1, ADDRESS, "615 {is_615}: free {base:x} again");
+            assert!(mock.taken().is_empty());
+        }
+    }
+}
+
+/// `UVM_SET_RANGE_GROUP_PARAMS` as 580.178.04 `uvm_ioctl.h` lays it out (gcc on the stock
+/// tree): `rangeGroupId` at 0, `requestedBase` at 8, `length` at 0x10, `rmStatus` at 0x18,
+/// 0x20 bytes. 615.71.09 no longer has the ioctl.
+fn set_range_group_block(range_group_id: u64, requested_base: u64, length: u64) -> Vec<u8> {
+    let mut block = vec![0u8; 0x20];
+    put64(&mut block, 0x00, range_group_id);
+    put64(&mut block, 0x08, requested_base);
+    put64(&mut block, 0x10, length);
+    put32(&mut block, 0x18, 0xdead_beef);
+    block
+}
+
+/// `uvm_api_set_range_group` (`uvm_range_group.c:300`) on a block built from the stock 580
+/// layout: the range check, then the group lookup, then the managed coverage. CUDA's call
+/// (group `UVM_RANGE_GROUP_ID_NONE` at 0, its range at 8) is answered, and a block in the
+/// port's old order {requestedBase, length, rangeGroupId} no longer places a range.
+#[test]
+fn set_range_group_reads_the_stock_580_params_layout() {
+    fn run(file: &mut File<32, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
+        assert_eq!(file.ioctl(&ENV, mock, cmd, block, MmTarget::NotUvm).unwrap(), 0);
+        ioctl::get32(block, ioctl::route_of(cmd).unwrap().status)
+    }
+    fn group_at(file: &File<32, 4>, address: u64) -> u64 {
+        file.va_space().unwrap().range_group_at(address)
+    }
+    let route = ioctl::route_of(ioctl::UVM_SET_RANGE_GROUP).unwrap();
+    assert_eq!((route.size, route.status), (0x20, 0x18));
+
+    let mut mock = Mock::default();
+    let mut file = File::<32, 4>::open();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init), 0);
+    let mut reg_gpu = vec![0u8; 0x28];
+    reg_gpu[..16].copy_from_slice(&UUID_A);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_gpu), 0);
+    let mut reg_va = vec![0u8; 0x20];
+    reg_va[..16].copy_from_slice(&UUID_A);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU_VASPACE, &mut reg_va), 0);
+    // A 256 KiB managed range [0x4000_0000, 0x4004_0000).
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4004_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+    let mut create = vec![0u8; 0x10];
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut create), 0);
+    let rg = ioctl::get64(&create, 0);
+    assert_eq!(rg, 1);
+
+    // The first 128 KiB into the group; the block comes back with only rmStatus changed.
+    let mut set = set_range_group_block(rg, 0x4000_0000, 0x2_0000);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut set), 0);
+    assert_eq!(&set[..0x18], &set_range_group_block(rg, 0x4000_0000, 0x2_0000)[..0x18]);
+    assert_eq!(group_at(&file, 0x4000_0000), rg);
+    assert_eq!(group_at(&file, 0x4001_f000), rg);
+    assert_eq!(group_at(&file, 0x4002_0000), 0);
+
+    // CUDA's call: UVM_RANGE_GROUP_ID_NONE with the whole range takes it out of the group.
+    let mut none = set_range_group_block(0, 0x4000_0000, 0x4_0000);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut none), 0);
+    assert_eq!(group_at(&file, 0x4000_0000), 0);
+    assert_eq!(group_at(&file, 0x4003_f000), 0);
+
+    // An unknown group over a valid managed range: NV_ERR_OBJECT_NOT_FOUND.
+    let mut unknown = set_range_group_block(rg + 100, 0x4000_0000, 0x2_0000);
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut unknown),
+        status::OBJECT_NOT_FOUND.0
+    );
+    // uvm_api_range_invalid comes before the group lookup.
+    let mut unaligned = set_range_group_block(rg + 100, 0x4000_0800, 0x2_0000);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut unaligned), ADDRESS);
+    // A range no managed range covers: NV_ERR_INVALID_ADDRESS.
+    let mut outside = set_range_group_block(rg, 0x5000_0000, 0x1000);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut outside), ADDRESS);
+
+    // The port's old order {requestedBase, length, rangeGroupId} no longer passes: read as
+    // stock lays it out, it is group 0x4000_0000 over base 0x2_0000 with length 1.
+    let mut old = vec![0u8; 0x20];
+    put64(&mut old, 0, 0x4000_0000);
+    put64(&mut old, 8, 0x2_0000);
+    put64(&mut old, 16, rg);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut old), ADDRESS);
+    assert_eq!(group_at(&file, 0x4000_0000), 0);
+    assert_eq!(file.va_space().unwrap().range_group_range_count(0), 0);
+}
+
+/// A managed range, its GPU VA space token and two range groups for the range group tests.
+fn range_group_file() -> (File<32, 4>, Mock, u64, u64) {
+    let mut mock = Mock::default();
+    let mut file = File::<32, 4>::open();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init), 0);
+    let mut reg_gpu = vec![0u8; 0x28];
+    reg_gpu[..16].copy_from_slice(&UUID_A);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_gpu), 0);
+    let mut reg_va = vec![0u8; 0x20];
+    reg_va[..16].copy_from_slice(&UUID_A);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU_VASPACE, &mut reg_va), 0);
+    // A 256 KiB managed range [0x4000_0000, 0x4004_0000).
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4004_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+    let mut create = vec![0u8; 0x10];
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut create), 0);
+    let first = ioctl::get64(&create, 0);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut create), 0);
+    let second = ioctl::get64(&create, 0);
+    mock.taken();
+    (file, mock, first, second)
+}
+
+fn rg_run<const R: usize>(file: &mut File<R, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
+    assert_eq!(file.ioctl(&ENV, mock, cmd, block, MmTarget::NotUvm).unwrap(), 0);
+    ioctl::get32(block, ioctl::route_of(cmd).unwrap().status)
+}
+
+fn rg_set<const R: usize>(file: &mut File<R, 4>, mock: &mut Mock, group: u64, base: u64, length: u64) -> u32 {
+    let mut block = set_range_group_block(group, base, length);
+    rg_run(file, mock, ioctl::UVM_SET_RANGE_GROUP, &mut block)
+}
+
+fn rg_validate(file: &mut File<32, 4>, mock: &mut Mock, base: u64, length: u64) -> u32 {
+    let mut block = vec![0u8; 0x18];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, length);
+    rg_run(file, mock, ioctl::UVM_VALIDATE_VA_RANGE, &mut block)
+}
+
+fn rg_migrate(file: &mut File<32, 4>, mock: &mut Mock, group: u64, destination: &[u8; 16]) -> u32 {
+    let mut block = vec![0u8; 0x20];
+    put64(&mut block, 0, group);
+    block[8..24].copy_from_slice(destination);
+    rg_run(file, mock, ioctl::UVM_MIGRATE_RANGE_GROUP, &mut block)
+}
+
+fn managed_ranges<const R: usize>(file: &File<R, 4>) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .filter(|r| matches!(r.kind, RangeKind::Managed { .. }))
+        .map(|r| (r.start, r.end))
+        .collect();
+    spans.sort();
+    spans
+}
+
+/// Stock keeps range group membership in `va_space->range_group_ranges`, a tree of its own
+/// (`uvm_range_group_assign_range`, `uvm_range_group.c:549-647`), and never splits a managed
+/// range for it: `UVM_VALIDATE_VA_RANGE` over the whole allocation still answers NV_OK after
+/// a partial `UVM_SET_RANGE_GROUP` and after the group is reset to NONE. Range group ranges
+/// shrink, split and merge as stock's do, leave with their group and with the managed range,
+/// and `UVM_MIGRATE_RANGE_GROUP` moves each one.
+#[test]
+fn range_groups_live_apart_from_the_va_ranges() {
+    let (mut file, mut mock, rg, other) = range_group_file();
+    let whole: [(u64, u64); 1] = [(0x4000_0000, 0x4003_ffff)];
+    let at = |file: &File<32, 4>, address: u64| file.va_space().unwrap().range_group_at(address);
+    let count = |file: &File<32, 4>, group: u64| file.va_space().unwrap().range_group_range_count(group);
+
+    // The first 128 KiB into the group: the managed range stays whole.
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4000_0000, 0x2_0000), 0);
+    assert_eq!(managed_ranges(&file), whole);
+    assert_eq!(rg_validate(&mut file, &mut mock, 0x4000_0000, 0x4_0000), 0);
+    assert_eq!(rg_validate(&mut file, &mut mock, 0x4000_0000, 0x2_0000), ADDRESS);
+    assert_eq!((at(&file, 0x4000_0000), at(&file, 0x4001_f000), at(&file, 0x4002_0000)), (rg, rg, 0));
+    assert_eq!(count(&file, rg), 1);
+
+    // A touching span of the same group merges into one range group range.
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4002_0000, 0x1_0000), 0);
+    assert_eq!(count(&file, rg), 1);
+    assert_eq!((at(&file, 0x4002_f000), at(&file, 0x4003_0000)), (rg, 0));
+    // Again inside it: nothing changes.
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4001_0000, 0x1000), 0);
+    assert_eq!(count(&file, rg), 1);
+
+    // Another group in the middle splits it in two.
+    assert_eq!(rg_set(&mut file, &mut mock, other, 0x4001_0000, 0x1_0000), 0);
+    assert_eq!((count(&file, rg), count(&file, other)), (2, 1));
+    assert_eq!(
+        [0x4000_f000, 0x4001_0000, 0x4001_f000, 0x4002_0000, 0x4002_f000].map(|a| at(&file, a)),
+        [rg, other, other, rg, rg]
+    );
+    assert_eq!(managed_ranges(&file), whole);
+    assert_eq!(rg_validate(&mut file, &mut mock, 0x4000_0000, 0x4_0000), 0);
+    assert!(mock.taken().is_empty());
+
+    // UVM_MIGRATE_RANGE_GROUP moves each range group range of the group, and only those.
+    assert_eq!(rg_migrate(&mut file, &mut mock, rg, &UUID_A), 0);
+    assert_eq!(
+        mock.taken(),
+        vec![
+            "managed_prefetch_gpu 101 40000000 10000",
+            "managed_prefetch_gpu 101 40020000 10000",
+        ]
+    );
+    assert_eq!(rg_migrate(&mut file, &mut mock, other, &CPU_UUID), 0);
+    assert_eq!(mock.taken(), vec!["managed_unmap_gpu 101 40010000 10000"]);
+
+    // Destroying a group takes its range group ranges with it.
+    let mut destroy = vec![0u8; 0x10];
+    put64(&mut destroy, 0, other);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_DESTROY_RANGE_GROUP, &mut destroy), 0);
+    assert_eq!((count(&file, rg), count(&file, other)), (2, 0));
+    assert_eq!(at(&file, 0x4001_0000), 0);
+
+    // CUDA's call: NONE over the whole allocation. The VA range is the one mmap made.
+    assert_eq!(rg_set(&mut file, &mut mock, 0, 0x4000_0000, 0x4_0000), 0);
+    assert_eq!(count(&file, 0), 0);
+    assert_eq!(managed_ranges(&file), whole);
+    assert_eq!(rg_validate(&mut file, &mut mock, 0x4000_0000, 0x4_0000), 0);
+    assert_eq!(rg_migrate(&mut file, &mut mock, rg, &UUID_A), 0);
+    assert!(mock.taken().is_empty());
+
+    // Closing the VMA takes its span out of every group; a new mmap there starts outside.
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4001_0000, 0x1_0000), 0);
+    file.vma_closed(0x4000_0000);
+    assert_eq!(count(&file, 0), 0);
+    assert_eq!(rg_migrate(&mut file, &mut mock, rg, &UUID_A), 0);
+    assert!(mock.taken().is_empty());
+}
+
+/// `uvm_api_set_range_group` for a group whose migration is prevented
+/// (`uvm_range_group.c:330-336` and 352-367). Every managed range the span covers needs a
+/// preferred location, else NV_ERR_INVALID_ADDRESS and nothing changes. Once the span is in
+/// the group, each managed range's part of it moves to that range's preferred location
+/// (`uvm_range_group_va_range_migrate`); a failed move is the answer and the span stays in
+/// the group. A migratable group and NONE move nothing.
+#[test]
+fn set_range_group_moves_a_non_migratable_span_to_its_preferred_location() {
+    let (mut file, mut mock, rg, _) = range_group_file();
+    let at = |file: &File<32, 4>, address: u64| file.va_space().unwrap().range_group_at(address);
+    let mut policy = vec![0u8; 0x110];
+    put64(&mut policy, 0, rg);
+    put64(&mut policy, 0x100, 1);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS, &mut policy), 0);
+
+    // No preferred location anywhere: NV_ERR_INVALID_ADDRESS, nothing is placed.
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4000_0000, 0x4_0000), ADDRESS);
+    // GPU A preferred on the first half only: the whole span still fails.
+    let mut pref = vec![0u8; 0x28];
+    put64(&mut pref, 0, 0x4000_0000);
+    put64(&mut pref, 8, 0x2_0000);
+    pref[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_SET_PREFERRED_LOCATION, &mut pref), 0);
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4000_0000, 0x4_0000), ADDRESS);
+    assert_eq!(file.va_space().unwrap().range_group_range_count(0), 0);
+    assert!(mock.taken().is_empty());
+
+    // The first half: assigned, then mapped on GPU A, its preferred location.
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4000_0000, 0x2_0000), 0);
+    assert_eq!(mock.taken(), vec!["managed_prefetch_gpu 101 40000000 20000"]);
+    assert_eq!((at(&file, 0x4000_0000), at(&file, 0x4002_0000)), (rg, 0));
+
+    // CPU preferred on the second half. A span across both halves moves each part to the
+    // preferred location of its own managed range.
+    put64(&mut pref, 0, 0x4002_0000);
+    pref[16..32].copy_from_slice(&CPU_UUID);
+    put32(&mut pref, 32, (-1i32) as u32);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_SET_PREFERRED_LOCATION, &mut pref), 0);
+    assert!(mock.taken().is_empty());
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4001_0000, 0x2_0000), 0);
+    assert_eq!(
+        mock.taken(),
+        vec![
+            "managed_prefetch_gpu 101 40010000 10000",
+            "managed_unmap_gpu 101 40020000 10000",
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().range_group_range_count(rg), 1);
+    assert_eq!((at(&file, 0x4002_f000), at(&file, 0x4003_0000)), (rg, 0));
+    let mut moved: Vec<(u64, Option<ProcessorId>)> = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .filter_map(|r| match r.kind {
+            RangeKind::Managed { policy, .. } => Some((r.start, policy.last_prefetch)),
+            _ => None,
+        })
+        .collect();
+    moved.sort_by_key(|m| m.0);
+    assert_eq!(
+        moved,
+        [
+            (0x4000_0000, Some(ProcessorId::Gpu(0))),
+            (0x4002_0000, Some(ProcessorId::Cpu)),
+        ]
+    );
+
+    // A failed move is the answer; the span stays in the group.
+    mock.fail = Some(("managed_prefetch_gpu", status::NO_MEMORY));
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4000_0000, 0x1000), status::NO_MEMORY.0);
+    mock.fail = None;
+    assert_eq!(at(&file, 0x4000_0000), rg);
+    mock.taken();
+
+    // Migratable again: nothing moves, and nothing moves for NONE.
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_ALLOW_MIGRATION_RANGE_GROUPS, &mut policy), 0);
+    assert_eq!(rg_set(&mut file, &mut mock, rg, 0x4003_0000, 0x1_0000), 0);
+    assert_eq!(rg_set(&mut file, &mut mock, 0, 0x4000_0000, 0x4_0000), 0);
+    assert!(mock.taken().is_empty());
+    assert_eq!(file.va_space().unwrap().range_group_range_count(0), 0);
+}
+
+/// The range group range table holds `R` entries. A request that needs one more slot than
+/// is free answers NV_ERR_NO_MEMORY and changes nothing; one whose span swallows a range
+/// reuses its slot.
+#[test]
+fn a_full_range_group_table_answers_no_memory_and_changes_nothing() {
+    let mut mock = Mock::default();
+    let mut file = File::<4, 4>::open();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init), 0);
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4004_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+    let mut create = vec![0u8; 0x10];
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut create), 0);
+    let first = ioctl::get64(&create, 0);
+    assert_eq!(rg_run(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut create), 0);
+    let second = ioctl::get64(&create, 0);
+    for (group, base) in [(first, 0x4000_0000), (second, 0x4000_2000), (first, 0x4000_4000), (second, 0x4000_6000)] {
+        assert_eq!(rg_set(&mut file, &mut mock, group, base, 0x1000), 0);
+    }
+    let snapshot = |file: &File<4, 4>| {
+        [0x4000_0000, 0x4000_2000, 0x4000_4000, 0x4000_6000, 0x4000_7000, 0x4000_8000]
+            .map(|a| file.va_space().unwrap().range_group_at(a))
+    };
+    let before = snapshot(&file);
+    assert_eq!(before, [first, second, first, second, 0, 0]);
+    assert_eq!(rg_set(&mut file, &mut mock, first, 0x4000_8000, 0x1000), status::NO_MEMORY.0);
+    assert_eq!(snapshot(&file), before);
+    assert_eq!(file.va_space().unwrap().range_group_range_count(0), 4);
+    // [0x4000_6000, 0x4000_8000) swallows the second group's range there and takes its slot.
+    assert_eq!(rg_set(&mut file, &mut mock, first, 0x4000_6000, 0x2000), 0);
+    assert_eq!(snapshot(&file), [first, second, first, first, first, 0]);
+    assert_eq!(file.va_space().unwrap().range_group_range_count(0), 4);
+    assert_eq!(managed_ranges(&file), [(0x4000_0000u64, 0x4003_ffffu64)]);
+}
+
+/// The module's `vm_ops->close` (`KernelFile::vma_closed`) also takes the span out of its
+/// range groups: `UVM_MIGRATE_RANGE_GROUP` then finds nothing to move.
+#[test]
+fn kernel_vma_close_takes_the_span_out_of_its_range_groups() {
+    let mut mock = Mock::default();
+    let mut kf = KernelFile::<64, 40>::new();
+    kf.init_from_zeroed();
+    let run = |kf: &mut KernelFile<64, 40>, mock: &mut Mock, command: u32, block: &mut [u8]| {
+        assert_eq!(kf.ioctl(&ENV, mock, command, block, false, None), Ok(0));
+        ioctl::get32(block, ioctl::route_of(command).unwrap().status)
+    };
+    let mut init = [0u8; 0x10];
+    assert_eq!(run(&mut kf, &mut mock, ioctl::UVM_INITIALIZE, &mut init), 0);
+    let mut reg_gpu = vec![0u8; 0x28];
+    reg_gpu[..16].copy_from_slice(&UUID_A);
+    assert_eq!(run(&mut kf, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_gpu), 0);
+    let mut reg_va = vec![0u8; 0x20];
+    reg_va[..16].copy_from_slice(&UUID_A);
+    assert_eq!(run(&mut kf, &mut mock, ioctl::UVM_REGISTER_GPU_VASPACE, &mut reg_va), 0);
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4004_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(kf.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+    let mut create = vec![0u8; 0x10];
+    assert_eq!(run(&mut kf, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut create), 0);
+    let rg = ioctl::get64(&create, 0);
+    let mut set = set_range_group_block(rg, 0x4001_0000, 0x1_0000);
+    assert_eq!(run(&mut kf, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut set), 0);
+    let mut migrate = vec![0u8; 0x20];
+    put64(&mut migrate, 0, rg);
+    migrate[8..24].copy_from_slice(&UUID_A);
+    mock.taken();
+    assert_eq!(run(&mut kf, &mut mock, ioctl::UVM_MIGRATE_RANGE_GROUP, &mut migrate), 0);
+    assert_eq!(mock.taken(), vec!["managed_prefetch_gpu 101 40010000 10000"]);
+    kf.vma_closed(&mut mock, 0x4000_0000, 0x4004_0000);
+    assert_eq!(run(&mut kf, &mut mock, ioctl::UVM_MIGRATE_RANGE_GROUP, &mut migrate), 0);
+    assert!(mock.taken().is_empty());
+}
+
+/// The event-queue ioctls on blocks built from the stock layouts (gcc on the 580.178.04 and
+/// 615.71.09 `uvm_ioctl.h`). 580 puts the Linux-only `NvS32 sessionIndex` at 0 and
+/// `eventQueueIndex` at 4; 615 dropped `sessionIndex`, so `eventQueueIndex` is at 0.
+///
+/// | ioctl                        | 580 size / index / rmStatus | 615 size / index / rmStatus |
+/// | UVM_CREATE_EVENT_QUEUE (OUT) | 0x20 / 0x04 / 0x1c          | 0x28 / 0x00 / 0x24          |
+/// | UVM_REMOVE_EVENT_QUEUE       | 0x0c / 0x04 / 0x08          | 0x08 / 0x00 / 0x04          |
+/// | UVM_MAP_EVENT_QUEUE          | 0x38 / 0x04 / 0x30          | 0x38 / 0x00 / 0x30          |
+/// | UVM_EVENT_CTRL               | 0x14 / 0x04 / 0x10          | 0x10 / 0x00 / 0x0c          |
+///
+/// `timeStampType` (IN) of UVM_CREATE_EVENT_QUEUE is at 0x18 on 580 and 0x20 on 615. The old
+/// handlers read the index at 0 (580's sessionIndex) and wrote it at 0x18 (580's
+/// timeStampType); the 580 cases below fail that way.
+#[test]
+fn event_queue_ioctls_read_the_stock_580_and_615_layouts() {
+    for is_615 in [false, true] {
+        let index = if is_615 { 0x00 } else { 0x04 };
+        let (create, time_stamp_type) = if is_615 { ((0x28, 0x24), 0x20) } else { ((0x20, 0x1c), 0x18) };
+        let remove = if is_615 { (0x08, 0x04) } else { (0x0c, 0x08) };
+        let map = (0x38, 0x30);
+        let ctrl = if is_615 { (0x10, 0x0c) } else { (0x14, 0x10) };
+        let (mut file, mut mock) = ready();
+        let mut run = |command: u32, layout: (usize, usize), fill: &[(usize, u32)]| {
+            let route = ioctl::route_of_for_abi(command, is_615).unwrap();
+            assert_eq!((route.size, route.status), layout, "615 {is_615}: {command:#x}");
+            let mut block = vec![0u8; layout.0];
+            put32(&mut block, layout.1, 0xdead_beef);
+            for &(offset, value) in fill {
+                put32(&mut block, offset, value);
+            }
+            assert_eq!(
+                file.ioctl_for_abi(&ENV, &mut mock, command, &mut block, MmTarget::NotUvm, is_615),
+                Ok(0)
+            );
+            (ioctl::get32(&block, layout.1), block)
+        };
+        // 580's sessionIndex, where the port does not read the queue index.
+        let session = |value: u32| -> Vec<(usize, u32)> {
+            if is_615 {
+                Vec::new()
+            } else {
+                vec![(0, value)]
+            }
+        };
+
+        // Two queues, slots 0 and 1: the index lands at the stock offset and timeStampType
+        // (IN) and sessionIndex come back unchanged.
+        for expected in 0..2u32 {
+            let mut fill = session(7);
+            fill.push((index, 0xffff_ffff));
+            fill.push((time_stamp_type, 0x5a5a_0001));
+            let (result, block) = run(ioctl::UVM_CREATE_EVENT_QUEUE, create, &fill);
+            assert_eq!(result, 0, "615 {is_615}");
+            assert_eq!(ioctl::get32(&block, index), expected, "615 {is_615}: eventQueueIndex");
+            assert_eq!(ioctl::get32(&block, time_stamp_type), 0x5a5a_0001, "615 {is_615}");
+            if !is_615 {
+                assert_eq!(ioctl::get32(&block, 0), 7, "580 sessionIndex");
+            }
+        }
+
+        // UVM_MAP_EVENT_QUEUE and UVM_EVENT_CTRL find a live queue by eventQueueIndex alone:
+        // a live index with a sessionIndex that names no queue is accepted, a dead index with
+        // a sessionIndex that names a live queue is not.
+        for (command, layout) in [(ioctl::UVM_MAP_EVENT_QUEUE, map), (ioctl::UVM_EVENT_CTRL, ctrl)] {
+            let mut live = session(5);
+            live.push((index, 1));
+            assert_eq!(run(command, layout, &live).0, 0, "615 {is_615}: {command:#x} live");
+            let mut dead = session(0);
+            dead.push((index, 6));
+            assert_eq!(run(command, layout, &dead).0, ARGUMENT, "615 {is_615}: {command:#x} dead");
+        }
+
+        // UVM_REMOVE_EVENT_QUEUE frees the queue eventQueueIndex names, once.
+        let mut one = session(0);
+        one.push((index, 1));
+        assert_eq!(run(ioctl::UVM_REMOVE_EVENT_QUEUE, remove, &one).0, 0, "615 {is_615}");
+        assert_eq!(run(ioctl::UVM_REMOVE_EVENT_QUEUE, remove, &one).0, ARGUMENT, "615 {is_615}");
+        let mut zero = session(1);
+        zero.push((index, 0));
+        assert_eq!(run(ioctl::UVM_MAP_EVENT_QUEUE, map, &zero).0, 0, "615 {is_615}: queue 0 lives");
+        assert!(mock.taken().is_empty());
+    }
+
+    // The module's path (KernelFile) hands the ABI to the same handlers.
+    for is_615 in [false, true] {
+        let index = if is_615 { 0x00 } else { 0x04 };
+        let mut mock = Mock::default();
+        let mut kf = KernelFile::<64, 40>::new();
+        kf.init_from_zeroed();
+        let mut init = [0u8; 0x10];
+        assert_eq!(
+            kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_INITIALIZE, &mut init, false, None, is_615),
+            Ok(0)
+        );
+        let mut create = vec![0u8; if is_615 { 0x28 } else { 0x20 }];
+        put32(&mut create, index, 0xffff_ffff);
+        assert_eq!(
+            kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_CREATE_EVENT_QUEUE, &mut create, false, None, is_615),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&create, index), 0, "615 {is_615}");
+        let mut map_queue = [0u8; 0x38];
+        if !is_615 {
+            put32(&mut map_queue, 0, 3);
+        }
+        put32(&mut map_queue, index, 0);
+        assert_eq!(
+            kf.ioctl_for_abi(&ENV, &mut mock, ioctl::UVM_MAP_EVENT_QUEUE, &mut map_queue, false, None, is_615),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&map_queue, 0x30), 0, "615 {is_615}");
+    }
 }

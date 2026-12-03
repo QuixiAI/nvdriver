@@ -7,7 +7,8 @@
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::multi_gpu::PeerLink;
 use crate::uvm::interface_abi::{
-    arch_uvm_classes, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
+    UVM_COPY_ENGINE_COUNT_MAX,
+    arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
     UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
     UvmGpuClientInfo, UvmGpuConfComputeCaps, UvmGpuCopyEngineCaps, UvmGpuCopyEnginesCaps,
     UvmGpuEccInfo, UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo, UvmGpuP2PCapsParams,
@@ -21,21 +22,22 @@ pub const NV_ERR_IN_USE: NvStatus = NvStatus(0x22);
 pub const NV_ERR_GPU_UUID_NOT_FOUND: NvStatus = NvStatus(0x5d);
 pub const NV_ERR_INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x2d);
 pub const NV_ERR_INSUFFICIENT_RESOURCES: NvStatus = NvStatus(0x1a);
+pub const NV_ERR_NO_MEMORY: NvStatus = NvStatus(0x51);
 pub const NV_ERR_NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 
 pub const MAX_UVM_GPUS: usize = 16;
-pub const MAX_UVM_SESSIONS: usize = 32;
-pub const MAX_UVM_DEVICES: usize = 64;
-pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
-pub const MAX_UVM_P2P_OBJECTS: usize = 64;
-pub const MAX_UVM_TSGS: usize = 128;
-pub const MAX_UVM_CHANNELS: usize = 256;
-pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
-pub const MAX_UVM_ALLOCS: usize = 1024;
-pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
-pub const MAX_UVM_DUPED_HANDLES: usize = 2048;
-pub const MAX_UVM_RETAINED_CHANNELS: usize = 512;
-pub const MAX_UVM_FAULT_INFOS: usize = 32;
+pub const MAX_UVM_SESSIONS: usize = 64;
+pub const MAX_UVM_DEVICES: usize = 128;
+pub const MAX_UVM_ADDRESS_SPACES: usize = 128;
+pub const MAX_UVM_P2P_OBJECTS: usize = 128;
+pub const MAX_UVM_TSGS: usize = 512;
+pub const MAX_UVM_CHANNELS: usize = 1024;
+pub const MAX_UVM_PAGING_CHANNELS: usize = 64;
+pub const MAX_UVM_ALLOCS: usize = 4096;
+pub const MAX_UVM_ACCESS_CNTRS: usize = 64;
+pub const MAX_UVM_DUPED_HANDLES: usize = 8192;
+pub const MAX_UVM_RETAINED_CHANNELS: usize = 1024;
+pub const MAX_UVM_FAULT_INFOS: usize = 64;
 pub const MAX_UVM_CSL_CONTEXTS: usize = 32;
 
 /// Static hardware description of a GPU exposed to `nvidia-uvm.ko`.
@@ -102,6 +104,55 @@ impl UvmGpuDescriptor {
             gpu_id: 0,
         }
     }
+
+    /// Helper for Ampere GA100 GPUs (CMP 170HX `0x2082`, A100 `0x20b0`/`0x20b2`/`0x20b5`).
+    pub const fn ampere_ga100(
+        uuid: [u8; 16],
+        pci_device_id: u16,
+        fb_size_bytes: u64,
+        ecc_enabled: bool,
+    ) -> Self {
+        let mut name = [0u8; UVM_GPU_NAME_LENGTH];
+        let src: &[u8] = match pci_device_id {
+            0x2082 => b"NVIDIA CMP 170HX",
+            0x20b0 | 0x20b2 | 0x20b5 => b"NVIDIA A100",
+            _ => b"NVIDIA GA100",
+        };
+        let mut i = 0;
+        while i < src.len() {
+            name[i] = src[i];
+            i += 1;
+        }
+        let (gpc_count, tpc_count) = if pci_device_id == 0x2082 {
+            (7, 37)
+        } else {
+            (7, 54)
+        };
+        Self {
+            uuid,
+            name,
+            family: ArchFamily::Ampere,
+            gpu_arch: 0x170,
+            gpu_implementation: 0x0,
+            gpc_count,
+            max_gpc_count: 8,
+            tpc_count,
+            max_tpc_per_gpc_count: 8,
+            fb_size_bytes,
+            reserved_fb_bytes: 512 * 1024 * 1024,
+            ecc_enabled,
+            nvlink_recovery_enabled: false,
+            numa_enabled: false,
+            numa_node_id: 0,
+            pci_dev_cookie: 0,
+            dma_addressable_start: 0,
+            dma_addressable_limit: (1u64 << 47) - 1,
+            bar0_vaddr: 0,
+            fault_ring_cpu: 0,
+            fault_ring_size: 0,
+            gpu_id: 0,
+        }
+    }
 }
 
 /// Mirrors `UvmGpuPlatformInfo` from `nv_uvm_interface.h:54-61`.
@@ -118,6 +169,7 @@ struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     refcount: u32,
     pma_next_phys: u64,
+    pma_limit: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +265,18 @@ struct AccessCntrSlot {
     threshold: u32,
 }
 
+/// Retained RM memory backing metadata captured at `nvUvmInterfaceDupMemory` time so
+/// the backing stays pinned (and PTE queries stay valid) until `FreeDupedHandle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DupedMemoryBacking {
+    pub is_video: bool,
+    pub gpu_id: u32,
+    pub backing: u64,
+    pub size: u64,
+    pub pte_kind: u8,
+    pub gpu_cacheable: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct DupedHandleSlot {
@@ -220,6 +284,7 @@ struct DupedHandleSlot {
     device_handle: u64,
     user_client: u32,
     user_object: u32,
+    backing: Option<DupedMemoryBacking>,
 }
 
 #[allow(dead_code)]
@@ -255,6 +320,8 @@ struct CslContextSlot {
 /// RM-side state backing all `nvUvmInterface*` exports.
 pub struct UvmInterfaceRegistry {
     gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
+    gpu_ce_caps: [UvmGpuCopyEnginesCaps; MAX_UVM_GPUS],
+    gpu_ce_caps_valid: [bool; MAX_UVM_GPUS],
     sessions: [Option<SessionSlot>; MAX_UVM_SESSIONS],
     devices: [Option<DeviceSlot>; MAX_UVM_DEVICES],
     address_spaces: [Option<AddressSpaceSlot>; MAX_UVM_ADDRESS_SPACES],
@@ -288,6 +355,13 @@ impl UvmInterfaceRegistry {
     pub const fn new(ats_supported: bool, conf_computing_enabled: bool) -> Self {
         Self {
             gpus: [None; MAX_UVM_GPUS],
+            gpu_ce_caps: [UvmGpuCopyEnginesCaps {
+                copy_engine_caps: [UvmGpuCopyEngineCaps {
+                    flags: 0,
+                    ce_pce_mask: 0,
+                }; UVM_COPY_ENGINE_COUNT_MAX],
+            }; MAX_UVM_GPUS],
+            gpu_ce_caps_valid: [false; MAX_UVM_GPUS],
             sessions: [None; MAX_UVM_SESSIONS],
             devices: [None; MAX_UVM_DEVICES],
             address_spaces: [None; MAX_UVM_ADDRESS_SPACES],
@@ -322,21 +396,167 @@ impl UvmInterfaceRegistry {
     pub fn add_probed_gpu(&mut self, desc: UvmGpuDescriptor) -> Result<usize, NvStatus> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
+                slot.pma_limit = desc.fb_size_bytes;
                 slot.desc = desc;
                 return Ok(idx);
             }
         }
         for (idx, slot) in self.gpus.iter_mut().enumerate() {
             if slot.is_none() {
+                let pma_limit = desc.fb_size_bytes;
                 *slot = Some(RegisteredGpu {
                     desc,
                     refcount: 0,
                     pma_next_phys: self.pma_next_phys,
+                    pma_limit,
                 });
                 return Ok(idx);
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Registers or updates a live Ampere GA100 GPU in-place (zero large struct copies /
+    /// zero GOT memcpy relocations in kernel mode) with an in-bounds per-GPU PMA base.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_probed_gsp_gpu(
+        &mut self,
+        gpu_id: u32,
+        uuid: &[u8; 16],
+        pci_device_id: u16,
+        family: ArchFamily,
+        gpu_arch: u32,
+        gpu_implementation: u32,
+        fb_size_bytes: u64,
+        ecc_enabled: bool,
+        pci_dev_cookie: usize,
+        bar0_vaddr: usize,
+        pma_base: u64,
+    ) -> Result<usize, NvStatus> {
+        let target_idx = if let Some(idx) = self.find_gpu_index(uuid) {
+            idx
+        } else {
+            let mut found = None;
+            let mut i = 0;
+            while i < self.gpus.len() {
+                if self.gpus[i].is_none() {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(idx) = found else {
+                return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+            };
+            self.gpus[idx] = Some(RegisteredGpu {
+                desc: UvmGpuDescriptor::tesla_v100_32gb(*uuid),
+                refcount: 0,
+                pma_next_phys: pma_base,
+                pma_limit: fb_size_bytes,
+            });
+            idx
+        };
+        let slot = self.gpus[target_idx]
+            .as_mut()
+            .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
+        let d = &mut slot.desc;
+        let mut u = 0;
+        while u < 16 {
+            d.uuid[u] = core::hint::black_box(uuid[u]);
+            u += 1;
+        }
+        let mut n = 0;
+        while n < UVM_GPU_NAME_LENGTH {
+            d.name[n] = core::hint::black_box(0u8);
+            n += 1;
+        }
+        let src: &[u8] = match (pci_device_id, family) {
+            (0x2bb1, _) => b"NVIDIA RTX PRO 6000 Blackwell",
+            (0x2082, _) => b"NVIDIA CMP 170HX",
+            (0x20b0 | 0x20b2 | 0x20b5, _) => b"NVIDIA A100",
+            (_, ArchFamily::Blackwell2) => b"NVIDIA GB202",
+            (_, ArchFamily::Blackwell1) => b"NVIDIA GB100",
+            (_, ArchFamily::Hopper) => b"NVIDIA GH100",
+            (_, ArchFamily::Ada) => b"NVIDIA AD10x",
+            (_, ArchFamily::Turing) => b"NVIDIA TU10x",
+            _ => b"NVIDIA GA100",
+        };
+        let mut k = 0;
+        while k < src.len() {
+            d.name[k] = core::hint::black_box(src[k]);
+            k += 1;
+        }
+        let hopper_plus = matches!(
+            family,
+            ArchFamily::Hopper | ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
+        );
+        d.family = family;
+        d.gpu_arch = gpu_arch;
+        d.gpu_implementation = gpu_implementation;
+        d.gpc_count = match family {
+            ArchFamily::Blackwell2 => 12,
+            ArchFamily::Blackwell1 | ArchFamily::Hopper => 8,
+            _ => 7,
+        };
+        d.max_gpc_count = match family {
+            ArchFamily::Blackwell2 => 12,
+            _ => 8,
+        };
+        d.tpc_count = match (pci_device_id, family) {
+            (0x2bb1, _) => 94,
+            (_, ArchFamily::Blackwell2) => 96,
+            (0x2082, _) => 37,
+            _ => 54,
+        };
+        d.max_tpc_per_gpc_count = 8;
+        d.fb_size_bytes = fb_size_bytes;
+        d.reserved_fb_bytes = 512 * 1024 * 1024;
+        d.ecc_enabled = ecc_enabled;
+        d.nvlink_recovery_enabled = false;
+        d.numa_enabled = false;
+        d.numa_node_id = 0;
+        d.pci_dev_cookie = pci_dev_cookie;
+        d.dma_addressable_start = 0;
+        d.dma_addressable_limit = if hopper_plus {
+            (1u64 << 52) - 1
+        } else {
+            (1u64 << 47) - 1
+        };
+        d.bar0_vaddr = bar0_vaddr;
+        d.fault_ring_cpu = 0;
+        d.fault_ring_size = 0;
+        d.gpu_id = gpu_id;
+        slot.pma_limit = fb_size_bytes;
+        if pma_base != 0 && slot.pma_next_phys >= fb_size_bytes {
+            slot.pma_next_phys = pma_base;
+        }
+        Ok(target_idx)
+    }
+
+    pub fn add_probed_ga100(
+        &mut self,
+        gpu_id: u32,
+        uuid: &[u8; 16],
+        pci_device_id: u16,
+        fb_size_bytes: u64,
+        ecc_enabled: bool,
+        pci_dev_cookie: usize,
+        bar0_vaddr: usize,
+        pma_base: u64,
+    ) -> Result<usize, NvStatus> {
+        self.add_probed_gsp_gpu(
+            gpu_id,
+            uuid,
+            pci_device_id,
+            ArchFamily::Ampere,
+            0x170,
+            0x0,
+            fb_size_bytes,
+            ecc_enabled,
+            pci_dev_cookie,
+            bar0_vaddr,
+            pma_base,
+        )
     }
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
@@ -396,6 +616,33 @@ impl UvmInterfaceRegistry {
         self.find_gpu_index(uuid)
             .and_then(|i| self.gpus[i].as_ref())
             .map_or(0, |g| g.refcount)
+    }
+
+    /// Finding #12: Zeroes `bar0_vaddr` on the matching `gpu_id` entry so removed BAR0 VAs
+    /// can never be handed out again, and clears the slot when `refcount == 0`.
+    /// Returns `true` if no active UVM registration remains (`refcount == 0` or not found).
+    pub fn remove_probed_gpu(&mut self, gpu_id: u32) -> bool {
+        let mut idle = true;
+        let mut idx = 0usize;
+        while idx < self.gpus.len() {
+            let mut clear_slot = false;
+            if let Some(g) = self.gpus[idx].as_mut() {
+                if g.desc.gpu_id == gpu_id {
+                    g.desc.bar0_vaddr = 0;
+                    if g.refcount == 0 {
+                        clear_slot = true;
+                    } else {
+                        idle = false;
+                    }
+                }
+            }
+            if clear_slot {
+                self.gpus[idx] = None;
+                self.gpu_ce_caps_valid[idx] = false;
+            }
+            idx += 1;
+        }
+        idle
     }
 
     /// `nvUvmInterfaceSessionCreate` (`nv_uvm_interface.c:198-218`).
@@ -509,7 +756,7 @@ impl UvmInterfaceRegistry {
             .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?
             .desc;
         let (host_class, ce_class, compute_class, access_cntr_buffer_count) =
-            arch_uvm_classes(g.family);
+            arch_uvm_classes_for_chip(g.family, g.gpu_arch, g.gpu_implementation);
         Ok(UvmGpuInfo {
             name: g.name,
             uuid: g.uuid,
@@ -973,27 +1220,170 @@ impl UvmInterfaceRegistry {
         self.fatal_error
     }
 
+    /// Translates a 2-byte RM CE capability entry (`NV2080_CTRL_CE_CAPS_*`) into
+    /// `UvmGpuCopyEngineCaps::flags` (`ce_cap_bits::*`), matching stock `setCeCaps`
+    /// (`nv_gpu_ops.c:8438-8448`) plus `SUPPORTED`.
+    pub const fn rm_ce_caps_to_uvm_flags(rm_caps: [u8; 2]) -> u16 {
+        let mut flags = ce_cap_bits::SUPPORTED;
+        if (rm_caps[0] & 0x01) != 0 {
+            flags |= ce_cap_bits::GRCE;
+        }
+        if (rm_caps[0] & 0x02) != 0 {
+            flags |= ce_cap_bits::SHARED;
+        }
+        if (rm_caps[0] & 0x04) != 0 {
+            flags |= ce_cap_bits::SYSMEM_READ;
+        }
+        if (rm_caps[0] & 0x08) != 0 {
+            flags |= ce_cap_bits::SYSMEM_WRITE;
+        }
+        if (rm_caps[0] & 0x10) != 0 {
+            flags |= ce_cap_bits::NVLINK_P2P;
+        }
+        if (rm_caps[0] & 0x20) != 0 {
+            flags |= ce_cap_bits::SYSMEM;
+        }
+        if (rm_caps[0] & 0x40) != 0 {
+            flags |= ce_cap_bits::P2P;
+        }
+        if (rm_caps[1] & 0x04) != 0 {
+            flags |= ce_cap_bits::SECURE;
+        }
+        flags
+    }
+
+    /// Populates `out` in-place from a 136-byte `NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS` /
+    /// `0x2080_2a0b` reply, `stubbed_ce_mask`, and per-LCE `pce_masks` (`0x2080_2a02` /
+    /// `Gb202CeMappingPlan`), matching stock `queryCopyEngines` (`nv_gpu_ops.c:8450-8542`).
+    pub fn build_uvm_ce_caps_from_rm_into(
+        rm_all_caps: &[u8],
+        stubbed_ce_mask: u32,
+        pce_masks: &[u32],
+        out: &mut UvmGpuCopyEnginesCaps,
+    ) {
+        let mut idx = 0usize;
+        while idx < UVM_COPY_ENGINE_COUNT_MAX {
+            out.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
+                flags: 0,
+                ce_pce_mask: 0,
+            };
+            idx += 1;
+        }
+        if rm_all_caps.len() < 136 {
+            return;
+        }
+        let present = u64::from_le_bytes([
+            rm_all_caps[128],
+            rm_all_caps[129],
+            rm_all_caps[130],
+            rm_all_caps[131],
+            rm_all_caps[132],
+            rm_all_caps[133],
+            rm_all_caps[134],
+            rm_all_caps[135],
+        ]);
+        idx = 0;
+        while idx < UVM_COPY_ENGINE_COUNT_MAX {
+            let is_stubbed = idx < 32 && (stubbed_ce_mask & (1u32 << idx)) != 0;
+            if !is_stubbed && (present & (1u64 << idx)) != 0 {
+                let rm_caps = [rm_all_caps[idx * 2], rm_all_caps[idx * 2 + 1]];
+                if rm_caps[0] != 0 || rm_caps[1] != 0 {
+                    let pce_mask = if idx < pce_masks.len() {
+                        pce_masks[idx]
+                    } else {
+                        0
+                    };
+                    // Require a non-zero PCE mask so a 0-PCE LCE is never marked SUPPORTED.
+                    if pce_mask != 0 {
+                        out.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
+                            flags: Self::rm_ce_caps_to_uvm_flags(rm_caps),
+                            ce_pce_mask: pce_mask,
+                        };
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    /// Stores dynamic per-GPU copy engine capabilities queried from GSP-RM for `gpu_id`.
+    /// Copies slot-by-slot to avoid emitting `memcpy` GOT relocations in kernel code.
+    pub fn set_gpu_copy_engines_caps(
+        &mut self,
+        gpu_id: u32,
+        caps: &UvmGpuCopyEnginesCaps,
+    ) -> bool {
+        if gpu_id == 0 {
+            return false;
+        }
+        let mut updated = false;
+        let mut gi = 0usize;
+        while gi < self.gpus.len() {
+            if self.gpus[gi].is_some_and(|g| g.desc.gpu_id == gpu_id) {
+                let mut i = 0usize;
+                while i < UVM_COPY_ENGINE_COUNT_MAX {
+                    self.gpu_ce_caps[gi].copy_engine_caps[i] =
+                        core::hint::black_box(caps.copy_engine_caps[i]);
+                    i += 1;
+                }
+                self.gpu_ce_caps_valid[gi] = true;
+                updated = true;
+            }
+            gi += 1;
+        }
+        updated
+    }
+
     /// `nvUvmInterfaceQueryCopyEnginesCaps` (`nv_uvm_interface.c:637-652`) in-place
     /// so kernel FFI avoids a 512-byte by-value stack return and `memcpy` GOT relocation.
+    ///
+    /// Returns dynamic GSP-populated caps whenever recorded for the GPU. On GSP-RM GPUs
+    /// without dynamic caps (e.g. CE init failed or not yet synced), fails closed with all
+    /// entries zeroed rather than exposing a hardcoded LCE2 table that contradicts GSP.
     pub fn query_copy_engines_caps_into(
         &self,
         device: u64,
         caps: &mut UvmGpuCopyEnginesCaps,
     ) -> NvStatus {
-        let g = match self.device_gpu(device) {
-            Ok(g) => *g,
-            Err(st) => return st,
+        let mut gpu_idx = usize::MAX;
+        for d in self.devices.iter().flatten() {
+            if d.handle == device {
+                gpu_idx = d.gpu_index;
+                break;
+            }
+        }
+        if gpu_idx >= self.gpus.len() {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        }
+        let Some(slot) = self.gpus[gpu_idx].as_ref() else {
+            return NV_ERR_GPU_UUID_NOT_FOUND;
         };
+        if self.gpu_ce_caps_valid[gpu_idx] {
+            let src = &self.gpu_ce_caps[gpu_idx];
+            let mut idx = 0usize;
+            while idx < caps.copy_engine_caps.len() {
+                caps.copy_engine_caps[idx] = core::hint::black_box(src.copy_engine_caps[idx]);
+                idx += 1;
+            }
+            return NvStatus::OK;
+        }
+        let g = slot.desc;
+        if g.family.uses_gsp_rm() {
+            let mut idx = 0usize;
+            while idx < caps.copy_engine_caps.len() {
+                caps.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
+                    flags: 0,
+                    ce_pce_mask: 0,
+                };
+                idx += 1;
+            }
+            return NvStatus::OK;
+        }
         let num_ces = match g.family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => 3,
             ArchFamily::Pascal => 6,
             ArchFamily::Volta => 9,
-            ArchFamily::Turing => 5,
-            ArchFamily::Ampere | ArchFamily::Ada => 10,
-            ArchFamily::Hopper
-            | ArchFamily::Blackwell1
-            | ArchFamily::Blackwell2
-            | ArchFamily::Rubin => 10,
+            _ => 0,
         };
         let mut idx = 0usize;
         while idx < caps.copy_engine_caps.len() {
@@ -1005,18 +1395,7 @@ impl UvmInterfaceRegistry {
                 if idx == 2 {
                     flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
                 }
-                if idx >= 3
-                    && matches!(
-                        g.family,
-                        ArchFamily::Pascal
-                            | ArchFamily::Volta
-                            | ArchFamily::Ampere
-                            | ArchFamily::Hopper
-                            | ArchFamily::Blackwell1
-                            | ArchFamily::Blackwell2
-                            | ArchFamily::Rubin
-                    )
-                {
+                if idx >= 3 && matches!(g.family, ArchFamily::Pascal | ArchFamily::Volta) {
                     flags |= ce_cap_bits::NVLINK_P2P;
                 }
                 caps.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
@@ -1130,7 +1509,7 @@ impl UvmInterfaceRegistry {
     /// `nvUvmInterfaceInitAccessCntrInfo` (`nv_uvm_interface.c:912-932`).
     pub fn init_access_cntr_info(&mut self, device: u64) -> Result<UvmGpuAccessCntrInfo, NvStatus> {
         let g = *self.device_gpu(device)?;
-        let (_, _, _, count) = arch_uvm_classes(g.family);
+        let (_, _, _, count) = arch_uvm_classes_for_chip(g.family, g.gpu_arch, g.gpu_implementation);
         if count == 0 {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
@@ -1244,8 +1623,27 @@ impl UvmInterfaceRegistry {
         Ok((handle, info))
     }
 
-    /// Sets the PMA physical VRAM allocation cursor base (used on live hardware to keep
-    /// PMA page tables cleanly disjoint from RM user VRAM allocations).
+    /// Returns the bytes the PMA bump cursor of `gpu_id` has consumed above `pma_base`. Only
+    /// pre-GSP GPUs move that cursor: the PMA entries refuse GSP-RM GPUs
+    /// ([`Self::pma_alloc_pages`]).
+    pub fn pma_allocated_bytes(&self, gpu_id: u32, pma_base: u64) -> u64 {
+        if gpu_id == 0 || pma_base == 0 {
+            return 0;
+        }
+        let mut i = 0usize;
+        while i < self.gpus.len() {
+            if let Some(gpu) = &self.gpus[i] {
+                if gpu.desc.gpu_id == gpu_id {
+                    return gpu.pma_next_phys.saturating_sub(pma_base);
+                }
+            }
+            i += 1;
+        }
+        0
+    }
+
+    /// Raises the PMA bump cursor, for the registry default and every registered GPU, to at
+    /// least `base`. The cursor is not a reservation: no RM VRAM allocator consults it.
     pub fn set_pma_base(&mut self, base: u64) {
         if self.pma_next_phys < base {
             self.pma_next_phys = base;
@@ -1279,6 +1677,31 @@ impl UvmInterfaceRegistry {
             .flatten()
             .find(|h| h.handle == duped_handle)
             .map(|h| (h.device_handle, h.user_client, h.user_object))
+    }
+
+    /// Attaches retained RM backing metadata to a duped handle created by `dup_memory`.
+    pub fn set_duped_handle_backing(
+        &mut self,
+        device: u64,
+        duped_handle: u32,
+        backing: DupedMemoryBacking,
+    ) -> bool {
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.device_handle == device && slot.handle == duped_handle {
+                slot.backing = Some(backing);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns retained RM backing metadata for a duped handle, if recorded.
+    pub fn duped_handle_backing(&self, duped_handle: u32) -> Option<DupedMemoryBacking> {
+        self.duped_handles
+            .iter()
+            .flatten()
+            .find(|h| h.handle == duped_handle)
+            .and_then(|h| h.backing)
     }
 
     /// Returns `(va_space_handle, user_client, user_channel)` for a retained user channel.
@@ -1351,6 +1774,7 @@ impl UvmInterfaceRegistry {
                     device_handle: device,
                     user_client,
                     user_object: user_memory,
+                    backing: None,
                 });
                 return Ok(handle);
             }
@@ -1360,13 +1784,28 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceFreeDupedHandle` (`nv_uvm_interface.c:779-792`).
     pub fn free_duped_handle(&mut self, device: u64, duped_handle: u32) -> NvStatus {
+        match self.take_duped_handle_backing(device, duped_handle) {
+            Ok(_) => NvStatus::OK,
+            Err(st) => st,
+        }
+    }
+
+    /// Removes a duped handle slot and returns its retained RM backing (if any) so the caller
+    /// can drop the RM backing reference.
+    pub fn take_duped_handle_backing(
+        &mut self,
+        device: u64,
+        duped_handle: u32,
+    ) -> Result<Option<DupedMemoryBacking>, NvStatus> {
         for slot in self.duped_handles.iter_mut() {
-            if slot.is_some_and(|h| h.device_handle == device && h.handle == duped_handle) {
-                *slot = None;
-                return NvStatus::OK;
+            if let Some(h) = *slot {
+                if h.device_handle == device && h.handle == duped_handle {
+                    *slot = None;
+                    return Ok(h.backing);
+                }
             }
         }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        Err(NV_ERR_INVALID_OBJECT_HANDLE)
     }
 
     /// `nvUvmInterfaceMemoryCpuMap` (`nv_uvm_interface.c:524-543`).
@@ -1770,6 +2209,39 @@ impl UvmInterfaceRegistry {
         NV_ERR_INVALID_OBJECT_HANDLE
     }
 
+    /// The range checks of `nvGpuOpsBuildExternalAllocPtes`/`...PhysAddrs`
+    /// (`nv_gpu_ops.c:4363-4380`) against the RM allocation behind a duped handle: the
+    /// allocation is `alloc_size` rounded up to `alloc_page_size`; `offset` must lie in it
+    /// (`INVALID_BASE`), `offset + size` must not pass its end (`INVALID_LIMIT`, also on
+    /// overflow), and both must be multiples of `mapping_page_size` (`INVALID_ARGUMENT`).
+    /// Returns the number of `mapping_page_size` pages.
+    pub fn external_alloc_range_pages(
+        offset: u64,
+        size: u64,
+        alloc_size: u64,
+        alloc_page_size: u64,
+        mapping_page_size: u64,
+    ) -> Result<u64, NvStatus> {
+        use crate::uvm::status::{INVALID_BASE, INVALID_LIMIT};
+        if !alloc_page_size.is_power_of_two() || !mapping_page_size.is_power_of_two() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let alloc_end = alloc_size
+            .checked_add(alloc_page_size - 1)
+            .map(|end| end & !(alloc_page_size - 1))
+            .ok_or(INVALID_LIMIT)?;
+        if offset >= alloc_end {
+            return Err(INVALID_BASE);
+        }
+        if offset.checked_add(size).is_none_or(|end| end > alloc_end) {
+            return Err(INVALID_LIMIT);
+        }
+        if (size | offset) & (mapping_page_size - 1) != 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok(size / mapping_page_size)
+    }
+
     /// `nvUvmInterfaceGetExternalAllocPtes` (`nv_uvm_interface.c:1323-1347`).
     pub fn get_external_alloc_ptes(
         &self,
@@ -1835,6 +2307,11 @@ impl UvmInterfaceRegistry {
     }
 
     /// `nvUvmInterfacePmaAllocPages` (`nv_uvm_interface.c:450-474`).
+    ///
+    /// Hands out pages from the bump cursor of a pre-GSP GPU, below `pma_limit`. A GSP-RM GPU
+    /// gets `NV_ERR_NOT_SUPPORTED`: RM `0x40` hands out its VRAM through the GSP FB allocator,
+    /// which this cursor does not reserve against, and uvm_bridge plus stock nvidia-uvm is not
+    /// a supported configuration there. Pin and free refuse it the same way.
     pub fn pma_alloc_pages(&mut self, pma: u64, page_size: u64, out_pages: &mut [u64]) -> NvStatus {
         let Some(gpu_idx) = self
             .devices
@@ -1848,21 +2325,42 @@ impl UvmInterfaceRegistry {
         let Some(gpu) = self.gpus[gpu_idx].as_mut() else {
             return NV_ERR_GPU_UUID_NOT_FOUND;
         };
+        if gpu.desc.family.uses_gsp_rm() {
+            return NV_ERR_NOT_SUPPORTED;
+        }
         if page_size == 0 || !page_size.is_power_of_two() || out_pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
+        }
+        let mut cursor = gpu.pma_next_phys;
+        for _ in 0..out_pages.len() {
+            let Some(aligned) = cursor
+                .checked_add(page_size - 1)
+                .map(|v| v & !(page_size - 1))
+            else {
+                return NV_ERR_NO_MEMORY;
+            };
+            let Some(next) = aligned.checked_add(page_size) else {
+                return NV_ERR_NO_MEMORY;
+            };
+            if gpu.pma_limit != 0 && next > gpu.pma_limit {
+                return NV_ERR_NO_MEMORY;
+            }
+            cursor = next;
         }
         for slot in out_pages.iter_mut() {
             let aligned = (gpu.pma_next_phys + page_size - 1) & !(page_size - 1);
             *slot = aligned;
-            gpu.pma_next_phys = aligned.saturating_add(page_size);
+            gpu.pma_next_phys = aligned + page_size;
         }
         NvStatus::OK
     }
 
     /// `nvUvmInterfacePmaPinPages` (`nv_uvm_interface.c:476-495`).
     pub fn pma_pin_pages(&self, pma: u64, pages: &[u64], page_size: u64) -> NvStatus {
-        if self.device_gpu(pma).is_err() {
-            return NV_ERR_INVALID_OBJECT_HANDLE;
+        match self.device_gpu(pma) {
+            Err(_) => return NV_ERR_INVALID_OBJECT_HANDLE,
+            Ok(g) if g.family.uses_gsp_rm() => return NV_ERR_NOT_SUPPORTED,
+            Ok(_) => {}
         }
         if page_size == 0 || !page_size.is_power_of_two() || pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
@@ -1872,8 +2370,10 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfacePmaFreePages` (`nv_uvm_interface.c:510-522`).
     pub fn pma_free_pages(&self, pma: u64, _pages: &[u64], page_size: u64) -> NvStatus {
-        if self.device_gpu(pma).is_err() {
-            return NV_ERR_INVALID_OBJECT_HANDLE;
+        match self.device_gpu(pma) {
+            Err(_) => return NV_ERR_INVALID_OBJECT_HANDLE,
+            Ok(g) if g.family.uses_gsp_rm() => return NV_ERR_NOT_SUPPORTED,
+            Ok(_) => {}
         }
         if page_size == 0 || !page_size.is_power_of_two() {
             return NvStatus::INVALID_ARGUMENT;
@@ -2064,12 +2564,18 @@ pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+
+    #[inline(never)]
+    fn new_reg(ats_supported: bool, conf_computing_enabled: bool) -> std::boxed::Box<UvmInterfaceRegistry> {
+        std::boxed::Box::new(UvmInterfaceRegistry::new(ats_supported, conf_computing_enabled))
+    }
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
 
     #[test]
     fn uvm_interface_lifecycle_and_gv100_queries() {
-        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut reg = new_reg(false, false);
         let uuid0 = [0x11u8; 16];
         let uuid1 = [0x22u8; 16];
 
@@ -2250,7 +2756,18 @@ mod tests {
         assert_eq!(reg.memory_free(vas2, dup_va), NvStatus::OK);
         assert_eq!(reg.memory_free(vas, va2), NvStatus::OK);
         let dm = reg.dup_memory(d0, 0xc1d0_0001, 0xfeed_0001).unwrap();
-        assert_eq!(reg.free_duped_handle(d0, dm), NvStatus::OK);
+        let backing = DupedMemoryBacking {
+            is_video: true,
+            gpu_id: 0x200,
+            backing: 0x40_0000,
+            size: 0x10_0000,
+            pte_kind: 6,
+            gpu_cacheable: true,
+        };
+        assert!(reg.set_duped_handle_backing(d0, dm, backing));
+        assert_eq!(reg.duped_handle_backing(dm), Some(backing));
+        assert_eq!(reg.take_duped_handle_backing(d0, dm), Ok(Some(backing)));
+        assert_eq!(reg.duped_handle_backing(dm), None);
         let rch = reg.retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001).unwrap();
         assert_eq!(reg.bind_channel_resources(rch, 4), NvStatus::OK);
         assert_eq!(reg.stop_channel(rch, true), NvStatus::OK);
@@ -2281,6 +2798,10 @@ mod tests {
             Ok(0x200_1000)
         );
         assert_eq!(reg.free_duped_handle(d0, dm2), NvStatus::OK);
+        assert_eq!(
+            reg.get_external_alloc_ptes(vas, dm2, 0, 4096),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
         assert_eq!(reg.get_channel_resource_ptes(vas, 1, 0, 4096), Ok(1));
         let mut pages = [0u64; 2];
         assert_eq!(reg.pma_alloc_pages(d0, 64 * 1024, &mut pages), NvStatus::OK);
@@ -2289,7 +2810,7 @@ mod tests {
         assert_eq!(reg.csl_init_context(0x9999), Err(NV_ERR_NOT_SUPPORTED));
 
         // Confidential Computing CSL path (Hopper/Blackwell CC).
-        let mut cc_reg = UvmInterfaceRegistry::new(false, true);
+        let mut cc_reg = new_reg(false, true);
         cc_reg
             .add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid0))
             .unwrap();
@@ -2353,7 +2874,7 @@ mod tests {
 
     #[test]
     fn query_copy_engines_caps_into_matches_by_value_and_zeroes_tail() {
-        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut reg = new_reg(false, false);
         let uuid = [0x42u8; 16];
         reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
             .unwrap();
@@ -2380,6 +2901,135 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_uvm_ce_caps_report_gb202_lce0_4_5_and_ga100_real_caps_not_static_lce2() {
+        let mut reg = new_reg(false, false);
+        let gb_uuid = [0x20u8; 16];
+        let ga_uuid = [0x17u8; 16];
+        let gb_gpu_id = 0x101;
+        let ga_gpu_id = 0x102;
+
+        reg.add_probed_gsp_gpu(
+            gb_gpu_id,
+            &gb_uuid,
+            0x2bb1,
+            ArchFamily::Blackwell2,
+            0x1b0,
+            0x2,
+            96u64 << 30,
+            true,
+            0,
+            0,
+            0x2_0000_0000,
+        )
+        .unwrap();
+        reg.add_probed_gsp_gpu(
+            ga_gpu_id,
+            &ga_uuid,
+            0x2082,
+            ArchFamily::Ampere,
+            0x170,
+            0x0,
+            80u64 << 30,
+            false,
+            0,
+            0,
+            0x2_0000_0000,
+        )
+        .unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let gb_dev = reg.device_create(sess, &gb_uuid).unwrap();
+        let ga_dev = reg.device_create(sess, &ga_uuid).unwrap();
+
+        // Before GSP CE caps sync, GSP-RM GPUs fail closed (0 supported CEs, never LCE2).
+        let uninit = reg.query_copy_engines_caps(gb_dev).unwrap();
+        assert_eq!(uninit.copy_engine_caps[2].flags, 0);
+        assert_eq!(uninit.copy_engine_caps[4].flags, 0);
+
+        // GB202: LCE 0 (GRCE+SHARED), LCE 4 (SYSMEM_READ), LCE 5 (SYSMEM_WRITE); LCE 1,2,3,6,7 stubbed.
+        let mut gb_rm = [0u8; 136];
+        gb_rm[0 * 2] = 0x63; // GRCE | SHARED | SYSMEM | P2P
+        gb_rm[4 * 2] = 0x64; // SYSMEM_READ | SYSMEM | P2P
+        gb_rm[5 * 2] = 0x68; // SYSMEM_WRITE | SYSMEM | P2P
+        gb_rm[2 * 2] = 0x60; // stubbed LCE 2 (must be stripped)
+        gb_rm[7 * 2] = 0x60; // stubbed LCE 7 (must be stripped)
+        gb_rm[128..136].copy_from_slice(&0xffu64.to_le_bytes());
+        let mut gb_pces = [0u32; 20];
+        gb_pces[0] = 0x0c; // shared with LCE 5 (PCE 2,3)
+        gb_pces[4] = 0x03; // PCE 0,1
+        gb_pces[5] = 0x0c; // PCE 2,3
+        let mut gb_caps = UvmGpuCopyEnginesCaps::default();
+        UvmInterfaceRegistry::build_uvm_ce_caps_from_rm_into(
+            &gb_rm,
+            0x0000_00ce,
+            &gb_pces,
+            &mut gb_caps,
+        );
+        assert!(reg.set_gpu_copy_engines_caps(gb_gpu_id, &gb_caps));
+
+        let got_gb = reg.query_copy_engines_caps(gb_dev).unwrap();
+        assert_eq!(
+            got_gb.copy_engine_caps[0].flags,
+            ce_cap_bits::SUPPORTED
+                | ce_cap_bits::GRCE
+                | ce_cap_bits::SHARED
+                | ce_cap_bits::SYSMEM
+                | ce_cap_bits::P2P
+        );
+        assert_eq!(got_gb.copy_engine_caps[0].ce_pce_mask, 0x0c);
+        for &stub in &[1usize, 2, 3, 6, 7] {
+            assert_eq!(got_gb.copy_engine_caps[stub].flags, 0, "LCE {stub} must be stubbed");
+            assert_eq!(got_gb.copy_engine_caps[stub].ce_pce_mask, 0);
+        }
+        assert_ne!(got_gb.copy_engine_caps[4].flags & ce_cap_bits::SYSMEM_READ, 0);
+        assert_eq!(got_gb.copy_engine_caps[4].flags & ce_cap_bits::SYSMEM_WRITE, 0);
+        assert_eq!(got_gb.copy_engine_caps[4].ce_pce_mask, 0x03);
+        assert_ne!(got_gb.copy_engine_caps[5].flags & ce_cap_bits::SYSMEM_WRITE, 0);
+        assert_eq!(got_gb.copy_engine_caps[5].flags & ce_cap_bits::SYSMEM_READ, 0);
+        assert_eq!(got_gb.copy_engine_caps[5].ce_pce_mask, 0x0c);
+
+        // GA100: real GSP physical caps + 0x2a02 PCE masks.
+        let mut ga_rm = [0u8; 136];
+        ga_rm[0 * 2] = 0x21; // GRCE | SYSMEM
+        ga_rm[2 * 2] = 0x24; // SYSMEM_READ | SYSMEM
+        ga_rm[3 * 2] = 0x28; // SYSMEM_WRITE | SYSMEM
+        ga_rm[4 * 2] = 0x50; // P2P | NVLINK_P2P
+        ga_rm[128..136].copy_from_slice(&0x1du64.to_le_bytes());
+        let mut ga_pces = [0u32; 20];
+        ga_pces[0] = 0x01;
+        ga_pces[2] = 0x06;
+        ga_pces[3] = 0x18;
+        ga_pces[4] = 0x60;
+        let mut ga_caps = UvmGpuCopyEnginesCaps::default();
+        UvmInterfaceRegistry::build_uvm_ce_caps_from_rm_into(&ga_rm, 0, &ga_pces, &mut ga_caps);
+        assert!(reg.set_gpu_copy_engines_caps(ga_gpu_id, &ga_caps));
+
+        let got_ga = reg.query_copy_engines_caps(ga_dev).unwrap();
+        assert_ne!(got_ga.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
+        assert_eq!(got_ga.copy_engine_caps[0].ce_pce_mask, 0x01);
+        assert_eq!(got_ga.copy_engine_caps[1].flags, 0);
+        assert_ne!(got_ga.copy_engine_caps[2].flags & ce_cap_bits::SYSMEM_READ, 0);
+        assert_eq!(got_ga.copy_engine_caps[2].flags & ce_cap_bits::SYSMEM_WRITE, 0);
+        assert_eq!(got_ga.copy_engine_caps[2].ce_pce_mask, 0x06);
+        assert_ne!(got_ga.copy_engine_caps[3].flags & ce_cap_bits::SYSMEM_WRITE, 0);
+        assert_eq!(got_ga.copy_engine_caps[3].ce_pce_mask, 0x18);
+        assert_ne!(got_ga.copy_engine_caps[4].flags & ce_cap_bits::NVLINK_P2P, 0);
+        assert_eq!(got_ga.copy_engine_caps[4].ce_pce_mask, 0x60);
+
+        // Low #16: an LCE with pce_mask == 0 must NEVER be marked SUPPORTED even if present.
+        ga_pces[4] = 0;
+        let mut ga_caps_nopce = UvmGpuCopyEnginesCaps::default();
+        UvmInterfaceRegistry::build_uvm_ce_caps_from_rm_into(
+            &ga_rm,
+            0,
+            &ga_pces,
+            &mut ga_caps_nopce,
+        );
+        assert_eq!(ga_caps_nopce.copy_engine_caps[4].flags, 0);
+        assert_eq!(ga_caps_nopce.copy_engine_caps[4].ce_pce_mask, 0);
+    }
+
+    #[test]
     fn usermode_time_bar0_offsets_match_nv029315rm_across_families() {
         assert_eq!(
             usermode_time_bar0_offsets(ArchFamily::Maxwell1),
@@ -2403,5 +3053,148 @@ mod tests {
         ] {
             assert_eq!(usermode_time_bar0_offsets(fam), (0x00bb_0080, 0x00bb_0084));
         }
+    }
+
+    #[test]
+    fn ampere_ga100_reports_compute_a_and_refuses_pma_pages() {
+        let mut reg = new_reg(false, false);
+        let uuid = [0xa1u8; 16];
+        let fb_12g = 12u64 * 1024 * 1024 * 1024;
+        let desc = UvmGpuDescriptor::ampere_ga100(uuid, 0x2082, fb_12g, false);
+        assert_eq!(desc.gpu_arch, 0x170);
+        assert_eq!(desc.gpu_implementation, 0x0);
+        reg.add_probed_ga100(0x200, &uuid, 0x2082, fb_12g, false, 0, 0, 0x1_0000_0000)
+            .unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let info = reg
+            .get_gpu_info(&uuid, UvmGpuClientInfo { h_client: 0, h_smc_part_ref: 0 })
+            .unwrap();
+        assert_eq!(info.gpu_arch, 0x170);
+        assert_eq!(info.gpu_implementation, 0x0);
+        assert_eq!(info.host_class, 0xc56f);
+        assert_eq!(info.ce_class, 0xc6b5);
+        assert_eq!(info.compute_class, 0xc6c0);
+        let fb = reg.get_fb_info(dev).unwrap();
+        assert_eq!(u64::from(fb.heap_size), fb_12g / 1024);
+        assert_eq!(fb.max_allocatable_address, fb_12g - 1);
+        // GSP-RM GPU: uvm_bridge plus stock nvidia-uvm is unsupported, so the PMA object
+        // exists but every page operation is refused and the cursor never moves.
+        let pma = reg.get_pma_object(dev).unwrap();
+        let mut pages = [0u64; 2];
+        assert_eq!(reg.pma_alloc_pages(pma, 0x20_0000, &mut pages), NV_ERR_NOT_SUPPORTED);
+        assert_eq!(pages, [0, 0]);
+        assert_eq!(reg.pma_pin_pages(pma, &[0x1_0000_0000], 0x20_0000), NV_ERR_NOT_SUPPORTED);
+        assert_eq!(reg.pma_free_pages(pma, &[0x1_0000_0000], 0x20_0000), NV_ERR_NOT_SUPPORTED);
+        assert_eq!(reg.pma_allocated_bytes(0x200, 0x1_0000_0000), 0);
+    }
+
+    #[test]
+    fn external_alloc_range_is_bounded_like_nv_gpu_ops() {
+        use crate::uvm::status::{INVALID_BASE, INVALID_LIMIT};
+        let pages = UvmInterfaceRegistry::external_alloc_range_pages;
+        // 8 KiB allocation of 4 KiB pages.
+        assert_eq!(pages(0, 8192, 8192, 4096, 4096), Ok(2));
+        assert_eq!(pages(4096, 4096, 8192, 4096, 4096), Ok(1));
+        // offset >= allocSize -> INVALID_BASE (nv_gpu_ops.c:4370).
+        assert_eq!(pages(8192, 4096, 8192, 4096, 4096), Err(INVALID_BASE));
+        assert_eq!(pages(u64::MAX & !0xfff, 4096, 8192, 4096, 4096), Err(INVALID_BASE));
+        // offset + size > allocSize -> INVALID_LIMIT (nv_gpu_ops.c:4373), overflow included.
+        assert_eq!(pages(4096, 8192, 8192, 4096, 4096), Err(INVALID_LIMIT));
+        assert_eq!(pages(4096, u64::MAX & !0xfff, 8192, 4096, 4096), Err(INVALID_LIMIT));
+        // The allocation size rounds up to its page size (RM_ALIGN_UP(ActualSize, pageSize)).
+        assert_eq!(pages(4096, 4096, 4097, 4096, 4096), Ok(1));
+        assert_eq!(pages(0, 4096, u64::MAX, 4096, 4096), Err(INVALID_LIMIT));
+        // Unaligned size or offset -> INVALID_ARGUMENT.
+        assert_eq!(pages(0, 2048, 8192, 4096, 4096), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(pages(2048, 4096, 8192, 4096, 4096), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(pages(0, 4096, 8192, 0, 4096), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(pages(0, 4096, 8192, 4096, 3000), Err(NvStatus::INVALID_ARGUMENT));
+        // 64 KiB mapping pages of a 2 MiB allocation.
+        assert_eq!(pages(0x1_0000, 0x2_0000, 0x20_0000, 0x1000, 0x1_0000), Ok(2));
+    }
+
+    #[test]
+    fn pma_bump_limit_enforced_on_pre_gsp_gpu() {
+        let mut reg = new_reg(false, false);
+        let uuid = [0x42u8; 16];
+        let fb_64m = 64u64 << 20;
+        let pma_base = 60u64 << 20;
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.gpu_id = 0x0100;
+        desc.fb_size_bytes = fb_64m;
+        reg.set_pma_base(pma_base);
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let pma = reg.get_pma_object(dev).unwrap();
+        assert_eq!(
+            reg.pma_alloc_pages(0xdead_beef, 2u64 << 20, &mut [0u64; 1]),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+
+        // 2 x 2 MiB fits within [60 MiB, 64 MiB).
+        let mut pages = [0u64; 2];
+        assert_eq!(reg.pma_alloc_pages(pma, 2u64 << 20, &mut pages), NvStatus::OK);
+        assert_eq!(pages, [60u64 << 20, 62u64 << 20]);
+
+        // Another 2 MiB exceeds fb_64m -> NV_ERR_NO_MEMORY without advancing cursor.
+        let mut extra = [0u64; 1];
+        assert_eq!(reg.pma_alloc_pages(pma, 2u64 << 20, &mut extra), NV_ERR_NO_MEMORY);
+        assert_eq!(reg.pma_allocated_bytes(0x0100, pma_base), 4u64 << 20);
+        assert_eq!(reg.pma_pin_pages(pma, &pages, 2u64 << 20), NvStatus::OK);
+        assert_eq!(reg.pma_free_pages(pma, &pages, 2u64 << 20), NvStatus::OK);
+    }
+
+    #[test]
+    fn add_probed_gsp_gpu_registers_gb202_with_52bit_dma_and_blackwell_classes() {
+        let mut reg = new_reg(false, false);
+        let uuid = [0xbb; 16];
+        let fb_96g = 96u64 << 30;
+        reg.add_probed_gsp_gpu(
+            0x0401,
+            &uuid,
+            0x2bb1,
+            ArchFamily::Blackwell2,
+            0x1b0,
+            0x2,
+            fb_96g,
+            true,
+            0x1234,
+            0,
+            48u64 << 30,
+        )
+        .unwrap();
+        let plat = reg.register_gpu(&uuid).unwrap();
+        assert_eq!(plat.dma_addressable_limit, (1u64 << 52) - 1);
+
+        let info = reg
+            .get_gpu_info(&uuid, UvmGpuClientInfo { h_client: 0xc1d0_0001, h_smc_part_ref: 0 })
+            .unwrap();
+        assert_eq!(info.gpu_arch, 0x1b0);
+        assert_eq!(info.gpu_implementation, 0x2);
+        assert_eq!(info.host_class, 0xca6f);
+        assert_eq!(info.ce_class, 0xcab5);
+        assert_eq!(info.compute_class, 0xcec0);
+        assert!(info.name.starts_with(b"NVIDIA RTX PRO 6000 Blackwell"));
+    }
+
+    #[test]
+    fn remove_probed_gpu_zeroes_bar0_and_drops_when_idle() {
+        let mut reg = new_reg(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0x55; 16]);
+        desc.gpu_id = 0x100;
+        desc.bar0_vaddr = 0xffff_8880_0010_0000;
+        let slot = reg.add_probed_gpu(desc).unwrap();
+
+        // While UVM has no registration (refcount == 0), remove drops the slot cleanly.
+        assert!(reg.remove_probed_gpu(0x100));
+        assert!(reg.gpus[slot].is_none());
+
+        // Re-add and take a UVM registration refcount: remove zeroes bar0_vaddr and reports busy.
+        let slot = reg.add_probed_gpu(desc).unwrap();
+        reg.gpus[slot].as_mut().unwrap().refcount = 1;
+        assert!(!reg.remove_probed_gpu(0x100));
+        assert_eq!(reg.gpus[slot].as_ref().unwrap().desc.bar0_vaddr, 0);
     }
 }

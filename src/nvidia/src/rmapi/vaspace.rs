@@ -53,9 +53,29 @@ pub const FLAG_PAGE_FAULTING: u32 = 0x40;
 pub const FLAG_VA_INTERNAL_LIMIT: u32 = 0x80;
 pub const FLAG_ALLOW_ZERO_ADDRESS: u32 = 0x100;
 pub const FLAG_NVLINK_ATS_TEST: u32 = 0x4000;
+/// Byte offset of `flags` in `NV_VASPACE_ALLOCATION_PARAMETERS` (`nvos.h:3155-3164`).
+pub const FLAGS_OFFSET: usize = 4;
+
+/// `flags` of a VA space as forwarded to GSP-RM. With `replay` false (module parameter
+/// `gsp_vas_replay`, default off) `ENABLE_PAGE_FAULTING` (`BIT(6)`, `nvos.h:3173`) is dropped:
+/// GSP-RM then builds the space without `bIsFaultCapable` (`gpu_vaspace.c:506-510`), so its
+/// channels' faults stay non-replayable and GSP-RM RCs them itself, instead of landing in a
+/// replayable fault buffer that nothing services on a GSP GPU here. Every other bit is kept,
+/// `IS_EXTERNALLY_OWNED` (`BIT(3)`, `nvos.h:3170`) included; stock refuses only
+/// `ENABLE_PAGE_FAULTING` without `IS_EXTERNALLY_OWNED` (`vaspace_api.c:679-690`), never the
+/// reverse.
+pub const fn gsp_forward_flags(flags: u32, replay: bool) -> u32 {
+    if replay {
+        flags
+    } else {
+        flags & !FLAG_PAGE_FAULTING
+    }
+}
 
 /// Last address of the 49-bit space of the version 2 format.
 pub const VA_LIMIT_MAX: u64 = (1 << 49) - 1;
+/// Last address of the 57-bit space of the version 3 format (Hopper/Blackwell/Rubin).
+pub const VA_LIMIT_MAX_V3: u64 = (1 << 57) - 1;
 /// `gvaspaceGetReservedVaspaceBase`: where a space starts when the caller names no base.
 pub const VA_START_MIN: u64 = 0x10_0000;
 pub const SMALL_PAGE: u64 = 0x1000;
@@ -107,6 +127,15 @@ impl VaSpace {
         externally_owned: false,
         fault_capable: false,
     };
+    pub const fn device_default_for_limit(limit: u64) -> Self {
+        Self {
+            start: VA_START_MIN,
+            limit,
+            big_page: BIG_PAGE_64K,
+            externally_owned: false,
+            fault_capable: false,
+        }
+    }
     pub const fn size(&self) -> u64 {
         self.limit - self.start + 1
     }
@@ -135,6 +164,17 @@ pub fn construct(
     params: &mut [u8],
     device_mode: u32,
     device_default: Option<&VaSpace>,
+) -> Result<Constructed, NvStatus> {
+    construct_with_limit(params, device_mode, device_default, VA_LIMIT_MAX)
+}
+
+/// Architecture-aware VaSpaceApi constructor accepting the GPU MMU VA limit
+/// (`VA_LIMIT_MAX` for 49-bit MMU V2, `VA_LIMIT_MAX_V3` for 57-bit MMU V3).
+pub fn construct_with_limit(
+    params: &mut [u8],
+    device_mode: u32,
+    device_default: Option<&VaSpace>,
+    va_limit_max: u64,
 ) -> Result<Constructed, NvStatus> {
     if params.len() < PARAMS_BYTES {
         return Err(status::INVALID_ARGUMENT);
@@ -173,8 +213,8 @@ pub fn construct(
             }
             // A limit of 0 asks for the whole space.
             if limit == 0 {
-                limit = VA_LIMIT_MAX;
-            } else if limit > VA_LIMIT_MAX {
+                limit = va_limit_max;
+            } else if limit > va_limit_max {
                 return Err(status::INVALID_ARGUMENT);
             }
             let start = if base == 0 && flags & FLAG_ALLOW_ZERO_ADDRESS == 0 {
@@ -418,5 +458,53 @@ mod tests {
             status::OBJECT_NOT_FOUND
         );
         assert!(p2p.depends_on(0x10));
+    }
+    #[test]
+    fn gsp_forward_flags_drops_only_page_faulting_without_replay() {
+        // CUDA's channel space (IS_EXTERNALLY_OWNED | ENABLE_PAGE_FAULTING = 0x48).
+        assert_eq!(gsp_forward_flags(0x48, false), FLAG_EXTERNALLY_OWNED);
+        assert_eq!(gsp_forward_flags(0x48, true), 0x48);
+        // Nothing else is touched, with or without replay.
+        assert_eq!(gsp_forward_flags(0x0, false), 0x0);
+        assert_eq!(gsp_forward_flags(FLAG_SHARED_MANAGEMENT, false), FLAG_SHARED_MANAGEMENT);
+        assert_eq!(gsp_forward_flags(0x7fbf, false), 0x7fbf);
+        assert_eq!(gsp_forward_flags(0x7fff, false), 0x7fbf);
+        assert_eq!(gsp_forward_flags(0x7fff, true), 0x7fff);
+        // The stripped space stays acceptable to the stock flag rules (vaspace_api.c:679-690):
+        // the local mirror keeps the caller's flags and still sees a fault-capable space.
+        let forwarded = gsp_forward_flags(0x48, false);
+        assert!(!flags_refused(forwarded) && !flags_refused(0x48));
+        let mut params = block(0, forwarded, 0, 0x1000);
+        let Ok(Constructed::New(space)) = construct(&mut params, 2, None) else {
+            panic!("refused");
+        };
+        assert!(space.externally_owned && !space.fault_capable);
+        assert_eq!(word(&params, FLAGS_OFFSET), forwarded);
+    }
+
+    #[test]
+    fn construct_with_limit_accepts_57bit_mmu_v3_va_space() {
+        let mut p = [0u8; PARAMS_BYTES];
+        // flags = EXTERNALLY_OWNED | PAGE_FAULTING, size = 0 -> full 57-bit space
+        put(&mut p, 4, FLAG_EXTERNALLY_OWNED | FLAG_PAGE_FAULTING);
+        let c = construct_with_limit(&mut p, VAMODE_OPTIONAL, None, VA_LIMIT_MAX_V3).unwrap();
+        match c {
+            Constructed::New(s) => {
+                assert_eq!(s.start, VA_START_MIN);
+                assert_eq!(s.limit, VA_LIMIT_MAX_V3);
+                assert!(s.externally_owned && s.fault_capable);
+            }
+            _ => panic!("expected Constructed::New"),
+        }
+        // Explicit 57-bit size succeeds under V3 limit and fails under V2 49-bit limit.
+        let mut p57 = [0u8; PARAMS_BYTES];
+        put(&mut p57, 4, FLAG_EXTERNALLY_OWNED | FLAG_PAGE_FAULTING);
+        put_quad(&mut p57, 8, (1u64 << 57) - 0x1000);
+        assert!(construct_with_limit(&mut p57, VAMODE_OPTIONAL, None, VA_LIMIT_MAX).is_err());
+        let c57 = construct_with_limit(&mut p57, VAMODE_OPTIONAL, None, VA_LIMIT_MAX_V3).unwrap();
+        match c57 {
+            Constructed::New(s) => assert_eq!(s.limit, (1u64 << 57) - 0x1001),
+            _ => panic!("expected Constructed::New"),
+        }
     }
 }

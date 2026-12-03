@@ -26,11 +26,24 @@ use nv_rs_abi::NvStatus;
 
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
 pub const EOPNOTSUPP: i32 = -95;
-/// Largest parameter block the adapter is asked to copy. Every command with a table entry
-/// needs its exact size (e.g., `0x2080a0a4` `PERF_VPSTATES_GET_INFO` is 67,396 bytes);
-/// the bound only limits commands that have none, where the original would allocate what
-/// the caller asked for.
+/// Largest parameter block the adapter is asked to copy under 580.178.04 (128 KiB, safely
+/// under stock 580's 1 MiB cap). Every command with a table entry needs its exact size
+/// (e.g., `0x2080a0a4` `PERF_VPSTATES_GET_INFO` is 67,396 bytes); the bound limits commands
+/// without an entry, where stock would allocate what the caller asked for.
 pub const MAX_PARAMS: usize = 0x2_0000;
+/// Largest parameter block copied under 615.71.09 (2 MiB, matching stock 615
+/// `RMAPI_PARAM_COPY_MAX_PARAMS_SIZE_PRIVILEGED` for multi-record closed PMGR/PERF structs).
+pub const MAX_PARAMS_615: usize = 0x20_0000;
+
+/// Returns the active ABI parameter-copy ceiling (`0x2_0000` on 580, `0x20_0000` on 615).
+#[inline]
+pub const fn max_params_for_abi(is_615: bool) -> usize {
+    if is_615 {
+        MAX_PARAMS_615
+    } else {
+        MAX_PARAMS
+    }
+}
 
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
@@ -305,8 +318,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let method = server::control_info(request.cmd)?;
+        // Under 580 the table size is the method's own (control_param_size_for_abi(cmd, false)
+        // looks the same method up again); only 615 has its own table.
+        let expected_size = if self.server.is_abi_615() {
+            server::control_param_size_for_abi(request.cmd, true)?
+        } else {
+            method.param_size
+        };
         if !cache::cacheable(method, self.cache.mode)
-            || request.params_size != method.param_size
+            || request.params_size != expected_size
             || !request.pointer_nonnull
         {
             return None;
@@ -331,6 +351,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if matches!(
             escape,
             system::ESC_CARD_INFO
+                | system::ESC_STATUS_CODE
                 | system::ESC_ATTACH_GPUS_TO_FD
                 | system::ESC_SYS_PARAMS
                 | system::ESC_CHECK_VERSION_STR
@@ -363,7 +384,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if self
                     .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
-                        method.param_size as usize <= MAX_PARAMS
+                        (word(top, 24) as usize) <= max_params_for_abi(self.server.is_abi_615())
                             && key.is_some_and(|key| self.cache.may_hit(key, method, caller.admin))
                     }) =>
             {
@@ -380,7 +401,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     set_word(top, 28, status.0);
                     Step::Finish(0)
                 }
-                ControlPlan::Copy(len) if len > MAX_PARAMS => {
+                ControlPlan::Copy(len) if len > max_params_for_abi(self.server.is_abi_615()) => {
                     set_word(top, 28, status::INVALID_ARGUMENT.0);
                     Step::Finish(0)
                 }
@@ -409,7 +430,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` carries `numChannels` handles at
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`
     /// (`embedded_param_copy.c`). The adapter copies `len` bytes in, passes them to
-    /// [`Self::execute_full`] and copies them out when the status is OK.
+    /// [`Self::execute_full`] and copies them back out to `output`.
+    ///
+    /// Every plan has a non-null `input`, so the nested buffer is always fully written from
+    /// user memory before the handler runs. Stock param-copies both channel-list pointers and
+    /// rejects a null one with a non-zero size (`rmapiParamsAcquire`, `param_copy.c:43`); with
+    /// no plan the handlers see an empty nested buffer and fail the request.
     pub fn nested_plan(top: &[u8], params: &[u8]) -> Option<Nested> {
         if top.len() != 0x20 {
             return None;
@@ -417,9 +443,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let cmd = word(top, 8);
         if cmd == channel::CMD_CHANNEL_LIST && params.len() == 24 {
             let count = word(params, 0);
-            return (count != 0 && count <= CHANNEL_LIST_MAX).then(|| Nested {
-                input: quad(params, 8),
-                output: quad(params, 16),
+            let (input, output) = (quad(params, 8), quad(params, 16));
+            let ok = count != 0 && count <= CHANNEL_LIST_MAX && input != 0 && output != 0;
+            return ok.then(|| Nested {
+                input,
+                output,
                 len: 4 * count as usize,
             });
         }
@@ -435,7 +463,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x33 && list_ptr != 0).then(|| Nested {
+            return (count != 0 && count <= 52 && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -448,6 +476,46 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
+            });
+        }
+        // NV2080_CTRL_CMD_GPU_GET_INFO (0x20800101): 16B params, count@0 <= 70, ptr@8, 8B/elem.
+        if cmd == 0x2080_0101 && params.len() == 16 {
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            return (count != 0 && count <= 70 && list_ptr != 0).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: 8 * count as usize,
+            });
+        }
+        // NV2080_CTRL_CMD_FB_GET_INFO (0x20801301): 16B params, count@0 <= 128, ptr@8, 8B/elem.
+        if cmd == 0x2080_1301 && params.len() == 16 {
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: 8 * count as usize,
+            });
+        }
+        // NV0080_CTRL_CMD_GR_GET_INFO (0x00801104): 16B params, count@0 <= 58, ptr@8, 8B/elem.
+        if cmd == 0x0080_1104 && params.len() == 16 {
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            return (count != 0 && count <= 58 && list_ptr != 0).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: 8 * count as usize,
+            });
+        }
+        // NV2080_CTRL_CMD_GPU_GET_ENGINES (0x20800123): 16B params, count@0 <= 84, ptr@8, 4B/elem.
+        if cmd == 0x2080_0123 && params.len() == 16 {
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            return (count != 0 && count <= 84 && list_ptr != 0).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: 4 * count as usize,
             });
         }
         if cmd == memory::CMD_MEM_SURFACE_INFO && params.len() == 16 {
@@ -468,6 +536,46 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 4 * count as usize,
             });
         }
+        // NV0080_CTRL_CMD_GR_GET_CAPS (0x00801102): 16B params, capsTblSize@0 <= 23, ptr@8.
+        if cmd == 0x0080_1102 && params.len() == 16 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len != 0 && len <= 23 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
+        // NV0080_CTRL_CMD_FB_GET_CAPS (0x00801301) / HOST_GET_CAPS (0x00801401): <= 3B.
+        if (cmd == 0x0080_1301 || cmd == 0x0080_1401) && params.len() == 16 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len != 0 && len <= 3 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
+        // NV0080_CTRL_CMD_FIFO_GET_CAPS (0x00801701): 16B params, capsTblSize@0 <= 2, ptr@8.
+        if cmd == 0x0080_1701 && params.len() == 16 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len != 0 && len <= 2 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
+        // NV2080_CTRL_CMD_CE_GET_CAPS (0x20802a01): 16B params, ceEngineType@0, capsTblSize@4 <= 2, ptr@8.
+        if cmd == 0x2080_2a01 && params.len() == 16 {
+            let len = word(params, 4);
+            let ptr = quad(params, 8);
+            return (len != 0 && len <= 2 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
         if cmd == 0x80_1b01 && params.len() == 16 {
             let len = word(params, 0);
             let ptr = quad(params, 8);
@@ -475,6 +583,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: ptr,
                 output: ptr,
                 len: len as usize,
+            });
+        }
+        // NV0080_CTRL_CMD_BSP_GET_CAPS (0x00801c01): 24B params, capsTblSize@0 <= 8, capsTbl@8, instanceId@16.
+        if cmd == 0x0080_1c01 && params.len() == 24 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len != 0 && len <= 8 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
+        // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST (0x20800124): 16B: engineType@0, numClasses@4, classList@8.
+        if cmd == 0x2080_0124 && params.len() == 16 {
+            let count = word(params, 4);
+            let list_ptr = quad(params, 8);
+            return (count != 0 && count <= 64 && list_ptr != 0).then_some(Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: 4 * count as usize,
             });
         }
         None
@@ -538,8 +666,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
-    fn share_object(&self, caller: &Caller, top: &[u8]) -> NvStatus {
+    /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): validates and records the share
+    /// policy (`target@8`, `accessMask@12`, `type@16`, `action@18`) that
+    /// [`Server::may_dup`](crate::rmapi::server) consults for duplication by other files.
+    fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         let handle = word(top, 4);
         if self.server.client_owner(client) != Some(caller.owner) {
@@ -548,7 +678,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.server.object(client, handle).is_none() {
             return status::OBJECT_NOT_FOUND;
         }
-        status::OK
+        if top.len() < 20 {
+            return status::INVALID_ARGUMENT;
+        }
+        let policy = crate::rmapi::client::SharePolicy::decode(&top[8..]);
+        self.server.share_resource(client, handle, &policy)
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -1082,6 +1216,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             system::ESC_CARD_INFO if control_node => {
                 return inventory::card_info(top, &self.gpus);
             }
+            system::ESC_STATUS_CODE if control_node => {
+                return system::status_code(top, &self.gpus);
+            }
             system::ESC_ATTACH_GPUS_TO_FD if control_node => {
                 return self.attach_gpus_to_fd(caller.owner, top);
             }
@@ -1095,6 +1232,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return system::wait_open_complete(top);
             }
             system::ESC_CARD_INFO
+            | system::ESC_STATUS_CODE
             | system::ESC_ATTACH_GPUS_TO_FD
             | system::ESC_SYS_PARAMS
             | system::ESC_NUMA_INFO => {
@@ -1167,6 +1305,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     fixed
                 };
+                if result == status::OK && escape::is_client_class(request.class) {
+                    // RmClient construction records the caller's security token and ProcID
+                    // for the share-policy checks of NV_ESC_RM_DUP_OBJECT.
+                    self.server
+                        .set_client_identity(request.new, bound.os.caller_identity());
+                }
                 set_word(top, 8, request.new);
                 set_word(top, 12, class);
                 result
@@ -1574,7 +1718,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                if self.exports.find_fd(fd_owner).is_none() {
+                let created_here = self.exports.find_fd(fd_owner).is_none();
+                if created_here {
                     if max_objects == 0 {
                         return status::INVALID_PARAMETER;
                     }
@@ -1590,21 +1735,55 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                 }
                 if num_objects > 512 {
+                    if created_here {
+                        self.exports.purge_owner(fd_owner);
+                    }
                     return status::INVALID_PARAMETER;
                 }
                 let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
+                    if created_here {
+                        self.exports.purge_owner(fd_owner);
+                    }
                     return status::INVALID_PARAMETER;
                 };
                 let fd_max = self.exports.fds[fd_idx].map_or(0, |f| f.max_objects);
                 if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
+                    if created_here {
+                        self.exports.purge_owner(fd_owner);
+                    }
                     return status::OUT_OF_RANGE;
                 }
+                // dF7: validate every non-zero handle before mutating any slot so a bad entry
+                // never leaves a partial export or an orphaned fd behind.
                 let mut i = 0u16;
                 while i < num_objects {
                     let h_obj = word(params, 0x4c + 4 * usize::from(i));
-                    if h_obj != 0 {
-                        let st = self.export_slot(fd_owner, index + i, request.client, h_obj);
+                    if h_obj != 0
+                        && (self.server.resource_meta(request.client, h_obj).is_none()
+                            || self.classes.find(request.client, h_obj).is_none())
+                    {
+                        if created_here {
+                            self.exports.purge_owner(fd_owner);
+                        }
+                        return status::OBJECT_NOT_FOUND;
+                    }
+                    i += 1;
+                }
+                let mut i = 0u16;
+                while i < num_objects {
+                    let slot_idx = index + i;
+                    let h_obj = word(params, 0x4c + 4 * usize::from(i));
+                    if h_obj == 0 {
+                        // Stock os.c:2522-2527 treats h_obj == 0 as unexporting the slot.
+                        if let Some(pos) = self.exports.find_slot(fd_owner, slot_idx) {
+                            self.exports.slots[pos] = None;
+                        }
+                    } else {
+                        let st = self.export_slot(fd_owner, slot_idx, request.client, h_obj);
                         if st != status::OK {
+                            if created_here {
+                                self.exports.purge_owner(fd_owner);
+                            }
                             return st;
                         }
                     }
@@ -1699,6 +1878,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             nested: &mut [],
         };
         self.server.close_owner(owner, &mut bound)
+    }
+
+    /// Records the sticky per-GPU adapter status (`NV_ESC_STATUS_CODE`) after a failed
+    /// `runtime_start`.
+    pub fn gpu_set_status(&mut self, minor: u32, nv_status: u32) -> Result<(), i32> {
+        self.gpus.set_adapter_status(minor, nv_status)
     }
 
     /// A file of the device node with this minor number was opened. The first open
@@ -1845,5 +2030,161 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             freed += 1;
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod abi_max_params_tests {
+    use super::*;
+
+    #[test]
+    fn abi_scoped_max_params_keeps_580_at_128k_and_615_at_2m() {
+        assert_eq!(MAX_PARAMS, 0x2_0000);
+        assert_eq!(MAX_PARAMS_615, 0x20_0000);
+        assert_eq!(max_params_for_abi(false), 0x2_0000);
+        assert_eq!(max_params_for_abi(true), 0x20_0000);
+
+        let caller = Caller {
+            owner: 42,
+            pid: 1000,
+            admin: false,
+            nice: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let mut node580 = ControlNode::<4, 64>::new();
+        let mut node615 = ControlNode::<4, 64>::new();
+        node615.server.set_abi_615(true);
+
+        let mut alloc_top = [0u8; 32];
+        alloc_top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+        let alloc_call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
+        let mut writes = UserWrites::default();
+        assert_eq!(node580.execute(&alloc_call, &mut alloc_top, &mut [], &mut writes), 0);
+        let c580 = word(&alloc_top, 8);
+        alloc_top = [0u8; 32];
+        alloc_top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+        assert_eq!(node615.execute(&alloc_call, &mut alloc_top, &mut [], &mut writes), 0);
+        let c615 = word(&alloc_top, 8);
+
+        // 192 KiB closed GSS-legacy command (0x2080_a6ff):
+        // Under 580, 192 KiB > MAX_PARAMS (128 KiB) -> INVALID_ARGUMENT.
+        // Under 615, 192 KiB <= MAX_PARAMS_615 (2 MiB) -> Copy(192 KiB), while >2 MiB -> INVALID_ARGUMENT.
+        let ctrl_call = Call { caller, escape: escape::RM_CONTROL, control_node: true };
+        let mut top580 = [0u8; 32];
+        set_word(&mut top580, 0, c580);
+        set_word(&mut top580, 4, c580);
+        set_word(&mut top580, 8, 0x2080_a6ff);
+        top580[16..24].copy_from_slice(&0x7fff_2000u64.to_le_bytes());
+        set_word(&mut top580, 24, 0x3_0000);
+        assert_eq!(node580.prepare(&ctrl_call, &mut top580), Step::Finish(0));
+        assert_eq!(word(&top580, 28), status::INVALID_ARGUMENT.0);
+
+        let mut top615 = [0u8; 32];
+        set_word(&mut top615, 0, c615);
+        set_word(&mut top615, 4, c615);
+        set_word(&mut top615, 8, 0x2080_a6ff);
+        top615[16..24].copy_from_slice(&0x7fff_2000u64.to_le_bytes());
+        set_word(&mut top615, 24, 0x3_0000);
+        assert_eq!(
+            node615.prepare(&ctrl_call, &mut top615),
+            Step::Copy { address: 0x7fff_2000, len: 0x3_0000 }
+        );
+        set_word(&mut top615, 24, 0x20_0001);
+        assert_eq!(node615.prepare(&ctrl_call, &mut top615), Step::Finish(0));
+        assert_eq!(word(&top615, 28), status::INVALID_ARGUMENT.0);
+    }
+
+    #[test]
+    fn df7_cpu_rm_3d0b_purges_fd_on_error_and_unexports_on_zero_handle() {
+        struct MockFdOs;
+        impl OsMemory for MockFdOs {
+            fn alloc_pages(&mut self, _: u32, _: u64, _: u64, _: bool, _: u32, _: i32) -> Result<memory::OsToken, NvStatus> { Err(status::NOT_SUPPORTED) }
+            fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+            fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> { Err(status::NOT_SUPPORTED) }
+            fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+            fn user_map(&mut self, _: memory::OsToken, _: u64, _: u32, _: u64, _: u32) -> Result<u64, NvStatus> { Err(status::NOT_SUPPORTED) }
+            fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+            fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> { None }
+            fn add_context(&mut self, _: &memory::MappingContext) -> NvStatus { status::NOT_SUPPORTED }
+            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<memory::OsToken, NvStatus> { Err(status::NOT_SUPPORTED) }
+            fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus { status::NOT_SUPPORTED }
+            fn register_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool) -> Result<memory::OsToken, NvStatus> { Err(status::NOT_SUPPORTED) }
+            fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus { status::NOT_SUPPORTED }
+            fn flush_gpu_cache(&mut self, _: u32, _: u32) -> bool { true }
+            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> { Err(status::NOT_SUPPORTED) }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+            fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
+                if fd >= 0 { Some(0x9000_0000 + fd as u64) } else { None }
+            }
+        }
+        let mut node = ControlNode::<8, 64>::new();
+        let caller = Caller { owner: 0x1111, pid: 100, admin: false, nice: false, gpu_access: 1, pinned: false };
+        let mut writes = UserWrites::default();
+        let alloc_call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
+        let mut top = [0u8; 32];
+        top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+        assert_eq!(node.execute(&alloc_call, &mut top, &mut [], &mut writes), 0);
+        let client = word(&top, 8);
+
+        // Allocate 1 system memory handle via 0x27 so we have a valid exportable handle.
+        let mut mem_top = [0u8; 44];
+        set_word(&mut mem_top, 0, client);
+        set_word(&mut mem_top, 4, client);
+        set_word(&mut mem_top, 8, 0x7001);
+        set_word(&mut mem_top, 12, memory::CLASS_SYSTEM);
+        set_word(&mut mem_top, 16, 0x4000_0010); // LOCATION_PCI, MAPPING_NO_MAP
+        mem_top[32..40].copy_from_slice(&0xfffu64.to_le_bytes());
+        // Insert a minimal object directly into server + classes so 0x3d0b can resolve it.
+        let _ = node.server.import_resource(&caller, client, client, &mut 0x7001, 0x3e, 0x3e, false).unwrap();
+        node.classes.insert_entry(crate::rmapi::gpu::Entry {
+            client,
+            handle: 0x7001,
+            parent: client,
+            kind: Kind::Memory,
+            gpu_id: 0,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+        }).unwrap();
+
+        let ctrl_call = Call { caller, escape: escape::RM_CONTROL, control_node: true };
+        let run_ctrl = |node: &mut ControlNode<8, 64>, cmd: u32, params: &mut [u8]| -> u32 {
+            let mut ctop = [0u8; 32];
+            set_word(&mut ctop, 0, client);
+            set_word(&mut ctop, 4, client);
+            set_word(&mut ctop, 8, cmd);
+            ctop[16..24].copy_from_slice(&1u64.to_le_bytes());
+            set_word(&mut ctop, 24, params.len() as u32);
+            let mut w = UserWrites::default();
+            let mut os = MockFdOs;
+            assert_eq!(node.execute_full(&mut os, &mut NoEngine, &ctrl_call, &mut ctop, params, &mut [], &mut w), 0);
+            word(&ctop, 28)
+        };
+
+        // 1. New fd with valid slot 0 + invalid slot 1 MUST fail OBJECT_NOT_FOUND AND purge fd!
+        let mut p = [0u8; 2128];
+        set_word(&mut p, 0, 7); // fd = 7
+        set_word(&mut p, 4, 0); // hDevice = 0
+        p[8..10].copy_from_slice(&4u16.to_le_bytes()); // maxObjects = 4
+        set_word(&mut p, 0x4c, 0x7001);
+        set_word(&mut p, 0x50, 0xdead_beef);
+        p[0x84c..0x84e].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(run_ctrl(&mut node, CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD, &mut p), status::OBJECT_NOT_FOUND.0);
+        assert!(node.exports.find_fd(0x9000_0007).is_none(), "newly-created fd must be purged on error");
+        assert!(node.exports.find_slot(0x9000_0007, 0).is_none(), "no partial slot written");
+
+        // 2. Valid 1-handle export succeeds, then exporting h_obj==0 at index 0 unexports the slot!
+        p[0x84c..0x84e].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(run_ctrl(&mut node, CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD, &mut p), status::OK.0);
+        assert!(node.exports.find_slot(0x9000_0007, 0).is_some());
+
+        set_word(&mut p, 0x4c, 0); // h_obj == 0 -> unexport slot 0
+        assert_eq!(run_ctrl(&mut node, CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD, &mut p), status::OK.0);
+        assert!(node.exports.find_slot(0x9000_0007, 0).is_none(), "h_obj==0 must unexport slot");
     }
 }

@@ -233,6 +233,7 @@ fn original_escape_path_record() {
                     owner: 0x1000 + u64::from(number(fields[2])),
                     pid: 0,
                     admin,
+                    nice: false,
                     gpu_access: 0,
                     pinned: false,
                 };

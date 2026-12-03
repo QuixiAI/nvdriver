@@ -27,8 +27,10 @@ pub const MAX_GPUS: usize = 32;
 pub const INVALID_ID: u32 = 0xffff_ffff;
 /// `NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS`.
 pub const ATTACH_ALL_PROBED: u32 = 0xffff;
-/// Default `force_p2p` override bitmask (`0x11` = PCIe BAR1 P2P Read + Write unlocked).
-pub const FORCE_P2P_DEFAULT: u32 = 0x11;
+/// Default `force_p2p` override bitmask: `0`, direct PCIe P2P off. P2P is opt-in: `0x11`
+/// unlocks PCIe BAR1 P2P Read + Write, `0x211` adds Atomics. The module parameter default
+/// (`kernel-open/nvidia/rmapi_node.c`) is the same value.
+pub const FORCE_P2P_DEFAULT: u32 = 0;
 /// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
@@ -195,9 +197,30 @@ pub trait SystemView {
     fn memop(&self) -> bool {
         false
     }
-    /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` adds P2P Atomics).
+    /// Configurable PCIe P2P override (`force_p2p`, default `0` = off; `0x11` opts into BAR1
+    /// P2P, `0x211` adds P2P Atomics).
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
+    }
+    /// Host-bridge / root-port / ACS / IOMMU PCIe P2P admission decision for `(gpu_a, gpu_b)`.
+    /// `GpuTable` enforces `HostBridgeP2pPolicy`; bare synthetic unit-test views default to
+    /// honoring `force_p2p() == 0` -> Deny and otherwise allowing BAR1 P2P.
+    fn p2p_decision(&self, _gpu_a: u32, _gpu_b: u32) -> crate::gpu::ga100_platform::P2pDecision {
+        use crate::gpu::ga100_platform::{P2pAllowReason, P2pDecision, P2pDenyReason};
+        let fp = self.force_p2p();
+        if fp == 0 {
+            P2pDecision::Deny {
+                reason: P2pDenyReason::DisabledByParam,
+            }
+        } else {
+            P2pDecision::Allow {
+                allow_bar1_p2p: true,
+                allow_atomics: (fp & FORCE_P2P_ATOMICS_BIT) != 0,
+                allow_dyn_bar1_p2p: true,
+                explicitly_overridden: false,
+                reason: P2pAllowReason::PolicyForceAll,
+            }
+        }
     }
     /// 6-bit mask of active NVLink links from `local_gpu` to `remote_gpu` (0 if PCIe-only).
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
@@ -418,25 +441,39 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 params[0x90 + i] = core::hint::black_box(b);
             }
         } else {
-            // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
-            // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
-            // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
-            let atomics = (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0;
-            let peer_caps = 0x47
-                | if atomics {
-                    P2P_CAPS_ATOMICS_SUPPORTED
-                } else {
-                    0
-                };
+            // Host-bridge / root-port / ACS / IOMMU gated PCIe BAR1 P2P path:
+            // intersect `HostBridgeP2pPolicy` caps across all distinct GPU pairs.
+            let mut peer_caps = u32::MAX;
+            for a in 0..raw_count {
+                let id_a = get(params, 4 * a);
+                for b in 0..raw_count {
+                    let id_b = get(params, 4 * b);
+                    if id_a != id_b {
+                        peer_caps &= system.p2p_decision(id_a, id_b).rmapi_p2p_caps();
+                    }
+                }
+            }
+            if peer_caps == u32::MAX {
+                peer_caps = 0;
+            }
             put(params, 0x84, peer_caps);
             const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            for (i, &b) in PEER_STATUS.iter().enumerate() {
+            const BAR1_PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 5, 5, 0, 5, 0, 0, 0, 0];
+            const DENIED_STATUS: [u8; 12] = [5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0];
+            let st_arr = if peer_caps == 0 {
+                &DENIED_STATUS
+            } else if (peer_caps & crate::gpu::ga100_platform::RM_P2P_CAPS_PCI_BAR1_BIT) != 0 {
+                &BAR1_PEER_STATUS
+            } else {
+                &PEER_STATUS
+            };
+            for (i, &b) in st_arr.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
         }
     }
     // 0x12b (`NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`, 8348 bytes): fill busPeerIds (+0x9c)
-    // and busEgmPeerIds (+0x109c) with BUS_INVALID_PEER (0xffffffff), except valid peer pairs.
+    // and busEgmPeerIds (+0x109c) with BUS_INVALID_PEER (0xffffffff), except allowed peer pairs.
     if params.len() >= 8348 {
         for off in (0x9c..8348).step_by(4) {
             put(params, off, INVALID_ID);
@@ -447,7 +484,12 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 for b in 0..raw_count {
                     let id_b = get(params, 4 * b);
                     if id_a != id_b {
-                        put(params, 0x9c + 4 * (a * MAX_GPUS + b), 0);
+                        let dec = system.p2p_decision(id_a, id_b);
+                        if system.nvlink_link_mask(id_a, id_b) != 0
+                            || (dec.is_allowed() && !dec.is_static_bar1_p2p())
+                        {
+                            put(params, 0x9c + 4 * (a * MAX_GPUS + b), 0);
+                        }
                     }
                 }
             }
@@ -605,12 +647,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                 put(params, 328 + 4 * idx, 0x30); // p2pOptimalReadCEs
                 put(params, 584 + 4 * idx, 0x30); // p2pOptimalWriteCEs
             } else {
-                let peer_caps = 0x47
-                    | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
-                        P2P_CAPS_ATOMICS_SUPPORTED
-                    } else {
-                        0
-                    };
+                let peer_caps = system.p2p_decision(id_a, id_b).rmapi_p2p_caps();
                 put(params, 72 + 4 * idx, peer_caps);
             }
         }
@@ -1006,8 +1043,12 @@ pub(crate) mod tests {
 
     #[test]
     fn p2p_get_caps_v2_and_matrix_two_gpus_pcie_bar1() {
+        /// Two attached GPUs with P2P opted in (`force_p2p=0x11`).
         struct TwoGpus;
         impl SystemView for TwoGpus {
+            fn force_p2p(&self) -> u32 {
+                crate::gpu::ga100_platform::FORCE_P2P_BAR1_RW
+            }
             fn probed(&self, _: usize) -> Option<ProbedGpu> {
                 None
             }
@@ -1108,5 +1149,77 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 8), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+    }
+
+    /// PCIe P2P is opt-in. With the default `force_p2p` two GPUs get no PCIe
+    /// P2P caps (0x127 and 0x12b: caps 0, every status NOT_SUPPORTED, no bus peer ID; 0x13a: 0
+    /// across the pair), while loopback is untouched. At 0x11 they had READ | WRITE | PCI |
+    /// BAR1 (0x47) by default.
+    #[test]
+    fn pcie_p2p_caps_are_off_until_force_p2p_opts_in() {
+        struct TwoGpusDefault;
+        impl SystemView for TwoGpusDefault {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                let ids = [0x0100, 0x0200];
+                ids.get(index).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: index as u32,
+                    device_instance: index as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+        }
+        assert_eq!(TwoGpusDefault.force_p2p(), 0);
+        let mut ext = [0u8; 8348];
+        put(&mut ext, 0, 0x0100);
+        put(&mut ext, 4, 0x0200);
+        put(&mut ext, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGpusDefault, &mut ext), status::OK);
+        assert_eq!(get(&ext, 0x84), 0);
+        assert_eq!(&ext[0x90..0x9c], &[5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0]);
+        assert_eq!(get(&ext, 0x9c + 4), INVALID_ID);
+        assert_eq!(get(&ext, 0x9c + 4 * MAX_GPUS), INVALID_ID);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&TwoGpusDefault, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0x67);
+        assert_eq!(get(&mat, 72 + 4), 0);
+        assert_eq!(get(&mat, 72 + 4 * 8), 0);
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+    }
+
+    /// The `force_p2p` default is off, and the module parameter in `kernel-open` starts at the
+    /// same value as `FORCE_P2P_DEFAULT` (the C side cannot see the Rust constant).
+    #[test]
+    fn force_p2p_default_is_off_in_rust_and_in_the_module_parameter() {
+        use crate::gpu::ga100_platform::FORCE_P2P_DISABLED;
+        assert_eq!(FORCE_P2P_DEFAULT, FORCE_P2P_DISABLED);
+        let src = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let decl = "static unsigned int force_p2p = ";
+        let mut lines = src.lines().filter(|l| l.starts_with(decl));
+        let line = lines.next().expect("force_p2p declaration in rmapi_node.c");
+        assert!(lines.next().is_none(), "one force_p2p declaration");
+        let value = line[decl.len()..].trim_end_matches(';').trim();
+        let parsed = match value.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => value.parse::<u32>(),
+        }
+        .expect("a numeric force_p2p default");
+        assert_eq!(parsed, FORCE_P2P_DEFAULT, "rmapi_node.c: {line}");
+        assert!(src.contains("module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);"));
     }
 }

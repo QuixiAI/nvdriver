@@ -214,9 +214,8 @@ pub fn class_kind(class: u32) -> Option<ClassKind> {
         0xb0b5 | 0xc0b5 | 0xc1b5 | 0xc3b5 | 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5 => {
             ClassKind::CopyEngine
         }
-        0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc4c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xcbc0 => {
-            ClassKind::Compute
-        }
+        0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc4c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0
+        | 0xcbc0 | 0xcdc0 | 0xcec0 => ClassKind::Compute,
         0xb069 | 0xc369 => ClassKind::FaultBuffer,
         0xc365 => ClassKind::AccessCounterBuffer,
         0x95a1 | 0xcba2 => ClassKind::Sec2,
@@ -1077,4 +1076,21 @@ pub fn refuse(entry_point: &str) -> Option<Unavailable> {
              access-counter path that stock UVM does not take on a V100"
         }
     }))
+}
+
+#[cfg(test)]
+mod gb202_class_tests {
+    use super::*;
+
+    #[test]
+    fn gb202_and_gb100_classes_classify_cleanly() {
+        assert_eq!(class_kind(0xca6f), Some(ClassKind::Host));
+        assert_eq!(class_kind(0xc96f), Some(ClassKind::Host));
+        assert_eq!(class_kind(0xcab5), Some(ClassKind::CopyEngine));
+        assert_eq!(class_kind(0xc9b5), Some(ClassKind::CopyEngine));
+        assert_eq!(class_kind(0xcec0), Some(ClassKind::Compute));
+        assert_eq!(class_kind(0xcdc0), Some(ClassKind::Compute));
+        assert_eq!(class_kind(0xc9c0), Some(ClassKind::Compute));
+        assert_eq!(class_kind(0xc6c0), Some(ClassKind::Compute));
+    }
 }

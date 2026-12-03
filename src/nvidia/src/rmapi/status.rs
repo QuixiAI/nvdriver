@@ -43,3 +43,5 @@ pub const INVALID_OWNER: NvStatus = NvStatus(0x39);
 pub const INVALID_EVENT: NvStatus = NvStatus(0x28);
 /// No channel group id is left (`kfifoChidMgrAllocChannelGroupHwID`).
 pub const NO_FREE_FIFOS: NvStatus = NvStatus(0x4f);
+/// Control carries `RMCTRL_FLAGS_RM_TEST_ONLY_CODE` (`nvstatuscodes.h:155`).
+pub const TEST_ONLY_CODE_NOT_ENABLED: NvStatus = NvStatus(0x7e);

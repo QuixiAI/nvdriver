@@ -39,6 +39,15 @@ pub fn usable_bytes(raw: u32) -> u64 {
         bytes
     }
 }
+
+/// GA100+ 12-bit `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_LOWER_MAG` (`bits 15:4`) decode via
+/// `Ga100MemoryGeometry` so 40/48/80 GiB cards never truncate and invalid/PRI values return 0.
+pub fn usable_bytes_ga100(raw: u32) -> u64 {
+    match crate::gpu::ga100_platform::Ga100MemoryGeometry::from_local_memory_range(raw) {
+        Ok(g) => g.usable_fb_bytes,
+        Err(_) => 0,
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Discovered {
     bytes: u64,
@@ -414,5 +423,18 @@ mod tests {
         assert_eq!(probe.discover(&mut io), Err(Error::VprScrubRequired));
         assert!(!probe.recovery_required());
         assert_eq!((io.wpr, io.vpr), (5, 7));
+    }
+
+    #[test]
+    fn usable_bytes_ga100_handles_40_48_80_gib() {
+        assert_eq!(usable_bytes_ga100(0x0aa), 10u64 << 30);
+        assert_eq!(usable_bytes_ga100(0x28a), 40u64 << 30);
+        assert_eq!(usable_bytes_ga100(0x30a), 48u64 << 30);
+        assert_eq!(usable_bytes_ga100(0x50a), 80u64 << 30);
+        assert_eq!(usable_bytes_ga100(0x28b), 80u64 << 30);
+        assert_eq!(usable_bytes_ga100(0x4000_050a), (80u64 << 30) / 16 * 15);
+        assert_eq!(usable_bytes_ga100(0), 0);
+        assert_eq!(usable_bytes_ga100(u32::MAX), 0);
+        assert_eq!(usable_bytes_ga100(0xbadf_0000), 0);
     }
 }

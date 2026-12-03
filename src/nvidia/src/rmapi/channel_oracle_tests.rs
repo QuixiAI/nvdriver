@@ -263,7 +263,7 @@ impl OsMemory for OracleOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32, _: u32) -> bool { true }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
     }
@@ -737,6 +737,7 @@ fn burn_clients(node: &mut Node, fixture: &Rc<RefCell<Fixture>>, next: &mut u32,
             owner: 0xffff,
             pid: 0,
             admin: true,
+            nice: false,
             gpu_access: 0,
             pinned: false,
         };
@@ -867,6 +868,7 @@ fn compare_original_channel() {
                     owner: 0x1000 + number(fields[2]),
                     pid: pid as u32,
                     admin,
+                    nice: false,
                     gpu_access: 1,
                     pinned: false,
                 };

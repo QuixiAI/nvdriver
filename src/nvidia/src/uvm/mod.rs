@@ -21,6 +21,7 @@ pub mod device;
 pub mod external_ptes;
 pub mod fault_packet;
 pub mod gpu_ops;
+pub mod gsp_replayable;
 pub mod hmm;
 pub mod interface_abi;
 pub mod interface_dispatch;
@@ -30,8 +31,10 @@ pub mod mmu_v2;
 pub mod mmu_v3;
 pub mod objects;
 pub mod perf_heuristics;
+pub mod pt_pool;
 pub mod pushbuffer;
 pub mod replayable_faults;
+pub mod sem_pool;
 pub mod status;
 pub mod va_space;
 

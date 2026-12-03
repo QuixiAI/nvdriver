@@ -121,15 +121,24 @@ pub const UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2: u32 = 0x4d;
 pub const UVM_ALLOC_DEVICE_P2P: u32 = 0x4e;
 pub const UVM_CLEAR_ALL_ACCESS_COUNTERS: u32 = 0x4f;
 pub const UVM_DISCARD: u32 = 0x50;
+pub const UVM_QUERY_RESIDENCY: u32 = 0x51;
+pub const UVM_IS_DMA_BUF_IMPORT_SUPPORTED: u32 = 0x52;
+pub const UVM_IMPORT_DMA_BUF: u32 = 0x53;
+pub const UVM_MAP_DMA_BUF: u32 = 0x54;
+pub const UVM_UNMAP_DMA_BUF: u32 = 0x55;
 
 /// `UVM_MAX_GPUS`: capacity of the per-GPU attribute arrays.
 pub const MAX_GPUS: usize = 0x100;
 /// `sizeof(UvmGpuMappingAttributes)`: UUID (16 bytes), mapping type, caching type, format
 /// type, element bits, compression type.
 pub const ATTRIBUTES_SIZE: usize = 0x24;
-/// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE).
+/// `UVM_INIT_FLAGS_MASK` on 580.178.04 (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE).
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
+/// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS` added in 615.71.09 (`uvm_types.h`).
+pub const INIT_FLAGS_DISABLE_PAGEABLE_ACCESS: u64 = 4;
+/// `UVM_INIT_FLAGS_MASK` on 615.71.09 (`0x7`).
+pub const INIT_FLAGS_MASK_615: u64 = 7;
 
 /// The routing table of `uvm_ioctl`, in source order.
 pub const ROUTES: [Route; 45] = [
@@ -339,11 +348,76 @@ pub const EXT_ROUTES: [Route; 28] = [
     route(0x7ff, "UVM_IS_8_SUPPORTED", 0x08, 0x04, true, false),
 ];
 
+/// GCC-verified 615.71.09 UVM ioctl routes that either changed struct size / `rmStatus`
+/// offset relative to 580.178.04 (`UVM_FREE`, `UVM_UNREGISTER_CHANNEL`, and 6 legacy
+/// session/event/counter structs) or were newly added in 615 (`0x51..=0x55`).
+pub const R615_ROUTES: [Route; 13] = [
+    route(0x0a, "UVM_ADD_SESSION", 0x08, 0x04, true, false),
+    route(0x0c, "UVM_ENABLE_COUNTERS", 0x388, 0x384, true, false),
+    route(0x0d, "UVM_MAP_COUNTER", 0x28, 0x20, true, false),
+    route(0x0e, "UVM_CREATE_EVENT_QUEUE", 0x28, 0x24, true, false),
+    route(0x0f, "UVM_REMOVE_EVENT_QUEUE", 0x08, 0x04, true, false),
+    route(0x11, "UVM_EVENT_CTRL", 0x10, 0x0c, true, false),
+    route(0x1c, "UVM_UNREGISTER_CHANNEL", 0x0c, 0x08, true, false),
+    route(0x22, "UVM_FREE", 0x10, 0x08, true, false),
+    route(0x51, "UVM_QUERY_RESIDENCY", 0x50, 0x4c, true, false),
+    route(0x52, "UVM_IS_DMA_BUF_IMPORT_SUPPORTED", 0x08, 0x04, true, false),
+    route(0x53, "UVM_IMPORT_DMA_BUF", 0x18, 0x14, true, false),
+    route(0x54, "UVM_MAP_DMA_BUF", 0x28, 0x20, true, false),
+    route(0x55, "UVM_UNMAP_DMA_BUF", 0x28, 0x20, true, false),
+];
+
+/// Offset of `NvU32 eventQueueIndex` in `UVM_CREATE_EVENT_QUEUE_PARAMS` (OUT),
+/// `UVM_REMOVE_EVENT_QUEUE_PARAMS`, `UVM_MAP_EVENT_QUEUE_PARAMS` and `UVM_EVENT_CTRL_PARAMS`:
+/// 4 on 580.178.04, behind the Linux-only `NvS32 sessionIndex` at 0; 0 on 615.71.09, which
+/// dropped `sessionIndex` (`uvm_ioctl.h`). `UVM_MAP_EVENT_QUEUE_PARAMS` is 0x38 bytes under
+/// both ABIs, so the block size cannot tell them apart.
+pub const fn event_queue_index_offset(is_615: bool) -> usize {
+    if is_615 {
+        0
+    } else {
+        4
+    }
+}
+
+/// Returns `true` for the 12 legacy UVM ioctl numbers removed in 615.71.09 (`uvm_ioctl.h`, `uvm.c`).
+pub const fn is_removed_in_615(command: u32) -> bool {
+    matches!(
+        command,
+        UVM_RUN_TEST
+            | UVM_REMOVE_SESSION
+            | UVM_REGISTER_MPS_SERVER
+            | UVM_REGISTER_MPS_CLIENT
+            | UVM_CREATE_RANGE_GROUP
+            | UVM_DESTROY_RANGE_GROUP
+            | UVM_SET_RANGE_GROUP
+            | UVM_PREVENT_MIGRATION_RANGE_GROUPS
+            | UVM_ALLOW_MIGRATION_RANGE_GROUPS
+            | UVM_MIGRATE_RANGE_GROUP
+            | UVM_ENABLE_SYSTEM_WIDE_ATOMICS
+            | UVM_DISABLE_SYSTEM_WIDE_ATOMICS
+    )
+}
+
 pub fn route_of(command: u32) -> Option<&'static Route> {
     ROUTES
         .iter()
         .chain(EXT_ROUTES.iter())
         .find(|route| route.command == command)
+}
+
+/// Looks up the UVM ioctl route for either 580.178.04 (`is_615 == false`) or 615.71.09 (`is_615 == true`).
+pub fn route_of_for_abi(command: u32, is_615: bool) -> Option<&'static Route> {
+    if !is_615 {
+        return route_of(command);
+    }
+    if is_removed_in_615(command) {
+        return None;
+    }
+    if let Some(route) = R615_ROUTES.iter().find(|r| r.command == command) {
+        return Some(route);
+    }
+    route_of(command)
 }
 
 /// Linux error numbers the module returns from the system call itself.

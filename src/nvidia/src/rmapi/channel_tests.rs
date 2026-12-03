@@ -59,6 +59,10 @@ pub(super) struct RecordingEngine {
     pub fail: Option<(&'static str, NvStatus)>,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
+    /// What `p2p_mailbox_setup` answers: the pair's peer IDs, or no mailbox.
+    pub p2p: Option<(u8, u8)>,
+    /// `p2p_mailbox_setup` (`true`) and `p2p_mailbox_teardown` (`false`) calls, with the pair.
+    pub p2p_calls: Vec<(bool, u32, u32)>,
     instances: u64,
 }
 
@@ -83,6 +87,8 @@ impl Default for RecordingEngine {
             fail: None,
             timeslice: None,
             dummy: None,
+            p2p: None,
+            p2p_calls: Vec::new(),
             instances: 0,
         }
     }
@@ -106,6 +112,21 @@ impl RecordingEngine {
 impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
+    }
+    fn p2p_mailbox_setup(
+        &mut self,
+        gpu_a: u32,
+        _bar0_a: u64,
+        _bar1_a: u64,
+        gpu_b: u32,
+        _bar0_b: u64,
+        _bar1_b: u64,
+    ) -> Option<(u8, u8)> {
+        self.p2p_calls.push((true, gpu_a, gpu_b));
+        self.p2p
+    }
+    fn p2p_mailbox_teardown(&mut self, gpu_a: u32, gpu_b: u32) {
+        self.p2p_calls.push((false, gpu_a, gpu_b));
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
@@ -388,7 +409,7 @@ impl OsMemory for TestOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32, _: u32) -> bool { true }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
     }
@@ -544,6 +565,7 @@ impl World {
                 owner: 0x1000,
                 pid: 0,
                 admin: false,
+                nice: false,
                 gpu_access: 1,
                 pinned: false,
             },
@@ -2011,6 +2033,14 @@ fn channel_list_and_context_buffer_size() {
         (0x7ffd_68d1_c84c, 0x7f8e_005a_9098, 12)
     );
     assert!(Node::nested_plan(&top, &request(0)).is_none());
+    // A null pChannelHandleList or pChannelList gets no plan (param_copy.c:43), so no
+    // nested buffer is ever handed back without having been filled from user memory.
+    let mut no_input = request(3);
+    no_input[8..16].copy_from_slice(&[0; 8]);
+    assert!(Node::nested_plan(&top, &no_input).is_none());
+    let mut no_output = request(3);
+    no_output[16..24].copy_from_slice(&[0; 8]);
+    assert!(Node::nested_plan(&top, &no_output).is_none());
     let mut nested = Vec::new();
     for handle in [CH1, 0x1234, CH0] {
         nested.extend_from_slice(&handle.to_le_bytes());

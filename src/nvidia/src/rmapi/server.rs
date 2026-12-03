@@ -23,6 +23,22 @@ pub const CLIENT_HANDLE_BASE: u32 = 0xc1d0_0000;
 pub const CLIENT_INDEX_MASK: u32 = 0x000f_ffff;
 pub const CLIENT_BUCKET_MASK: u32 = 0x3ff;
 pub const CLIENT_BUCKET_COUNT: u32 = 0x400;
+/// Client handles of the kernel copy-engine scrubber clients nvidia_rs creates directly on
+/// GSP-RM (`gpu::ce_scrub_channel`, `kernel/ce_scrub.rs`). They lie outside the generated
+/// range `CLIENT_HANDLE_BASE | index`, and a caller may not name one: such a client would alias
+/// a privileged GSP-RM client this table does not record (stock keeps its internal clients in
+/// the same table, where naming one fails as a duplicate).
+pub const KERNEL_SCRUB_CLIENT_FIRST: u32 = 0xc1e0_5c00;
+pub const KERNEL_SCRUB_CLIENT_LAST: u32 = 0xc1e0_5c3f;
+
+/// `true` for a handle reserved for a kernel scrubber client.
+#[inline]
+pub const fn is_kernel_scrub_client(handle: u32) -> bool {
+    handle >= KERNEL_SCRUB_CLIENT_FIRST && handle <= KERNEL_SCRUB_CLIENT_LAST
+}
+
+const _: () = assert!(KERNEL_SCRUB_CLIENT_FIRST & !CLIENT_INDEX_MASK != CLIENT_HANDLE_BASE);
+const _: () = assert!(KERNEL_SCRUB_CLIENT_LAST & !CLIENT_INDEX_MASK != CLIENT_HANDLE_BASE);
 /// Generated resource handles: RsClient+0xa0 (start) and +0xa4 (count).
 pub const RESOURCE_HANDLE_BASE: u32 = 0xcaf0_0000;
 pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
@@ -41,6 +57,11 @@ const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
 const CONTROL_FLAG_SERIALIZED: u32 = 4;
 
+/// `Caller::owner` of the in-kernel nvidia-modeset RM API client (`"MODESET\0"`); user
+/// owners are file identities and never take this value. Kernel-privileged as in stock
+/// (`rs_client.c:542`: kernel clients may duplicate any object).
+pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
+
 /// Who issued the request: the file it came through (the original compares the client's
 /// `nv_file_private_t` with the caller's) and whether the caller is an administrator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +71,8 @@ pub struct Caller {
     /// ChID isolation; 0 falls back to `owner`.
     pub pid: u32,
     pub admin: bool,
+    /// Calling process holds `CAP_SYS_NICE` (`osCheckAccess(RS_ACCESS_NICE)`).
+    pub nice: bool,
     /// Bit n: the calling process holds the device node with minor number n open
     /// (`nv_is_gpu_accessible` of the open layer walks the process's descriptors).
     pub gpu_access: u32,
@@ -189,6 +212,34 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// `pSecurityToken` / `ProcID` of the process that allocated the client (unknown on
+    /// paths without an OS side).
+    ident: Option<CallerIdentity>,
+}
+
+/// The calling process as `osGetSecurityToken` sees it: effective uid and thread-group id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallerIdentity {
+    pub euid: u32,
+    pub tgid: u32,
+}
+
+/// `RS_ACCESS_DUP_OBJECT` (`rs_access.h`): bit 0 of limb 0.
+pub const ACCESS_DUP_OBJECT: u32 = 1;
+const SHARE_TYPE_ALL: u16 = 1;
+const SHARE_TYPE_OS_SECURITY_TOKEN: u16 = 2;
+const SHARE_TYPE_PID: u16 = 4;
+const SHARE_TYPE_SMC_PARTITION: u16 = 5;
+const SHARE_TYPE_GPU: u16 = 6;
+/// Per-object share policies recorded by `NV_ESC_RM_SHARE` (system-wide).
+pub const OBJECT_SHARE_ENTRIES: usize = 128;
+
+/// One `RS_SHARE_POLICY` recorded on `(client, object)` by `NV_ESC_RM_SHARE`.
+#[derive(Clone, Copy)]
+struct ObjectShare {
+    client: u32,
+    object: u32,
+    policy: client::SharePolicy,
 }
 
 #[derive(Clone, Copy)]
@@ -210,12 +261,254 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     client_index: u32,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
+    shares: [Option<ObjectShare>; OBJECT_SHARE_ENTRIES],
+    /// When true, validate `NV_ESC_RM_CONTROL` param sizes against 615.71.09 overrides.
+    abi_615: bool,
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `RMCTRL_FLAGS_PRIVILEGED` / `_NON_PRIVILEGED` / `_INTERNAL` / `_RM_TEST_ONLY_CODE`
+/// (`control.h:320`); a method with none of PRIVILEGED/NON_PRIVILEGED/INTERNAL is
+/// `RMCTRL_FLAGS_KERNEL_PRIVILEGED` (the default).
+pub const RMCTRL_FLAGS_PRIVILEGED: u32 = 0x4;
+pub const RMCTRL_FLAGS_NON_PRIVILEGED: u32 = 0x8;
+pub const RMCTRL_FLAGS_INTERNAL: u32 = 0x80;
+pub const RMCTRL_FLAGS_RM_TEST_ONLY_CODE: u32 = 0x0010_0000;
+/// `RS_ACCESS_NICE` bitmask (`rs_access.h:60`: `RS_ACCESS_NICE = 1`, bit `1 << 1 = 0x2`).
+pub const RS_ACCESS_MASK_NICE: u32 = 0x2;
+/// `RS_FLAGS_ALLOC_NON_PRIVILEGED` (`resource_desc_flags.h`, NVBIT(8)).
+const CLASS_NON_PRIVILEGED: u32 = 0x100;
+
+/// Exported methods of the 580.178.04 open tables (`src/nvidia/generated/g_*_nvoc.c`) that
+/// the closed-binary table above does not carry, with every flag other than plain
+/// NON_PRIVILEGED (those are allowed by default).
+static STOCK_ONLY_CONTROL_FLAGS: [(u32, u32); 22] = [
+    (0x0041_0103, 0x4),     // MEMORY_GET_SURFACE_PHYS_ATTR: PRIVILEGED
+    (0x0041_0122, 0x0),     // Memory: kernel
+    (0x0041_0153, 0x0),     // Memory: kernel
+    (0x0050_0101, 0x104),   // CeUtilsApi: PRIVILEGED
+    (0x0050_0102, 0x104),
+    (0x0050_0103, 0x104),
+    (0x0073_02a0, 0x44),    // DispCommon: PRIVILEGED
+    (0x5070_0117, 0x40),    // DispObject: kernel
+    (0x5070_0202, 0x44),
+    (0x5070_0206, 0x40),
+    (0x5070_020a, 0x0),
+    (0x5070_020d, 0x40),
+    (0x5070_0422, 0x44),
+    (0x5070_0423, 0x44),
+    (0x5070_0457, 0x44),
+    (0xb0cc_0204, 0x500c8), // ProfilerBase: INTERNAL
+    (0xb0cc_0206, 0x500c8),
+    (0xb0cc_0207, 0x500c8),
+    (0xb0cc_0208, 0x100c8),
+    (0xb0cc_0209, 0xc8),
+    (0xb0cc_020a, 0x100c8),
+    (0xc370_0401, 0x44),    // DispObject: PRIVILEGED
+];
+
+/// Control flags of `cmd` as stock resolves them (`rmapiutilGetControlInfo`), or `None` for
+/// a command no export table names.
+pub fn control_flags(cmd: u32) -> Option<u32> {
+    if let Some(method) = control_info(cmd) {
+        return Some(method.flags);
+    }
+    STOCK_ONLY_CONTROL_FLAGS
+        .iter()
+        .find(|entry| entry.0 == cmd)
+        .map(|entry| entry.1)
+}
+
+/// The privilege rules stock applies to an `NV_ESC_RM_CONTROL` from user space
+/// (`control.c:799-803` INTERNAL -> NOT_SUPPORTED, then
+/// `rmControlValidateClientPrivilegeAccess`, `control.c:676-713`): PRIVILEGED needs an
+/// administrator, a method with none of PRIVILEGED / NON_PRIVILEGED / INTERNAL is
+/// kernel-only (refused for root too). Commands in no table are the deprecated v1 forms the
+/// converter accepts and are allowed, except in the internal-only command ranges
+/// (`NV2080_CTRL_CMD_INTERNAL_*` 0x20800axx, `NV83DE_CTRL_CMD_INTERNAL_*` 0x83de04xx).
+pub fn user_control_access(cmd: u32, admin: bool) -> Result<(), NvStatus> {
+    user_control_access_with_caps(cmd, admin, admin, false)
+}
+
+/// `RM_GSS_LEGACY_MASK*` (open-gpu-kernel-modules 615.71.09 `src/nvidia/interface/deprecated/rmapi_deprecated.h:41-43`).
+const RM_GSS_LEGACY_MASK: u32 = 0x0000_8000;
+const RM_GSS_LEGACY_MASK_NON_PRIVILEGED: u32 = 0x0000_8000;
+const RM_GSS_LEGACY_MASK_PRIVILEGED: u32 = 0x0000_C000;
+
+/// Non-display deprecated v1 pointer-bearing controls in MIT open-gpu-kernel-modules 615.71.09
+/// `rmDeprecatedControlTable` (`rmapi_deprecated_control.c:78-89`) that are absent from
+/// `control_table_615::CONTROLS_615` (all other v1 converters are already in `CONTROLS_615`).
+const fn is_deprecated_v1_control_615(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x0000_0101 // NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION
+            | 0x0080_1b01 // NV0080_CTRL_CMD_MSENC_GET_CAPS
+            | 0x0080_1c01 // NV0080_CTRL_CMD_BSP_GET_CAPS
+            | 0x2080_0101 // NV2080_CTRL_CMD_GPU_GET_INFO
+            | 0x2080_0802 // NV2080_CTRL_CMD_BIOS_GET_INFO
+            | 0x2080_1301 // NV2080_CTRL_CMD_FB_GET_INFO
+            | 0x2080_1802 // NV2080_CTRL_CMD_BUS_GET_INFO
+    )
+}
+
+/// Returns the expected parameter block size for `cmd` under 580.178.04 (`is_615 == false`)
+/// or 615.71.09 (`is_615 == true`), or `None` when no static table size applies.
+///
+/// Under 615.71.09, all 1,381 MIT open NVOC controls (`control_table_615::CONTROLS_615`) enforce
+/// their exact 615 struct sizes; `Server::control_plan` skips the exact-size check ONLY for
+/// closed `RM_GSS_LEGACY_MASK` (`cmd & 0x8000 != 0`) controls and deprecated v1 converters
+/// (matching MIT open-gpu-kernel-modules 615.71.09 `RmGssLegacyRpcCmd` / `rmapi_deprecated_control.c`), while
+/// rejecting unknown bit-15-clear commands absent from `CONTROLS_615` with `NOT_SUPPORTED`.
+pub fn control_param_size_for_abi(cmd: u32, is_615: bool) -> Option<u32> {
+    if is_615 {
+        return crate::rmapi::control_table_615::lookup(cmd).map(|entry| entry.param_size);
+    }
+    control_info(cmd).map(|method| method.param_size)
+}
+
+#[inline]
+fn check_control_flags_and_rights(
+    flags: u32,
+    access_right: u32,
+    admin: bool,
+    nice: bool,
+) -> Result<(), NvStatus> {
+    if flags & RMCTRL_FLAGS_INTERNAL != 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    if flags & RMCTRL_FLAGS_PRIVILEGED != 0 && !admin {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if flags & (RMCTRL_FLAGS_NON_PRIVILEGED | RMCTRL_FLAGS_PRIVILEGED) == 0 {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if access_right & RS_ACCESS_MASK_NICE != 0 && !admin && !nice {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if flags & RMCTRL_FLAGS_RM_TEST_ONLY_CODE != 0 {
+        return Err(status::TEST_ONLY_CODE_NOT_ENABLED);
+    }
+    Ok(())
+}
+
+/// Applies 580.178.04 (`is_615 == false`) or 615.71.09 (`is_615 == true`) user control
+/// privilege, `CAP_SYS_NICE` (`RS_ACCESS_NICE`, `control.c:745-757`), and `RM_TEST_ONLY_CODE`
+/// (`control.c:858-863`, `NV_ERR_TEST_ONLY_CODE_NOT_ENABLED` = `0x7e`) checks.
+///
+/// Explicit 615 policy (matching MIT open-gpu-kernel-modules 615.71.09 `rmapi_gss_legacy_control.c:55-59`):
+/// - All 1,381 MIT open NVOC controls enforce exact 615 flags, `access_right`, and test-only gate.
+/// - Internal ranges (`0x2080_0axx`, `0x2080_0bxx`, `0x83de_04xx`) return `NOT_SUPPORTED` (`0x56`).
+/// - Deprecated v1 converters in `rmDeprecatedControlTable` are admitted; translated v2 commands
+///   are re-checked here before caching or forwarding.
+/// - Closed GSS-legacy commands (`cmd & 0x8000 != 0`):
+///   * Known 580 table restrictions (INTERNAL / kernel-only / PRIVILEGED / NICE / TEST_ONLY) still apply.
+///   * `(cmd & 0xC000) == 0xC000` (`RM_GSS_LEGACY_MASK_PRIVILEGED`) requires `admin`
+///     (`NV_ERR_INSUFFICIENT_PERMISSIONS` = `0x1b` for non-root).
+///   * `(cmd & 0xC000) == 0x8000` (`RM_GSS_LEGACY_MASK_NON_PRIVILEGED`) is admitted for non-root
+///     and admin telemetry queries (matching stock 615 `RmGssLegacyRpcCmd`), with GSP-RM validating
+///     the command and parameter struct.
+/// - Unknown non-GSS commands (`cmd & 0x8000 == 0` absent from `control_table_615` and deprecated
+///   v1) return `NOT_SUPPORTED` (`0x56`) to ALL callers including root.
+pub fn user_control_access_with_caps(
+    cmd: u32,
+    admin: bool,
+    nice: bool,
+    is_615: bool,
+) -> Result<(), NvStatus> {
+    if is_null_command(cmd) {
+        return Ok(());
+    }
+    if !is_615 {
+        // One table lookup: control_flags(cmd) is control_info(cmd)'s flags, or a stock-only
+        // entry's (whose access_right is 0).
+        let (flags, access_right) = match control_info(cmd) {
+            Some(method) => (method.flags, method.access_right),
+            None => match STOCK_ONLY_CONTROL_FLAGS.iter().find(|entry| entry.0 == cmd) {
+                Some(entry) => (entry.1, 0),
+                None => {
+                    return if matches!(cmd >> 8, 0x0020_800a | 0x0083_de04) {
+                        Err(status::NOT_SUPPORTED)
+                    } else {
+                        Ok(())
+                    };
+                }
+            },
+        };
+        return check_control_flags_and_rights(flags, access_right, admin, nice);
+    }
+    if let Some(entry) = crate::rmapi::control_table_615::lookup(cmd) {
+        return check_control_flags_and_rights(entry.flags, entry.access_right, admin, nice);
+    }
+    if matches!(cmd >> 8, 0x0020_800a | 0x0020_800b | 0x0083_de04) {
+        return Err(status::NOT_SUPPORTED);
+    }
+    if is_deprecated_v1_control_615(cmd) {
+        return Ok(());
+    }
+    if (cmd & RM_GSS_LEGACY_MASK) == 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    // Closed GSS-legacy command (`cmd & 0x8000 != 0`): apply any stricter 580 flags/rights first,
+    // then enforce stock 615 `RM_GSS_LEGACY_MASK_PRIVILEGED` (`0xC000`) vs `_NON_PRIVILEGED` (`0x8000`).
+    if let Some(method) = control_info(cmd) {
+        check_control_flags_and_rights(method.flags, method.access_right, admin, nice)?;
+    }
+    if (cmd & RM_GSS_LEGACY_MASK_PRIVILEGED) == RM_GSS_LEGACY_MASK_PRIVILEGED && !admin {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    debug_assert_eq!(
+        cmd & RM_GSS_LEGACY_MASK_NON_PRIVILEGED,
+        RM_GSS_LEGACY_MASK_NON_PRIVILEGED
+    );
+    Ok(())
+}
+
+/// Compatibility wrapper around [`user_control_access_with_caps`] using `nice = admin`.
+pub fn user_control_access_for_abi(cmd: u32, admin: bool, is_615: bool) -> Result<(), NvStatus> {
+    user_control_access_with_caps(cmd, admin, admin, is_615)
+}
+
+/// Validates a V1-to-V2 translated control (`v2_cmd`) before cache lookup or GSP forwarding:
+/// returns `Err(st)` so the caller aborts with `st` instead of merely bypassing the cache.
+#[inline]
+pub fn v2_translated_control_access(
+    v2_cmd: u32,
+    admin: bool,
+    nice: bool,
+    is_615: bool,
+) -> Result<(), NvStatus> {
+    user_control_access_with_caps(v2_cmd, admin, nice, is_615)
+}
+
+/// The class rules stock applies to an `NV_ESC_RM_ALLOC` from user space
+/// (`_serverAllocValidatePrivilege`, `alloc_free.c:612-672`, and `alloc_free.c:747`):
+/// a class with no privilege flag or KERNEL_PRIVILEGED is refused, PRIVILEGED needs an
+/// administrator, INTERNAL_ONLY is INVALID_CLASS, and a class missing from the resource
+/// list is INVALID_CLASS (`NV_CE_UTILS` 0x50, absent from the table here, is PRIVILEGED).
+pub fn user_alloc_access(class: u32, admin: bool) -> Result<(), NvStatus> {
+    let flags = match resources::lookup(class) {
+        Some(desc) => desc.flags,
+        None if class == 0x50 => CLASS_PRIVILEGED,
+        None => return Err(status::INVALID_CLASS),
+    };
+    if escape::is_client_class(class) {
+        return Ok(());
+    }
+    if flags & (CLASS_NON_PRIVILEGED | CLASS_PRIVILEGED | CLASS_KERNEL_PRIVILEGED) == 0
+        || flags & CLASS_KERNEL_PRIVILEGED != 0
+        || (flags & CLASS_PRIVILEGED != 0 && !admin)
+    {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if flags & CLASS_INTERNAL_ONLY != 0 {
+        return Err(status::INVALID_CLASS);
+    }
+    Ok(())
 }
 
 /// A command with a zero command or interface field is a NULL command: it succeeds before
@@ -263,7 +556,188 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             resources: Slab::new(),
             client_index: 0,
             order: DynVec::new(),
+            shares: [None; OBJECT_SHARE_ENTRIES],
+            abi_615: false,
         }
+    }
+
+    /// Enables or disables 615.71.09 `RM_CONTROL` parameter-size overrides.
+    pub fn set_abi_615(&mut self, enable: bool) {
+        self.abi_615 = enable;
+    }
+
+    /// Returns `true` when 615.71.09 userspace ABI mode is active.
+    pub const fn is_abi_615(&self) -> bool {
+        self.abi_615
+    }
+
+    /// Records the allocating process of a client (`pSecurityToken`, `ProcID`).
+    pub fn set_client_identity(&mut self, handle: u32, ident: Option<CallerIdentity>) {
+        if let Some(slot) = self.client_slot(handle) {
+            if let Some(entry) = self.clients[slot].as_mut() {
+                entry.ident = ident;
+            }
+        }
+    }
+
+    fn client_ident(&self, handle: u32) -> Option<CallerIdentity> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].and_then(|c| c.ident)
+    }
+
+    /// `NV_ESC_RM_SHARE` (`serverShareResourceAccess` + `rsShareListInsert`/`Remove`):
+    /// records `policy` on `(client, object)`. Without COMPOSE the object's list is
+    /// replaced; REVOKE removes the matching rights.
+    pub fn share_resource(
+        &mut self,
+        client: u32,
+        object: u32,
+        policy: &client::SharePolicy,
+    ) -> NvStatus {
+        if policy.kind >= client::SHARE_TYPE_MAX {
+            return status::INVALID_ARGUMENT;
+        }
+        if policy.kind == client::SHARE_TYPE_CLIENT
+            && policy.action & client::SHARE_ACTION_REVOKE == 0
+            && !self.client_exists(policy.target)
+        {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        let same_key = |entry: &ObjectShare| {
+            entry.client == client
+                && entry.object == object
+                && entry.policy.kind == policy.kind
+                && (entry.policy.kind != client::SHARE_TYPE_CLIENT
+                    || entry.policy.target == policy.target)
+                && (entry.policy.action ^ policy.action) & client::SHARE_ACTION_REQUIRE == 0
+        };
+        if policy.action & client::SHARE_ACTION_REVOKE != 0 {
+            for slot in self.shares.iter_mut() {
+                if slot.is_some_and(|e| same_key(&e)) {
+                    if let Some(entry) = slot.as_mut() {
+                        entry.policy.access_mask &= !policy.access_mask;
+                    }
+                }
+            }
+            return status::OK;
+        }
+        if policy.action & client::SHARE_ACTION_COMPOSE == 0 {
+            self.drop_shares(|e| e.client == client && e.object == object);
+        }
+        if let Some(entry) = self.shares.iter_mut().flatten().find(|e| same_key(e)) {
+            entry.policy.access_mask |= policy.access_mask;
+            return status::OK;
+        }
+        match self.shares.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => {
+                *slot = Some(ObjectShare {
+                    client,
+                    object,
+                    policy: *policy,
+                });
+                status::OK
+            }
+            None => status::INSUFFICIENT_RESOURCES,
+        }
+    }
+
+    fn drop_shares(&mut self, matches: impl Fn(&ObjectShare) -> bool) {
+        for slot in self.shares.iter_mut() {
+            if slot.is_some_and(|e| matches(&e)) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Drops the `NV_ESC_RM_SHARE` policies recorded on `(client, object)` for an object freed
+    /// outside this server (a GSP-routed object, which has no resource here). Stock keeps the
+    /// policies on the object's `RsResourceRef` and frees them with it
+    /// (`clientDestructResourceRef_IMPL`, `rs_client.c:1083`), so a later object that reuses
+    /// the handle never inherits them. The policies of a client root go with the client.
+    pub fn forget_object_shares(&mut self, client: u32, object: u32) {
+        if object == client {
+            return;
+        }
+        self.drop_shares(|e| e.client == client && e.object == object);
+    }
+
+    /// Drops every `NV_ESC_RM_SHARE` policy on an object (not a client root) that neither this
+    /// server nor `routed(client, object)` still knows: after a purge that dropped many routed
+    /// objects at once ([`Self::forget_object_shares`] for each of them).
+    pub fn forget_unrouted_shares(&mut self, routed: impl Fn(u32, u32) -> bool) {
+        let mut i = 0usize;
+        while i < OBJECT_SHARE_ENTRIES {
+            if let Some(e) = self.shares[i] {
+                if e.object != e.client
+                    && self.object(e.client, e.object).is_none()
+                    && !routed(e.client, e.object)
+                {
+                    self.shares[i] = None;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Recorded `NV_ESC_RM_SHARE` policies, system-wide (at most [`OBJECT_SHARE_ENTRIES`]).
+    pub fn share_count(&self) -> usize {
+        self.shares.iter().flatten().count()
+    }
+
+    /// `cliresShareCallback` for a user-mode destination client (`client_resource.c`).
+    fn share_matches(&self, policy: &client::SharePolicy, src_client: u32, dst_client: u32) -> bool {
+        let src = self.client_ident(src_client);
+        let dst = self.client_ident(dst_client);
+        match policy.kind {
+            SHARE_TYPE_ALL => true,
+            client::SHARE_TYPE_CLIENT => policy.target == dst_client,
+            // osValidateClientTokens: euid or pid equal.
+            SHARE_TYPE_OS_SECURITY_TOKEN => matches!(
+                (src, dst),
+                (Some(s), Some(d)) if s.euid == d.euid || s.tgid == d.tgid
+            ),
+            SHARE_TYPE_PID => matches!((src, dst), (Some(s), Some(d)) if s.tgid == d.tgid),
+            // Require exceptions (single partition, the object's own GPU).
+            SHARE_TYPE_SMC_PARTITION | SHARE_TYPE_GPU => {
+                policy.action & client::SHARE_ACTION_REQUIRE != 0
+            }
+            _ => false,
+        }
+    }
+
+    /// `serverDupResource` rights check for a user caller (`rs_client.c:542-551`,
+    /// `rsAccessCheckRights` with `RS_ACCESS_DUP_OBJECT`): duplicating out of a client
+    /// allocated through the caller's own file is always allowed. Across files it needs the
+    /// default inherited policy (same process, `serverInitGlobalSharePolicies`) or an Allow
+    /// policy recorded by `NV_ESC_RM_SHARE` on the object or on its client root, and every
+    /// Require policy there must pass.
+    pub fn may_dup(&self, caller: &Caller, src_client: u32, src_object: u32, dst_client: u32) -> bool {
+        let Some(src_owner) = self.client_owner(src_client) else {
+            return false;
+        };
+        if src_owner == caller.owner {
+            return true;
+        }
+        let applies = |e: &&ObjectShare| {
+            e.client == src_client
+                && (e.object == src_object || e.object == src_client)
+                && e.policy.access_mask & ACCESS_DUP_OBJECT != 0
+        };
+        let mut allowed = matches!(
+            (self.client_ident(src_client), self.client_ident(dst_client)),
+            (Some(s), Some(d)) if s.tgid == d.tgid
+        );
+        for entry in self.shares.iter().flatten().filter(applies) {
+            let ok = self.share_matches(&entry.policy, src_client, dst_client);
+            if entry.policy.action & client::SHARE_ACTION_REQUIRE != 0 {
+                if !ok {
+                    return false;
+                }
+            } else if ok {
+                allowed = true;
+            }
+        }
+        allowed
     }
     pub fn client_count(&self) -> usize {
         self.clients.iter().flatten().count()
@@ -278,6 +752,51 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn client_owner(&self, handle: u32) -> Option<u64> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
+    }
+    /// Recording process TGID of the client creator (`pRmClient->ProcID`).
+    pub fn client_pid(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].map(|client| client.pid)
+    }
+    /// Collects client handles owned by `owner` into `out`, returning the count written.
+    pub fn owner_clients(&self, owner: u64, out: &mut [u32]) -> usize {
+        let mut count = 0;
+        for client in self.clients.iter().flatten() {
+            if client.owner == owner {
+                if count >= out.len() {
+                    break;
+                }
+                out[count] = client.handle;
+                count += 1;
+            }
+        }
+        count
+    }
+    /// [`Self::owner_clients`] from client slot `from` on: fills `out` and returns
+    /// `(count, next)`, where `next` is the slot to resume from (the table length when
+    /// every slot was scanned). Lets a caller walk all of an owner's clients with a small
+    /// buffer.
+    pub fn owner_clients_from(&self, owner: u64, from: usize, out: &mut [u32]) -> (usize, usize) {
+        let mut count = 0;
+        let mut slot = from;
+        while slot < self.clients.len() && count < out.len() {
+            if let Some(client) = self.clients[slot] {
+                if client.owner == owner {
+                    out[count] = client.handle;
+                    count += 1;
+                }
+            }
+            slot += 1;
+        }
+        (count, slot)
+    }
+    /// Allocates a unique resource handle for `client` without inserting a local resource
+    /// (used for GSP-RM-owned object allocations when the caller passed `hObjectNew == 0`).
+    pub fn alloc_external_handle(&mut self, client: u32) -> Result<u32, NvStatus> {
+        let Some(slot) = self.client_slot(client) else {
+            return Err(status::INVALID_CLIENT);
+        };
+        self.generate_resource_handle(slot)
     }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
@@ -321,12 +840,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
+        if !self.client_exists(src_client) {
+            return Err(status::INVALID_CLIENT);
+        }
         let Some(src_slot) = self.resource_slot(src_client, src_handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        if caller.owner != KERNEL_MODESET_OWNER
+            && !self.may_dup(caller, src_client, src_handle, dst_client)
+        {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -480,7 +1007,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) {
+            if self.client_exists(request.root) || is_kernel_scrub_client(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root
@@ -497,6 +1024,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pid: caller.pid,
             generator: 0,
             share: ShareList::new(),
+            ident: None,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());
@@ -542,7 +1070,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     ) -> NvStatus {
         // serverAllocApiCopyIn (_nv056291rm): class and parameter rules come first.
         let expected = match resources::parameter_size(request.class, pointer_nonnull) {
-            Ok(size) => size as usize,
+            Ok(size) => crate::rmapi::gsp_route::alloc_param_size_override_for_abi(
+                request.class,
+                pointer_nonnull,
+                self.abi_615,
+            )
+            .unwrap_or(size as usize),
             Err(status) => return status,
         };
         if params.len() != expected {
@@ -950,6 +1483,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let nested = objects.nested_free(&object);
             if real_free {
                 self.resources[slot] = None;
+                self.drop_shares(|e| e.client == object.client && e.object == object.handle);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -962,6 +1496,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
                         if let Some(nested_res) = self.resources[nested_slot].take() {
+                            self.drop_shares(|e| {
+                                e.client == nested_res.client && e.object == nested_res.handle
+                            });
                             objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some() {
@@ -989,6 +1526,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
+        let gone = client.handle;
+        self.drop_shares(|e| {
+            e.client == gone
+                || (e.policy.kind == client::SHARE_TYPE_CLIENT && e.policy.target == gone)
+        });
     }
 
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the
@@ -1041,7 +1583,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
-        if control_info(request.cmd).is_some_and(|method| method.param_size != request.params_size)
+        if self.abi_615 {
+            if let Some(entry) = crate::rmapi::control_table_615::lookup(request.cmd) {
+                if entry.param_size != request.params_size
+                    || (request.params_size != 0) != request.pointer_nonnull
+                {
+                    return ControlPlan::Done(status::INVALID_ARGUMENT);
+                }
+            } else if is_deprecated_v1_control_615(request.cmd)
+                || (request.cmd & RM_GSS_LEGACY_MASK) != 0
+            {
+                if (request.params_size != 0) != request.pointer_nonnull {
+                    return ControlPlan::Done(status::INVALID_ARGUMENT);
+                }
+            } else {
+                // Unknown non-GSS command absent from the 615 open table: never skip the size
+                // check or copy parameters; reject with NOT_SUPPORTED for all callers.
+                return ControlPlan::Done(status::NOT_SUPPORTED);
+            }
+        } else if control_param_size_for_abi(request.cmd, false)
+            .is_some_and(|expected| expected != request.params_size)
             || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
@@ -1074,7 +1635,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !self.client_exists(request.client) {
                 return status::INVALID_CLIENT;
             }
-            return client::build_version(params, writes);
+            return if self.abi_615 {
+                crate::rmapi::gsp_route::build_version_615(params, writes)
+            } else {
+                client::build_version(params, writes)
+            };
         }
         let Some(object) = self.object(request.client, request.object) else {
             return status::OBJECT_NOT_FOUND;
@@ -1114,7 +1679,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return objects.control(&object, method, params);
         }
         match request.cmd {
-            client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
+            client::CMD_BUILD_VERSION_V2 => {
+                if self.abi_615 {
+                    crate::rmapi::gsp_route::build_version_v2_615(params)
+                } else {
+                    client::build_version_v2(params)
+                }
+            }
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
             client::CMD_ID_INFO => client::id_info(system, params),
@@ -1150,7 +1721,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
-            _ => objects.client_control(request.client, request.cmd, params),
+            _ => {
+                let st = objects.client_control(request.client, request.cmd, params);
+                if self.abi_615
+                    && request.cmd == 0x0000_0104
+                    && st == status::OK
+                    && params.len() >= 156
+                {
+                    let mut i = 152usize;
+                    while i < 156 {
+                        params[i] = core::hint::black_box(0u8);
+                        i += 1;
+                    }
+                }
+                st
+            }
         }
     }
 }
@@ -1164,5 +1749,424 @@ impl Resource {
             class: self.class,
             internal_class: self.internal_class,
         }
+    }
+}
+
+#[cfg(test)]
+mod abi_615_tests {
+    use super::*;
+
+    /// The 580 access check takes flags and access_right from one table lookup. It must give
+    /// the verdict the two-lookup form (control_flags, then control_info again) gave, for every
+    /// command of either table, every admin and nice combination, and misses inside and outside
+    /// the internal ranges.
+    #[test]
+    fn user_control_access_580_one_lookup_matches_the_two_lookup_rule() {
+        let two_lookups = |cmd: u32, admin: bool, nice: bool| -> Result<(), NvStatus> {
+            if is_null_command(cmd) {
+                return Ok(());
+            }
+            let Some(flags) = control_flags(cmd) else {
+                return if matches!(cmd >> 8, 0x0020_800a | 0x0083_de04) {
+                    Err(status::NOT_SUPPORTED)
+                } else {
+                    Ok(())
+                };
+            };
+            let access_right = control_info(cmd).map_or(0, |m| m.access_right);
+            check_control_flags_and_rights(flags, access_right, admin, nice)
+        };
+        let misses = [0u32, 0x2080_0a01, 0x2080_0aff, 0x83de_0401, 0x2080_7fff, 0xdead_beef];
+        let cmds = METHODS
+            .iter()
+            .map(|m| m.id)
+            .chain(STOCK_ONLY_CONTROL_FLAGS.iter().map(|e| e.0))
+            .chain(misses.iter().copied());
+        let mut checked = 0usize;
+        for cmd in cmds {
+            // ControlNode::cache_request takes the 580 size from the method it looked up.
+            assert_eq!(control_param_size_for_abi(cmd, false), control_info(cmd).map(|m| m.param_size));
+            for (admin, nice) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(
+                    user_control_access_with_caps(cmd, admin, nice, false),
+                    two_lookups(cmd, admin, nice),
+                    "cmd {cmd:#x} admin {admin} nice {nice}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 4 * METHODS.len());
+    }
+
+    #[test]
+    fn r615_open_control_table_is_strictly_sorted() {
+        let tbl = &crate::rmapi::control_table_615::CONTROLS_615;
+        assert_eq!(tbl.len(), 1381);
+        for w in tbl.windows(2) {
+            assert!(w[0].id < w[1].id, "unsorted 615 control table: {:#x} >= {:#x}", w[0].id, w[1].id);
+        }
+        for entry in tbl.iter() {
+            assert_eq!(crate::rmapi::control_table_615::lookup(entry.id), Some(*entry));
+        }
+    }
+
+    #[test]
+    fn abi_615_nvml_power_clock_pcie_sizes_and_closed_security() {
+        // High #2: closed GSS-legacy NVML power/clock/LPWR controls skip stale 580 exact sizes
+        // on abi=615 while keeping exact 580 sizes on abi=580. The third column holds arbitrary
+        // synthetic test sizes (not real 615 struct sizes) exercising the GSS-legacy size bypass.
+        let closed_nvml: &[(u32, u32, u32)] = &[
+            (0x2080_a612, 11_680, 12_288),   // PMGR_PWR_MONITOR_GET_INFO
+            (0x2080_a613, 16_916, 18_432),   // PMGR_PWR_MONITOR_GET_STATUS (power.draw)
+            (0x2080_a618, 8_620, 9_216),     // PMGR_PWR_POLICY_GET_INFO
+            (0x2080_a619, 172_080, 180_224), // >128 KiB synthetic size (within 2 MiB MAX_PARAMS_615)
+            (0x2080_a637, 96_024, 98_304),   // 96 KiB synthetic size
+            (0x2080_a0a4, 67_396, 70_656),   // PERF_VPSTATES_GET_INFO (clocks.max.sm)
+            (0x2080_a0a7, 14_988, 16_384),   // PERF_PSTATES_GET_INFO
+            (0x2080_a0a8, 19_724, 20_480),   // PERF_PSTATES_GET_STATUS
+            (0x2080_9019, 10_800, 11_264),   // CLK_CLK_DOMAINS_GET_INFO
+            (0x2080_b214, 75_520, 77_824),   // LPWR_FEATURE_PARAMETER_GET
+        ];
+        let mut srv580 = Server::<8, 64>::new();
+        let mut srv615 = Server::<8, 64>::new();
+        srv615.set_abi_615(true);
+        let caller = Caller {
+            owner: 1,
+            pid: 100,
+            admin: false,
+            nice: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let admin_caller = Caller { admin: true, nice: true, ..caller };
+        let mut objs580 = NoObjects;
+        let mut objs615 = NoObjects;
+        let mut a580 = Alloc { root: 0, parent: 0, new: 0, class: 0x0041, flags: 0 };
+        let mut a615 = Alloc { root: 0, parent: 0, new: 0, class: 0x0041, flags: 0 };
+        assert_eq!(srv580.alloc(&caller, &mut a580, false, &mut [], &mut objs580), status::OK);
+        assert_eq!(srv615.alloc(&caller, &mut a615, false, &mut [], &mut objs615), status::OK);
+        let c580 = a580.new;
+        let c615 = a615.new;
+
+        for &(cmd, size_580, synth_size_615) in closed_nvml {
+            assert_eq!(control_param_size_for_abi(cmd, false), Some(size_580));
+            assert_eq!(control_param_size_for_abi(cmd, true), None);
+            assert!(synth_size_615 as usize <= crate::rmapi::node::MAX_PARAMS_615);
+            // abi=580 accepts 580 size and rejects mismatched size.
+            let req580_ok = Control {
+                client: c580,
+                object: c580,
+                cmd,
+                flags: 0,
+                params_size: size_580,
+                pointer_nonnull: true,
+            };
+            let req580_bad = Control { params_size: synth_size_615, ..req580_ok };
+            assert_eq!(srv580.control_plan(&caller, &req580_ok), ControlPlan::Copy(size_580 as usize));
+            assert_eq!(srv580.control_plan(&caller, &req580_bad), ControlPlan::Done(status::INVALID_ARGUMENT));
+
+            // abi=615 accepts arbitrary GSS-legacy size (within 2 MiB) and non-root telemetry access.
+            let req615_ok = Control {
+                client: c615,
+                object: c615,
+                cmd,
+                flags: 0,
+                params_size: synth_size_615,
+                pointer_nonnull: true,
+            };
+            assert_eq!(srv615.control_plan(&caller, &req615_ok), ControlPlan::Copy(synth_size_615 as usize));
+            assert_eq!(user_control_access_with_caps(cmd, false, false, true), Ok(()));
+        }
+
+        // New 615 open PCIe/bus/perf controls have exact 615 sizes.
+        assert_eq!(control_param_size_for_abi(0x2080_183c, true), Some(28)); // BUS_GET_PCI_INFO_V2
+        assert_eq!(control_param_size_for_abi(0x2080_1823, true), Some(420)); // BUS_GET_INFO_V2
+        assert_eq!(control_param_size_for_abi(0x2080_1037, true), Some(6024));
+        assert_eq!(user_control_access_with_caps(0x2080_183c, false, false, true), Ok(()));
+
+        // Problems #4, #5, #10: unknown non-GSS commands (`cmd & 0x8000 == 0` absent from the
+        // 615 open table and deprecated v1 list, including removed 0x0080_1601) MUST return
+        // NOT_SUPPORTED (0x56) to ALL callers including root, and NEVER bypass control_plan.
+        for &unknown_non_gss in &[0x2080_01feu32, 0x0080_1601, 0x2080_7777] {
+            assert_eq!(
+                user_control_access_with_caps(unknown_non_gss, false, false, true),
+                Err(status::NOT_SUPPORTED),
+                "non-root must get NOT_SUPPORTED for unknown non-GSS {unknown_non_gss:#x}"
+            );
+            assert_eq!(
+                user_control_access_with_caps(unknown_non_gss, true, true, true),
+                Err(status::NOT_SUPPORTED),
+                "root must get NOT_SUPPORTED for unknown non-GSS {unknown_non_gss:#x}"
+            );
+            let req = Control {
+                client: c615,
+                object: c615,
+                cmd: unknown_non_gss,
+                flags: 0,
+                params_size: 16,
+                pointer_nonnull: true,
+            };
+            assert_eq!(
+                srv615.control_plan(&caller, &req),
+                ControlPlan::Done(status::NOT_SUPPORTED)
+            );
+            assert_eq!(
+                srv615.control_plan(&admin_caller, &req),
+                ControlPlan::Done(status::NOT_SUPPORTED)
+            );
+        }
+
+        // Problem #11: explicit stock 615 RM_GSS_LEGACY_MASK policy (rmapi_gss_legacy_control.c:55-59):
+        // - 0xC000 (RM_GSS_LEGACY_MASK_PRIVILEGED): admin-only (0x1b for non-root).
+        // - 0x8000 (RM_GSS_LEGACY_MASK_NON_PRIVILEGED): admitted for non-root and admin telemetry.
+        for &priv_gss in &[0x2080_c999u32, 0x2080_e9ff, 0x2080_c601, 0x2080_d024, 0x2080_e0af] {
+            assert_eq!(
+                user_control_access_with_caps(priv_gss, false, false, true),
+                Err(status::INSUFFICIENT_PERMISSIONS)
+            );
+            assert_eq!(user_control_access_with_caps(priv_gss, true, false, true), Ok(()));
+        }
+        for &nonpriv_gss in &[0x2080_a6ffu32, 0x2080_9999] {
+            assert_eq!(user_control_access_with_caps(nonpriv_gss, false, false, true), Ok(()));
+            assert_eq!(user_control_access_with_caps(nonpriv_gss, true, false, true), Ok(()));
+        }
+
+        // Problem #3 (both ABIs): all 5 stock RS_ACCESS_NICE controls require CAP_SYS_NICE or admin.
+        for &nice_cmd in &[0x2080_1115u32, 0xa06c_0107, 0xa06c_0110, 0xa06f_0109, 0xa06f_0111] {
+            for &is_615 in &[false, true] {
+                assert_eq!(
+                    user_control_access_with_caps(nice_cmd, false, false, is_615),
+                    Err(status::INSUFFICIENT_PERMISSIONS),
+                    "non-root without CAP_SYS_NICE must get 0x1b on {nice_cmd:#x} (is_615={is_615})"
+                );
+                assert_eq!(
+                    user_control_access_with_caps(nice_cmd, false, true, is_615),
+                    Ok(()),
+                    "non-root with CAP_SYS_NICE must pass on {nice_cmd:#x} (is_615={is_615})"
+                );
+                assert_eq!(
+                    user_control_access_with_caps(nice_cmd, true, false, is_615),
+                    Ok(()),
+                    "admin must pass on {nice_cmd:#x} (is_615={is_615})"
+                );
+            }
+        }
+
+        // Problem #12 (both ABIs): RMCTRL_FLAGS_RM_TEST_ONLY_CODE (0x100000) returns
+        // NV_ERR_TEST_ONLY_CODE_NOT_ENABLED (0x7e) for both non-root and admin.
+        for &test_only_615 in &[
+            0x2080_01a9u32, 0x2080_01aa, 0x2080_01ac, 0x2080_01ad,
+            0x2080_123e, 0x0080_1801, 0x2080_1353, 0x2080_01e8,
+        ] {
+            assert_eq!(
+                user_control_access_with_caps(test_only_615, false, false, true),
+                Err(status::TEST_ONLY_CODE_NOT_ENABLED),
+                "615 non-root must get 0x7e on test-only {test_only_615:#x}"
+            );
+            assert_eq!(
+                user_control_access_with_caps(test_only_615, true, true, true),
+                Err(status::TEST_ONLY_CODE_NOT_ENABLED),
+                "615 admin must get 0x7e on test-only {test_only_615:#x}"
+            );
+        }
+        for &test_only_580 in &[0x2080_01a9u32, 0x2080_1353, 0x2080_01e8] {
+            assert_eq!(
+                user_control_access_with_caps(test_only_580, true, true, false),
+                Err(status::TEST_ONLY_CODE_NOT_ENABLED),
+                "580 admin must get 0x7e on test-only {test_only_580:#x}"
+            );
+        }
+
+        // Newly caught 615 open privileged / kernel-only controls enforce exact 615.71.09 flags.
+        for &priv_open in &[0x0073_02b2u32, 0x0073_1391, 0x00de_0002, 0x208f_051b, 0x0073_0161] {
+            assert_eq!(
+                user_control_access_with_caps(priv_open, false, false, true),
+                Err(status::INSUFFICIENT_PERMISSIONS)
+            );
+            assert_eq!(user_control_access_with_caps(priv_open, true, false, true), Ok(()));
+        }
+        assert_eq!(
+            user_control_access_with_caps(0x0073_138f, true, true, true),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+        // 0x906f_0102 became NON_PRIVILEGED in 615.
+        assert_eq!(user_control_access_with_caps(0x906f_0102, false, false, true), Ok(()));
+
+        // Problem #13: V1-to-V2 privilege gate returns Err(st) (not cache bypass) when target
+        // V2 control is denied, and admits normal V2 targets like BUS_GET_INFO_V2 / FB_GET_INFO_V2.
+        for &ok_v2 in &[0x2080_1823u32, 0x2080_1303, 0x2080_0102, 0x2080_1228] {
+            assert_eq!(v2_translated_control_access(ok_v2, false, false, false), Ok(()));
+            assert_eq!(v2_translated_control_access(ok_v2, false, false, true), Ok(()));
+        }
+        assert_eq!(
+            v2_translated_control_access(0x2080_01ec, false, false, true),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+        assert_eq!(
+            v2_translated_control_access(0x2080_1115, false, false, true),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+        assert_eq!(v2_translated_control_access(0x2080_1115, false, true, true), Ok(()));
+        assert_eq!(
+            v2_translated_control_access(0x2080_01a9, true, true, true),
+            Err(status::TEST_ONLY_CODE_NOT_ENABLED)
+        );
+        assert_eq!(
+            v2_translated_control_access(0x2080_01fe, true, true, true),
+            Err(status::NOT_SUPPORTED)
+        );
+    }
+
+    #[test]
+    fn abi_615_param_size_and_privilege_switching() {
+        // Param sizes switch cleanly between 580 and 615.
+        assert_eq!(control_param_size_for_abi(0x0000_0104, false), Some(152));
+        assert_eq!(control_param_size_for_abi(0x0000_0104, true), Some(156));
+        assert_eq!(control_param_size_for_abi(0x2080_0102, false), Some(564));
+        assert_eq!(control_param_size_for_abi(0x2080_0102, true), Some(580));
+        assert_eq!(control_param_size_for_abi(0x2080_0110, false), Some(132));
+        assert_eq!(control_param_size_for_abi(0x2080_0110, true), Some(68));
+        assert_eq!(control_param_size_for_abi(0x2080_121b, false), Some(9240));
+        assert_eq!(control_param_size_for_abi(0x2080_121b, true), Some(10264));
+        assert_eq!(control_param_size_for_abi(0x2080_1228, false), Some(488));
+        assert_eq!(control_param_size_for_abi(0x2080_1228, true), Some(528));
+        assert_eq!(control_param_size_for_abi(0x0080_1110, false), Some(488));
+        assert_eq!(control_param_size_for_abi(0x0080_1110, true), Some(528));
+        assert_eq!(control_param_size_for_abi(0x2080_1112, false), Some(3212));
+        assert_eq!(control_param_size_for_abi(0x2080_1112, true), Some(3340));
+
+        // 0x2080_2a0c, 0x2080_1361, 0x2080_1362: PRIVILEGED on 580, NON_PRIVILEGED on 615.
+        for &cmd in &[0x2080_1361u32, 0x2080_1362, 0x2080_2a0c] {
+            assert_eq!(
+                user_control_access_for_abi(cmd, false, false),
+                Err(status::INSUFFICIENT_PERMISSIONS)
+            );
+            assert_eq!(user_control_access_for_abi(cmd, false, true), Ok(()));
+        }
+
+        // 0x2080_0bxx internal range rejected on 615 even for admin.
+        assert_eq!(
+            user_control_access_for_abi(0x2080_0b07, true, true),
+            Err(status::NOT_SUPPORTED)
+        );
+        // New 615 kernel-only control refused for admin; new privileged control requires admin.
+        assert_eq!(
+            user_control_access_for_abi(0x2080_01fb, true, true),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+        assert_eq!(
+            user_control_access_for_abi(0x2080_01ec, false, true),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+        assert_eq!(user_control_access_for_abi(0x2080_01ec, true, true), Ok(()));
+    }
+
+    #[test]
+    fn abi_615_server_build_version_and_control_plan_switching() {
+        use super::client::tests::Table;
+        struct StubObjects;
+        impl Objects for StubObjects {
+            fn construct(
+                &mut self,
+                _: &ObjectRef,
+                _: &'static ResourceDescriptor,
+                _: &mut [u8],
+                _: &Scope,
+            ) -> NvStatus {
+                status::OK
+            }
+            fn destruct(&mut self, _: &ObjectRef) {}
+            fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn client_control(&mut self, _: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
+                if cmd == 0x0000_0104 && params.len() >= 152 {
+                    params[0] = 0x11;
+                    status::OK
+                } else {
+                    status::NOT_SUPPORTED
+                }
+            }
+        }
+        let caller = Caller {
+            owner: 7,
+            pid: 0,
+            admin: false,
+            nice: false,
+            gpu_access: 0,
+            pinned: false,
+        };
+        let sys = Table {
+            probed: &[],
+            attached: &[],
+            imex: 0,
+        };
+        let mut srv = Server::<4, 16>::new();
+        let mut objs = StubObjects;
+        let mut alloc = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x0041,
+            flags: 0,
+        };
+        assert_eq!(srv.alloc(&caller, &mut alloc, false, &mut [], &mut objs), status::OK);
+        let h_client = alloc.new;
+        let mut writes = UserWrites::default();
+
+        // 580 default: 0x0000_013e returns 580.178.04, 0x0000_0104 expects 152B.
+        assert!(!srv.is_abi_615());
+        let mut v2 = [0u8; 1032];
+        let req_v2 = Control {
+            client: h_client,
+            object: h_client,
+            cmd: client::CMD_BUILD_VERSION_V2,
+            flags: 0,
+            params_size: 1032,
+            pointer_nonnull: true,
+        };
+        assert_eq!(srv.control(&caller, &req_v2, &mut v2, &sys, &mut objs, &mut writes), status::OK);
+        assert_eq!(&v2[..11], b"580.178.04\0");
+
+        let req_104_580 = Control {
+            client: h_client,
+            object: h_client,
+            cmd: 0x0000_0104,
+            flags: 0,
+            params_size: 152,
+            pointer_nonnull: true,
+        };
+        assert_eq!(srv.control_plan(&caller, &req_104_580), ControlPlan::Copy(152));
+
+        // Switch to 615: 0x0000_013e and 0x0000_0101 return 615.71.09, 0x0000_0104 expects 156B
+        // and zeroes bytes 152..156.
+        srv.set_abi_615(true);
+        assert!(srv.is_abi_615());
+        v2.fill(0);
+        assert_eq!(srv.control(&caller, &req_v2, &mut v2, &sys, &mut objs, &mut writes), status::OK);
+        assert_eq!(&v2[..10], b"615.71.09\0");
+
+        let mut v1 = [0u8; 40];
+        let req_v1 = Control {
+            client: h_client,
+            object: h_client,
+            cmd: client::CMD_BUILD_VERSION,
+            flags: 0,
+            params_size: 40,
+            pointer_nonnull: true,
+        };
+        assert_eq!(srv.control(&caller, &req_v1, &mut v1, &sys, &mut objs, &mut writes), status::OK);
+        assert_eq!(u32::from_le_bytes([v1[0], v1[1], v1[2], v1[3]]) as usize, crate::rmapi::gsp_route::TITLE_615_Z.len());
+
+        assert_eq!(srv.control_plan(&caller, &req_104_580), ControlPlan::Done(status::INVALID_ARGUMENT));
+        let req_104_615 = Control {
+            params_size: 156,
+            ..req_104_580
+        };
+        assert_eq!(srv.control_plan(&caller, &req_104_615), ControlPlan::Copy(156));
+        let mut p156 = [0xaau8; 156];
+        assert_eq!(srv.control(&caller, &req_104_615, &mut p156, &sys, &mut objs, &mut writes), status::OK);
+        assert_eq!(p156[0], 0x11);
+        assert_eq!(&p156[152..156], &[0, 0, 0, 0]);
     }
 }

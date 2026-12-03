@@ -147,6 +147,232 @@ impl FaultPacket {
             None
         }
     }
+
+    /// Decodes raw `NV_PFAULT_FAULT_TYPE_*` for `family`
+    /// (`uvm_volta_fault_buffer.c` vs `uvm_blackwell_fault_buffer.c:32-77`).
+    ///
+    /// On Blackwell (`GB100`/`GB202`), `COMPRESSION_FAILURE` (`0x0b`) is removed and
+    /// value `0x0b` encodes `NV_PFAULT_FAULT_TYPE_CC_VIOLATION`.
+    pub const fn decode_fault_type(&self, family: ArchFamily) -> FaultType {
+        let is_blackwell = matches!(
+            family,
+            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
+        );
+        match self.fault_type {
+            0x00 => FaultType::InvalidPde,
+            0x01 => FaultType::PdeSize,
+            0x02 => FaultType::InvalidPte,
+            0x03 => FaultType::VaLimitViolation,
+            0x04 => FaultType::UnboundInstBlock,
+            0x05 => FaultType::PrivViolation,
+            0x06 => FaultType::Write,
+            0x07 => FaultType::Read,
+            0x08 => FaultType::PitchMaskViolation,
+            0x09 => FaultType::WorkCreation,
+            0x0a => FaultType::UnsupportedAperture,
+            0x0b if is_blackwell => FaultType::CcViolation,
+            0x0b => FaultType::CompressionFailure,
+            0x0c => FaultType::UnsupportedKind,
+            0x0d => FaultType::RegionViolation,
+            0x0e => FaultType::Poisoned,
+            0x0f => FaultType::Atomic,
+            other => FaultType::Unknown(other),
+        }
+    }
+
+    /// Classifies the faulting MMU engine (`Graphics`, `Ce`, `Host`, or `Other`) from
+    /// `(client_type, client_id, engine_id)` matching MIT `uvm_*_fault_buffer.c`.
+    pub const fn mmu_engine_type(&self, family: ArchFamily) -> MmuEngineType {
+        use blackwell_fault_ids as bw;
+        let cid = self.client_id;
+        let eid = self.engine_id;
+        match family {
+            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
+                match self.client_type {
+                    ClientType::Hub => {
+                        let is_ce_client = (cid >= bw::CLIENT_HUB_HSCE0 && cid <= bw::CLIENT_HUB_HSCE7)
+                            || cid == bw::CLIENT_HUB_CE0
+                            || cid == bw::CLIENT_HUB_CE1
+                            || cid == bw::CLIENT_HUB_CE2
+                            || cid == bw::CLIENT_HUB_CE3;
+                        if is_ce_client && eid >= bw::ENG_ID_CE0 && eid <= bw::ENG_ID_CE19 {
+                            return MmuEngineType::Ce;
+                        }
+                        let is_host_client = cid == bw::CLIENT_HUB_HOST
+                            || (cid >= bw::CLIENT_HUB_ESC0 && cid <= bw::CLIENT_HUB_ESC11);
+                        if is_host_client
+                            && ((eid >= bw::ENG_ID_HOST0 && eid <= bw::ENG_ID_HOST44)
+                                || eid >= bw::ENG_ID_GRAPHICS)
+                        {
+                            return MmuEngineType::Host;
+                        }
+                        MmuEngineType::Other
+                    }
+                    ClientType::Gpc => {
+                        if cid <= bw::CLIENT_GPC_ROP_3 && eid >= bw::ENG_ID_GRAPHICS {
+                            MmuEngineType::Graphics
+                        } else {
+                            MmuEngineType::Other
+                        }
+                    }
+                }
+            }
+            ArchFamily::Hopper => match self.client_type {
+                ClientType::Hub => {
+                    let is_ce_client = (cid >= 0x20 && cid <= 0x29)
+                        || (cid >= 0x40 && cid <= 0x45)
+                        || cid == bw::CLIENT_HUB_CE0
+                        || cid == bw::CLIENT_HUB_CE1
+                        || cid == bw::CLIENT_HUB_CE2
+                        || cid == bw::CLIENT_HUB_CE3;
+                    if is_ce_client && eid >= 43 && eid <= 52 {
+                        return MmuEngineType::Ce;
+                    }
+                    if (cid == bw::CLIENT_HUB_HOST || cid == bw::CLIENT_HUB_ESC0)
+                        && eid >= 64
+                        && eid <= 108
+                    {
+                        return MmuEngineType::Host;
+                    }
+                    MmuEngineType::Other
+                }
+                ClientType::Gpc => {
+                    if cid <= bw::CLIENT_GPC_ROP_3 && eid >= 384 {
+                        MmuEngineType::Graphics
+                    } else {
+                        MmuEngineType::Other
+                    }
+                }
+            },
+            ArchFamily::Ampere | ArchFamily::Ada => match self.client_type {
+                ClientType::Hub => {
+                    let is_ce_client = (cid >= 0x20 && cid <= 0x29)
+                        || (cid >= 0x40 && cid <= 0x45)
+                        || cid == bw::CLIENT_HUB_CE0
+                        || cid == bw::CLIENT_HUB_CE1
+                        || cid == bw::CLIENT_HUB_CE2;
+                    if is_ce_client && eid >= 15 && eid <= 24 {
+                        return MmuEngineType::Ce;
+                    }
+                    if (cid == bw::CLIENT_HUB_HOST || cid == bw::CLIENT_HUB_ESC0)
+                        && eid >= 32
+                        && eid <= 63
+                    {
+                        return MmuEngineType::Host;
+                    }
+                    MmuEngineType::Other
+                }
+                ClientType::Gpc => {
+                    if cid <= bw::CLIENT_GPC_ROP_3 && eid >= 64 && eid < 128 {
+                        MmuEngineType::Graphics
+                    } else {
+                        MmuEngineType::Other
+                    }
+                }
+            },
+            ArchFamily::Volta | ArchFamily::Turing => match self.client_type {
+                ClientType::Hub => {
+                    let is_ce_client = (cid >= 0x20 && cid <= 0x29)
+                        || cid == bw::CLIENT_HUB_CE0
+                        || cid == bw::CLIENT_HUB_CE1
+                        || cid == bw::CLIENT_HUB_CE2;
+                    if is_ce_client && eid >= 15 && eid <= 23 {
+                        return MmuEngineType::Ce;
+                    }
+                    let max_host = if matches!(family, ArchFamily::Turing) { 46 } else { 45 };
+                    if (cid == bw::CLIENT_HUB_HOST || cid == 0x07) && eid >= 32 && eid <= max_host {
+                        return MmuEngineType::Host;
+                    }
+                    MmuEngineType::Other
+                }
+                ClientType::Gpc => {
+                    if cid <= 0x60 && eid >= 64 {
+                        MmuEngineType::Graphics
+                    } else {
+                        MmuEngineType::Other
+                    }
+                }
+            },
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => MmuEngineType::Other,
+        }
+    }
+}
+
+/// Decoded `NV_PFAULT_FAULT_TYPE_*` classification (`uvm_volta_fault_buffer.c`,
+/// `uvm_blackwell_fault_buffer.c:32-77`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultType {
+    InvalidPde,
+    PdeSize,
+    InvalidPte,
+    VaLimitViolation,
+    UnboundInstBlock,
+    PrivViolation,
+    Write,
+    Read,
+    PitchMaskViolation,
+    WorkCreation,
+    UnsupportedAperture,
+    CompressionFailure,
+    CcViolation,
+    UnsupportedKind,
+    RegionViolation,
+    Poisoned,
+    Atomic,
+    Unknown(u8),
+}
+
+/// UVM faulting MMU engine class (`uvm_mmu_engine_type_t`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmuEngineType {
+    Graphics,
+    Host,
+    Ce,
+    Other,
+}
+
+/// Blackwell (`GB100`/`GB202`) MMU fault client and engine IDs verified against MIT
+/// open-gpu-kernel-modules 580.178.04 `kernel-open/nvidia-uvm/hwref/blackwell/gb100/dev_fault.h`,
+/// `src/common/inc/swref/published/blackwell/gb202/dev_fault.h`, and
+/// `kernel-open/nvidia-uvm/uvm_blackwell_fault_buffer.c`.
+pub mod blackwell_fault_ids {
+    // HUB Copy Engine client IDs (`uvm_blackwell_fault_buffer.c:79-93`).
+    pub const CLIENT_HUB_CE0: u8 = 0x01;
+    pub const CLIENT_HUB_CE1: u8 = 0x02;
+    pub const CLIENT_HUB_CE3: u8 = 0x0c;
+    pub const CLIENT_HUB_CE2: u8 = 0x18;
+    pub const CLIENT_HUB_HSCE0: u8 = 0x20;
+    pub const CLIENT_HUB_HSCE7: u8 = 0x27;
+
+    // HUB Host / ESCHED client IDs (`uvm_blackwell_fault_buffer.c:107-113`).
+    pub const CLIENT_HUB_HOST: u8 = 0x06;
+    pub const CLIENT_HUB_ESC0: u8 = 0x63;
+    pub const CLIENT_HUB_ESC11: u8 = 0x6e;
+
+    // Additional Blackwell HUB client IDs (`gb202/dev_fault.h`).
+    pub const CLIENT_HUB_GSPLITE1: u8 = 0x49;
+    pub const CLIENT_HUB_GSPLITE2: u8 = 0x4a;
+    pub const CLIENT_HUB_GSPLITE3: u8 = 0x4b;
+    pub const CLIENT_HUB_FSP: u8 = 0x79;
+    pub const CLIENT_HUB_GSPLITE0: u8 = 0x7b;
+
+    // GPC ROP client IDs (`uvm_blackwell_fault_buffer.c:117`).
+    pub const CLIENT_GPC_ROP_0: u8 = 0x70;
+    pub const CLIENT_GPC_ROP_1: u8 = 0x71;
+    pub const CLIENT_GPC_ROP_2: u8 = 0x72;
+    pub const CLIENT_GPC_ROP_3: u8 = 0x73;
+
+    // Blackwell MMU engine IDs (`gb100/dev_fault.h`, `gb202/dev_fault.h`).
+    pub const ENG_ID_FSP: u16 = 7;
+    pub const ENG_ID_GSPLITE0: u16 = 20;
+    pub const ENG_ID_GSPLITE7: u16 = 27;
+    pub const ENG_ID_CE0: u16 = 65;
+    pub const ENG_ID_CE19: u16 = 84;
+    pub const ENG_ID_HOST0: u16 = 85;
+    pub const ENG_ID_HOST44: u16 = 129;
+    pub const ENG_ID_BAR1: u16 = 256;
+    pub const ENG_ID_BAR2: u16 = 320;
+    pub const ENG_ID_GRAPHICS: u16 = 384;
 }
 
 #[cfg(test)]
@@ -195,5 +421,84 @@ mod tests {
 
         FaultPacket::clear_valid_raw(&mut words);
         assert!(!FaultPacket::is_valid_raw(&words));
+    }
+
+    #[test]
+    fn decodes_blackwell_fault_types_and_client_engine_ids() {
+        use blackwell_fault_ids as bw;
+
+        let make = |engine_id: u16, fault_type: u8, client_id: u8, is_hub: bool| -> FaultPacket {
+            let mut w = [0u32; 8];
+            w[6] = u32::from(engine_id);
+            w[7] = u32::from(fault_type & 0x1f)
+                | (u32::from(client_id & 0x7f) << 8)
+                | (if is_hub { 1 << 20 } else { 0 })
+                | (1 << 31);
+            FaultPacket::decode(&w)
+        };
+
+        // 0x0b: CC_VIOLATION on Blackwell (COMPRESSION_FAILURE removed), CompressionFailure on Hopper/Ampere.
+        let cc = make(bw::ENG_ID_GRAPHICS, 0x0b, 0x00, false);
+        assert_eq!(cc.decode_fault_type(ArchFamily::Blackwell1), FaultType::CcViolation);
+        assert_eq!(cc.decode_fault_type(ArchFamily::Blackwell2), FaultType::CcViolation);
+        assert_eq!(cc.decode_fault_type(ArchFamily::Hopper), FaultType::CompressionFailure);
+        assert_eq!(cc.decode_fault_type(ArchFamily::Ampere), FaultType::CompressionFailure);
+
+        // Blackwell HUB Copy Engine clients: HSCE0..7 and CE0..3 with ENG_ID_CE0..19 (65..=84).
+        for cid in [
+            bw::CLIENT_HUB_CE0,
+            bw::CLIENT_HUB_CE1,
+            bw::CLIENT_HUB_CE2,
+            bw::CLIENT_HUB_CE3,
+            bw::CLIENT_HUB_HSCE0,
+            bw::CLIENT_HUB_HSCE7,
+        ] {
+            let p_lo = make(bw::ENG_ID_CE0, 0x02, cid, true);
+            let p_hi = make(bw::ENG_ID_CE19, 0x02, cid, true);
+            assert_eq!(p_lo.mmu_engine_type(ArchFamily::Blackwell2), MmuEngineType::Ce);
+            assert_eq!(p_hi.mmu_engine_type(ArchFamily::Blackwell2), MmuEngineType::Ce);
+        }
+        // HSCE8 (0x28) was removed in Blackwell CE list.
+        assert_eq!(
+            make(bw::ENG_ID_CE0, 0x02, 0x28, true).mmu_engine_type(ArchFamily::Blackwell2),
+            MmuEngineType::Other
+        );
+
+        // Blackwell HUB Host clients: HUB_HOST + HUB_ESC0..11 with HOST0..44 (85..=129) or GRAPHICS (>= 384).
+        for cid in [bw::CLIENT_HUB_HOST, bw::CLIENT_HUB_ESC0, bw::CLIENT_HUB_ESC11] {
+            assert_eq!(
+                make(bw::ENG_ID_HOST0, 0x00, cid, true).mmu_engine_type(ArchFamily::Blackwell2),
+                MmuEngineType::Host
+            );
+            assert_eq!(
+                make(bw::ENG_ID_HOST44, 0x00, cid, true).mmu_engine_type(ArchFamily::Blackwell2),
+                MmuEngineType::Host
+            );
+            assert_eq!(
+                make(bw::ENG_ID_GRAPHICS + 3, 0x00, cid, true)
+                    .mmu_engine_type(ArchFamily::Blackwell2),
+                MmuEngineType::Host
+            );
+        }
+
+        // Blackwell GPC Graphics clients (<= ROP_3 = 0x73, engine_id >= 384).
+        let gr = make(bw::ENG_ID_GRAPHICS + 11, 0x0f, bw::CLIENT_GPC_ROP_3, false);
+        assert_eq!(gr.mmu_engine_type(ArchFamily::Blackwell2), MmuEngineType::Graphics);
+        assert_eq!(gr.graphics_ve_id(ArchFamily::Blackwell2), Some(11));
+        assert_eq!(gr.decode_fault_type(ArchFamily::Blackwell2), FaultType::Atomic);
+
+        // Ampere GA100 regression check: CE0..9 (15..=24), HOST0..31 (32..=63), GR (64..128).
+        assert_eq!(
+            make(24, 0x02, 0x29, true).mmu_engine_type(ArchFamily::Ampere),
+            MmuEngineType::Ce
+        );
+        assert_eq!(
+            make(63, 0x02, bw::CLIENT_HUB_HOST, true).mmu_engine_type(ArchFamily::Ampere),
+            MmuEngineType::Host
+        );
+        assert_eq!(
+            make(64, 0x02, bw::CLIENT_GPC_ROP_3, false).mmu_engine_type(ArchFamily::Ampere),
+            MmuEngineType::Graphics
+        );
     }
 }

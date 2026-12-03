@@ -119,13 +119,63 @@ impl FaultBufferRegMap {
         })
     }
 
-    /// Ampere GA102+ / Ada / Hopper / Blackwell VF-window register mapping (`_nv040802rm`).
+    /// Turing / Ampere GA100 PF virtual-function window (`0x00B8_0000`) fault-buffer mapping
+    /// (`0x00B8_3008` non-replayable / `0x00B8_3028` replayable, leaf intrs at `0x00B8_1000`).
+    pub const fn ga100(buffer_index: u32, intr_vector: u32) -> Result<Self, NvStatus> {
+        if buffer_index > 1 || intr_vector >= crate::gpu::ga100_intr::GA100_CPU_INTR_MAX_VECTORS {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let vf_base = crate::gpu::ga100_intr::NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET;
+        let word_off = (intr_vector >> 5) * 4;
+        Ok(Self {
+            get: vf_base.wrapping_add(0x0000_3008 + buffer_index * 0x20),
+            put: vf_base.wrapping_add(0x0000_300c + buffer_index * 0x20),
+            get_hi: 0,
+            intr_status: vf_base.wrapping_add(0x0000_1000 + word_off),
+            intr_en_set: vf_base.wrapping_add(0x0000_1200 + word_off),
+            intr_en_clear: vf_base.wrapping_add(0x0000_1400 + word_off),
+            replayable_mask: 1u32 << (intr_vector & 0x1f),
+            fault_status: crate::gpu::ga100_intr::GA100_MMU_FAULT_STATUS,
+        })
+    }
+
+    /// Selects the architecture-appropriate fault buffer register map:
+    /// - Hopper / Blackwell / Rubin: 16-leaf 512-vector VF-window (`gh100`, `fault_status = 0x3094`).
+    /// - Turing / Ampere / Ada: 8-leaf 256-vector VF-window (`ga100`, `fault_status = 0x3094`).
+    /// - Volta: GV100 PRI (`0x0010_0e2c`/`0x0010_0e40`).
+    /// - Maxwell / Pascal: GP100.
+    pub const fn for_arch(
+        arch: crate::gpu::chip_arch::ArchFamily,
+        buffer_index: u32,
+        intr_vector: u32,
+    ) -> Result<Self, NvStatus> {
+        use crate::gpu::chip_arch::ArchFamily;
+        match arch {
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => Ok(Self::gp100()),
+            ArchFamily::Volta => Self::gv100(buffer_index, 0),
+            ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => {
+                Self::ga100(buffer_index, intr_vector)
+            }
+            ArchFamily::Hopper
+            | ArchFamily::Blackwell1
+            | ArchFamily::Blackwell2
+            | ArchFamily::Rubin => Self::gh100(
+                buffer_index,
+                crate::gpu::ga100_intr::NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET,
+                intr_vector,
+            ),
+        }
+    }
+
+    /// Hopper / Blackwell VF-window register mapping (`published/blackwell/gb100/dev_vm.h`):
+    /// supports 16 leaves (`intr_vector < 512`) and `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_STATUS`
+    /// at `vf_base + 0x3094` (NOT `0x3070` which is `MMU_PAGE_FAULT_CTRL`).
     pub const fn gh100(
         buffer_index: u32,
         vf_base: u32,
         intr_vector: u32,
     ) -> Result<Self, NvStatus> {
-        if buffer_index > 1 {
+        if buffer_index > 1 || intr_vector >= crate::gpu::ga100_intr::GH100_CPU_INTR_MAX_VECTORS {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let word_off = (intr_vector >> 5) * 4;
@@ -141,11 +191,7 @@ impl FaultBufferRegMap {
             } else {
                 0
             },
-            fault_status: if buffer_index == 1 {
-                vf_base.wrapping_add(0x0000_3070)
-            } else {
-                0
-            },
+            fault_status: vf_base.wrapping_add(0x0000_3094),
         })
     }
 }
@@ -303,6 +349,15 @@ pub fn read_get(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     Ok(io.read32(FAULT_BUFFER_GET)? & PTR_MASK)
 }
 
+/// Advances the GA100 replayable fault buffer `GET` (`0x00B8_3028`) using the mandatory
+/// two-write overflow-clear sequence from `kgmmuWriteFaultBufferGetPtr_TU102`.
+pub fn write_get_ga100(io: &mut impl RegisterIo, index: u32) -> Result<(), NvStatus> {
+    let ptr = index & PTR_MASK;
+    let reg = crate::gpu::ga100_intr::GA100_REPLAYABLE_FAULT_GET;
+    io.write32(reg, ptr)?;
+    io.write32(reg, ptr | GET_GETPTR_CORRUPTED_CLEAR | GET_OVERFLOW_CLEAR)
+}
+
 /// Writes `NV_PFB_PRI_MMU_FAULT_BUFFER_GET(1)` (`0x100e40`) using the exact two-step
 /// sequence from `uvm_volta_fault_buffer.c:57-86`:
 /// 1. Write `index` alone so HW observes free space in the ring first.
@@ -410,7 +465,7 @@ impl CoalescedFault {
         }
     }
 
-    const fn from_packet(pkt: &FaultPacket) -> Self {
+    pub const fn from_packet(pkt: &FaultPacket) -> Self {
         Self {
             inst_aperture: pkt.inst_aperture,
             inst_ptr: pkt.inst_ptr,
@@ -499,6 +554,9 @@ pub const fn coalesce_2m_pmd_base(va: u64, range_base: u64, range_pages: u32) ->
 
 /// Callback trait connecting `ReplayableFaultRing` to the UVM page-table tree.
 pub trait FaultPageMapper {
+    /// Names the GPU whose fault buffer the following `map_fault_page` calls come from
+    /// (instance pointers are only unique per GPU).
+    fn begin_gpu(&mut self, _gpu_id: u32) {}
     fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult;
 }
 
@@ -1160,11 +1218,78 @@ mod tests {
         assert_eq!(h1.intr_en_set, 0x00b8_1208);
         assert_eq!(h1.intr_en_clear, 0x00b8_1408);
         assert_eq!(h1.replayable_mask, 1u32 << 5);
-        assert_eq!(h1.fault_status, 0x00b8_3070);
+        assert_eq!(h1.fault_status, 0x00b8_3094);
         assert_eq!(
             FaultBufferRegMap::gh100(2, 0, 0),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+        assert_eq!(
+            FaultBufferRegMap::gh100(1, 0x00b8_0000, 512),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Blackwell1/Blackwell2 dispatch via for_arch(): 512-vector range + 0x00B8_3094 fault_status.
+        for arch in [
+            crate::gpu::chip_arch::ArchFamily::Hopper,
+            crate::gpu::chip_arch::ArchFamily::Blackwell1,
+            crate::gpu::chip_arch::ArchFamily::Blackwell2,
+        ] {
+            let bw1 = FaultBufferRegMap::for_arch(arch, 1, 325).unwrap(); // leaf 10 bit 5
+            assert_eq!(bw1.get, 0x00b8_3028);
+            assert_eq!(bw1.put, 0x00b8_302c);
+            assert_eq!(bw1.intr_status, 0x00b8_1028);
+            assert_eq!(bw1.intr_en_set, 0x00b8_1228);
+            assert_eq!(bw1.intr_en_clear, 0x00b8_1428);
+            assert_eq!(bw1.replayable_mask, 1u32 << 5);
+            assert_eq!(bw1.fault_status, 0x00b8_3094);
+
+            let bw0 = FaultBufferRegMap::for_arch(arch, 0, 511).unwrap(); // leaf 15 bit 31
+            assert_eq!(bw0.get, 0x00b8_3008);
+            assert_eq!(bw0.put, 0x00b8_300c);
+            assert_eq!(bw0.intr_status, 0x00b8_103c);
+            assert_eq!(bw0.replayable_mask, 0);
+            assert_eq!(bw0.fault_status, 0x00b8_3094);
+
+            assert_eq!(
+                FaultBufferRegMap::for_arch(arch, 1, 512),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+        }
+        // GA100 (Ampere) still rejects vector >= 256.
+        assert_eq!(
+            FaultBufferRegMap::for_arch(crate::gpu::chip_arch::ArchFamily::Ampere, 1, 256),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let a0 = FaultBufferRegMap::for_arch(
+            crate::gpu::chip_arch::ArchFamily::Ampere,
+            0,
+            crate::gpu::ga100_intr::GA100_DEFAULT_NONREPLAYABLE_FAULT_VECTOR,
+        )
+        .unwrap();
+        assert_eq!(a0.get, 0x00b8_3008);
+        assert_eq!(a0.put, 0x00b8_300c);
+        assert_eq!(a0.intr_status, 0x00b8_1010);
+        assert_eq!(a0.replayable_mask, 1 << 4);
+
+        let a1 = FaultBufferRegMap::for_arch(
+            crate::gpu::chip_arch::ArchFamily::Ampere,
+            1,
+            crate::gpu::ga100_intr::GA100_DEFAULT_REPLAYABLE_FAULT_VECTOR,
+        )
+        .unwrap();
+        assert_eq!(a1.get, 0x00b8_3028);
+        assert_eq!(a1.put, 0x00b8_302c);
+        assert_eq!(a1.intr_status, 0x00b8_1008);
+        assert_eq!(a1.replayable_mask, 1 << 0);
+
+        let volta = FaultBufferRegMap::for_arch(
+            crate::gpu::chip_arch::ArchFamily::Volta,
+            1,
+            64,
+        )
+        .unwrap();
+        assert_eq!(volta.get, 0x0010_0e40);
     }
 
     #[test]
