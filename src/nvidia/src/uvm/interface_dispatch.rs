@@ -168,6 +168,8 @@ pub struct UvmGpuPlatformInfo {
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     refcount: u32,
+    detached: bool,
+    generation: u64,
     pma_next_phys: u64,
     pma_limit: u64,
 }
@@ -183,6 +185,7 @@ struct DeviceSlot {
     handle: u64,
     session_handle: u64,
     gpu_index: usize,
+    gpu_generation: u64,
     owns_page_fault_intr: bool,
     prefetch_faults_enabled: bool,
 }
@@ -398,15 +401,19 @@ impl UvmInterfaceRegistry {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.pma_limit = desc.fb_size_bytes;
                 slot.desc = desc;
+                slot.detached = false;
                 return Ok(idx);
             }
         }
+        let gen = self.alloc_handle();
         for (idx, slot) in self.gpus.iter_mut().enumerate() {
             if slot.is_none() {
                 let pma_limit = desc.fb_size_bytes;
                 *slot = Some(RegisteredGpu {
                     desc,
                     refcount: 0,
+                    detached: false,
+                    generation: gen,
                     pma_next_phys: self.pma_next_phys,
                     pma_limit,
                 });
@@ -448,9 +455,12 @@ impl UvmInterfaceRegistry {
             let Some(idx) = found else {
                 return Err(NV_ERR_INSUFFICIENT_RESOURCES);
             };
+            let gen = self.alloc_handle();
             self.gpus[idx] = Some(RegisteredGpu {
                 desc: UvmGpuDescriptor::tesla_v100_32gb(*uuid),
                 refcount: 0,
+                detached: false,
+                generation: gen,
                 pma_next_phys: pma_base,
                 pma_limit: fb_size_bytes,
             });
@@ -459,6 +469,7 @@ impl UvmInterfaceRegistry {
         let slot = self.gpus[target_idx]
             .as_mut()
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
+        slot.detached = false;
         let d = &mut slot.desc;
         let mut u = 0;
         while u < 16 {
@@ -562,12 +573,41 @@ impl UvmInterfaceRegistry {
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
         for (idx, slot) in self.gpus.iter().enumerate() {
             if let Some(g) = slot {
+                if &g.desc.uuid == uuid && !g.detached {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_gpu_index_any(&self, uuid: &[u8; 16]) -> Option<usize> {
+        for (idx, slot) in self.gpus.iter().enumerate() {
+            if let Some(g) = slot {
                 if &g.desc.uuid == uuid {
                     return Some(idx);
                 }
             }
         }
         None
+    }
+
+    fn has_live_devices_for_gpu(&self, idx: usize, generation: u64) -> bool {
+        self.devices
+            .iter()
+            .flatten()
+            .any(|d| d.gpu_index == idx && d.gpu_generation == generation)
+    }
+
+    fn try_retire_detached_gpu(&mut self, idx: usize) {
+        let should_clear = match self.gpus[idx] {
+            Some(g) => g.detached && g.refcount == 0 && !self.has_live_devices_for_gpu(idx, g.generation),
+            None => false,
+        };
+        if should_clear {
+            self.gpus[idx] = None;
+            self.gpu_ce_caps_valid[idx] = false;
+        }
     }
 
     /// `nvUvmInterfaceRegisterUvmCallbacks` (`nv_uvm_interface.c:1050-1075`).
@@ -595,6 +635,9 @@ impl UvmInterfaceRegistry {
     pub fn register_gpu(&mut self, uuid: &[u8; 16]) -> Result<UvmGpuPlatformInfo, NvStatus> {
         let idx = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
         let gpu = self.gpus[idx].as_mut().ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if gpu.detached {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
+        }
         gpu.refcount = gpu.refcount.saturating_add(1);
         Ok(UvmGpuPlatformInfo {
             pci_dev_cookie: gpu.desc.pci_dev_cookie,
@@ -605,40 +648,48 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceUnregisterGpu` (`nv_uvm_interface.c:189-196`).
     pub fn unregister_gpu(&mut self, uuid: &[u8; 16]) {
-        if let Some(idx) = self.find_gpu_index(uuid) {
+        if let Some(idx) = self.find_gpu_index_any(uuid) {
             if let Some(gpu) = self.gpus[idx].as_mut() {
                 gpu.refcount = gpu.refcount.saturating_sub(1);
             }
+            self.try_retire_detached_gpu(idx);
         }
     }
 
     pub fn gpu_refcount(&self, uuid: &[u8; 16]) -> u32 {
-        self.find_gpu_index(uuid)
+        self.find_gpu_index_any(uuid)
             .and_then(|i| self.gpus[i].as_ref())
             .map_or(0, |g| g.refcount)
     }
 
-    /// Finding #12: Zeroes `bar0_vaddr` on the matching `gpu_id` entry so removed BAR0 VAs
-    /// can never be handed out again, and clears the slot when `refcount == 0`.
-    /// Returns `true` if no active UVM registration remains (`refcount == 0` or not found).
+    /// Finding #12: Marks the matching `gpu_id` entry detached and zeroes `bar0_vaddr` so
+    /// removed BAR0 VAs can never be handed out again and new registrations are refused.
+    /// Clears the slot immediately once both `refcount == 0` and no live device handles reference it.
+    /// Returns `true` if no active UVM registration or device handle remains.
     pub fn remove_probed_gpu(&mut self, gpu_id: u32) -> bool {
         let mut idle = true;
         let mut idx = 0usize;
         while idx < self.gpus.len() {
-            let mut clear_slot = false;
+            let mut matched = false;
+            let mut gen = 0u64;
+            let mut refs = 0u32;
             if let Some(g) = self.gpus[idx].as_mut() {
                 if g.desc.gpu_id == gpu_id {
                     g.desc.bar0_vaddr = 0;
-                    if g.refcount == 0 {
-                        clear_slot = true;
-                    } else {
-                        idle = false;
-                    }
+                    g.detached = true;
+                    gen = g.generation;
+                    refs = g.refcount;
+                    matched = true;
                 }
             }
-            if clear_slot {
-                self.gpus[idx] = None;
-                self.gpu_ce_caps_valid[idx] = false;
+            if matched {
+                let has_devs = self.has_live_devices_for_gpu(idx, gen);
+                if refs == 0 && !has_devs {
+                    self.gpus[idx] = None;
+                    self.gpu_ce_caps_valid[idx] = false;
+                } else {
+                    idle = false;
+                }
             }
             idx += 1;
         }
@@ -665,18 +716,34 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceSessionDestroy` (`nv_uvm_interface.c:220-230`).
     pub fn session_destroy(&mut self, session: u64) -> NvStatus {
+        let mut found = false;
         for slot in &mut self.sessions {
             if slot.is_some_and(|s| s.handle == session) {
                 *slot = None;
-                for dev in &mut self.devices {
-                    if dev.is_some_and(|d| d.session_handle == session) {
-                        *dev = None;
-                    }
-                }
-                return NvStatus::OK;
+                found = true;
+                break;
             }
         }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        if !found {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        }
+        let mut touched = [false; MAX_UVM_GPUS];
+        for dev in &mut self.devices {
+            if let Some(d) = *dev {
+                if d.session_handle == session {
+                    if d.gpu_index < MAX_UVM_GPUS {
+                        touched[d.gpu_index] = true;
+                    }
+                    *dev = None;
+                }
+            }
+        }
+        for idx in 0..MAX_UVM_GPUS {
+            if touched[idx] {
+                self.try_retire_detached_gpu(idx);
+            }
+        }
+        NvStatus::OK
     }
 
     /// `nvUvmInterfaceDeviceCreate` (`nv_uvm_interface.c:232-256`).
@@ -689,6 +756,10 @@ impl UvmInterfaceRegistry {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        let gpu_generation = self.gpus[gpu_index]
+            .as_ref()
+            .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?
+            .generation;
         let handle = self.alloc_handle();
         for slot in &mut self.devices {
             if slot.is_none() {
@@ -696,6 +767,7 @@ impl UvmInterfaceRegistry {
                     handle,
                     session_handle: session,
                     gpu_index,
+                    gpu_generation,
                     owns_page_fault_intr: false,
                     prefetch_faults_enabled: false,
                 });
@@ -707,17 +779,19 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceDeviceDestroy` (`nv_uvm_interface.c:258-266`).
     pub fn device_destroy(&mut self, device: u64) {
-        let mut found = false;
+        let mut gpu_idx = None;
         for slot in &mut self.devices {
-            if slot.is_some_and(|d| d.handle == device) {
-                *slot = None;
-                found = true;
-                break;
+            if let Some(d) = *slot {
+                if d.handle == device {
+                    gpu_idx = Some(d.gpu_index);
+                    *slot = None;
+                    break;
+                }
             }
         }
-        if !found {
+        let Some(gidx) = gpu_idx else {
             return;
-        }
+        };
         for pch in self.paging_channels.iter_mut() {
             if pch.is_some_and(|c| c.device_handle == device) {
                 *pch = None;
@@ -730,6 +804,7 @@ impl UvmInterfaceRegistry {
                 }
             }
         }
+        self.try_retire_detached_gpu(gidx);
     }
 
     fn device_gpu(&self, device: u64) -> Result<&UvmGpuDescriptor, NvStatus> {
@@ -737,6 +812,7 @@ impl UvmInterfaceRegistry {
             if d.handle == device {
                 return self.gpus[d.gpu_index]
                     .as_ref()
+                    .filter(|g| g.generation == d.gpu_generation)
                     .map(|g| &g.desc)
                     .ok_or(NV_ERR_GPU_UUID_NOT_FOUND);
             }
@@ -3191,10 +3267,29 @@ mod tests {
         assert!(reg.remove_probed_gpu(0x100));
         assert!(reg.gpus[slot].is_none());
 
-        // Re-add and take a UVM registration refcount: remove zeroes bar0_vaddr and reports busy.
+        // Re-add and take a UVM registration refcount: remove marks detached, rejects new
+        // registrations, and retires once the last existing registration drops.
         let slot = reg.add_probed_gpu(desc).unwrap();
-        reg.gpus[slot].as_mut().unwrap().refcount = 1;
+        assert!(reg.register_gpu(&desc.uuid).is_ok());
         assert!(!reg.remove_probed_gpu(0x100));
         assert_eq!(reg.gpus[slot].as_ref().unwrap().desc.bar0_vaddr, 0);
+        assert_eq!(reg.register_gpu(&desc.uuid), Err(NV_ERR_GPU_UUID_NOT_FOUND));
+        reg.unregister_gpu(&desc.uuid);
+        assert!(reg.gpus[slot].is_none());
+
+        // Live device handle pins the detached GPU slot until device_destroy so a later GPU
+        // reusing the slot can never alias onto the old handle.
+        let slot = reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &desc.uuid).unwrap();
+        assert!(!reg.remove_probed_gpu(0x100));
+        assert!(reg.gpus[slot].is_some());
+        let mut desc2 = UvmGpuDescriptor::tesla_v100_32gb([0x66; 16]);
+        desc2.gpu_id = 0x200;
+        let slot2 = reg.add_probed_gpu(desc2).unwrap();
+        assert_ne!(slot2, slot);
+        assert_eq!(reg.device_gpu(dev).unwrap().gpu_id, 0x100);
+        reg.device_destroy(dev);
+        assert!(reg.gpus[slot].is_none());
     }
 }

@@ -611,18 +611,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     || entry.policy.target == policy.target)
                 && (entry.policy.action ^ policy.action) & client::SHARE_ACTION_REQUIRE == 0
         };
+        if policy.action & client::SHARE_ACTION_COMPOSE == 0 {
+            self.drop_shares(|e| e.client == client && e.object == object);
+        }
         if policy.action & client::SHARE_ACTION_REVOKE != 0 {
             for slot in self.shares.iter_mut() {
                 if slot.is_some_and(|e| same_key(&e)) {
-                    if let Some(entry) = slot.as_mut() {
+                    let clear = if let Some(entry) = slot.as_mut() {
                         entry.policy.access_mask &= !policy.access_mask;
+                        entry.policy.access_mask == 0
+                    } else {
+                        false
+                    };
+                    if clear {
+                        *slot = None;
                     }
                 }
             }
             return status::OK;
-        }
-        if policy.action & client::SHARE_ACTION_COMPOSE == 0 {
-            self.drop_shares(|e| e.client == client && e.object == object);
         }
         if let Some(entry) = self.shares.iter_mut().flatten().find(|e| same_key(e)) {
             entry.policy.access_mask |= policy.access_mask;

@@ -724,12 +724,12 @@ pub const fn os32_to_os02_flags(
     if (os32_flags & 0x0200_0000) != 0 {
         os02 |= 1u32 << 19; // NVOS02_FLAGS_KERNEL_MAPPING_MAP
     }
-    // NVOS32_ALLOC_FLAGS_USER_READ_ONLY (bit 20) or NVOS32_ATTR2_PROTECTION_USER (22:21 == 2)
-    if (os32_flags & 0x0010_0000) != 0 || ((attr2 >> 21) & 0x3) == 2 {
+    // NVOS32_ALLOC_FLAGS_USER_READ_ONLY (0x0400_0000) or NVOS32_ATTR2_PROTECTION_USER (22:22 == 1)
+    if (os32_flags & 0x0400_0000) != 0 || ((attr2 >> 22) & 0x1) != 0 {
         os02 |= 1u32 << 21; // NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES
     }
-    // NVOS32_ALLOC_FLAGS_DEVICE_READ_ONLY (bit 21) or NVOS32_ATTR2_PROTECTION_DEVICE (24:23 == 2)
-    if (os32_flags & 0x0020_0000) != 0 || ((attr2 >> 23) & 0x3) == 2 {
+    // NVOS32_ALLOC_FLAGS_DEVICE_READ_ONLY (0x0800_0000) or NVOS32_ATTR2_PROTECTION_DEVICE (23:23 == 1)
+    if (os32_flags & 0x0800_0000) != 0 || ((attr2 >> 23) & 0x1) != 0 {
         os02 |= 1u32 << 22; // NVOS02_FLAGS_ALLOC_DEVICE_READ_ONLY_YES
     }
     // NVOS32_ATTR2_NISO_DISPLAY: bit 16 (1=YES)
@@ -2224,6 +2224,22 @@ mod tests {
         assert_eq!((flags >> 21) & 0x1, 1); // USER_READ_ONLY_YES
         assert_eq!((flags >> 27) & 0x1, 1); // REGISTER_MEMDESC_TO_PHYS_RM_TRUE
         assert_eq!((flags >> 30) & 0x3, 1); // MAPPING_NO_MAP
+
+        // Read-only os32_flags with attr2 == 0 and independent attr2 bits (22:22, 23:23)
+        let u_ro = os32_to_os02_flags(attr, 0, 0x0400_0000).unwrap();
+        assert_eq!((u_ro >> 21) & 0x1, 1);
+        assert_eq!((u_ro >> 22) & 0x1, 0);
+        let d_ro = os32_to_os02_flags(attr, 0, 0x0800_0000).unwrap();
+        assert_eq!((d_ro >> 21) & 0x1, 0);
+        assert_eq!((d_ro >> 22) & 0x1, 1);
+        // Adjacent bit 21 (512 MiB page size) must not clear PROTECTION_USER (bit 22)
+        let u_ro_512m = os32_to_os02_flags(attr, (1u32 << 22) | (1u32 << 21), 0).unwrap();
+        assert_eq!((u_ro_512m >> 21) & 0x1, 1);
+        // PROTECTION_DEVICE is bit 23 independent of bit 24
+        let d_ro_b23 = os32_to_os02_flags(attr, 1u32 << 23, 0).unwrap();
+        assert_eq!((d_ro_b23 >> 22) & 0x1, 1);
+        let no_d_ro_b24 = os32_to_os02_flags(attr, 1u32 << 24, 0).unwrap();
+        assert_eq!((no_d_ro_b24 >> 22) & 0x1, 0);
 
         // Contiguous VIDMEM uncached
         let vid_attr = 2u32 << 27; // CONTIGUOUS, LOCATION_VIDMEM(0), UNCACHED(0)

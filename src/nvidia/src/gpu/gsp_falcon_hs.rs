@@ -333,7 +333,7 @@ pub fn is_riscv_cpu_enabled<H: SequencerHost>(
 
 /// `kflcnIsRiscvActive_TU102`.
 pub fn is_riscv_active<H: SequencerHost>(h: &mut H, eng: &FalconEngine) -> Result<bool, NvStatus> {
-    let v = h.read32(eng.riscv_base + flcn::RISCV_CORE_SWITCH_RISCV_STATUS)?;
+    let v = rd_checked(h, eng.riscv_base + flcn::RISCV_CORE_SWITCH_RISCV_STATUS)?;
     Ok(v & flcn::RISCV_STATUS_ACTIVE != 0)
 }
 
@@ -496,7 +496,7 @@ pub fn wait_for_gfw_boot_ok<H: SequencerHost>(
     let progress = if plm & 1 == 0 {
         0
     } else {
-        h.read32(reg::NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT)? & 0xff
+        rd_checked(h, reg::NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT)? & 0xff
     };
     halted?;
     if progress != reg::GFW_BOOT_PROGRESS_COMPLETED {
@@ -1112,9 +1112,9 @@ pub fn load_and_execute_generic_bootloader<H: SequencerHost>(
         wait_for_halt(h, &ctx.gsp, ctx.timeout_us)
     })();
 
-    // 5. Restore FBIF TRANSCFG before returning any error or resuming GSP-RM.
-    let restore_res = h.write32(transcfg_reg, saved_transcfg);
+    // 5. Restore FBIF TRANSCFG only after the bootloader has halted cleanly.
     run_res?;
+    let restore_res = h.write32(transcfg_reg, saved_transcfg);
     restore_res?;
 
     // 6. Resume GSP-RM RISC-V core via SEC2.
@@ -2204,5 +2204,20 @@ mod tests {
         assert!(writes.contains(&(GSP + flcn::BOOTVEC, 0xfd00)));
         assert!(writes.contains(&(GSP + flcn::MAILBOX0, flcn::FLCN_ERR_BINARY_NOT_STARTED)));
         assert!(writes.contains(&(transcfg_reg, 0x55aa_0004)));
+    }
+
+    #[test]
+    fn riscv_active_and_gfw_boot_reject_bus_drop_all_ones() {
+        let mut m = Model::new();
+        let gsp = GSP_GA100;
+        m.regs
+            .insert(gsp.riscv_base + flcn::RISCV_CORE_SWITCH_RISCV_STATUS, u32::MAX);
+        assert_eq!(is_riscv_active(&mut m, &gsp), Err(NV_ERR_INVALID_READ));
+
+        m.regs
+            .insert(reg::NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK, 1);
+        m.regs
+            .insert(reg::NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT, u32::MAX);
+        assert_eq!(wait_for_gfw_boot_ok(&mut m, &gsp), Err(NV_ERR_INVALID_READ));
     }
 }

@@ -332,15 +332,18 @@ pub fn reconcile_post_init_fb<H: SequencerHost>(
         Ok(lmr) => Ga100MemoryGeometry::from_local_memory_range(lmr).unwrap_or(*boot_geom),
         Err(_) => *boot_geom,
     };
-    let ext_lock_lo = gsp_falcon_hs::read_mmu_lock_ga100_checked(host, ext_geom.usable_fb_bytes)
-        .ok()
-        .flatten()
-        .map(|l| l.lo);
+    // Keep a read error distinct from a valid absent MMU lock: if the lock registers cannot be
+    // read cleanly, do not widen beyond boot_geom so hardware-locked VRAM is never exposed.
+    let (reconcile_geom, ext_lock_lo) =
+        match gsp_falcon_hs::read_mmu_lock_ga100_checked(host, ext_geom.usable_fb_bytes) {
+            Ok(lock) => (ext_geom, lock.map(|l| l.lo)),
+            Err(_) => (*boot_geom, None),
+        };
     let opt_in = unsafe { nv_rs_ga100_late_pma() };
     let _ = Ga100ExtendedFbPlan::reconcile_into(
         boot_geom,
         wpr_bounds,
-        &ext_geom,
+        &reconcile_geom,
         ext_lock_lo,
         bar1_bytes,
         opt_in,
@@ -432,8 +435,12 @@ pub fn init_ga100_hbm_post_gsp<H: SequencerHost>(
                     );
                 }
             }
-            // Boot target failed or refused (e.g. ECC off >54 or closed PLM); keep controller at
-            // untouched boot clock for sysfs queries and valid [36..=54] live writes.
+            // Only survey live hardware as the boot baseline when hardware was untouched or
+            // rollback succeeded; a failed rollback can leave a partial target programmed.
+            if matches!(
+                exec_err.rollback,
+                RollbackStatus::NotNeeded | RollbackStatus::Succeeded
+            ) {
             if let Ok((ctrl_raw, _)) = Ga100HbmRuntimeController::init_from_hardware_with_policy(
                 &mut io,
                 0,
@@ -462,6 +469,7 @@ pub fn init_ga100_hbm_post_gsp<H: SequencerHost>(
                     init_epoch,
                 ));
                 *out_ctrl = Some(ctrl);
+            }
             }
         }
         Err(_) => {}

@@ -38,7 +38,7 @@ use nv_rs_core::{
         gsp_boot::{
             encode_gsp_system_info_580, init_shared_msgq_580, init_shared_msgq_615,
             msgq_580_rx_pop, write_libos_log_header_pages, GspArgumentsCached580,
-            GspArgumentsCached615, GspBootstrapClass, select_gsp_boot_route,
+            GspArgumentsCached615, GspBootstrapClass, select_gsp_boot_route_for_chip,
             validate_gsp_bringup_level, GspBootRoute, GspFirmwareChipFamily, GspFwWprMeta,
             GspSystemInfo580Inputs, LibosMemoryRegionInitArgument, LibosMemoryRegionKind,
             LibosMemoryRegionLoc, Msgq615RxPop, GSP_ARGUMENTS_CACHED_580_BYTES,
@@ -606,6 +606,9 @@ pub(crate) struct GspWorkspace {
     saved_bar1_block: u32,
     /// Saved `BAR1_BLOCK_HIGH_ADDR` (`0x00B8_0F64`) on Hopper/Blackwell; 0 on GA100.
     saved_bar1_block_hi: u32,
+    /// True only when `(saved_bar1_block, saved_bar1_block_hi)` holds a valid BAR1 snapshot
+    /// (including `(0, 0)` for physical VIDMEM mode).
+    saved_bar1_block_valid: bool,
     /// True when BAR1 uses Hopper/Blackwell split `0x00B8_0F60`/`0x00B8_0F64` registers.
     bar1_split_reg: bool,
     /// True only while BAR1 runs in physical mode (`BAR1_BLOCK` read back 0 after
@@ -657,6 +660,7 @@ impl HeapWorkspace {
             ptr::write(ptr::addr_of_mut!((*raw).static_bar1_ready), false);
             ptr::write(ptr::addr_of_mut!((*raw).saved_bar1_block), 0);
             ptr::write(ptr::addr_of_mut!((*raw).saved_bar1_block_hi), 0);
+            ptr::write(ptr::addr_of_mut!((*raw).saved_bar1_block_valid), false);
             ptr::write(ptr::addr_of_mut!((*raw).bar1_split_reg), false);
             ptr::write(ptr::addr_of_mut!((*raw).bar1_physical), false);
             ptr::write(ptr::addr_of_mut!((*raw).bar1_phys), 0);
@@ -2264,14 +2268,14 @@ unsafe extern "C" fn ga100_irq_top(raw_ctx: *mut c_void, _vector: u32) -> u32 {
     }
     let edge_irq = ctx.is_msi.load(Ordering::Acquire) || ctx.is_msix.load(Ordering::Acquire);
     let mut pass = ga100_intr::TopHalfPass::EMPTY;
-    if ga100_intr::service_top_half_for_profile(
+    let svc_err = ga100_intr::service_top_half_for_profile(
         &mut io,
         ctx.profile,
         &ctx.nonstall_leaf_masks,
         &mut pass,
     )
-    .is_err()
-    {
+    .is_err();
+    if svc_err && !pass.any_pending() {
         return crate::irq::NONE;
     }
     if !pass.any_pending() {
@@ -2312,7 +2316,7 @@ unsafe extern "C" fn ga100_irq_top(raw_ctx: *mut c_void, _vector: u32) -> u32 {
         l += 1;
     }
 
-    if edge_irq && !ctx.quiescing.load(Ordering::SeqCst) {
+    if !svc_err && edge_irq && !ctx.quiescing.load(Ordering::SeqCst) {
         ga100_irq_rearm_if_needed(ctx, &mut io);
     }
     if deferred {
@@ -3249,12 +3253,14 @@ fn restore_saved_bar1_block<H: RegisterIo>(host: &mut H, ws: &mut GspWorkspace) 
     ws.static_bar1_ready = false;
     ws.bar1_phys = 0;
     ws.bar1_bytes = 0;
-    let saved_lo = ws.saved_bar1_block;
-    let saved_hi = ws.saved_bar1_block_hi;
+    let saved = ws
+        .saved_bar1_block_valid
+        .then_some((ws.saved_bar1_block, ws.saved_bar1_block_hi));
     let split = ws.bar1_split_reg;
     ws.saved_bar1_block = 0;
     ws.saved_bar1_block_hi = 0;
-    nv_rs_core::gpu::chip_arch::bar1_block_restore(host, split, saved_lo, saved_hi);
+    ws.saved_bar1_block_valid = false;
+    nv_rs_core::gpu::chip_arch::bar1_block_restore(host, split, saved);
 }
 
 /// The unload request a teardown sends GSP-RM before the route quiesce, by `gsp_abi` and
@@ -4755,16 +4761,30 @@ pub unsafe extern "C" fn nv_rs_ga100_hbm_apply_all(requested_ndiv: u32) -> i32 {
         return err.to_errno();
     }
     let mut gpu_ids = [0u32; MAX_GSP_SESSIONS];
+    let mut prev_ndivs = [0u32; MAX_GSP_SESSIONS];
     let mut count = 0usize;
+    let mut precheck_err = 0i32;
     {
         let _guard = GspRpcGuard::lock();
         let pool = &*ptr::addr_of!(GSP_SESSIONS);
         for s in pool.sessions.iter() {
             if s.is_active() && !s.is_shutdown() && !s.pci.is_null() && !s.workspace.is_null() {
                 let ws = &*s.workspace;
-                if ws.ga100_hbm_ctrl.is_some() && count < MAX_GSP_SESSIONS {
-                    gpu_ids[count] = s.gpu();
-                    count += 1;
+                if let Some(ctrl) = ws.ga100_hbm_ctrl {
+                    if let Err(err) = nv_rs_core::gpu::ga100_platform::Ga100HbmPllPlan::validate_ndiv_with_policy(
+                        requested_ndiv,
+                        ctrl.ddll_enabled,
+                        ctrl.ecc_enabled,
+                    ) {
+                        if precheck_err == 0 {
+                            precheck_err = err.to_errno();
+                        }
+                    }
+                    if count < MAX_GSP_SESSIONS {
+                        gpu_ids[count] = s.gpu();
+                        prev_ndivs[count] = u32::from(ctrl.current_ndiv());
+                        count += 1;
+                    }
                 }
             }
         }
@@ -4772,16 +4792,42 @@ pub unsafe extern "C" fn nv_rs_ga100_hbm_apply_all(requested_ndiv: u32) -> i32 {
     if count == 0 {
         return nv_rs_core::gpu::ga100_platform::ENODEV;
     }
-    let mut first_err = 0i32;
+    // Validate every participating GPU before programming any hardware so a rejected global
+    // target (e.g. one GPU with ECC off) never leaves another GPU partially updated.
+    if precheck_err != 0 {
+        return precheck_err;
+    }
+    let enodev = nv_rs_core::gpu::ga100_platform::ENODEV;
+    let mut applied = [false; MAX_GSP_SESSIONS];
+    let mut applied_count = 0usize;
+    let mut hard_err = 0i32;
     let mut i = 0usize;
     while i < count {
         let rc = nv_rs_ga100_hbm_apply_gpu(gpu_ids[i], requested_ndiv);
-        if rc != 0 && first_err == 0 {
-            first_err = rc;
+        if rc == 0 {
+            applied[i] = true;
+            applied_count += 1;
+        } else if rc != enodev && hard_err == 0 {
+            hard_err = rc;
+            break;
         }
         i += 1;
     }
-    first_err
+    if hard_err != 0 {
+        // Roll back any earlier GPUs updated before the failing GPU.
+        let mut j = 0usize;
+        while j < i {
+            if applied[j] {
+                let _ = nv_rs_ga100_hbm_apply_gpu(gpu_ids[j], prev_ndivs[j]);
+            }
+            j += 1;
+        }
+        return hard_err;
+    }
+    if applied_count == 0 {
+        return enodev;
+    }
+    0
 }
 
 /// Applies `requested_ndiv` (`0` = restore SKU stock/boot, `36..=57` = tune MCLK) to one GA100 GPU.
@@ -8015,6 +8061,7 @@ fn setup_580_static_bar1(
     ws.static_bar1_ready = false;
     ws.saved_bar1_block = 0;
     ws.saved_bar1_block_hi = 0;
+    ws.saved_bar1_block_valid = false;
     ws.bar1_split_reg = split_bar1;
     ws.bar1_physical = false;
 
@@ -8043,35 +8090,39 @@ fn setup_580_static_bar1(
     // physical VIDMEM mode when BAR1 covers all of VRAM, or on GA100 (!split_bar1) when BAR1 is
     // at least 64 GiB (e.g. 80 GiB CMP 170HX 0x20c2 with a 64 GiB BAR1): CPU BAR1 accesses stay
     // clamped to bar1_bytes while bar1_physical lets CE scrub cover all 80 GiB.
-    let (vf_bar1_blk, vf_bar1_blk_hi) = bar1_block_read(host, split_bar1);
-    if should_bind_physical_bar1(split_bar1, sysinfo.bar1_bytes, fb_bytes) {
-        let (phys_ok, bar1_blk_after, _bar1_blk_hi_after) =
-            bar1_block_bind_physical(host, split_bar1);
-        if phys_ok {
-            let _ = ga100_mmio_invalidate_tlb(host, MMU_INVALIDATE_BAR1_HUBTLB);
-            ws.saved_bar1_block = vf_bar1_blk;
-            ws.saved_bar1_block_hi = vf_bar1_blk_hi;
-            ws.static_bar1_ready = true;
-            ws.bar1_physical = true;
-            ws.bar1_phys = sysinfo.bar1_phys;
-            ws.bar1_bytes = sysinfo.bar1_bytes;
-            extern "C" {
-                fn nv_rs_gsp_diag(tag: u32, a: u64, b: u64, c: u64, d: u64);
+    let vf_bar1_saved = bar1_block_read(host, split_bar1);
+    let vf_bar1_blk = vf_bar1_saved.map_or(0, |(lo, _)| lo);
+    if let Some((saved_lo, saved_hi)) = vf_bar1_saved {
+        if should_bind_physical_bar1(split_bar1, sysinfo.bar1_bytes, fb_bytes) {
+            let (phys_ok, bar1_blk_after, _bar1_blk_hi_after) =
+                bar1_block_bind_physical(host, split_bar1);
+            if phys_ok {
+                let _ = ga100_mmio_invalidate_tlb(host, MMU_INVALIDATE_BAR1_HUBTLB);
+                ws.saved_bar1_block = saved_lo;
+                ws.saved_bar1_block_hi = saved_hi;
+                ws.saved_bar1_block_valid = true;
+                ws.static_bar1_ready = true;
+                ws.bar1_physical = true;
+                ws.bar1_phys = sysinfo.bar1_phys;
+                ws.bar1_bytes = sysinfo.bar1_bytes;
+                extern "C" {
+                    fn nv_rs_gsp_diag(tag: u32, a: u64, b: u64, c: u64, d: u64);
+                }
+                unsafe {
+                    nv_rs_gsp_diag(
+                        0x0070,
+                        (2u64 << 32) | u64::from(xve_before),
+                        ws.static_info_580.bar1_pde_base,
+                        (u64::from(saved_lo) << 32) | u64::from(bar1_blk_after),
+                        sysinfo.bar1_bytes,
+                    );
+                }
+                note(pci, NOTE_GSP_BAR1_PDE, 0);
+                return;
             }
-            unsafe {
-                nv_rs_gsp_diag(
-                    0x0070,
-                    (2u64 << 32) | u64::from(xve_before),
-                    ws.static_info_580.bar1_pde_base,
-                    (u64::from(vf_bar1_blk) << 32) | u64::from(bar1_blk_after),
-                    sysinfo.bar1_bytes,
-                );
-            }
-            note(pci, NOTE_GSP_BAR1_PDE, 0);
-            return;
+            // Hardware did not accept physical mode; restore prior BAR1 block and fall back to virtual.
+            bar1_block_restore(host, split_bar1, vf_bar1_saved);
         }
-        // Hardware did not accept physical mode; restore prior BAR1 block and fall back to virtual.
-        bar1_block_restore(host, split_bar1, vf_bar1_blk, vf_bar1_blk_hi);
     }
 
     // Virtual fallback below builds a 5-level MMU V2 PDE3/PDE2/PDE1/PDE0 table (shift 47);
@@ -8196,9 +8247,9 @@ fn setup_580_static_bar1(
 
     if patched_ok {
         // Flush L2 dirty + FB flush so PRAMIN PDE3[0] write is globally visible before bind/TLB.
-        uflush_l2_and_fb(host_580.inner, boot42, split_bar1);
+        let flush_res = uflush_l2_and_fb(host_580.inner, boot42, split_bar1);
         // Re-bind BAR1 instance block so HOST/PBUS re-fetches BAR1 VAS state.
-        bar1_block_restore(host_580.inner, split_bar1, vf_bar1_blk, vf_bar1_blk_hi);
+        bar1_block_restore(host_580.inner, split_bar1, vf_bar1_saved);
         // Bare-metal GA100 invalidates both full MMU TLB and BAR1 HUBTLB via BAR0 0x00B8_30B0.
         let _ = ga100_mmio_invalidate_tlb(
             host_580.inner,
@@ -8218,7 +8269,7 @@ fn setup_580_static_bar1(
             );
         }
         *next_seq = ws.rpc_580.tx_elem_seq;
-        if matches!(tlb_res, Ok(NvStatus::OK)) {
+        if flush_res == chip_arch::EvictStatus::Ok && matches!(tlb_res, Ok(NvStatus::OK)) {
             ws.static_bar1_ready = true;
             bd.bar1_pt_dma = Some(buf);
             note(pci, NOTE_GSP_BAR1_PDE, 0);
@@ -9512,8 +9563,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         family,
         ArchFamily::Hopper | ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
     );
-    // M2: Validate boot route before touching sessions, firmware, or DMA.
-    let route = select_gsp_boot_route(family, fw_family, gsp_abi())?;
+    // M2: Validate boot route (including exact GB202 implementation) before touching sessions,
+    // firmware, or DMA.
+    let route = select_gsp_boot_route_for_chip(family, boot_id.implementation, fw_family, gsp_abi())?;
     let tu102 = route == GspBootRoute::Tu102Ga100Booter;
     let gb202_fsp = route == GspBootRoute::Gb202FspCot;
     let fsp_probe_only = unsafe { nv_rs_fsp_probe_only() };
@@ -10326,6 +10378,7 @@ pub(crate) mod tests {
 
     #[test]
     fn m2_select_gsp_boot_route_hard_refuses_hopper_blackwell_on_non_fsp_paths() {
+        use nv_rs_core::gpu::gsp_boot::select_gsp_boot_route;
         // GB202 with 580 ABI -> FSP COT route.
         assert_eq!(
             select_gsp_boot_route(

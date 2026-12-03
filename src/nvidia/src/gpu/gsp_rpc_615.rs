@@ -1534,6 +1534,9 @@ impl Gsp615RpcClient {
         part0: &[u8],
         part1: &[u8],
     ) -> Result<(), NvStatus> {
+        if self.queue_corrupt {
+            return Err(NvStatus(0x25));
+        }
         let tx_tail = host.read32(NV_PGSP_QUEUE_TAIL_0)?;
         host.flush_shared_mq();
         if let Some(new_wp) =
@@ -1541,7 +1544,10 @@ impl Gsp615RpcClient {
                 .tx_push_nvdm_parts(shared_mq, tx_tail, nvdm_type, hdr, part0, part1)
         {
             host.flush_shared_mq();
-            host.write32(NV_PGSP_QUEUE_HEAD_0, new_wp)?;
+            if let Err(e) = host.write32(NV_PGSP_QUEUE_HEAD_0, new_wp) {
+                self.queue_corrupt = true;
+                return Err(e);
+            }
             return Ok(());
         }
         let mut wait = RpcWait::start(host, self.timeout_us);
@@ -1555,7 +1561,10 @@ impl Gsp615RpcClient {
                     .tx_push_nvdm_parts(shared_mq, tx_tail, nvdm_type, hdr, part0, part1)
             {
                 host.flush_shared_mq();
-                host.write32(NV_PGSP_QUEUE_HEAD_0, new_wp)?;
+                if let Err(e) = host.write32(NV_PGSP_QUEUE_HEAD_0, new_wp) {
+                    self.queue_corrupt = true;
+                    return Err(e);
+                }
                 return Ok(());
             }
             if expired {
@@ -1865,7 +1874,8 @@ impl Gsp615RpcClient {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let is_suspended = |val: u32| {
-            val != 0xffff_ffff && (val & crate::gpu::gsp_falcon_hs::GSP_PROCESSOR_SUSPENDED) != 0
+            !crate::gpu::chip_arch::is_bad_bar0_val(val)
+                && (val & crate::gpu::gsp_falcon_hs::GSP_PROCESSOR_SUSPENDED) != 0
         };
         let mut wait = RpcWait::start(host, timeout_us);
         let mut drained = 0u32;
@@ -2470,6 +2480,12 @@ impl Gsp615RpcClient {
             return Ok(NvStatus(reply.rpc_result));
         }
         let decoded = GspRmControlHeader580::decode(&rx_hdr).map_err(|_| NvStatus(0x25))?;
+        if decoded.status == 0 {
+            let expected_out = (decoded.params_size as usize).min(params.len());
+            if reply.payload_bytes < rx_hdr.len().saturating_add(expected_out) {
+                return Err(NvStatus(0x25));
+            }
+        }
         Ok(NvStatus(decoded.status))
     }
 
@@ -2571,6 +2587,9 @@ impl Gsp615RpcClient {
         if reply.rpc_result != 0 {
             return Ok(NvStatus(reply.rpc_result));
         }
+        if reply.payload_bytes < MAP_MEMORY_DMA_615_BYTES {
+            return Err(NvStatus(0x25));
+        }
         *params = MapMemoryDmaParams615::decode(&buf).map_err(|_| NvStatus(0x25))?;
         Ok(NvStatus(params.status))
     }
@@ -2601,6 +2620,9 @@ impl Gsp615RpcClient {
         )?;
         if reply.rpc_result != 0 {
             return Ok(NvStatus(reply.rpc_result));
+        }
+        if reply.payload_bytes < UNMAP_MEMORY_DMA_615_BYTES {
+            return Err(NvStatus(0x25));
         }
         *params = UnmapMemoryDmaParams615::decode(&buf).map_err(|_| NvStatus(0x25))?;
         Ok(NvStatus(params.status))

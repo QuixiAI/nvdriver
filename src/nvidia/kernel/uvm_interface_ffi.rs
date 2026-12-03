@@ -1049,11 +1049,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
             nv_rs_core::uvm::status::OBJECT_NOT_FOUND.0
         }
         Ok(h) => {
-            *duped_handle_out = h;
             let (kind, sysmem, dev_desc, contig, page_size, phys_addr, size, uuid) =
                 if let Some((is_video, mem_gpu_id, token_or_vram, sz, pte_kind)) = mem_lookup {
                     #[cfg(not(nv_rs_edu_guest))]
                     {
+                        if !crate::rmapi_node::retain_memory_backing(
+                            is_video,
+                            mem_gpu_id,
+                            token_or_vram,
+                        ) {
+                            let _ = iface.free_duped_handle(device, h);
+                            return NvStatus::INSUFFICIENT_RESOURCES.0;
+                        }
                         if is_video {
                             // UVM (no owner check on this path) can now reach the VRAM:
                             // scrub it before any reuse.
@@ -1068,24 +1075,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
                             user_memory,
                             is_video,
                         );
-                        if crate::rmapi_node::retain_memory_backing(
-                            is_video,
-                            mem_gpu_id,
-                            token_or_vram,
-                        ) {
-                            let _ = iface.set_duped_handle_backing(
-                                device,
-                                h,
-                                DupedMemoryBacking {
-                                    is_video,
-                                    gpu_id: mem_gpu_id,
-                                    backing: token_or_vram,
-                                    size: sz,
-                                    pte_kind,
-                                    gpu_cacheable,
-                                },
-                            );
-                        }
+                        let _ = iface.set_duped_handle_backing(
+                            device,
+                            h,
+                            DupedMemoryBacking {
+                                is_video,
+                                gpu_id: mem_gpu_id,
+                                backing: token_or_vram,
+                                size: sz,
+                                pte_kind,
+                                gpu_cacheable,
+                            },
+                        );
                     }
                     let uuid = iface
                         .gpu_uuid_by_id(mem_gpu_id)
@@ -1105,6 +1106,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
                     let uuid = iface.device_uuid(device).unwrap_or([0u8; 16]);
                     (0, 1, 1, 0, 4096, 0, 4096, uuid)
                 };
+            *duped_handle_out = h;
             if !kind_out.is_null() {
                 *kind_out = kind;
             }

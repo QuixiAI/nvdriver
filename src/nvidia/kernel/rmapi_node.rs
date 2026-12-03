@@ -23695,25 +23695,16 @@ mod two_session_gr_tests {
             for object in [h_vid, h_tsg, h_ch, h_vid2] {
                 assert_eq!(share(object), 0);
             }
-            // A policy on the client root (CPU-RM's share_object records it the same way), whose
-            // grant is revoked again at once (its entry stays): only per-object policies can let
-            // B in from here on.
-            let root_policy = |action: u8| nv_rs_core::rmapi::client::SharePolicy {
+            // A PID-only policy on the client root stays across session purge without granting
+            // cross-TGID caller B access: only per-object policies can let B in from here on.
+            let root_policy = nv_rs_core::rmapi::client::SharePolicy {
                 target: 0,
                 access_mask: 1,
-                kind: 1,
-                action,
+                kind: 4, // RS_SHARE_TYPE_PID (does not match caller B's different TGID)
+                action: 0,
             };
             let server = &mut (&mut *node_ptr).server;
-            assert_eq!(server.share_resource(a, a, &root_policy(0)), nv_rs_abi::NvStatus::OK);
-            assert_eq!(
-                server.share_resource(
-                    a,
-                    a,
-                    &root_policy(nv_rs_core::rmapi::client::SHARE_ACTION_REVOKE)
-                ),
-                nv_rs_abi::NvStatus::OK
-            );
+            assert_eq!(server.share_resource(a, a, &root_policy), nv_rs_abi::NvStatus::OK);
             assert_eq!(shares(), 5);
             assert!(b_may_dup(h_vid));
 

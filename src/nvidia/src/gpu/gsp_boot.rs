@@ -1317,11 +1317,18 @@ pub enum GspBootRoute {
     LegacyDirect,
 }
 
+/// Exact `NV_PMC_BOOT_42` implementation nibble for GB202 (`0x1b2*`).
+pub const GB202_BOOT_IMPLEMENTATION: u32 = 0x2;
+
 /// Selects the GSP boot route and enforces M2: Hopper/Blackwell/Rubin GPUs require FSP/SEC2
 /// secure boot and are hard-refused (`Err(-95)` / `-EOPNOTSUPP`) on any non-FSP legacy path
-/// or non-580 ABI. GA100 takes the SEC2 Booter route with the 580.178.04 or the 615.71.09 ABI.
-pub fn select_gsp_boot_route(
+/// or non-580 ABI. GA100 takes the SEC2 Booter route with the 580.178.04 or the 615.71.09 ABI;
+/// Turing TU10x/TU11x are intentionally refused because only GA100 SEC2 booter ucode is embedded.
+/// Blackwell2 FSP COT is gated to exact GB202 (`implementation == 0x2`) so other Blackwell2 parts
+/// (GB203/GB205/GB206/GB207) are refused before firmware, DMA, or FSP steps run.
+pub fn select_gsp_boot_route_for_chip(
     family: crate::gpu::chip_arch::ArchFamily,
+    implementation: u32,
     fw_family: GspFirmwareChipFamily,
     abi: crate::gpu::gsp_rpc::GspAbiVersion,
 ) -> Result<GspBootRoute, i32> {
@@ -1345,6 +1352,7 @@ pub fn select_gsp_boot_route(
     );
     if hopper_plus {
         if family == ArchFamily::Blackwell2
+            && implementation == GB202_BOOT_IMPLEMENTATION
             && fw_family == GspFirmwareChipFamily::Gb20x
             && abi == GspAbiVersion::R580
         {
@@ -1353,6 +1361,16 @@ pub fn select_gsp_boot_route(
         return Err(-95);
     }
     Ok(GspBootRoute::LegacyDirect)
+}
+
+/// Compatibility wrapper around [`select_gsp_boot_route_for_chip`] assuming GB202 (`0x2`) for
+/// `Blackwell2` + `Gb20x`. Production boot callers must pass the probed `BootId::implementation`.
+pub fn select_gsp_boot_route(
+    family: crate::gpu::chip_arch::ArchFamily,
+    fw_family: GspFirmwareChipFamily,
+    abi: crate::gpu::gsp_rpc::GspAbiVersion,
+) -> Result<GspBootRoute, i32> {
+    select_gsp_boot_route_for_chip(family, GB202_BOOT_IMPLEMENTATION, fw_family, abi)
 }
 
 /// B1 bringup level gate:
@@ -2511,6 +2529,8 @@ pub fn msgq_580_rx_pop(shared_buf: &mut [u8], out: &mut [u8]) -> Result<Option<u
     if avail == 0 {
         return Ok(None);
     }
+    // Order the observed writePtr before reading elem_count or payload slots from the ring.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     let entries_base = MSGQ_580_STATQ_OFFSET + st.entry_off;
     let first_off = entries_base + (read_ptr as usize) * MSGQ_580_PAGE_BYTES;
     let elem_count = rd_u32_le(shared_buf, first_off + 0x28);
@@ -3433,6 +3453,28 @@ mod abi_580_tests {
             ),
             Err(-95)
         );
+        // Non-GB202 Blackwell2 parts (e.g. GB203 impl 0x3, GB205 impl 0x5) must be refused on R580.
+        assert_eq!(
+            select_gsp_boot_route_for_chip(
+                ArchFamily::Blackwell2,
+                GB202_BOOT_IMPLEMENTATION,
+                GspFirmwareChipFamily::Gb20x,
+                GspAbiVersion::R580
+            ),
+            Ok(GspBootRoute::Gb202FspCot)
+        );
+        for non_gb202 in [0x3u32, 0x5, 0x6, 0x7, 0xb] {
+            assert_eq!(
+                select_gsp_boot_route_for_chip(
+                    ArchFamily::Blackwell2,
+                    non_gb202,
+                    GspFirmwareChipFamily::Gb20x,
+                    GspAbiVersion::R580
+                ),
+                Err(-95),
+                "Blackwell2 impl {non_gb202:#x} must not reach Gb202FspCot"
+            );
+        }
     }
 
     #[test]

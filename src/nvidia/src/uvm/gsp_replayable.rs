@@ -854,7 +854,11 @@ impl Ga100Ring {
                         continue;
                     }
                     let e = &mut existing.fault;
-                    if !e.is_fatal && e.inst_ptr == c.inst_ptr && e.page_va == c.page_va {
+                    if !e.is_fatal
+                        && e.inst_ptr == c.inst_ptr
+                        && e.inst_aperture == c.inst_aperture
+                        && e.page_va == c.page_va
+                    {
                         e.access_type_mask |= c.access_type_mask;
                         e.num_instances = e.num_instances.saturating_add(1);
                         if access_intrusiveness(c.access_type) > access_intrusiveness(e.access_type)
@@ -1201,16 +1205,18 @@ impl Plan {
         self.reset();
         let mut i = 0usize;
         while i < faults.len() {
-            let (inst, page, is_fatal, access) = {
+            let (inst, inst_aperture, page, is_fatal, access) = {
                 let f = &faults[i].fault;
-                (f.inst_ptr, f.page_va, f.is_fatal, f.access_type)
+                (f.inst_ptr, f.inst_aperture, f.page_va, f.is_fatal, f.access_type)
             };
-            // A page another uTLB faulted on earlier in the batch is not mapped twice.
+            // A page another uTLB faulted on earlier in the batch is not mapped twice,
+            // only when the instance address AND aperture match the same channel owner.
             let mut earlier = None;
             let mut j = 0usize;
             while j < i {
                 let e = &faults[j];
                 if e.fault.inst_ptr == inst
+                    && e.fault.inst_aperture == inst_aperture
                     && e.fault.page_va == page
                     && e.fault.is_fatal == is_fatal
                 {
@@ -2080,6 +2086,8 @@ impl Registry {
         let st = ops.unregister(gpu_id);
         if st == NvStatus::OK {
             ops.free_ring(gpu_id, generation, alloc.handle);
+        } else {
+            let _ = ops.force_disable(gpu_id, generation);
         }
         ring_disposition(Some(st))
     }
@@ -3624,6 +3632,7 @@ mod tests {
         ops.unregister_status = 0x65;
         assert!(!reg.forward_page_faulting(&mut ops, true, false, GPU));
         assert!(!ops.names().contains(&"free_ring"));
+        assert!(ops.names().contains(&"force_disable"));
         assert_eq!(
             ops.calls.last().unwrap(),
             "log:RegisterFailed:20000:4:100000065"

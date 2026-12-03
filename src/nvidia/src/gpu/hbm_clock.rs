@@ -7,7 +7,7 @@
 //! verification, and automatic rollback on failure.
 //!
 //! Hardware register map & safety invariants derived from `FBR-RAM-Downloader` (`v100-unlock`, MIT).
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub use crate::gpu::ga100_platform::{
     decode_memsys_static_config_fbpa_ecc, read_ga100_dram_ecc_fuse_enabled,
     resolve_ga100_hbm_ecc_enabled, Ga100DdllRecalReport, Ga100DdllRecalState,
@@ -326,23 +326,39 @@ impl GpuFaultSlot {
 /// Faults on one GPU never affect another GPU, and same-Xid events within
 /// [`HBM_INCIDENT_DEDUPE_NS`] (e.g. `OS_ERROR_LOG` + `RC_TRIGGERED` for one DBE) are counted once.
 pub struct PerGpuHbmFaultTable<const N: usize> {
+    lock: AtomicBool,
     slots: [GpuFaultSlot; N],
 }
 
 impl<const N: usize> PerGpuHbmFaultTable<N> {
     pub const fn new() -> Self {
         Self {
+            lock: AtomicBool::new(false),
             slots: [const { GpuFaultSlot::new() }; N],
         }
     }
 
-    fn find_slot(&self, gpu_id: u32) -> Option<usize> {
+    #[inline]
+    fn with_lock<R>(&self, f: impl FnOnce(&[GpuFaultSlot; N]) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let res = f(&self.slots);
+        self.lock.store(false, Ordering::Release);
+        res
+    }
+
+    fn find_slot_locked(slots: &[GpuFaultSlot; N], gpu_id: u32) -> Option<usize> {
         if gpu_id == 0 {
             return None;
         }
         let mut i = 0usize;
         while i < N {
-            if self.slots[i].gpu_id.load(Ordering::Acquire) == gpu_id {
+            if slots[i].gpu_id.load(Ordering::Relaxed) == gpu_id {
                 return Some(i);
             }
             i += 1;
@@ -350,24 +366,18 @@ impl<const N: usize> PerGpuHbmFaultTable<N> {
         None
     }
 
-    fn find_or_claim_slot(&self, gpu_id: u32) -> Option<usize> {
+    fn find_or_claim_slot_locked(slots: &[GpuFaultSlot; N], gpu_id: u32) -> Option<usize> {
         if gpu_id == 0 {
             return None;
         }
-        if let Some(idx) = self.find_slot(gpu_id) {
+        if let Some(idx) = Self::find_slot_locked(slots, gpu_id) {
             return Some(idx);
         }
         let mut i = 0usize;
         while i < N {
-            match self.slots[i].gpu_id.compare_exchange(
-                0,
-                gpu_id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(i),
-                Err(existing) if existing == gpu_id => return Some(i),
-                Err(_) => {}
+            if slots[i].gpu_id.load(Ordering::Relaxed) == 0 {
+                slots[i].gpu_id.store(gpu_id, Ordering::Relaxed);
+                return Some(i);
             }
             i += 1;
         }
@@ -382,48 +392,54 @@ impl<const N: usize> PerGpuHbmFaultTable<N> {
         if !is_hbm_instability_xid(xid) {
             return None;
         }
-        let idx = self.find_or_claim_slot(gpu_id)?;
-        let slot = &self.slots[idx];
-        let stamped = now_ns.max(1);
-        let prev_ns = slot.last_record_ns.load(Ordering::Acquire);
-        let prev_xid = slot.last_xid.load(Ordering::Acquire);
-        if prev_ns != 0
-            && prev_xid == xid
-            && stamped.saturating_sub(prev_ns) < HBM_INCIDENT_DEDUPE_NS
-        {
-            return None;
-        }
-        slot.last_xid.store(xid, Ordering::Release);
-        slot.last_record_ns.store(stamped, Ordering::Release);
-        let prev = slot.epoch.fetch_add(1, Ordering::AcqRel);
-        Some(prev.wrapping_add(1))
+        self.with_lock(|slots| {
+            let idx = Self::find_or_claim_slot_locked(slots, gpu_id)?;
+            let slot = &slots[idx];
+            let stamped = now_ns.max(1);
+            let prev_ns = slot.last_record_ns.load(Ordering::Relaxed);
+            let prev_xid = slot.last_xid.load(Ordering::Relaxed);
+            if prev_ns != 0
+                && prev_xid == xid
+                && stamped.saturating_sub(prev_ns) < HBM_INCIDENT_DEDUPE_NS
+            {
+                return None;
+            }
+            slot.last_xid.store(xid, Ordering::Relaxed);
+            slot.last_record_ns.store(stamped, Ordering::Relaxed);
+            let prev = slot.epoch.load(Ordering::Relaxed);
+            let next = prev.wrapping_add(1);
+            slot.epoch.store(next, Ordering::Relaxed);
+            Some(next)
+        })
     }
 
     /// Returns the current memory-integrity fault epoch for `gpu_id` (0 if unseen).
     pub fn epoch(&self, gpu_id: u32) -> u32 {
-        match self.find_slot(gpu_id) {
-            Some(idx) => self.slots[idx].epoch.load(Ordering::Acquire),
+        self.with_lock(|slots| match Self::find_slot_locked(slots, gpu_id) {
+            Some(idx) => slots[idx].epoch.load(Ordering::Relaxed),
             None => 0,
-        }
+        })
     }
 
     /// Returns the most recent memory-integrity Xid recorded for `gpu_id` (0 if none).
     pub fn last_xid(&self, gpu_id: u32) -> u32 {
-        match self.find_slot(gpu_id) {
-            Some(idx) => self.slots[idx].last_xid.load(Ordering::Acquire),
+        self.with_lock(|slots| match Self::find_slot_locked(slots, gpu_id) {
+            Some(idx) => slots[idx].last_xid.load(Ordering::Relaxed),
             None => 0,
-        }
+        })
     }
 
     /// Resets fault counters and releases the slot for `gpu_id` on teardown/remove so
     /// repeated rebinds or >32 distinct BDFs never exhaust the table.
     pub fn clear_gpu(&self, gpu_id: u32) {
-        if let Some(idx) = self.find_slot(gpu_id) {
-            self.slots[idx].last_xid.store(0, Ordering::Release);
-            self.slots[idx].last_record_ns.store(0, Ordering::Release);
-            self.slots[idx].epoch.store(0, Ordering::Release);
-            self.slots[idx].gpu_id.store(0, Ordering::Release);
-        }
+        self.with_lock(|slots| {
+            if let Some(idx) = Self::find_slot_locked(slots, gpu_id) {
+                slots[idx].last_xid.store(0, Ordering::Relaxed);
+                slots[idx].last_record_ns.store(0, Ordering::Relaxed);
+                slots[idx].epoch.store(0, Ordering::Relaxed);
+                slots[idx].gpu_id.store(0, Ordering::Relaxed);
+            }
+        });
     }
 }
 

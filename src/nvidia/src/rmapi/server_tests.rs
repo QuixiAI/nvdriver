@@ -387,6 +387,19 @@ fn dup_from_another_file_needs_a_share_policy() {
     assert_eq!(dup(&mut server, &other, b), Ok(()));
     assert_eq!(server.share_resource(a, 0xcafe_0001, &share(3, b, 1)), status::OK);
     assert_eq!(dup(&mut server, &other, b), Err(status::INSUFFICIENT_PERMISSIONS.0));
+    // Non-COMPOSE revoke clears unrelated grants on the same object; composed full revoke
+    // releases its slot so the share table never leaks entries.
+    assert_eq!(server.share_resource(a, 0xcafe_0001, &share(3, b, 0)), status::OK);
+    assert_eq!(server.share_resource(a, 0xcafe_0001, &share(1, 0, 4)), status::OK);
+    assert_eq!(server.share_count(), 2);
+    // Composed revoke of ALL frees its slot while leaving the CLIENT grant intact.
+    assert_eq!(server.share_resource(a, 0xcafe_0001, &share(1, 0, 5)), status::OK);
+    assert_eq!(server.share_count(), 1);
+    assert_eq!(dup(&mut server, &other, b), Ok(()));
+    // Non-COMPOSE revoke clears the object's entire policy list, revoking CLIENT too.
+    assert_eq!(server.share_resource(a, 0xcafe_0001, &share(1, 0, 1)), status::OK);
+    assert_eq!(server.share_count(), 0);
+    assert_eq!(dup(&mut server, &other, b), Err(status::INSUFFICIENT_PERMISSIONS.0));
     // ALL policy on the client root covers its objects; freeing the object drops it.
     assert_eq!(server.share_resource(a, a, &share(1, 0, 0)), status::OK);
     assert_eq!(dup(&mut server, &other, b), Ok(()));

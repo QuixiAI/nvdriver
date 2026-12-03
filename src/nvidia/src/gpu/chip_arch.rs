@@ -427,15 +427,22 @@ pub const fn encode_pramin_bar0_window(
 }
 
 /// Reads the current BAR1 block register(s) (`0x00B8_0F60`/`64` on Hopper/Blackwell,
-/// `0x00B8_0F40` on Turing/Ampere/Ada).
-pub fn bar1_block_read<H: RegisterIo>(host: &mut H, split_reg: bool) -> (u32, u32) {
+/// `0x00B8_0F40` on Turing/Ampere/Ada). Returns `None` if any required register read fails
+/// or returns `0xffff_ffff`; a valid zero physical-mode mapping returns `Some((0, 0))`.
+pub fn bar1_block_read<H: RegisterIo>(host: &mut H, split_reg: bool) -> Option<(u32, u32)> {
     if split_reg {
-        (
-            host.read32(NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR).unwrap_or(0),
-            host.read32(NV_VF_PRIV_FUNC_BAR1_BLOCK_HIGH_ADDR).unwrap_or(0),
-        )
+        let lo = host.read32(NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR).ok()?;
+        let hi = host.read32(NV_VF_PRIV_FUNC_BAR1_BLOCK_HIGH_ADDR).ok()?;
+        if lo == 0xffff_ffff || hi == 0xffff_ffff {
+            return None;
+        }
+        Some((lo, hi))
     } else {
-        (host.read32(NV_VF_PRIV_BAR1_BLOCK).unwrap_or(0), 0)
+        let lo = host.read32(NV_VF_PRIV_BAR1_BLOCK).ok()?;
+        if lo == 0xffff_ffff {
+            return None;
+        }
+        Some((lo, 0))
     }
 }
 
@@ -451,29 +458,42 @@ pub fn bar1_block_write_and_poll<H: RegisterIo>(
     max_polls: u32,
 ) -> bool {
     if split_reg {
-        let _ = host.write32(
-            NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR,
-            low & !BAR1_BLOCK_LOW_BUSY_MASK,
-        );
-        let _ = host.write32(NV_VF_PRIV_FUNC_BAR1_BLOCK_HIGH_ADDR, high);
+        if host
+            .write32(
+                NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR,
+                low & !BAR1_BLOCK_LOW_BUSY_MASK,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if host
+            .write32(NV_VF_PRIV_FUNC_BAR1_BLOCK_HIGH_ADDR, high)
+            .is_err()
+        {
+            return false;
+        }
         let mut sp = 0u32;
         while sp < max_polls {
-            if (host
-                .read32(NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR)
-                .unwrap_or(0)
-                & BAR1_BLOCK_LOW_BUSY_MASK)
-                == 0
-            {
+            let Ok(val) = host.read32(NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR) else {
+                return false;
+            };
+            if (val & BAR1_BLOCK_LOW_BUSY_MASK) == 0 {
                 return true;
             }
             sp += 1;
         }
         false
     } else {
-        let _ = host.write32(NV_VF_PRIV_BAR1_BLOCK, low);
+        if host.write32(NV_VF_PRIV_BAR1_BLOCK, low).is_err() {
+            return false;
+        }
         let mut sp = 0u32;
         while sp < max_polls {
-            if (host.read32(NV_VF_PRIV_BIND_STATUS).unwrap_or(0) & 0x3) == 0 {
+            let Ok(val) = host.read32(NV_VF_PRIV_BIND_STATUS) else {
+                return false;
+            };
+            if (val & 0x3) == 0 {
                 return true;
             }
             sp += 1;
@@ -497,28 +517,31 @@ pub fn bar1_block_bind_physical<H: RegisterIo>(host: &mut H, split_reg: bool) ->
         let ok = settled && lo_after == 0 && hi_after == 0;
         (ok, lo_after, hi_after)
     } else {
-        let _ = bar1_block_write_and_poll(host, false, 0, 0, 10_000);
+        let settled = bar1_block_write_and_poll(host, false, 0, 0, 10_000);
         let after = host.read32(NV_VF_PRIV_BAR1_BLOCK).unwrap_or(0xffff_ffff);
-        (after == 0, after, 0)
+        (settled && after == 0, after, 0)
     }
 }
 
 /// Restores saved BAR1 block register(s) in strict order and waits for bind completion.
-/// No-op if nothing valid was saved.
+/// Snapshot validity is carried by `saved` so a valid zero physical-mode mapping is restored;
+/// `None` is a no-op.
 pub fn bar1_block_restore<H: RegisterIo>(
     host: &mut H,
     split_reg: bool,
-    saved_low: u32,
-    saved_high: u32,
+    saved: Option<(u32, u32)>,
 ) {
+    let Some((saved_low, saved_high)) = saved else {
+        return;
+    };
     if split_reg {
-        let clean_low = saved_low & !BAR1_BLOCK_LOW_BUSY_MASK;
-        if saved_low == 0xffff_ffff || (clean_low == 0 && saved_high == 0) {
+        if saved_low == 0xffff_ffff || saved_high == 0xffff_ffff {
             return;
         }
+        let clean_low = saved_low & !BAR1_BLOCK_LOW_BUSY_MASK;
         let _ = bar1_block_write_and_poll(host, true, clean_low, saved_high, 10_000);
     } else {
-        if saved_low == 0 || saved_low == 0xffff_ffff {
+        if saved_low == 0xffff_ffff {
             return;
         }
         let _ = bar1_block_write_and_poll(host, false, saved_low, 0, 10_000);
@@ -526,8 +549,8 @@ pub fn bar1_block_restore<H: RegisterIo>(
 }
 
 /// Writes an aligned 64-bit value to VIDMEM through the architecture PRAMIN BAR0 window
-/// (`0x0010_FD40` on Hopper/Blackwell, `0x0000_1700` on Ampere/Ada), verifies readback,
-/// and restores the original window register.
+/// (`0x0010_FD40` on Hopper/Blackwell, `0x0000_1700` on Ampere/Ada), verifies window
+/// programming and payload readback, and requires verified restoration of the original window.
 pub fn pramin_write_u64_verified<H: RegisterIo>(
     host: &mut H,
     family: Option<ArchFamily>,
@@ -540,15 +563,21 @@ pub fn pramin_write_u64_verified<H: RegisterIo>(
     let Some((win_reg, win_val)) = encode_pramin_bar0_window(family, vid_offset) else {
         return false;
     };
+    let win_mask = match family {
+        Some(ArchFamily::Hopper) => 0x003f_ffffu32,
+        Some(ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin) => 0x007f_ffffu32,
+        _ => 0x03ff_ffffu32,
+    };
     let in_win = (vid_offset & 0xffff) as u32;
     if in_win > 0xfff8 {
         return false;
     }
     let pramin_off = NV_PRAMIN_BASE + in_win;
     let orig_win = host.read32(win_reg).ok();
-    let write_ok = orig_win.is_some()
+    let window_ok = orig_win.is_some()
         && host.write32(win_reg, win_val).is_ok()
-        && host.read32(win_reg).is_ok()
+        && matches!(host.read32(win_reg), Ok(v) if (v & win_mask) == win_val);
+    let write_ok = window_ok
         && host.write32(pramin_off, val as u32).is_ok()
         && host.write32(pramin_off + 4, (val >> 32) as u32).is_ok();
     let readback_ok = if write_ok {
@@ -559,11 +588,13 @@ pub fn pramin_write_u64_verified<H: RegisterIo>(
     } else {
         false
     };
-    if let Some(orig) = orig_win {
-        let _ = host.write32(win_reg, orig);
-        let _ = host.read32(win_reg);
-    }
-    readback_ok
+    let restore_ok = if let Some(orig) = orig_win {
+        host.write32(win_reg, orig).is_ok()
+            && matches!(host.read32(win_reg), Ok(v) if (v & win_mask) == (orig & win_mask))
+    } else {
+        false
+    };
+    readback_ok && restore_ok
 }
 
 /// Default per-memop wall-clock timeout (50 ms) for L2 sysmem evict and sysmembar polls.
@@ -856,11 +887,16 @@ fn legacy_uflush_one_timed<H: RegisterIo, F: FnMut() -> u64>(
 
 /// Flushes L2 dirty lines and FB writes after PRAMIN writes (`NV_XAL_EP_UFLUSH_*` token protocol
 /// on Hopper/Blackwell; `NV_UFLUSH_*` `0x0007_0010`/`0x0007_0000` on Ampere/Ada).
+/// Stops at and returns the first failed stage.
 /// `expected_boot42`: the probed `NV_PMC_BOOT_42` ([`xal_ep_uflush_one_timed`]).
-pub fn uflush_l2_and_fb<H: RegisterIo>(host: &mut H, expected_boot42: u32, split_reg: bool) {
+pub fn uflush_l2_and_fb<H: RegisterIo>(
+    host: &mut H,
+    expected_boot42: u32,
+    split_reg: bool,
+) -> EvictStatus {
     let mut no_clock = || 0u64;
     if split_reg {
-        let _ = xal_ep_uflush_one_timed(
+        let st = xal_ep_uflush_one_timed(
             host,
             expected_boot42,
             NV_XAL_EP_UFLUSH_L2_FLUSH_DIRTY,
@@ -868,17 +904,23 @@ pub fn uflush_l2_and_fb<H: RegisterIo>(host: &mut H, expected_boot42: u32, split
             0,
             &mut no_clock,
         );
-        let _ = xal_ep_uflush_one_timed(
+        if st != EvictStatus::Ok {
+            return st;
+        }
+        xal_ep_uflush_one_timed(
             host,
             expected_boot42,
             NV_XAL_EP_UFLUSH_FB_FLUSH,
             NV_XAL_EP_UFLUSH_FB_FLUSH_COMPLETED,
             0,
             &mut no_clock,
-        );
+        )
     } else {
-        let _ = legacy_uflush_one_timed(host, NV_UFLUSH_L2_FLUSH_DIRTY, 0, &mut no_clock);
-        let _ = legacy_uflush_one_timed(host, NV_UFLUSH_FB_FLUSH, 0, &mut no_clock);
+        let st = legacy_uflush_one_timed(host, NV_UFLUSH_L2_FLUSH_DIRTY, 0, &mut no_clock);
+        if st != EvictStatus::Ok {
+            return st;
+        }
+        legacy_uflush_one_timed(host, NV_UFLUSH_FB_FLUSH, 0, &mut no_clock)
     }
 }
 
@@ -1453,8 +1495,8 @@ mod tests {
             pramin_hi: 0,
             saw_legacy_xve_or_bar1: false,
         };
-        let (saved_lo, saved_hi) = bar1_block_read(&mut mock, true);
-        assert_eq!((saved_lo, saved_hi), (vlo | 0x1, vhi));
+        let saved = bar1_block_read(&mut mock, true);
+        assert_eq!(saved, Some((vlo | 0x1, vhi)));
 
         mock.clear_ops();
         let (accepted, lo_after, hi_after) = bar1_block_bind_physical(&mut mock, true);
@@ -1470,7 +1512,7 @@ mod tests {
 
         // Restore must strip RO busy bits and write LOW then HIGH, then poll LOW_ADDR.
         mock.clear_ops();
-        bar1_block_restore(&mut mock, true, saved_lo, saved_hi);
+        bar1_block_restore(&mut mock, true, saved);
         assert_eq!(mock.ops[0], Op::Wr(NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR, vlo));
         assert_eq!(mock.ops[1], Op::Wr(NV_VF_PRIV_FUNC_BAR1_BLOCK_HIGH_ADDR, vhi));
         assert_eq!(mock.ops[2], Op::Rd(NV_VF_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR));
@@ -1656,7 +1698,7 @@ mod tests {
         // GA100 setup_580_static_bar1 (uflush_l2_and_fb, legacy branch) passes the BOOT_42 it
         // read: the NV_UFLUSH writes and polls, with no 0xa00 read.
         let mut ga_bar1 = TraceIo::with_reads(&[0x1, 0x0, 0x0]);
-        uflush_l2_and_fb(&mut ga_bar1, GA100_BOOT42, false);
+        assert_eq!(uflush_l2_and_fb(&mut ga_bar1, GA100_BOOT42, false), EvictStatus::Ok);
         assert_eq!(
             ga_bar1.ops(),
             &[

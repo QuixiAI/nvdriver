@@ -1809,11 +1809,12 @@ impl Gsp580RpcClient {
             self.recv_matching_record(host, shared_mq, rx_frame, function, first_seq)?;
         let primary_payload = &rx_frame[pstart..pstart + primary_plen];
 
-        let head_copy = rx_head.len().min(primary_plen);
-        if head_copy > 0 {
-            copy_slice_novec(&mut rx_head[..head_copy], &primary_payload[..head_copy]);
+        let mut head_written = rx_head.len().min(primary_plen);
+        if head_written > 0 {
+            copy_slice_novec(&mut rx_head[..head_written], &primary_payload[..head_written]);
         }
-        let copy_tail = should_copy_tail(tail_policy, rx_hdr.rpc_result, rx_head);
+        let mut copy_tail = head_written == rx_head.len()
+            && should_copy_tail(tail_policy, rx_hdr.rpc_result, rx_head);
         let mut tail_written = 0usize;
         if copy_tail && primary_plen > rx_head.len() {
             let avail = primary_plen - rx_head.len();
@@ -1848,12 +1849,27 @@ impl Gsp580RpcClient {
                     wait_seq,
                 )?;
                 let cpayload = &rx_frame[pstart..pstart + cplen];
-                if copy_tail && tail_written < rx_tail.len() {
-                    let take = cplen.min(rx_tail.len() - tail_written);
+                let mut coff = 0usize;
+                if head_written < rx_head.len() {
+                    let take = cplen.min(rx_head.len() - head_written);
+                    if take > 0 {
+                        copy_slice_novec(
+                            &mut rx_head[head_written..head_written + take],
+                            &cpayload[..take],
+                        );
+                        head_written += take;
+                        coff += take;
+                    }
+                    if head_written == rx_head.len() {
+                        copy_tail = should_copy_tail(tail_policy, rx_hdr.rpc_result, rx_head);
+                    }
+                }
+                if copy_tail && coff < cplen && tail_written < rx_tail.len() {
+                    let take = (cplen - coff).min(rx_tail.len() - tail_written);
                     if take > 0 {
                         copy_slice_novec(
                             &mut rx_tail[tail_written..tail_written + take],
-                            &cpayload[..take],
+                            &cpayload[coff..coff + take],
                         );
                         tail_written += take;
                     }
@@ -1878,12 +1894,27 @@ impl Gsp580RpcClient {
                     wait_seq,
                 )?;
                 let cpayload = &rx_frame[pstart..pstart + cplen];
-                if copy_tail && tail_written < rx_tail.len() {
-                    let take = cplen.min(rx_tail.len() - tail_written);
+                let mut coff = 0usize;
+                if head_written < rx_head.len() {
+                    let take = cplen.min(rx_head.len() - head_written);
+                    if take > 0 {
+                        copy_slice_novec(
+                            &mut rx_head[head_written..head_written + take],
+                            &cpayload[..take],
+                        );
+                        head_written += take;
+                        coff += take;
+                    }
+                    if head_written == rx_head.len() {
+                        copy_tail = should_copy_tail(tail_policy, rx_hdr.rpc_result, rx_head);
+                    }
+                }
+                if copy_tail && coff < cplen && tail_written < rx_tail.len() {
+                    let take = (cplen - coff).min(rx_tail.len() - tail_written);
                     if take > 0 {
                         copy_slice_novec(
                             &mut rx_tail[tail_written..tail_written + take],
-                            &cpayload[..take],
+                            &cpayload[coff..coff + take],
                         );
                         tail_written += take;
                     }
@@ -1925,6 +1956,9 @@ impl Gsp580RpcClient {
         bidirectional: bool,
         tail_policy: TailCopyPolicy,
     ) -> Result<RpcCallReply580, NvStatus> {
+        if rx_frame.len() < MSGQ_580_ELEMENT_MAX_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let (first_seq, tx_continuations) =
             self.send_vectored_records(host, shared_mq, function, tx_head, tx_tail)?;
         self.recv_vectored_reply(
@@ -1957,6 +1991,9 @@ impl Gsp580RpcClient {
         bidirectional: bool,
         tail_policy: TailCopyPolicy,
     ) -> Result<RpcCallReply580, NvStatus> {
+        if rx_frame.len() < MSGQ_580_ELEMENT_MAX_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let (first_seq, tx_continuations) =
             self.send_vectored_records(host, shared_mq, function, tx_head, tail)?;
         self.recv_vectored_reply(
@@ -2031,6 +2068,9 @@ impl Gsp580RpcClient {
         if reply.rpc_result != 0 {
             return Err(NvStatus(reply.rpc_result));
         }
+        if reply.payload_bytes > SET_GUEST_SYSTEM_INFO_580_BYTES {
+            return Err(NvStatus(0x25));
+        }
         let negotiated = SetGuestSystemInfoReply580::decode(&rx_buf[..reply.payload_bytes])
             .map_err(|_| NvStatus(0x25))?;
         if reply.rpc_result_private != 0 {
@@ -2054,6 +2094,12 @@ impl Gsp580RpcClient {
                 )?;
                 if retry_reply.rpc_result != 0 {
                     return Err(NvStatus(retry_reply.rpc_result));
+                }
+                if retry_reply.rpc_result_private != 0 {
+                    return Err(NvStatus(retry_reply.rpc_result_private));
+                }
+                if retry_reply.payload_bytes > SET_GUEST_SYSTEM_INFO_580_BYTES {
+                    return Err(NvStatus(0x25));
                 }
                 return SetGuestSystemInfoReply580::decode(&rx_buf[..retry_reply.payload_bytes])
                     .map_err(|_| NvStatus(0x25));
@@ -2126,6 +2172,9 @@ impl Gsp580RpcClient {
         )?;
         if reply.rpc_result != 0 {
             return Ok(NvStatus(reply.rpc_result));
+        }
+        if reply.payload_bytes > GSP_STATIC_CONFIG_INFO_580_BYTES {
+            return Err(NvStatus(0x25));
         }
         out.decode_into(&rx_buf[..reply.payload_bytes])
             .map_err(|_| NvStatus(0x25))?;
@@ -2438,13 +2487,14 @@ impl Gsp580RpcClient {
         if reply.rpc_result != 0 {
             return Ok(NvStatus(reply.rpc_result));
         }
-        if reply.payload_bytes >= MAP_MEMORY_DMA_580_BYTES {
-            let decoded = MapMemoryDmaParams580::decode(&rx).map_err(|_| NvStatus(0x25))?;
-            if decoded.status != 0 {
-                return Ok(NvStatus(decoded.status));
-            }
-            params.dma_offset = decoded.dma_offset;
+        if reply.payload_bytes < MAP_MEMORY_DMA_580_BYTES {
+            return Err(NvStatus(0x25));
         }
+        let decoded = MapMemoryDmaParams580::decode(&rx).map_err(|_| NvStatus(0x25))?;
+        if decoded.status != 0 {
+            return Ok(NvStatus(decoded.status));
+        }
+        params.dma_offset = decoded.dma_offset;
         Ok(NvStatus::OK)
     }
 

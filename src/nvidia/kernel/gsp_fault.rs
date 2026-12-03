@@ -227,13 +227,15 @@ impl RcLedger for KernelRcLedger {
         }
     }
 
-    fn seen(&mut self, chid: Option<u32>, armed_count: u64) -> bool {
+    fn seen(&mut self, chid: Option<u32>, _armed_count: u64) -> bool {
         match chid {
             Some(c) if (c as usize) < RC_CHID_WORDS * 64 => {
                 RC_CHIDS[self.idx][c as usize / 64].load(Ordering::Acquire) & (1u64 << (c % 64))
                     != 0
             }
-            _ => RC_COUNT[self.idx].load(Ordering::Acquire) != armed_count,
+            // Without a channel-specific ChID, do not let an RC on another channel suppress
+            // this channel's fallback report.
+            _ => false,
         }
     }
 
@@ -500,7 +502,7 @@ unsafe fn service_slot(idx: usize) -> u32 {
         });
         match flushed {
             Some(Ok(_)) => {
-                s.replay_due = false;
+                s.replay_due = s.ring.cached_get != s.ring.cached_put;
                 s.backoff.succeed();
             }
             Some(Err(st)) => {
@@ -544,6 +546,9 @@ unsafe fn service_slot(idx: usize) -> u32 {
             );
         }
         if stats.raw == 0 {
+            if stats.skipped != 0 {
+                s.replay_due = true;
+            }
             break;
         }
         raw_total = raw_total.saturating_add(stats.raw);
@@ -713,7 +718,7 @@ pub(crate) unsafe fn channel_freed(gpu_id: u32, inst_phys: u64) {
     });
     match flushed {
         Some(Ok(n)) => {
-            s.replay_due = false;
+            s.replay_due = s.ring.cached_get != s.ring.cached_put;
             s.backoff.succeed();
             if n != 0 {
                 nv_rs_gsp_fault_log(
@@ -828,7 +833,8 @@ mod tests {
         ledger_note_rc(GPU, chid, 31);
         assert_eq!(ledger.count(), armed + 1);
         assert!(ledger.seen(Some(chid), armed));
-        assert!(ledger.seen(None, armed));
+        // An RC on chid must not suppress an unrelated channel with unknown ChID (None).
+        assert!(!ledger.seen(None, armed));
 
         RC_GPU[idx].store(0, Ordering::Release);
         ledger.reset(chid);

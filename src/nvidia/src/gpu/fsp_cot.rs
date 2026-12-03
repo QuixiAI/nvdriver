@@ -143,10 +143,10 @@ pub mod reg {
     pub const FBIF_CTL_ALLOW_PHYS_NO_CTX_ALLOW: u32 = 1 << 7;
 }
 
-/// Returns true when a BAR0 read returned an all-ones bus drop or a `0xBADFxxxx` PRI error.
+/// Returns true when a BAR0 read returned an all-ones bus drop or a `0xBADxxxxx` PRI error.
 #[inline]
 pub const fn is_pri_or_bus_error(val: u32) -> bool {
-    val == u32::MAX || (val & 0xffff_0000) == 0xbadf_0000
+    crate::gpu::ga100_platform::is_bus_or_pri_error(val)
 }
 
 /// Bitmask flags reported by [`check_gb202_idle_for_boot`] (`NOTE_GSP_PRECHECK_BUSY`).
@@ -2627,5 +2627,13 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn pri_error_predicate_covers_full_0xbad_range() {
+        assert!(is_pri_or_bus_error(u32::MAX));
+        assert!(is_pri_or_bus_error(0xbad0_0100));
+        assert!(is_pri_or_bus_error(0xbadf_0200));
+        assert!(!is_pri_or_bus_error(0x1b2a_1000));
     }
 }
