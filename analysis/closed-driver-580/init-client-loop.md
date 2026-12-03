@@ -65,6 +65,25 @@ The rail node (`_nv060697rm`) uses `_nv016599rm` (`0x9d7810`), a sibling
 with the same flag structure. This is why the SET belongs after the INIT
 pass and why window15's SET-at-#21 was too early.
 
+## The client vtable
+
+The VOLT client's vtable is at `.rodata 0x4dc7a60`; its 8-byte entries
+include:
+
+| offset | entry |
+|---|---|
+| `+0x58` | `_nv060690rm` (the node builder) |
+| `+0x60` | `_nv060689rm` |
+| `+0x68` | `_nv060688rm` |
+
+`_nv051824rm` calls `+0x68`, i.e. `_nv060688rm`. That handler checks
+`*(pmu+0xd8c) == 0` through `_nv052305rm` and then drains **0x2f** more
+nodes with `_nv053003rm`. So the client walk itself triggers a later
+drain, and the VOLT node (`_nv060690rm`, `+0x58`) runs during it. The
+initial `_nv053004rm(..., 0x2d)` pass and this `0x2f` pass are distinct;
+the stock SET is later still (#259). The port keeps the groups in INIT
+and moves the SET after FECS to match that ordering.
+
 ## `_nv052999rm` (nm `0x5e7560`) — node builder
 
 - Allocates/zeros a `0x40`-byte node.

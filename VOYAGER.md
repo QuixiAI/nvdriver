@@ -293,3 +293,21 @@ failed, 32 PASS + 2 SKIP**, `live` FAIL was environmental (the halted
 0xff-header module was still loaded from the previous window; the probe
 refuses to replace a loaded module). Everything else green, including
 both guests and `result_gate`.
+
+### Late-SET split (night 2026-12-03/04)
+
+The VFIO trace in issue #136 (Cool3reeze) shows stock sends the first
+`VOLT_SET_VOLTAGE` at command **#259**, long after the INIT groups.
+Window15 sent it at ~#21 and took a PCIe AER. New default-off params:
+
+- `volt_set_late=1` (needs `volt_groups=1 volt_init=1`): post the VOLT
+  groups + LOAD + GET in `init_done`, run the stepped SET after
+  SEC2/FECS;
+- `volt_sanity=1`: send the func-5 sibling before the SET (#257 shape).
+
+The SET payload is now byte-matched to the trace: client 1 at `+0x10`,
+`input[0]=1` at `+0x14`, the 0xC0 caller struct at `+0x18`, uV at
+`+0x1c`, no duplicate at `+0x20`. Module `993f7207...`; gate 1331
+tests / 0 failed. Window16 script:
+`/home/master/.cache/driver-qa/window16.sh`. Backup:
+`/v/backups/voyager-stack-20261203-2109`.
