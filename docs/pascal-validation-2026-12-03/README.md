@@ -1315,3 +1315,28 @@ Module SHA-256:
 `1eaccc891b5a7d9b9e76f8b16e4db3968184351dfa1381917f4952f27219a6de`.
 Serial SHA-256:
 `2c984c83d18dd6ff6360b9a1c84545b94b73826249b28560b2b3e0ae222c3556`.
+
+### P100 cold stock loader attribution
+
+The complete 512-byte IMEM write stream for both early launches
+(trace lines 106751 and 643648 mark START) matches the first
+512 bytes of the SHA-256-checked and expanded firmware record
+`0x114fb18`, bundle `0x11432e0`, tag `0x23`. The match is
+byte-for-byte in each of four local GP100 pack copies. The record's
+decoded size is 768 bytes. Its loader metadata, descriptor
+`0x114fb00`, declares a 512-byte load with entry/tag `0x100`.
+The compared IMEM stream SHA-256 is
+`0b5433d05443e7c91363b3cd873619602b00845f1b3b0f42d67ae35dee282851`.
+
+The same loader is launched with two distinct 84-byte
+`RM_FLCN_BL_DMEM_DESC` records. The first uses DMA index 4,
+nonsecure and secure code lengths `0x100/0x3900`, and data length
+`0x4100`. The second uses DMA index 1 and lengths
+`0x100/0x1700/0x1000`. Its lengths agree with the available
+GP100 ACR HS image metadata. The first launch precedes POST
+and the second precedes valid CSTATUS. The trace establishes the
+common loader and descriptor structure. It does not expose the
+bytes behind the DMA addresses. The main image identities still
+require separate confirmation before replacing the current PIO
+runner. This is a stock-trace analysis, with no new firmware
+execution or CUDA result on nvdriver.
