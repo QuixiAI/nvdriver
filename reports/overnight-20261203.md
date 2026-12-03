@@ -46,6 +46,9 @@ the unit `0x0e/0x0d/0x14` commands between #39 and #259.
 - `pmu_init_groups`: Perf classes corrected to the recorded stream
   `0x1c,0x1b,0x19,0x1a`, cross-checked against
   `gv100_pmu_tables::GROUPS` (`bcf9226f`).
+- `pmu_therm_clk`: THERM unit `0x14` funcs 6/0xa/4/0xb/2/5 and CLK unit
+  `0x0d` func 0xa, with byte-exact tests. The two CLK domain bytes 5/6
+  match the trace's #35/#36 (`8d67bf40`).
 - `gv100_pmu_tables`: class map for all 105 registrations
   (`04afcb2f`, `group-class-map.txt`); unit `0x14` = THERM classes
   `0x22..0x25`, unit `0x0d` = CLK classes 1-6.
@@ -53,8 +56,11 @@ the unit `0x0e/0x0d/0x14` commands between #39 and #259.
 ## Gate
 
 `tools/validate_all.sh --offline` with the project toolchain: all PASS,
-**1331 tests, 0 failed**, 3 expected SKIPs. Module
-`993f72071be187e160f4023897424a9b7a2b251e7b705ca2c1625ba98b2e790e`.
+**1334 tests, 0 failed**, 3 expected SKIPs. Module
+`7b55cb60b9e7d918003ff009c72424f0129d3bf6424d4135025033b31f988b05`.
+
+Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
+1,668,320,394 bytes, 0 SHA256 mismatches.
 
 ## Next
 
