@@ -322,3 +322,23 @@ and the UVM bridge check passed, with 77/77 stock CRC matches. The guest
 image was not booted on a physical GPU for this revision. A reservation
 shared by the engine, RM and UVM allocators is still required before
 starting signed SEC2 and testing FECS on this private generation.
+
+## GP104 private scratch reservation
+
+The opt-in reservation retains the post-DEVINIT owner and checks the
+effective allocator ceiling against the scratch range derived after
+stable WPR readbacks. While the generation is private, public RM, the
+legacy engine and UVM allocation entry points remain fenced. The
+reserve-only VFIO guest verifies the distinct stage 9 checkpoint,
+including the same nonzero private generation, explicitly reserved
+scratch and a blocked runtime.
+
+Linux 7.0.0-44: 1335 Rust tests passed (152 ignored in the standard run),
+17 registry fixtures and 28 P104 guest tests passed, and the 12-record
+SEC2/WPR archive replay passed separately. The module static check and the
+UVM bridge check passed, with 77/77 stock CRC matches. The guest image was
+staged with module SHA-256
+2d5ce5fc1516767e617c9f75914bc3b41e5984b7a1d22c97432d9597f26f3575.
+
+This revision was not run on physical hardware. The separate signed
+SEC2 transport and ordinary runtime activation are still pending.
