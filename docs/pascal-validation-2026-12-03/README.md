@@ -278,3 +278,30 @@ P104 topology. The P100 inspector rejected the mismatched PCI identity.
 The P104 guest stopped because no NVIDIA device was present. A [lifetime
 note](../GP104_VFIO_SAME_OWNER.md#failure-disposition-and-runtime-admission)
 records how to retain WPR for FECS and check retirement before reclaiming it.
+
+## GP104 firmware package and the GP100 owned attempt
+
+The installed 10-record GP10x pack failed the archived signed SEC2 and
+graphics WPR replay because it lacked the SEC2 bootstrap loader and its
+metadata. The extractor now includes those two original records. It
+preserves the original 10 records byte for byte and still checks the
+source NVIDIA 580.178.04 object's SHA-256. A fresh extraction and
+`--check` produced a 12-record, 135832-byte pack with SHA-256
+`41fcdb551194ee3dfd65232737da81176fc77aa3962a4509d52b6e9b80806739`.
+Both this pack and the 26-record archival pack passed the replay.
+The installed firmware was left in place.
+
+The replay accepts the signed GP104 SEC2 result and retains the WPR and
+scratch reservation. It verifies FECS and GPCCS records in the saved
+graphics image. A hardware transport for the private reservation and
+FECS bootstrap is still pending. On GP100, the owned-attempt test pins
+the board ROM, repeats preflight on the same lease and distinguishes a
+confirmed POST from the measured stock capacity checkpoint, CSTATUS
+0x209. Its transport remains simulated.
+
+Source `9a8f000` matches the tested local tree at `b0fb67a`. The build
+passed 1,335 Rust tests, with 152 ignored, plus the separate GP104
+archival replay and the GP100 owner and PIO suites (16 and 13 tests).
+The kernel module and UVM bridge checks passed. The main module SHA-256
+was `3265b28db485c6858102002ffce9943450a6afe550823c35c133e7bc61cabdea`.
+No physical GPU run was performed for this update.
