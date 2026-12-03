@@ -535,14 +535,17 @@ class StageOnlyTests(unittest.TestCase):
 
     def test_pmu_preserve_acr_reports_bind_failure_snapshot(self):
         token = "fresh-stock-bind-failure"
-        note = f"nvidia_rs {guest.BDF}: bringup note 4c470413 008ed03d"
+        notes = tuple(f"nvidia_rs {guest.BDF}: bringup note {word}" for word in (
+            "4c470413 008ed03d", "4c470421 0000000c", "4c470430 008e003f",
+        ))
         terminal = self.terminal.replace("stage=5 rc=-95", "stage=19 rc=-5").replace(
             "acr=scratch-unregistered", "acr=retained"
         )
         with patch("builtins.print") as emit, self.assertRaises(guest.AttemptUnconfirmed):
-            guest.validate_stage_log("\n".join((token, note, terminal)), token,
+            guest.validate_stage_log("\n".join((token, *notes, terminal)), token,
                                      expected_range=(8136, 8144), signed=True, pmu_preserve=True)
-        emit.assert_any_call(f"P104_SAME_OWNER_PMU_BIND_LOG {note}", flush=True)
+        for note in notes:
+            emit.assert_any_call(f"P104_SAME_OWNER_PMU_BIND_LOG {note}", flush=True)
 
     def test_pmu_fbq_guest_cli_passes_only_the_selected_opt_in(self):
         for mode, option, verdict in (

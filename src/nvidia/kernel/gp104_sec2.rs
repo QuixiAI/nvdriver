@@ -539,6 +539,18 @@ fn note_preserved_bind_failure(io: &mut FecsIo<'_>, pci: *mut c_void, instance: 
 }
 
 #[inline(never)]
+fn note_pre_ack_sample(pci: *mut c_void, sample: &gp104_pmu_bind::PreAckSample) {
+    note(pci, 0x4c47_0420, sample.cause as u32);
+    note(pci, 0x4c47_0421, sample.failed);
+    note(pci, 0x4c47_0422, sample.attempted);
+    note(pci, 0x4c47_0423, sample.valid);
+    note(pci, 0x4c47_0424, sample.missing);
+    for (index, value) in sample.values.iter().copied().enumerate() {
+        note(pci, 0x4c47_0425 + index as u32, value);
+    }
+}
+
+#[inline(never)]
 fn bind_private_pmu(
     io: &mut FecsIo<'_>,
     hold: &mut Retained,
@@ -648,6 +660,9 @@ fn bind_private_pmu(
     .map_err(|error| {
         note(pci, 0x4c47_03b3, error.stage as u32);
         note(pci, 0x4c47_03b4, error.status.0);
+        if let Some(sample) = &error.pre_ack {
+            note_pre_ack_sample(pci, sample);
+        }
         if policy == gp104_pmu_bind::ResetPolicy::PreserveAcrState {
             note_preserved_bind_failure(io, pci, place.instance());
         }

@@ -326,7 +326,7 @@ fn halted_alias_requires_reset_readbacks_scrub_completion_and_plain_halt() {
         let mut waited = 0;
         assert_eq!(
             bind(&mut io, place, ResetPolicy::Existing, |us| waited += us, None),
-            Err(Failure { stage: Stage::Reset, status })
+            Err(Failure { stage: Stage::Reset, status, pre_ack: None })
         );
         assert!(waited <= 10 * (POLLS as u32 + 1));
         assert!(io.writes.iter().all(|&(reg, _)| reg == pmu::ENGINE_RESET));
@@ -686,4 +686,86 @@ fn reset_free_gp104_waits_for_staggered_request_before_ack() {
             assert!(writes.contains(&(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)));
         }
     }
+}
+
+struct SecondCheckFault {
+    device: Device,
+    fault: Option<(u32, Result<u32, NvStatus>)>,
+    persist: bool,
+    instance_written: bool,
+    armed: bool,
+}
+
+impl RegisterIo for SecondCheckFault {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.armed {
+            if let Some((register, value)) = self.fault {
+                if register == offset {
+                    self.fault = None;
+                    if let (true, Ok(raw)) = (self.persist, value) {
+                        self.device.regs.insert(register, raw);
+                    }
+                    return value;
+                }
+            }
+        } else if self.instance_written && offset == pmu::BIND_STATE {
+            self.armed = true;
+        }
+        self.device.read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.instance_written |= offset == pmu::INSTANCE;
+        self.device.write32(offset, value)
+    }
+}
+
+#[test]
+fn reset_free_gp104_records_actual_second_check_failure_without_rereading() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    let transport = NvStatus(0x55);
+    for (field, value, cause, attempted, valid) in [
+        (AckField::Control, Ok(0x10), PreAckCause::Predicate, 0x001, 0x001),
+        (AckField::Idle, Ok(0xbadf_1301), PreAckCause::Unavailable, 0x00f, 0x007),
+        (AckField::Request, Ok(place.instance() + 1), PreAckCause::Predicate, 0x3ff, 0x3ff),
+        (AckField::Done, Err(transport), PreAckCause::Transport, 0x7ff, 0x3ff),
+        (AckField::State, Ok(0x008e_003f), PreAckCause::Predicate, 0xfff, 0xfff),
+    ] {
+        let mut device = acr_stopped_device();
+        device.stock_pending_instance = true;
+        let register = ACK_REGS[field as usize];
+        let mut io = SecondCheckFault {
+            device, fault: Some((register, value)), persist: false,
+            instance_written: false, armed: false,
+        };
+        let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
+            .unwrap_err();
+        assert_eq!(error.stage, Stage::StockBeforeAck);
+        assert_eq!(error.status, value.err().unwrap_or(pmu::INVALID_STATE));
+        let sample = error.pre_ack.unwrap();
+        assert_eq!((sample.cause, sample.failed), (cause, field as u32 + 1));
+        assert_eq!((sample.attempted, sample.valid), (attempted, valid));
+        assert_eq!(sample.values[field as usize], value.unwrap_or(u32::MAX));
+        assert_ne!(io.read32(register), value, "a later read cannot recover the failing value");
+        assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
+    }
+}
+
+#[test]
+fn reset_free_gp104_returns_last_incomplete_second_check_on_request_timeout() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    let mut device = acr_stopped_device();
+    device.stock_pending_instance = true;
+    let mut io = SecondCheckFault {
+        device, fault: Some((PMU_CTX_REQUEST, Ok(0))), persist: true,
+        instance_written: false, armed: false,
+    };
+    let error = bind(&mut io, place, ResetPolicy::PreserveAcrState, |_| {}, None)
+        .unwrap_err();
+    assert_eq!((error.stage, error.status), (Stage::StockWaitRequest, pmu::TIMEOUT));
+    let sample = error.pre_ack.unwrap();
+    assert_eq!((sample.cause, sample.failed, sample.missing), (PreAckCause::Incomplete, 0, 1));
+    assert_eq!((sample.attempted, sample.valid), (0xfff, 0xfff));
+    assert_eq!(sample.values[AckField::Request as usize], 0);
+    assert!(!io.device.writes.iter().any(|&(reg, _)| reg == pmu::CTXACK));
 }

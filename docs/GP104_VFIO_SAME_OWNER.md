@@ -827,3 +827,30 @@ observed IDLESTATE bit 0 is permitted during this interval.
 Admission, pre-clear completion, and final readback still
 require IDLESTATE zero, and completion still requires exact
 unflagged INSTANCE and attached readbacks. No START is issued.
+
+### Actual second pre-ACK readback
+
+The physical `8b24abd` run stopped at substage 13, status `0x40`.
+The later snapshot in `p104-bind-staggered-8b24abd/serial.log`,
+lines 679–695, cannot identify the original failing read. The new
+receipt records values returned by the second validation itself,
+including short-circuiting. It does not reread registers for this
+receipt or print while checking. The later `4c470410..41f` snapshot
+remains independent. The stock trace at 596190–596192 shows one
+BIND_DONE read, one BIND_STATE read, then ACK 2. This candidate keeps
+both private validations and all owner and preservation checks.
+
+| Note | Meaning |
+| --- | --- |
+| `4c470420` | Cause: 0 incomplete, 1 transport error, 2 unavailable raw word, 3 predicate mismatch |
+| `4c470421` | Failed predicate/read, one-based field index, or zero when incomplete |
+| `4c470422`, `4c470423` | Attempted and valid masks, ordered like the fields below |
+| `4c470424` | Incomplete mask: bit 0 missing owned request, bit 1 missing context IRQ, bit 2 phase 5 not yet observed |
+| `4c470425..430` | CPUCTL, SCTL, BOOTVEC, IDLESTATE, DMACTL, ENGINE_RESET, request, attached, INSTANCE, IRQ, BIND_DONE, BIND_STATE |
+
+An unavailable raw word is preserved. Unattempted fields and
+transport errors use all ones and are distinguished by the cause
+and masks. A hard error during the second pass emits the failing
+receipt. A request wait timeout can emit the most recent incomplete
+second pass. A complete second pass allows the existing ACK and
+leaves no failure receipt.

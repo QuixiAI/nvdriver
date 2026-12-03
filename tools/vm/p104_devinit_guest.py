@@ -273,7 +273,7 @@ def pmu_bind_notes(messages, *, residency=False, failure=False):
     if residency:
         codes += "|4c47040[0-7]"
     if failure:
-        codes += "|4c47041[0-9a-f]"
+        codes += "|4c4704[12][0-9a-f]|4c470430"
     pattern = re.compile(rf"nvidia_rs {re.escape(BDF)}: bringup note ({codes})(?: (.*))?")
     for i, message in enumerate(messages):
         if match := pattern.fullmatch(message):
