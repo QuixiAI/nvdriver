@@ -1227,3 +1227,43 @@ Serial SHA-256
 `75e80089c4ac8981e47f1be946db9a6e9f66f337df8ac21bcceaa40da308abbd`.
 After each isolated VFIO run, both cards returned to NVIDIA
 580.178.04 without a host reboot.
+
+### Cold P100 reference with NVIDIA 580.178.04
+
+A physical P100 passed CUDA primary context creation and exact verification
+of a 4,096-byte device-to-host transfer in a one-vCPU Q35 VFIO guest.
+POST and CSTATUS were both zero immediately before module load and
+immediately before CUDA. After CUDA they were `0x2` and `0x209`.
+The first run timed out during serial trace export. A second cold run
+completed using a private guest export directory and recorded zero trace
+drops, overruns or commit overruns.
+
+The stock trace shows two PMU launches with BOOTVEC `0x10000`,
+CPUCTL `0x10 -> 0x12`, and identical 128-word IMEM uploads at
+IMEMC `0x0100be00`. The two 21-word DMEM uploads differ. The first
+launch reached HALTED before POST became `0x2`. The second reached
+`0x50` with both mailboxes zero before CSTATUS became `0x209`.
+A later launch used a 12-word DMEM upload and BOOTVEC `0x5e00`
+with no intervening host IMEM upload. These are stock observations.
+The tested nvdriver P100 path still timed out waiting for Falcon HALTED.
+
+Compressed trace SHA-256:
+`ffb7dc03ab974d54de3a997a9bcb7a2a461886b6cb080daad6448986945d24d3`.
+
+### Physical P104 reads at the pre-ACK refusal
+
+The isolated `54bcf801` build captured the failing reads in the
+pre-ACK guard itself. Predicate 3 failed on field 4 (IDLESTATE).
+Attempted and valid masks were each `0x0f`. CPUCTL was `0x50`,
+SCTL `0x7021`, BOOTVEC `0x5e00`, and IDLESTATE `0x81`.
+A later sample showed IDLESTATE `0x1`. The run stopped before ACK,
+PMU start, or CUDA. This establishes which read caused the refusal.
+The effect of accepting that transient remains to be tested.
+
+Module SHA-256:
+`260dd21f8899cf0bd7ed48ad04feefcf15f931eed4337d7407b1f66e13724b6d`.
+Serial SHA-256:
+`9c2d671ad52a8c2d5f0ad08c353c3a0524f8cae360ff35c9ad8033448f2a2469`.
+
+Both physical cards returned to NVIDIA 580.178.04 without a host reboot.
+Neither result establishes model inference under nvdriver.
