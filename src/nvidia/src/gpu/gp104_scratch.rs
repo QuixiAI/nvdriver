@@ -32,6 +32,7 @@ pub enum Phase {
     Captured,
     NeedsRestore,
     Staged,
+    Protected,
     Quarantined,
     Restored,
 }
@@ -115,6 +116,14 @@ impl<Owner, S: DerefMut<Target = [u32]>> Scratch<Owner, S> {
         io.matches_owner(owner)
     }
 
+    pub(super) fn retain_protected(&mut self) {
+        self.phase = Phase::Protected;
+    }
+
+    pub(super) fn protection_cleared(&mut self) {
+        self.phase = Phase::NeedsRestore;
+    }
+
     pub(super) fn quarantine(&mut self) {
         self.phase = Phase::Quarantined;
     }
@@ -141,6 +150,9 @@ impl<Owner, S: DerefMut<Target = [u32]>> Scratch<Owner, S> {
     /// A failed proof, write, or readback leaves the transaction quarantined.
     /// Recovery may retry, including rechecking detachment on every attempt.
     pub fn restore(&mut self, io: &mut impl ScratchIo<Owner>) -> Result<(), Error> {
+        if self.phase == Phase::Protected {
+            return Err(Error::InvalidPhase(self.phase));
+        }
         if self.phase.can_release() {
             return Ok(());
         }

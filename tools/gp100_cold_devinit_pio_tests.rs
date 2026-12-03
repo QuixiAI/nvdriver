@@ -11,6 +11,7 @@ use gp100_cold_devinit_pio::{Backend, Error, FakeRegisterIo, PMU_BASE};
 #[derive(Default)]
 struct Fake {
     values: std::collections::BTreeMap<u32, u32>,
+    reads: Vec<u32>,
     bad_readback: Option<u32>,
     scrub_busy: bool,
     fail: Option<u32>,
@@ -19,6 +20,7 @@ struct Fake {
 impl FakeRegisterIo for Fake {
     type Error = u32;
     fn read32(&mut self, register: u32) -> Result<u32, u32> {
+        self.reads.push(register);
         if self.fail == Some(register) {
             return Err(register);
         }
@@ -109,4 +111,14 @@ fn address_overflow_is_fail_closed() {
             address: u32::MAX - 3
         })
     );
+}
+
+#[test]
+fn pio_upload_does_not_invent_data_port_readback() {
+    let mut backend = Backend::fake_only(Fake::default());
+    backend.write_imem_word(0, 0x1122_3344, false).unwrap();
+    backend.write_dmem_word(0, 0x5566_7788).unwrap();
+    let fake = backend.into_inner();
+    assert!(!fake.reads.contains(&(PMU_BASE + 0x184)));
+    assert!(!fake.reads.contains(&(PMU_BASE + 0x1c4)));
 }

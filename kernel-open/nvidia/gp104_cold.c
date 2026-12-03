@@ -317,7 +317,7 @@ enum gp104_probe_checkpoint {
     GP104_INSPECT = 2,
     GP104_EXECUTE = 3,
     GP104_POST_READBACK = 4,
-    GP104_WPR_UNPROVEN = 5,
+    GP104_SCRATCH_UNREGISTERED = 5,
     GP104_PCI_LOST = 6,
 };
 
@@ -482,21 +482,24 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
     if (!error) {
         error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
         if (!error) {
-            /* The existing scratch/WPR transaction is not yet attached to
-             * this owner. Report a POST-only stop, with BME still clear.
+            /* This probe owns PCI BAR0 only. GP104 scratch registration
+             * requires a GPU generation and a clean RM/UVM owner. Do not
+             * substitute the mere presence of this PCI lease for either.
              */
-            s->checkpoint = GP104_WPR_UNPROVEN;
+            s->checkpoint = GP104_SCRATCH_UNREGISTERED;
             error = -EOPNOTSUPP;
         }
     }
     dev_info(&pdev->dev,
              "same-owner DEVINIT stage=%u rc=%d owner=%u phase=%u consumed=%u "
              "core_error=%u io=%d last_write=%06x fb=%08x "
-             "sample=%u pci_quiet=%u post=%08x cstatus=%08x mailbox=%08x runtime=blocked\n",
+             "sample=%u pci_quiet=%u post=%08x cstatus=%08x mailbox=%08x acr=%s runtime=blocked\n",
              s->checkpoint, error, s->owner.phase, s->io.phase, s->io.consumed,
              s->outcome.error, s->io.transport_error, s->io.last_write_reg,
              s->outcome.fb_raw, s->post_sampled, s->last_post.pci_quiet,
-             s->last_post.post, s->last_post.cstatus, s->last_post.mailbox);
+             s->last_post.post, s->last_post.cstatus, s->last_post.mailbox,
+             s->checkpoint == GP104_SCRATCH_UNREGISTERED ?
+             "scratch-unregistered" : "not-attempted");
     kvfree(s->rom);
     s->rom = NULL;
     /* Returning a probe error here would release PCI core ownership. */

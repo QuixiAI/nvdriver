@@ -246,3 +246,74 @@ The gate neither asks for FECS nor grants runtime admission.
     cargo test --offline -p nv-rs-core gp104
     python3 tests/offline/gp104_preflight_fixture.py
     make modules
+
+## Keep signed ACR active until its separate teardown
+
+The archived proprietary load leaf is now in
+[gp104_sec2_bound.rs](../src/nvidia/src/gpu/gp104_sec2_bound.rs).
+Its source is probe_gp104_sec2_hs and gp104_run_bound_hs from the
+local capture tree over 712c63ec. The corresponding source blobs
+are fac7bfb39a985e546c1dfa45abb85c674056a8d8 and
+24708c8f4aff97e9b850fbfe6815c71b6b961b84. The leaf prepares the
+signed HS image and descriptor, decodes the SEC2 bootloader,
+requires the exact already-bound instance, and preserves the
+archived pending mailbox and bounded halt wait. It does not claim
+to create the SEC2 tables, flush them, bind the instance or retire
+the protected region. The old capture did those operations in
+separate layers. The archive replay supplies a verified POST
+sample, an explicitly modeled registered scratch, the saved
+proprietary pack and WPR bytes, and a fake already-bound SEC2
+transport.
+
+The standalone load-acceptance handle records observed SEC2 and
+WPR completion and keeps the scratch in the Protected phase. A
+plain scratch restore refuses that phase. A caller may retain the
+handle with WPR active. Signed retirement is a separate operation.
+Missing retirement support reports ACR stage 7 with -EOPNOTSUPP
+from the transport; a still-protected range after a reported
+success fails at ACR stage 8. An unavailable FECS provider is
+reported separately as ACR stage 12, BootstrapUnavailable. No
+successful unload is required for the accepted hold state.
+
+Nouveau v6.8 leaves verified WPR active for Falcon bootstrap and
+requests the separate signed unload at teardown. On GP104 the
+signed load uses SEC2 and the signed unload uses PMU. Its 0x1d
+value is the expected mailbox0 **read after HALTED** for GP104
+unload. It is not a value to send to firmware or apply to
+proprietary SEC2 load. A future adapter must still verify that
+WPR is disabled and every scratch reference is detached.
+[Nouveau GP104 ACR](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c#L167-L252),
+[Nouveau ACR lifecycle](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/subdev/acr/base.c#L70-L182),
+[Nouveau mailbox check](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/falcon/gm200.c#L205-L231).
+
+The Next firmware package 20260319.git217ca6e4-0ubuntu1.1 contains
+GP104 aliases to the GP102 unload files. After resolving the links
+and decompressing offline, unload_bl is 1280 bytes with SHA256
+dcee20bfa564da6a8fadc21dd9e0087d45f630b8b18f8e296954a3b8f0e28173
+and ucode_unload is 3328 bytes with SHA256
+1f139e5ada193fc191ed9a235a53901076d0008f3ea15ab7ca66d33748ea6a03.
+These are independent of the proprietary gp10x pack and were
+verified as files only. No PMU unload transport is registered.
+
+The archived GP104 WPR image is identical to the separate stock
+emulator image (811008 bytes, SHA256
+adebb10f68e695a6bfe28a9ac220a2fde2ba030fa811fd28edf3a28a9763778f).
+The replay checks bounded FECS/GPCCS LSB and code/data entries
+under SEC2 bootstrap ownership. This establishes their presence in
+those archive bytes. Runtime FECS still requires proof that those
+same payloads were staged on the real owner, that all scratch
+issuers remain excluded for the full runtime, and that the GP104
+bootstrap path is connected and verified.
+
+The actual same-owner PCI probe still deliberately stops after
+POST with stage 5, rc=-EOPNOTSUPP and acr=scratch-unregistered.
+At this point it holds an exclusive PCI BAR0 lease, before a Rust
+GPU generation or an RM inventory row exists. gp104_preflight
+registers only on a GpuLease after acquiring the RM node and
+checking clean RM/UVM/PMA state. Creating ordinary public RM/UVM
+nodes just to satisfy that API would invalidate the isolation
+contract. The next live adapter must establish a private
+registered reservation under that owner while keeping issuance
+and activation closed. It also needs the archive's verified
+GP104 scratch table build, flush and bind transport. Neither the
+offline archive nor the PCI token substitutes for those proofs.

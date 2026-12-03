@@ -1,0 +1,256 @@
+#[path = "../src/nvidia/src/gpu/gp100_cold_devinit.rs"]
+mod gp100_cold_devinit;
+#[path = "../src/nvidia/src/gpu/gp100_vbios_devinit.rs"]
+mod gp100_vbios_devinit;
+#[path = "../src/nvidia/src/gpu/gp100_vfio_devinit.rs"]
+mod gp100_vfio_devinit;
+use gp100_cold_devinit::{Phase, Transport};
+use gp100_vfio_devinit::*;
+
+struct Fake {
+    prom: Box<[u8; PROM_BYTES]>,
+    digest: [u8; 32],
+    id: Identity,
+    owner: bool,
+    dma: bool,
+    samples: std::vec::Vec<PhysicalState>,
+    writes: u32,
+    fail: bool,
+    dmem: std::collections::BTreeMap<u32, u32>,
+}
+impl Fake {
+    fn new(prom: Box<[u8; PROM_BYTES]>) -> Self {
+        Self {
+            prom,
+            digest: EXPECTED_PROM_SHA256,
+            id: Identity {
+                vendor: 0x10de,
+                device: 0x15f8,
+                subsystem_vendor: 0x10de,
+                subsystem_device: 0x118f,
+            },
+            owner: true,
+            dma: false,
+            samples: vec![
+                PhysicalState {
+                    boot0: 0x130000a1,
+                    post_status: 0,
+                    cstatus: 0
+                };
+                2
+            ],
+            writes: 0,
+            fail: false,
+            dmem: Default::default(),
+        }
+    }
+}
+impl Transport for Fake {
+    type Error = u32;
+    fn phase(&mut self, _: Phase) {}
+    fn reset_pmu(&mut self) -> Result<(), u32> {
+        self.writes += 1;
+        if self.fail {
+            Err(77)
+        } else {
+            Ok(())
+        }
+    }
+    fn write_imem_word(&mut self, _: u32, _: u32, _: bool) -> Result<(), u32> {
+        self.writes += 1;
+        Ok(())
+    }
+    fn write_dmem_word(&mut self, a: u32, v: u32) -> Result<(), u32> {
+        self.writes += 1;
+        self.dmem.insert(a, v);
+        Ok(())
+    }
+    fn read_dmem_word(&mut self, a: u32) -> Result<u32, u32> {
+        Ok(*self.dmem.get(&a).unwrap_or(&match a {
+            0x54 => 0x100,
+            0x108 => 0x200,
+            0x110 => 0x300,
+            _ => 0,
+        }))
+    }
+    fn write_devinit_status(&mut self, _: u32) -> Result<(), u32> {
+        self.writes += 1;
+        Ok(())
+    }
+    fn read_devinit_status(&mut self) -> Result<u32, u32> {
+        Ok(0x2000)
+    }
+    fn execute(&mut self, _: u32) -> Result<(), u32> {
+        self.writes += 1;
+        Ok(())
+    }
+    fn wait_one_ms(&mut self) -> Result<(), u32> {
+        Ok(())
+    }
+}
+impl OwnedBar0Transport for Fake {
+    fn identity(&mut self) -> Result<Identity, u32> {
+        Ok(self.id)
+    }
+    fn owner_live(&mut self) -> bool {
+        self.owner
+    }
+    fn dma_active(&mut self) -> bool {
+        self.dma
+    }
+    fn read_prom(&mut self, d: &mut [u8; PROM_BYTES]) -> Result<(), u32> {
+        d.copy_from_slice(self.prom.as_ref());
+        Ok(())
+    }
+    fn prom_sha256(&mut self, saved: &[u8; PROM_BYTES]) -> Result<[u8; 32], u32> {
+        if saved != self.prom.as_ref() {
+            return Err(89);
+        }
+        Ok(self.digest)
+    }
+    fn physical_state(&mut self) -> Result<PhysicalState, u32> {
+        if self.samples.is_empty() {
+            Err(88)
+        } else {
+            Ok(self.samples.remove(0))
+        }
+    }
+}
+fn rom() -> Box<[u8; PROM_BYTES]> {
+    std::fs::read(std::env::var("GP100_PROM").unwrap())
+        .unwrap()
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .unwrap()
+}
+
+#[test]
+fn inspect_is_read_only() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut a = Attempt::new(Fake::new(rom()));
+    assert_eq!(a.inspect(&mut s).unwrap().prom_sha256, EXPECTED_PROM_SHA256);
+    assert_eq!(a.transport().writes, 0);
+    assert_eq!(a.state(), State::Inspected);
+    assert!(a.into_clean_transport().is_ok())
+}
+#[test]
+fn exact_opt_in_required() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut a = Attempt::new(Fake::new(rom()));
+    assert_eq!(a.run_once("wrong", &mut s).unwrap_err().code(), 1002);
+    assert_eq!(a.transport().writes, 0);
+    assert!(a.into_clean_transport().is_ok())
+}
+#[test]
+fn dma_refused_before_write() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.dma = true;
+    let mut a = Attempt::new(f);
+    assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1004);
+    assert_eq!(a.transport().writes, 0);
+    assert_eq!(a.state(), State::Refused)
+}
+#[test]
+fn first_write_error_quarantines() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.fail = true;
+    let mut a = Attempt::new(f);
+    assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1100);
+    assert_eq!(a.state(), State::Quarantined);
+    assert!(a.into_clean_transport().is_err())
+}
+#[test]
+fn complete_holds_and_matches_measured_stock_cstatus() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.samples.extend_from_slice(
+        &[PhysicalState {
+            boot0: 0x130000a1,
+            post_status: 2,
+            cstatus: 0x209,
+        }; 2],
+    );
+    let mut a = Attempt::new(f);
+    let c = a.run_once(OPT_IN_TOKEN, &mut s).unwrap();
+    assert_eq!(c.physical.cstatus, 0x209);
+    assert!(c.post_confirmed);
+    assert_eq!(c.expected_cstatus, 0x209);
+    assert!(c.cstatus_matches_stock_checkpoint);
+    assert!(c.memory_ready);
+    assert_eq!(a.state(), State::CompleteHeld);
+    assert!(a.into_clean_transport().is_err())
+}
+
+#[test]
+fn different_raw_cstatus_is_retained_but_not_memory_ready() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.samples.extend_from_slice(
+        &[PhysicalState {
+            boot0: 0x130000a1,
+            post_status: 2,
+            cstatus: 0x208,
+        }; 2],
+    );
+    let mut a = Attempt::new(f);
+    let c = a.run_once(OPT_IN_TOKEN, &mut s).unwrap();
+    assert!(c.post_confirmed);
+    assert!(!c.cstatus_matches_stock_checkpoint);
+    assert!(!c.memory_ready);
+    assert_eq!(a.state(), State::CompleteHeld);
+    assert!(a.into_clean_transport().is_err());
+}
+
+#[test]
+fn inspected_can_repeat_full_preflight_then_consume_once() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.samples.extend_from_slice(
+        &[PhysicalState {
+            boot0: 0x130000a1,
+            post_status: 0,
+            cstatus: 0,
+        }; 2],
+    );
+    f.samples.extend_from_slice(
+        &[PhysicalState {
+            boot0: 0x130000a1,
+            post_status: 2,
+            cstatus: 0x209,
+        }; 2],
+    );
+    let mut a = Attempt::new(f);
+    a.inspect(&mut s).unwrap();
+    let c = a.run_once(OPT_IN_TOKEN, &mut s).unwrap();
+    assert!(c.memory_ready);
+    assert_eq!(a.state(), State::CompleteHeld);
+    assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1001);
+}
+#[test]
+fn absent_physical_post_quarantines() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.samples.extend_from_slice(
+        &[PhysicalState {
+            boot0: 0x130000a1,
+            post_status: 0,
+            cstatus: 0,
+        }; 2],
+    );
+    let mut a = Attempt::new(f);
+    assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1201);
+    assert_eq!(a.state(), State::Quarantined)
+}
+#[test]
+fn wrong_prom_refused_without_write() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.prom[0] ^= 1;
+    f.digest = [0; 32];
+    let mut a = Attempt::new(f);
+    assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1007);
+    assert_eq!(a.transport().writes, 0)
+}

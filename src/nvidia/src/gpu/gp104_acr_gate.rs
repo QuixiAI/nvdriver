@@ -92,6 +92,7 @@ pub enum Stage {
     VerifyDetach = 9,
     RestoreScratch = 10,
     VerifyRelease = 11,
+    FecsAdmission = 12,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,6 +107,7 @@ pub enum Cause {
     WprInvalid,
     WprProtection,
     Scratch(gp104_scratch::Error),
+    BootstrapUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,7 +162,7 @@ impl Layout {
             )
     }
 
-    fn instance_word(self) -> u32 {
+    pub(super) fn instance_word(self) -> u32 {
         (self.sec2_instance >> 12) as u32 | SEC2_INSTANCE_VRAM
     }
 }
@@ -235,12 +237,92 @@ fn require_reservation<Owner>(
     Ok(())
 }
 
-fn load_and_retire<Owner, S: DerefMut<Target = [u32]>>(
+fn require_loaded_sec2<Owner>(
+    io: &mut impl AcrIo<Owner>,
+    layout: Layout,
+    stage: Stage,
+) -> Result<Sec2, Failure> {
+    let sec2 = stage.io(io.sec2())?;
+    // The verified GP104 capture used the exact HALTED readback and two
+    // zero mailboxes. A stale HALTED read alone cannot establish completion.
+    if sec2.cpuctl != SEC2_HALTED
+        || sec2.mailbox0 != 0
+        || sec2.mailbox1 != 0
+        || sec2.instance != layout.instance_word()
+        || !sane_word(sec2.context_state)
+        || sec2.context_state & SEC2_CONTEXT_BUSY != 0
+    {
+        return Err(stage.fail(Cause::Sec2(sec2)));
+    }
+    Ok(sec2)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AcceptedLoad {
+    pub sec2: Sec2,
+    pub wpr: Range,
+    pub fecs_block: Failure,
+}
+
+/// Keeps the accepted, still protected image on the same scratch transaction.
+/// Dropping the handle leaves the scratch protected. Retirement consumes
+/// the handle and may release the scratch only after all detach checks.
+#[must_use]
+pub struct HeldAcr<'a, Owner, S> {
+    scratch: &'a mut Scratch<Owner, S>,
+    plan: Plan,
+    layout: Layout,
+    accepted: AcceptedLoad,
+}
+
+impl<Owner, S: DerefMut<Target = [u32]>> HeldAcr<'_, Owner, S> {
+    pub fn accepted(&self) -> AcceptedLoad {
+        self.accepted
+    }
+
+    pub fn retire(self, io: &mut impl AcrIo<Owner>) -> Result<(), Failure> {
+        let result = retire(self.scratch, self.plan, self.layout, io);
+        if result.is_err() {
+            self.scratch.quarantine();
+        }
+        result
+    }
+}
+
+/// Confirm the signed load and keep its active WPR and backing intact.
+pub fn accept_load<'a, Owner, S: DerefMut<Target = [u32]>>(
+    scratch: &'a mut Scratch<Owner, S>,
+    plan: Plan,
+    layout: Layout,
+    io: &mut impl AcrIo<Owner>,
+) -> Result<HeldAcr<'a, Owner, S>, Failure> {
+    if scratch.phase() != Phase::Staged {
+        return Err(Stage::Admission.fail(Cause::ScratchPhase(scratch.phase())));
+    }
+    let accepted = match load(scratch, plan, layout, io) {
+        Ok(accepted) => accepted,
+        Err(failure) => {
+            scratch.quarantine();
+            return Err(failure);
+        }
+    };
+    // Signed Load leaves the WPR live. Retain the backing for bootstrap
+    // or teardown, independently of whether retirement is available.
+    scratch.retain_protected();
+    Ok(HeldAcr {
+        scratch,
+        plan,
+        layout,
+        accepted,
+    })
+}
+
+fn load<Owner, S: DerefMut<Target = [u32]>>(
     scratch: &mut Scratch<Owner, S>,
     plan: Plan,
     layout: Layout,
     io: &mut impl AcrIo<Owner>,
-) -> Result<(), Failure> {
+) -> Result<AcceptedLoad, Failure> {
     use Stage::*;
 
     check_owner(scratch, io, Admission)?;
@@ -260,23 +342,32 @@ fn load_and_retire<Owner, S: DerefMut<Target = [u32]>>(
         return Err(Sec2Load.fail(Cause::FirmwareStatus(status)));
     }
     check_owner(scratch, io, Sec2Completion)?;
-    let sec2 = Sec2Completion.io(io.sec2())?;
-    // The verified GP104 capture used the exact HALTED readback and two
-    // zero mailboxes. A stale HALTED read alone cannot establish completion.
-    if sec2.cpuctl != SEC2_HALTED
-        || sec2.mailbox0 != 0
-        || sec2.mailbox1 != 0
-        || sec2.instance != layout.instance_word()
-        || !sane_word(sec2.context_state)
-        || sec2.context_state & SEC2_CONTEXT_BUSY != 0
-    {
-        return Err(Sec2Completion.fail(Cause::Sec2(sec2)));
-    }
+    let sec2 = require_loaded_sec2(io, layout, Sec2Completion)?;
     if stable_wpr(io, WprAfterLoad)? != [Some(layout.wpr), None] {
         return Err(WprAfterLoad.fail(Cause::WprProtection));
     }
 
+    Ok(AcceptedLoad {
+        sec2,
+        wpr: layout.wpr,
+        fecs_block: FecsAdmission.fail(Cause::BootstrapUnavailable),
+    })
+}
+
+fn retire<Owner, S: DerefMut<Target = [u32]>>(
+    scratch: &mut Scratch<Owner, S>,
+    plan: Plan,
+    layout: Layout,
+    io: &mut impl AcrIo<Owner>,
+) -> Result<(), Failure> {
+    use Stage::*;
+
     check_owner(scratch, io, SignedRetirement)?;
+    require_reservation(io, plan, SignedRetirement)?;
+    require_loaded_sec2(io, layout, SignedRetirement)?;
+    if stable_wpr(io, SignedRetirement)? != [Some(layout.wpr), None] {
+        return Err(SignedRetirement.fail(Cause::WprProtection));
+    }
     SignedRetirement.io(io.retire_signed(layout))?;
     check_owner(scratch, io, WprAfterRetirement)?;
     if stable_wpr(io, WprAfterRetirement)? != [None, None] {
@@ -285,6 +376,7 @@ fn load_and_retire<Owner, S: DerefMut<Target = [u32]>>(
     check_owner(scratch, io, VerifyDetach)?;
     require_reservation(io, plan, VerifyDetach)?;
     require_sec2_detached(io, VerifyDetach)?;
+    scratch.protection_cleared();
     scratch
         .restore(io)
         .map_err(|error| RestoreScratch.fail(Cause::Scratch(error)))?;
@@ -308,14 +400,7 @@ pub fn accept_and_retire<Owner, S: DerefMut<Target = [u32]>>(
     layout: Layout,
     io: &mut impl AcrIo<Owner>,
 ) -> Result<(), Failure> {
-    if scratch.phase() != Phase::Staged {
-        return Err(Stage::Admission.fail(Cause::ScratchPhase(scratch.phase())));
-    }
-    let result = load_and_retire(scratch, plan, layout, io);
-    if result.is_err() {
-        scratch.quarantine();
-    }
-    result
+    accept_load(scratch, plan, layout, io)?.retire(io)
 }
 
 #[cfg(test)]

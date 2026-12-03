@@ -2,6 +2,14 @@
 extern crate std;
 
 use super::*;
+use crate::gpu::{
+    firmware_pack::Pack,
+    firmware_unpack::Workspace,
+    gp104_sec2_bound::{self as bound, tests::ReplayRegs, PreparedHs},
+    lsf_entry::AllocationRequest,
+    lsf_image::Signature,
+    wpr_blob,
+};
 use std::{boxed::Box, vec};
 
 const PUBLISHED_WPR: [u32; 4] = [0x01fc_d002, 0x01fc_dc03, 0x1fff_fe04, 0x0000_0005];
@@ -14,7 +22,8 @@ const DETACHED: Sec2 = Sec2 {
     context_state: 0,
 };
 
-struct Model {
+struct Model<'a> {
+    firmware: Option<&'a PreparedHs<'a>>,
     owner: u64,
     scratch: Range,
     memory: Box<[u32]>,
@@ -42,13 +51,14 @@ struct Model {
     lose_reservation_during_retire: bool,
 }
 
-impl Model {
+impl Model<'_> {
     fn new(plan: Plan, layout: Layout) -> Self {
         let scratch = Range {
             start: layout.wpr.start,
             end: layout.sec2_tables.end,
         };
         Self {
+            firmware: None,
             owner: 17,
             scratch,
             memory: vec![0x1234_abcd; ((scratch.end - scratch.start) / 4) as usize]
@@ -95,7 +105,7 @@ impl Model {
     }
 }
 
-impl ScratchIo<u64> for Model {
+impl ScratchIo<u64> for Model<'_> {
     fn matches_owner(&self, owner: &u64) -> bool {
         self.owner == *owner
     }
@@ -128,7 +138,7 @@ impl ScratchIo<u64> for Model {
     }
 }
 
-impl AcrIo<u64> for Model {
+impl AcrIo<u64> for Model<'_> {
     fn admission(&mut self, reservation: Range) -> Result<Admission, i32> {
         assert!(inside(self.scratch, reservation));
         Ok(self.admitted)
@@ -165,6 +175,12 @@ impl AcrIo<u64> for Model {
     fn load_signed_sec2(&mut self, layout: Layout) -> Result<u32, i32> {
         assert_eq!(layout, self.layout);
         self.load_calls += 1;
+        if let Some(firmware) = self.firmware {
+            let mut registers = ReplayRegs::new(layout);
+            let result = bound::run_bound(&mut registers, firmware, || true).map_err(|_| -5)?;
+            assert!(registers.started());
+            return Ok(result.0);
+        }
         self.load_status
     }
 
@@ -209,7 +225,7 @@ fn plan() -> Plan {
     .unwrap()
 }
 
-fn fixture() -> (Plan, Model) {
+fn fixture() -> (Plan, Model<'static>) {
     let plan = plan();
     let base = plan.scratch().start;
     let layout = Layout {
@@ -222,7 +238,7 @@ fn fixture() -> (Plan, Model) {
     (plan, Model::new(plan, layout))
 }
 
-fn failure(plan: Plan, model: &mut Model, stage: Stage) -> Cause {
+fn failure(plan: Plan, model: &mut Model<'_>, stage: Stage) -> Cause {
     let mut scratch = model.staged();
     let cause = accept_and_retire(&mut scratch, plan, model.layout, model).unwrap_err();
     assert_eq!(cause.stage, stage);
@@ -258,16 +274,31 @@ fn gp104_gate_restores_owned_scratch_after_verified_retirement() {
 }
 
 #[test]
+fn gp104_load_acceptance_survives_unknown_retirement_without_releasing() {
+    let (plan, mut model) = fixture();
+    let mut scratch = model.staged();
+    let held = accept_load(&mut scratch, plan, model.layout, &mut model).unwrap();
+    let accepted = held.accepted();
+    assert_eq!(accepted.wpr, model.layout.wpr);
+    assert_eq!(accepted.sec2, model.after_sec2);
+    assert_eq!(model.load_calls, 1);
+    assert_eq!(model.retire_calls, 0);
+
+    model.retire_status = Err(-95);
+    assert_eq!(
+        held.retire(&mut model),
+        Err(Stage::SignedRetirement.fail(Cause::Transport(-95)))
+    );
+    assert_eq!(scratch.phase(), Phase::Quarantined);
+    assert_eq!(model.restore_calls, 0);
+    assert!(model.memory.iter().all(|&word| word == 0xa55a_a55a));
+}
+
+#[test]
 fn gp104_published_capture_is_positive_for_load_only() {
     // Primary, shadow, HS and tables derive from notes a1..a6 and d2.
     let plan = plan();
-    let layout = Layout {
-        wpr: range(0x1_fcd0_0000, 0xe0000),
-        shadow: range(0x1_fce0_0000, 0xe0000),
-        hs_image: range(0x1_fcf0_0000, 0x4300),
-        sec2_tables: range(0x1_fcf1_0000, 0x6000),
-        sec2_instance: 0x1_fcf1_5000,
-    };
+    let layout = published_layout();
     assert_eq!(wpr_enabled(layout.wpr), PUBLISHED_WPR);
     assert_eq!(layout.instance_word(), 0x401f_cf15);
     let mut model = Model::new(plan, layout);
@@ -326,7 +357,7 @@ fn gp104_gate_cannot_use_another_owner_or_lost_owner() {
     assert_eq!(model.restore_calls, 0);
 
     let (plan, mut model) = fixture();
-    model.lose_owner_on_wpr_read = Some(8);
+    model.lose_owner_on_wpr_read = Some(10);
     assert_eq!(
         failure(plan, &mut model, Stage::VerifyRelease),
         Cause::WrongOwner
@@ -476,10 +507,131 @@ fn gp104_gate_keeps_quarantine_on_restore_mismatch_or_late_uncertainty() {
     );
 
     let (plan, mut model) = fixture();
-    model.unstable_wpr_read = Some(8);
+    model.unstable_wpr_read = Some(10);
     assert_eq!(
         failure(plan, &mut model, Stage::VerifyRelease),
         Cause::WprUnstable
     );
     assert_eq!(model.restore_calls, 1);
+}
+
+fn published_layout() -> Layout {
+    Layout {
+        wpr: range(0x1_fcd0_0000, 0xe0000),
+        shadow: range(0x1_fce0_0000, 0xe0000),
+        hs_image: range(0x1_fcf0_0000, 0x4300),
+        sec2_tables: range(0x1_fcf1_0000, 0x6000),
+        sec2_instance: 0x1_fcf1_5000,
+    }
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn verify_graphics_payloads(wpr: &[u8]) {
+    let mut graphics = 0;
+    let mut terminated = false;
+    for header in wpr
+        .chunks_exact(wpr_blob::WPR_HEADER_BYTES)
+        .take(wpr_blob::MAX_CLIENTS + 1)
+    {
+        let id = word(header, 0);
+        if id == u32::MAX {
+            terminated = true;
+            break;
+        }
+        if !matches!(id, wpr_blob::FALCON_FECS | wpr_blob::FALCON_GPCCS) {
+            continue;
+        }
+        assert_eq!(word(header, 8), wpr_blob::FALCON_SEC2);
+        let lsb = word(header, 4) as usize;
+        assert!(lsb >= (wpr_blob::MAX_CLIENTS + 1) * wpr_blob::WPR_HEADER_BYTES);
+        let header = &wpr[lsb..lsb + wpr_blob::LSB_HEADER_BYTES];
+        assert_eq!(Signature::parse(&header[..192]).unwrap().falcon_id(), id);
+        let image = word(header, 192) as usize;
+        let extent = word(header, 196) as usize + word(header, 200) as usize;
+        let image = &wpr[image..image + extent];
+        for (start, length) in [(220, 224), (228, 232)] {
+            let offset = word(header, start) as usize;
+            let bytes = word(header, length) as usize;
+            assert_ne!(bytes, 0);
+            assert!(image[offset..offset + bytes].iter().any(|&byte| byte != 0));
+        }
+        assert_eq!(graphics & (1 << id), 0);
+        graphics |= 1 << id;
+    }
+    assert!(terminated);
+    assert_eq!(
+        graphics,
+        (1 << wpr_blob::FALCON_FECS) | (1 << wpr_blob::FALCON_GPCCS)
+    );
+}
+
+#[test]
+#[ignore = "requires archived proprietary GP104 pack and WPR image"]
+fn gp104_archived_signed_sec2_and_graphics_wpr() {
+    let pack_bytes = std::fs::read(std::env::var_os("NV_RS_GP104_FIRMWARE").unwrap()).unwrap();
+    let wpr = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_BLOB").unwrap()).unwrap();
+    let pack = Pack::parse(&pack_bytes).unwrap();
+    verify_graphics_payloads(&wpr);
+    let request = AllocationRequest::for_lsf(wpr.len() as u32, false, false, false).unwrap();
+    assert_eq!(request.allocation_bytes, 0xe0000);
+    let layout = published_layout();
+    let mut workspace = Workspace::new();
+    let mut image = vec![0; 1024 * 1024];
+    let mut loader = vec![0; 4096];
+    let prepared = bound::prepare(
+        &pack,
+        false,
+        layout,
+        request.attributes,
+        &mut workspace,
+        &mut image,
+        &mut loader,
+    )
+    .unwrap();
+    assert_eq!(prepared.image().len(), 0x4300);
+
+    let plan = plan();
+    let mut model = Model::new(plan, layout);
+    model.firmware = Some(&prepared);
+    let mut staged = vec![0; model.memory.len()];
+    for (address, bytes) in [
+        (layout.wpr.start, wpr.as_slice()),
+        (layout.shadow.start, wpr.as_slice()),
+        (layout.hs_image.start, prepared.image()),
+    ] {
+        let offset = ((address - model.scratch.start) / 4) as usize;
+        for (i, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            staged[offset + i] = u32::from_le_bytes(*bytes);
+        }
+    }
+    // A fake bound transport models the already-premapped tables. It does
+    // not assert that these table pages or their TLB flush exist on silicon.
+    let mut scratch = Scratch::capture(
+        model.scratch.start,
+        model.owner,
+        &mut model,
+        vec![0; staged.len()].into_boxed_slice(),
+    )
+    .unwrap();
+    scratch.stage(&mut model, &staged).unwrap();
+    let accepted = accept_load(&mut scratch, plan, layout, &mut model).unwrap();
+    assert_eq!(accepted.accepted().wpr, layout.wpr);
+    assert_eq!(accepted.accepted().sec2.instance, 0x401f_cf15);
+    assert_eq!(model.load_calls, 1);
+    assert_eq!(model.retire_calls, 0);
+    assert_eq!(model.restore_calls, 0);
+    assert_eq!(
+        accepted.accepted().fecs_block,
+        Stage::FecsAdmission.fail(Cause::BootstrapUnavailable)
+    );
+    drop(accepted);
+    assert_eq!(scratch.phase(), Phase::Protected);
+    assert_eq!(
+        scratch.restore(&mut model),
+        Err(gp104_scratch::Error::InvalidPhase(Phase::Protected))
+    );
+    assert_eq!(model.restore_calls, 0);
 }
