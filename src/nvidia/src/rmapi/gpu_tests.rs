@@ -5816,3 +5816,160 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(gv100.power_limit_mw, 300_000);
 }
+
+/// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
+/// with a caller-filled parameter block, and returns `(status, reply)`.
+fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
+    subdevice_control_on_gpu(boot0, device_id, false, cmd, params)
+}
+
+/// As `subdevice_control_on`, with the GPU's virtual flag (`GpuProps::is_virtual`, GPU+0xe00).
+fn subdevice_control_on_gpu(
+    boot0: u32,
+    device_id: u16,
+    is_virtual: bool,
+    cmd: u32,
+    mut params: Vec<u8>,
+) -> (u32, Vec<u8>) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    g.facts = Some(GpuFacts::new(
+        boot0,
+        (u32::from(device_id) << 16) | 0x10de,
+        0,
+        boot0 as u8,
+    ));
+    if let Some(f) = g.facts.as_mut() {
+        f.props.is_virtual = is_virtual;
+    }
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdev.to_le_bytes());
+    req[8..12].copy_from_slice(&cmd.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    (word(&top, 28), params)
+}
+
+/// `0x20803001` / `0x20803002` on pre-GSP chips without a KernelNvlink child (#371).
+///
+/// 580.178.04 `_nv047202rm` (caps, reached through `_nv057428rm` -> Subdevice+0x1d0 =
+/// `_nv057429rm` on PF_MONOLITHIC) and `_nv057433rm` (status) read KernelNvlink at
+/// GPU+0x2320; when it is NULL caps clears +0x08..+0x30 and status clears +0x00..+0x04 and
+/// +0x08..+0x18, both return NV_OK, and every other byte of the copied-in block is left as
+/// the caller wrote it [A]. The child exists only where the chip's presence list
+/// (GPU+0x2e0, chosen by `_nv005978rm`) has class 0xce6818: GP100 (`_nv030448rm`) and
+/// GV100 (`_nv030452rm`) [A][E]. Stock GP102 status reply: status 0, all zero [O] (#371,
+/// recorded on 580.196.07).
+#[test]
+fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
+    const SENTINEL: u8 = 0xa5;
+    // (boot0, PCI device id): GM107, GM108, GM200, GM204, GM206, GP102, GP104, GP106,
+    // GP107, GP108.
+    let absent: [(u32, u16); 10] = [
+        (0x1170_00a2, 0x1380),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+        (0x1320_00a1, 0x1b06),
+        (0x1340_00a1, 0x1b80),
+        (0x1360_00a1, 0x1c03),
+        (0x1370_00a1, 0x1c82),
+        (0x1380_00a1, 0x1d01),
+    ];
+    for (boot0, device_id) in absent {
+        let (st, caps) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_CAPS, std::vec![SENTINEL; 48]);
+        assert_eq!(st, 0, "caps status, boot0 {boot0:#x}");
+        for (i, &b) in caps.iter().enumerate() {
+            let want = if (0x08..0x30).contains(&i) {
+                0
+            } else {
+                SENTINEL
+            };
+            assert_eq!(b, want, "caps byte {i:#x}, boot0 {boot0:#x}");
+        }
+        let (st, status) = subdevice_control_on(
+            boot0,
+            device_id,
+            CMD_NVLINK_STATUS,
+            std::vec![SENTINEL; 13344],
+        );
+        assert_eq!(st, 0, "status status, boot0 {boot0:#x}");
+        for (i, &b) in status.iter().enumerate() {
+            let cleared = i < 0x04 || (0x08..0x18).contains(&i);
+            let want = if cleared { 0 } else { SENTINEL };
+            assert_eq!(b, want, "status byte {i:#x}, boot0 {boot0:#x}");
+        }
+        // The #371 request: libcuda passes a zeroed block; stock answers all zero.
+        let (st, status) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 13344]);
+        assert_eq!(st, 0);
+        assert!(status.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
+    }
+
+    // GV100 keeps its KernelNvlink child: the existing reply (6-link mask 0x3f) is unchanged.
+    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
+    assert_eq!(st, 0);
+    assert_eq!(word(&caps, 0x00), 0x111f);
+    assert_eq!(word(&caps, 0x0c), 0x3f);
+    let (st, status) =
+        subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
+    assert_eq!(st, 0);
+    assert_eq!(word(&status, 0x00), 0x3f);
+}
+
+/// The no-KernelNvlink replies are derived only for a physical GPU (GPU+0xe00 clear; a VF
+/// installs `_nv057430rm` for caps and `_nv057433rm` takes its virtual branch) and only for the
+/// 580 status layout (13,344 B). A virtual GPU and an R620-sized (27,704 B) status request keep
+/// the prior GV100-shaped replies.
+#[test]
+fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
+    // GP102 (#371 board), GM204, GP108.
+    for (boot0, device_id) in [
+        (0x1320_00a1u32, 0x1b06u16),
+        (0x1240_00a1, 0x13c2),
+        (0x1380_00a1, 0x1d01),
+    ] {
+        let (st, caps) =
+            subdevice_control_on_gpu(boot0, device_id, true, CMD_NVLINK_CAPS, std::vec![0; 48]);
+        assert_eq!(st, 0);
+        assert_eq!(word(&caps, 0x00), 0x111f, "virtual caps, boot0 {boot0:#x}");
+        assert_eq!(word(&caps, 0x0c), 0x3f, "virtual caps, boot0 {boot0:#x}");
+        let (st, status) = subdevice_control_on_gpu(
+            boot0,
+            device_id,
+            true,
+            CMD_NVLINK_STATUS,
+            std::vec![0; 13344],
+        );
+        assert_eq!(st, 0);
+        assert_eq!(
+            word(&status, 0x00),
+            0x3f,
+            "virtual status, boot0 {boot0:#x}"
+        );
+        let (st, status) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 27_704]);
+        assert_eq!(st, 0);
+        assert_eq!(word(&status, 0x00), 0x3f, "R620 status, boot0 {boot0:#x}");
+    }
+}

@@ -2924,6 +2924,16 @@ fn clear(params: &mut [u8]) {
         *byte = core::hint::black_box(0);
     }
 }
+/// A physical (not virtual, GPU+0xe00 clear) pre-GSP GPU for which the original builds no
+/// KernelNvlink child. Virtual GPUs, GSP-RM GPUs and chips the original's chip HAL does not
+/// map keep the GV100-shaped replies this module answered before.
+fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
+    let [architecture, implementation, _] = gpu.arch();
+    gpu.is_pre_gsp()
+        && !gpu.props.is_virtual
+        && crate::gpu::nvlink::pre_gsp_kernel_nvlink_present(architecture, implementation)
+            == Some(false)
+}
 
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
 /// byte; the three bytes after it are not written. Modes 3 and 4 need a vGPU hypervisor
@@ -6447,6 +6457,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
                 status::OK
+            }
+            // 0x20803001 `_nv057428rm` -> Subdevice+0x1d0 (`_nv057429rm` on PF_MONOLITHIC,
+            // `_nv006046rm`) -> `_nv047202rm` [A]: no KernelNvlink child, no link masks.
+            // VF gets `_nv057430rm` instead (not modelled here: prior path).
+            CMD_NVLINK_CAPS if physical_pre_gsp_without_kernel_nvlink(gpu) => {
+                crate::gpu::nvlink::encode_caps_without_kernel_nvlink(params)
+            }
+            // 0x20803002 `_nv057433rm` [A]: same gate (GPU+0x2320), bare-metal branch only
+            // (GPU+0xe00 clear), #371. Only the 580 layout (13,344 B) is derived; the R620
+            // 27,704-byte block keeps the prior path.
+            CMD_NVLINK_STATUS
+                if physical_pre_gsp_without_kernel_nvlink(gpu)
+                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
             CMD_NVLINK_CAPS => {
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(
