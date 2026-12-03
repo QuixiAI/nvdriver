@@ -534,16 +534,10 @@ pub fn boot(io: &mut impl Io, mut stage: impl FnMut(u32)) -> Result<Sizes, i32> 
     }
 
     stage(0x60);
-    // NvGrResetWar (`gf100_gr_init_`): a full GR self-cycle reset pulse right
-    // before falcon bring-up; nouveau needs it on GP107/GP108 for the same
-    // symptom class (falcon PRI boot logic stuck after prior driver use).
-    let pmc = io.rd(0x200);
-    io.wr(0x200, pmc & !(1 << 12));
-    core::hint::spin_loop();
-    for _ in 0..1_000_000 {
-        core::hint::spin_loop();
-    } // ~50 ms
-    io.wr(0x200, pmc | (1 << 12));
+    // GP107 NvGrResetWar self-cycle REMOVED (2026-12-03): the userspace
+    // sequence that reaches MB0=1 does exactly the steps below and nothing
+    // more; every attempt that kept this pulse (v2 module, v2 userspace)
+    // left the falcons silent. The W/A is GP107/GP108 silicon, not GP100.
     stage(0x61);
     fecs_reset(io);
     // `gm200_flcn_reset_wait_mem_scrubbing`: releasing the falcon reset
@@ -631,4 +625,90 @@ pub fn boot(io: &mut impl Io, mut stage: impl FnMut(u32)) -> Result<Sizes, i32> 
 
     stage(0xb0);
     Ok(Sizes { main, zcull, pm })
+}
+
+/// The minimal falcon bring-up: exactly the userspace recipe measured to
+/// boot FECS to MB0=1 + mailbox answers on this card (grboot3c-user.py,
+/// 2026-12-03). It writes NO GR engine registers, so unlike `boot()` it is
+/// insensitive to a GR that is powered/busy from a previous driver's
+/// teardown state - which is the only state an adopted (hot takeover)
+/// adapter ever has. Full GR engine programming (`boot()`) stays on the
+/// cold path, where the engine is verifiably idle.
+pub fn boot_minimal(io: &mut impl Io, mut stage: impl FnMut(u32)) -> Result<(), i32> {
+    stage(0x00);
+    let pmc_en = io.rd(0x200);
+    io.wr(0x200, pmc_en | (1 << 12));
+    stage(0x05);
+    let mut powered = false;
+    for _ in 0..6 {
+        io.wr(0x404170, 0x12);
+        for _ in 0..20_000 {
+            core::hint::spin_loop();
+        }
+        io.wr(0x404170, 0x10);
+        for _ in 0..20_000 {
+            core::hint::spin_loop();
+        }
+        let fs = io.rd(0x409604);
+        if fs != 0 && fs != 0xbadf_1200 {
+            powered = true;
+            break;
+        }
+    }
+    if !powered {
+        return Err(-19);
+    }
+    stage(0x10);
+    io.wr(0x409614, 0x70);
+    for _ in 0..20_000 {
+        core::hint::spin_loop();
+    }
+    let rctl = io.rd(0x409614);
+    io.wr(0x409614, rctl | 0x700);
+    for _ in 0..20_000 {
+        core::hint::spin_loop();
+    }
+    stage(0x15);
+    for base in [GPCCS, FECS] {
+        mask(io, base + 0x048, 3, 0);
+        io.wr(base + 0x014, 0xffff_ffff);
+        for _ in 0..WAIT {
+            if io.rd(base + 0x10c) & 6 == 0 {
+                break;
+            }
+        }
+        mask(io, base + 0x048, 3, 1);
+        for _ in 0..WAIT {
+            if io.rd(base + FLCN_TRIGGER) & 0x10 != 0 {
+                break;
+            }
+        }
+        let boot0 = io.rd(0);
+        io.wr(base + 0x084, boot0);
+        for _ in 0..WAIT {
+            if io.rd(base + 0x10c) & 6 == 0 {
+                break;
+            }
+        }
+    }
+    stage(0x20);
+    io.wr(0x260, 0);
+    load_dmem(io, GPCCS, GPCCS_DATA);
+    load_imem(io, GPCCS, GPCCS_INST);
+    load_dmem(io, FECS, FECS_DATA);
+    load_imem(io, FECS, FECS_INST);
+    io.wr(0x260, 1);
+    stage(0x30);
+    io.wr(FECS + 0x040, 0xcafe_beef);
+    io.wr(GPCCS + 0x040, 0xcafe_beef);
+    falcon_fw_boot(io, GPCCS);
+    falcon_fw_boot(io, FECS);
+    stage(0x40);
+    for _ in 0..WAIT {
+        if io.rd(FECS_MAILBOX0) & 1 != 0 {
+            stage(0x50);
+            return Ok(());
+        }
+    }
+    Err(-5)
 }

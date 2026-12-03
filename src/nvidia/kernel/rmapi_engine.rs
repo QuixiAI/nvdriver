@@ -3688,6 +3688,20 @@ impl LiveEngine {
         if GR_STATE.load(Ordering::SeqCst) != 0 {
             return;
         }
+        // Never boot the falcons while the engine has a context switch
+        // pending (bit31): the dispatch is already parked, GR is dirty, and
+        // the boot cannot service it - it only burns ~25 s of wait loops in
+        // the submit path and re-dirties further (measured 2026-12-03: only
+        // a COLD vBIOS-initialized GR ever reaches MB0=1). The supported
+        // sequence is `~/dev/grboot-pre-insmod` style: boot the falcons
+        // from userspace BEFORE the driver submits anything.
+        if self.rd32(0x2640) & 0x8000_0000 != 0 {
+            GR_STATE.store(2, Ordering::SeqCst);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_0007, 0x998);
+            }
+            return;
+        }
         GR_STATE.store(2, Ordering::SeqCst);
         let pci = self.pci;
         if self.rd32(0x409800) & 1 != 0 {
@@ -3698,14 +3712,13 @@ impl LiveEngine {
             return;
         }
         let mut io = GrEngineIo(self);
-        match crate::gr_gp100::boot(&mut io, |st| unsafe {
+        match crate::gr_gp100::boot_minimal(&mut io, |st| unsafe {
             nv_rs_bringup_note(pci, 0x4c47_0008, st);
         }) {
-            Ok(sizes) => {
+            Ok(()) => {
                 GR_STATE.store(1, Ordering::SeqCst);
                 unsafe {
-                    nv_rs_bringup_note(pci, 0x4c47_0007, 0x700);
-                    nv_rs_bringup_note(pci, 0x4c47_0007, sizes.main);
+                    nv_rs_bringup_note(pci, 0x4c47_0007, 0x701);
                 }
             }
             Err(code) => unsafe {
