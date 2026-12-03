@@ -706,3 +706,19 @@ the pinned GP100 pack and module SHA-256 99392c14de7e7377116849dc5be2297ed698001
 Staging rejected the GP104 pack in its place. An EDU-only QEMU launch
 refused the wrong PCI identity before reaching device or firmware access.
 No physical ACR or CUDA test was run for this checkpoint.
+
+## QuixiAI master synchronization through d3c2897
+
+The merge retains UVM page tables and semaphore pools after an
+unconfirmed stop, and keeps GP104 scratch admission blocked while that
+GPU has an active UVM page tree. A kernel-side follow-up prevents the
+replayable fault handler from adding mappings to kept page trees.
+The initial owner/GPU match and the subsequent page writes use the
+same eligibility check.
+
+The merged core passed 1401 Rust tests. Nine modeled routing cases
+checked the final follow-up, including kept trees during file ownership
+and wildcard lookups. The final module passed static verification and
+77/77 stock UVM bridge CRCs. Both normal-runtime images and the GP100
+handoff guest were prepared using module SHA-256 df5c729f1d0d11434b3891e6abf719e5067b35dea16f063b6fc03bb878d18150.
+There was no physical CUDA run for this build.
