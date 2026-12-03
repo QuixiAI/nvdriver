@@ -2267,17 +2267,6 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     }
 }
 
-#[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_map_pages(
-    _gpu_id: u32,
-    _pde3: u64,
-    _pde0: u64,
-    _va_base: u64,
-    _page_phys: &[u64],
-) -> Result<(), super::rmapi_engine::UvmPageMapError> {
-    Err(super::rmapi_engine::UvmPageMapError::Unavailable)
-}
-
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     gpu_id: u32,
