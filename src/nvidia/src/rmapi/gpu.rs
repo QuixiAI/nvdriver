@@ -3473,7 +3473,7 @@ pub fn gr_info_for_arch(
         tpc_count += mask.count_ones();
     }
     let (sms_per_tpc, sm_version) = gr_arch_sm_params(arch);
-    let gp107 = arch[0] == 0x130 && matches!(arch[1], 4 | 6 | 7);
+    let gp107 = arch[0] == 0x130 && matches!(arch[1], 2 | 4 | 6 | 7);
     let sm_count = tpc_count * sms_per_tpc;
     for i in 0..count {
         let idx = get(nested, 8 * i);
@@ -3589,7 +3589,7 @@ pub fn gr_global_sm_order_for_arch(
         (18usize, 0x2400usize)
     };
     let (sms_per_tpc, _) = gr_arch_sm_params(arch);
-    let gp107 = arch[0] == 0x130 && matches!(arch[1], 4 | 6 | 7);
+    let gp107 = arch[0] == 0x130 && matches!(arch[1], 2 | 4 | 6 | 7);
     let gpc_count = (fs.gpc_mask.count_ones() as usize).min(fs.tpc_masks.len());
     let mut num_tpc = 0u16;
     let mut num_sm = 0u16;
@@ -6012,7 +6012,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if gpu.boot0 == 0 {
             return status::NOT_SUPPORTED;
         }
-        let gp107_p2000 = gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 4 | 6 | 7);
+        let gp107_p2000 = gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 2 | 4 | 6 | 7);
         // Shared RM controls use object state across GPU architectures.
         match method.id {
             CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
@@ -6053,7 +6053,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // CUDA 580.178.04 on a GTX 1070 (GP104, 3 active GPCs) queries a gpcId past the active count
                 // and fails device discovery on INVALID_ARGUMENT. Answer tpcMask 0 + OK on GP104/GP106.
                 // Not yet checked against the original handler in REA.
-                let gp10x_live = gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 4 | 6);
+                let gp10x_live = gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 2 | 4 | 6);
                 if gpc_id >= fs.gpc_mask.count_ones() || gpc_id as usize >= fs.tpc_masks.len() {
                     if gp10x_live {
                         put(params, 0x14, 0);
