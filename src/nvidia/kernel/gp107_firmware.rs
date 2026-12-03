@@ -178,7 +178,13 @@ impl PreparedFirmware {
         let pci = guard.pci_token();
         let fuses = pmu_clock.then(|| pmu::read_vin_fuses(&mut guard)).transpose()?;
         drop(guard);
-        unsafe { pmu::BoardGroups::from_acpi(pci, fuses.as_ref()) }
+        match unsafe { pmu::BoardGroups::from_acpi(pci, fuses.as_ref()) } {
+            Ok(board) => Ok(board),
+            Err(_) => {
+                let mut guard = unsafe { lease.lock_register_io()? };
+                pmu::BoardGroups::from_prom(&mut guard, fuses.as_ref())
+            }
+        }
     }
 
     pub(crate) fn sizes(&self) -> Result<(u32, u32, u32), i32> {

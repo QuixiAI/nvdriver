@@ -34,34 +34,68 @@ const BUS_FLUSH: u32 = 0x7_0000;
 const TRACE_INDEX: u32 = PMU + 0x148;
 const TRACE_PC: u32 = PMU + 0x14c;
 const CPU_HALTED: u32 = 0x10;
-// Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
-const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
+// Controller IDs 3..=8 (GPC0..GPC5), 2 (XBAR), and 0 (SYS)
+// (nvgpu@1ae0167 ctrlclkavfs.h:69-79). Bases 0x1e0a00..0x1e1600 (0x400 stride
+// from GP107's 0x1e0200/0x1e0600) are observed on GP102 only.
+const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
+    (GPC2CLK, 3, 0x1e0200),
+    (GPC2CLK, 4, 0x1e0600),
+    (GPC2CLK, 5, 0x1e0a00),
+    (GPC2CLK, 6, 0x1e0e00),
+    (GPC2CLK, 7, 0x1e1200),
+    (GPC2CLK, 8, 0x1e1600),
+    (XBAR2CLK, 2, 0x136400),
+    (SYS2CLK, 0, 0x136e00),
+];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
+// BAR0 PROM window: Nouveau v6.8 shadowrom.c:27-38, nvgpu@1ae0167 bios_gp106.c:188-220.
+const PROM_BASE: u32 = 0x30_0000;
+const PROM_BYTES: usize = 0x40000;
 
-/// Snapshot the voltage command and the clock controllers before loading the
+struct ClockState {
+    vid_period: u32,
+    vid_duty: u32,
+    fll: [(u32, u32); FLL_CONTROLLERS.len()],
+    active_mask: u8,
+}
+
+/// Snapshot the voltage command and active clock controllers before loading the
 /// optional firmware policy. Keep the raw requests for comparison even when a
 /// controller has not been initialized by the PMU yet.
 #[inline(never)]
-fn read_clock_state(io: &mut ProbeIo<'_, '_>) -> Result<[u32; 10], NvStatus> {
-    let mut state = [0; 10];
-    state[0] = io.register(gp107_voltage::VID_PERIOD_REGISTER)?;
-    state[1] = io.register(gp107_voltage::VID_DUTY_REGISTER)?;
-    for (pair, base) in state[2..].chunks_exact_mut(2).zip(FLL_BASES) {
-        pair[0] = io.register(base)? & FLL_LOCK_ENABLED;
-        pair[1] = io.register(base + 0x58)?;
+fn read_clock_state(io: &mut ProbeIo<'_, '_>, fll: Option<&[u8]>) -> Result<ClockState, NvStatus> {
+    let mut state = ClockState {
+        vid_period: io.register(gp107_voltage::VID_PERIOD_REGISTER)?,
+        vid_duty: io.register(gp107_voltage::VID_DUTY_REGISTER)?,
+        fll: [(0, 0); FLL_CONTROLLERS.len()],
+        active_mask: 0,
+    };
+    for (index, &(domain, id, base)) in FLL_CONTROLLERS.iter().enumerate() {
+        let active = fll.map_or(index < 2 || index >= 6, |group| {
+            gp107_clock_fll::frequency_scale(group, domain, Some(id)).is_ok()
+        });
+        if !active {
+            continue;
+        }
+        state.fll[index] = (io.register(base)? & FLL_LOCK_ENABLED, io.register(base + 0x58)?);
+        state.active_mask |= 1 << index;
     }
     Ok(state)
 }
 
 #[inline(never)]
-fn verify_clock_state(io: &mut ProbeIo<'_, '_>, state: &[u32; 10]) -> Result<(), NvStatus> {
-    if io.register(gp107_voltage::VID_PERIOD_REGISTER)? != state[0]
-        || io.register(gp107_voltage::VID_DUTY_REGISTER)? != state[1]
+fn verify_clock_state(io: &mut ProbeIo<'_, '_>, state: &ClockState) -> Result<(), NvStatus> {
+    if io.register(gp107_voltage::VID_PERIOD_REGISTER)? != state.vid_period
+        || io.register(gp107_voltage::VID_DUTY_REGISTER)? != state.vid_duty
     {
         return Err(INVALID_STATE);
     }
-    for (pair, base) in state[2..].chunks_exact(2).zip(FLL_BASES) {
-        if io.register(base)? & FLL_LOCK_ENABLED != pair[0] || io.register(base + 0x58)? != pair[1] {
+    for (index, &(_, _, base)) in FLL_CONTROLLERS.iter().enumerate() {
+        if state.active_mask & (1 << index) == 0 {
+            continue;
+        }
+        let (ctrl, req) = state.fll[index];
+        if io.register(base)? & FLL_LOCK_ENABLED != ctrl || io.register(base + 0x58)? != req {
             return Err(INVALID_STATE);
         }
     }
@@ -260,6 +294,30 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 ];
 
 impl BoardGroups {
+    fn from_image(image: ImageBuffer, fuses: Option<&gp107_clock_vin::Fuses>) -> Result<Self, i32> {
+        let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
+        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+        let clock = if let Some(fuses) = fuses {
+            Some(ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses)?, rom: image })
+        } else {
+            None
+        };
+        Ok(Self { voltage, clock })
+    }
+
+    fn fll_group(&self) -> Option<&[u8]> {
+        let groups = self.clock.as_ref()?.groups.bytes();
+        let mut offset: usize = VFE_GROUPS.iter().map(|g| g.bytes).sum();
+        offset += THERMAL_GROUPS.iter().map(|g| g.bytes).sum::<usize>();
+        for group in &CLOCK_GROUPS {
+            if group.class == 4 {
+                return groups.get(offset..offset + group.bytes);
+            }
+            offset += group.bytes;
+        }
+        None
+    }
+
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
     pub(super) unsafe fn from_acpi(
@@ -274,8 +332,8 @@ impl BoardGroups {
             }
             let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
             let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
-            // This probe has been verified on the GP107GLM Quadro P2000 Mobile.
-            if pcir[..8] != *b"PCIR\xde\x10\xba\x1c" || pcir[0x14] != 0 {
+            // Vendor 0x10de, PC-AT type 0x00 (Nouveau v6.8 pcir.c:33-34,58,65).
+            if pcir[..6] != *b"PCIR\xde\x10" || pcir[0x14] != 0 {
                 return Err(-95);
             }
             let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
@@ -286,15 +344,33 @@ impl BoardGroups {
             for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
                 Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
             }
-            let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-            gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-            let clock = if let Some(fuses) = fuses {
-                Some(ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses)?, rom: image })
-            } else {
-                None
-            };
-            Ok(Self { voltage, clock })
+            Self::from_image(image, fuses)
         }
+    }
+
+    /// Read the board VBIOS from BAR0 PROM (0x300000..0x340000) and assemble its
+    /// runtime image (skipping UEFI 0x03) when ACPI `_ROM` is unavailable.
+    #[inline(never)]
+    pub(super) fn from_prom(
+        guard: &mut LockedGpuRegisters, fuses: Option<&gp107_clock_vin::Fuses>,
+    ) -> Result<Self, i32> {
+        let mut raw = ImageBuffer::allocate(PROM_BYTES)?;
+        for (index, chunk) in raw.bytes_mut().chunks_exact_mut(4).enumerate() {
+            let word = guard.read(PROM_BASE + (index as u32) * 4)?;
+            for (dst, src) in chunk.iter_mut().zip(word.to_le_bytes()) {
+                *dst = core::hint::black_box(src);
+            }
+        }
+        let mut assembled = ImageBuffer::allocate(PROM_BYTES)?;
+        let len = gp107_voltage::assemble_prom_image(raw.bytes(), assembled.bytes_mut())
+            .map_err(errno)?;
+        drop(raw);
+        let mut image = ImageBuffer::allocate(len)?;
+        for (dst, &src) in image.bytes_mut().iter_mut().zip(&assembled.bytes()[..len]) {
+            *dst = core::hint::black_box(src);
+        }
+        drop(assembled);
+        Self::from_image(image, fuses)
     }
 
     #[inline(never)]
@@ -457,28 +533,34 @@ impl BoardGroups {
 
     #[inline(never)]
     fn read_fll_requests(io: &mut ProbeIo<'_, '_>, fll: &[u8]) -> Result<FllClocks, NvStatus> {
-        // Controller IDs 3, 4, 2 and 0 in the signed GP107 firmware's
-        // register table. Match the class-04 descriptors before sampling.
-        let read = |io: &mut ProbeIo<'_, '_>, domain, id, base| {
-            let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
+        let read_with_scale = |io: &mut ProbeIo<'_, '_>, scale: gp107_clock_fll::FllScale, base| {
             let control = io.register(base)?;
             let request = io.register(base + 0x58)?;
             let coefficient = ((request >> 4) & 0x1ff) as u16;
-            if control & FLL_LOCK_ENABLED != FLL_LOCK_ENABLED || coefficient == 0
-                || !matches!((request >> 2) & 3, 1 | 3)
-            {
+            // Control bit 16 stays clear on GP102 after PMU transitions (observed on GP102 only).
+            if control & 1 == 0 || coefficient == 0 || !matches!((request >> 2) & 3, 1 | 3) {
                 return Err(INVALID_STATE);
             }
             scale.coefficient_mhz(coefficient).checked_mul(1000).ok_or(INVALID_STATE)
         };
-        let gpc_khz = read(io, GPC2CLK, 3, FLL_BASES[0])?;
-        if gpc_khz != read(io, GPC2CLK, 4, FLL_BASES[1])? {
-            return Err(INVALID_STATE);
+        let mut gpc_khz = None;
+        for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
+            let Ok(scale) = gp107_clock_fll::frequency_scale(fll, domain, Some(id)) else {
+                continue;
+            };
+            let khz = read_with_scale(io, scale, base)?;
+            if gpc_khz.is_some_and(|prev| prev != khz) {
+                return Err(INVALID_STATE);
+            }
+            gpc_khz = Some(khz);
         }
+        let gpc_khz = gpc_khz.ok_or(INVALID_STATE)?;
+        let xbar_scale = gp107_clock_fll::frequency_scale(fll, XBAR2CLK, Some(2))?;
+        let sys_scale = gp107_clock_fll::frequency_scale(fll, SYS2CLK, Some(0))?;
         Ok(FllClocks {
             gpc_khz,
-            xbar_khz: read(io, XBAR2CLK, 2, FLL_BASES[2])?,
-            sys_khz: read(io, SYS2CLK, 0, FLL_BASES[3])?,
+            xbar_khz: read_with_scale(io, xbar_scale, FLL_CONTROLLERS[6].2)?,
+            sys_khz: read_with_scale(io, sys_scale, FLL_CONTROLLERS[7].2)?,
         })
     }
 
@@ -699,7 +781,7 @@ impl Session {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
-        let baseline = read_clock_state(&mut io).map_err(errno)?;
+        let baseline = read_clock_state(&mut io, board.fll_group()).map_err(errno)?;
         let result = Self::configure_runtime_clock(&mut io, &mut self.transport, board);
         match result {
             Ok(clock) => Ok(Some(clock)),
@@ -738,8 +820,9 @@ impl Session {
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
+        // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on GP102 only).
         if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || initial_uv < point.rail.minimum_uv || initial_uv >= point.rail.target_uv
+            || initial_uv >= point.rail.target_uv
             || initial.gpc_khz >= point.clocks.gpc_khz || initial.xbar_khz > point.clocks.xbar_khz
             || initial.sys_khz > point.clocks.sys_khz
         {
@@ -905,7 +988,7 @@ impl ClockHardware<'_> {
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
         let clocks = BoardGroups::read_fll_requests(io, self.fll)?;
         if actual_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || actual_uv < self.peak.rail.minimum_uv || actual_uv >= self.peak.rail.target_uv
+            || actual_uv >= self.peak.rail.target_uv
             || clocks.gpc_khz >= self.peak.clocks.gpc_khz || clocks.xbar_khz > self.peak.clocks.xbar_khz
             || clocks.sys_khz > self.peak.clocks.sys_khz
         {

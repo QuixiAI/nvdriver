@@ -1862,9 +1862,13 @@ fn boot_maxwell_pascal_pre_gsp(
         drop(guard);
         unsafe { crate::gp107_firmware::scrub_protected_video(lease)? };
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-        // The signed-PMU boost path carries GP107 board, clock and voltage data. GP104/GP106 run at boot
-        // clocks until their own tables are mapped; never hand them GP107 voltage settings.
-        let automatic = if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+        // The signed-PMU boost path parses the board's own VBIOS clock, VFE and voltage tables.
+        // GP104/GP106 remain at boot clocks until verified on hardware.
+        let automatic = if !matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        ) {
             None
         } else {
             match crate::gp107_firmware::prepare_runtime_boost(lease, shadow) {
