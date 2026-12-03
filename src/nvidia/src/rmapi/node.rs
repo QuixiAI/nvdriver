@@ -843,6 +843,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let _ = self.server.free(caller, client, handle, &mut bound);
             return entry_st;
         }
+        self.record_client_object_gpus(client, handle);
         status::OK
     }
 
@@ -942,6 +943,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
+        self.record_client_object_gpus(obj.client, obj.handle);
         set_word(top, 8, dst_handle);
         status::OK
     }
@@ -1298,15 +1300,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind),
                 _ => (0, None, 0),
             };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_with_gpu(
+        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
             client,
             va_space_handle,
             dev_handle,
             dma,
         ) {
-            Some((_, dir)) if dir.sysmem => return status::NOT_SUPPORTED,
-            Some((dir_gpu, dir)) => (dir_gpu, dir.address),
-            None => (0, 0),
+            Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
+            Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
+            Ok(None) => (0, 0),
+            Err(st) => return st,
         };
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
@@ -1320,6 +1323,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
         // Mapping target: the GPU of the virtual (DMA) object; backing pins remain on `phys_gpu`.
         let gpu = dma_gpu.unwrap_or(phys_gpu);
+        self.server.record_client_gpu(client, gpu);
+        self.server.record_client_gpu(client, phys_gpu);
         if space_dir_gpu != 0 && space_dir_gpu != gpu {
             return status::INVALID_ARGUMENT;
         }
@@ -2917,6 +2922,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     fixed
                 };
+                if result == status::OK {
+                    self.record_client_object_gpus(request.root, request.new);
+                }
                 set_word(top, 8, request.new);
                 set_word(top, 12, class);
                 result
@@ -3034,6 +3042,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .server
                     .alloc(caller, &mut alloc, true, &mut dyn_params, &mut bound);
                 if rc == status::OK {
+                    self.record_client_object_gpus(alloc.root, alloc.new);
                     set_word(top, 8, alloc.new);
                     top[32..40].copy_from_slice(&0xffff_ffff_ffff_ffffu64.to_le_bytes());
                 }
@@ -3042,12 +3051,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             escape::RM_ALLOC_MEMORY
                 if word(top, 12) == memory::CLASS_VIDEO && ((word(top, 16) >> 16) & 3) == 1 =>
             {
-                self.alloc_local_user(os, engine, caller, top)
+                let st = self.alloc_local_user(os, engine, caller, top);
+                if st == status::OK {
+                    self.record_client_object_gpus(word(top, 0), word(top, 8));
+                }
+                st
             }
             escape::RM_ALLOC_MEMORY
                 if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
             {
-                self.alloc_legacy_memory(os, engine, caller, top)
+                let st = self.alloc_legacy_memory(os, engine, caller, top);
+                if st == status::OK {
+                    self.record_client_object_gpus(word(top, 0), word(top, 8));
+                }
+                st
             }
             escape::RM_ALLOC_MEMORY => status::INVALID_CLASS,
             // 0x28 NV_ESC_RM_ALLOC_OBJECT (`_nv000637rm`): NVOS05_PARAMETERS { hRoot, hParent, hNew, hClass, status }.
@@ -3069,11 +3086,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let rc = self
                     .server
                     .alloc(caller, &mut req, false, &mut [], &mut bound);
+                if rc == status::OK {
+                    self.record_client_object_gpus(req.root, req.new);
+                }
                 set_word(top, 8, req.new);
                 rc
             }
             // 0x4a NV_ESC_RM_VID_HEAP_CONTROL (`RmDeprecatedVidHeapControl`): NVOS32_PARAMETERS (0xb8 B, status at +0x14).
-            escape::RM_VID_HEAP_CONTROL => self.vid_heap_control(os, engine, caller, top),
+            escape::RM_VID_HEAP_CONTROL => {
+                let st = self.vid_heap_control(os, engine, caller, top);
+                if st == status::OK {
+                    let h_root = word(top, 0);
+                    let h_parent = word(top, 4);
+                    self.record_client_object_gpus(h_root, h_parent);
+                    self.record_client_object_gpus(h_root, word(top, 40));
+                    self.record_client_object_gpus(h_root, word(top, 44));
+                }
+                st
+            }
             // 0x4d NV_ESC_RM_ACCESS_REGISTRY (`_nv054151rm`): NVOS38_PARAMETERS (0x48 B, status at +0x40).
             escape::RM_ACCESS_REGISTRY => {
                 let h_client = word(top, 0);
@@ -3086,7 +3116,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // 0x41 NV_ESC_RM_IDLE_CHANNELS (`_nv000657rm`): NVOS30_PARAMETERS (0x38 B, status at +0x30).
             escape::RM_IDLE_CHANNELS => self.idle_channels(engine, caller, top),
             // 0x54 NV_ESC_RM_ALLOC_CONTEXT_DMA2 (`RmDeprecatedAllocContextDma`): NVOS39_PARAMETERS (0x38 B, status at +0x30).
-            escape::RM_ALLOC_CONTEXT_DMA2 => self.alloc_context_dma2(os, engine, caller, top),
+            escape::RM_ALLOC_CONTEXT_DMA2 => {
+                let st = self.alloc_context_dma2(os, engine, caller, top);
+                if st == status::OK {
+                    self.record_client_object_gpus(word(top, 0), word(top, 8));
+                }
+                st
+            }
             // 0x59 NV_ESC_RM_BIND_CONTEXT_DMA (`RmDeprecatedBindContextDma`): NVOS49_PARAMETERS (0x10 B, status at +0x0c).
             // Matches 580 `rmapi_deprecated_misc.c:RmDeprecatedBindContextDma`: promoted
             // `NV01_MEMORY_SYSTEM_DYNAMIC` (0x70) binds silently with OK; `NV01_CONTEXT_DMA` (0x0002)
@@ -3897,6 +3933,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(st);
             }
         }
+        self.record_client_object_gpus(obj.client, obj.handle);
         Ok(obj_type)
     }
 
@@ -4192,6 +4229,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         client: u32,
     ) -> bool {
+        self.gpu_nice.remove_client(client);
         self.classes.events.purge_client(client);
         let mut bound = Bound {
             classes: &mut self.classes,
@@ -4201,6 +4239,65 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             nested: &mut [],
         };
         self.server.free_client_by_handle(client, &mut bound)
+    }
+
+    fn record_client_object_gpus(&mut self, client: u32, handle: u32) {
+        if client == 0 || handle == 0 {
+            return;
+        }
+        if let Some(entry) = self.classes.find(client, handle) {
+            if entry.gpu_id != 0 {
+                self.server.record_client_gpu(client, entry.gpu_id);
+            }
+        }
+        if let Some(dev) = self.classes.ancestor_device(client, handle) {
+            if dev.gpu_id != 0 {
+                self.server.record_client_gpu(client, dev.gpu_id);
+            }
+        }
+        if let Some(mem) = self.classes.memory.find(client, handle) {
+            if mem.gpu != 0 {
+                self.server.record_client_gpu(client, mem.gpu);
+            }
+        }
+        if let Some(sem) = self.classes.sem_surf(client, handle) {
+            if sem.sem_gpu != 0 {
+                self.server.record_client_gpu(client, sem.sem_gpu);
+            }
+            if sem.max_gpu != 0 {
+                self.server.record_client_gpu(client, sem.max_gpu);
+            }
+        }
+        if let Some(mapper) = self.classes.mem_mapper(client, handle) {
+            if mapper.gpu_id != 0 {
+                self.server.record_client_gpu(client, mapper.gpu_id);
+            }
+        }
+        if let Some(ch) = self.classes.channels.channel(client, handle) {
+            if ch.gpu != 0 {
+                self.server.record_client_gpu(client, ch.gpu);
+            }
+        }
+        if let Some(grp) = self.classes.channels.group(client, handle) {
+            if grp.gpu != 0 {
+                self.server.record_client_gpu(client, grp.gpu);
+            }
+        }
+    }
+
+    /// Returns `true` when `client` has bound objects, memory backings, DMA mappings, or prior
+    /// GPU dependencies on `gpu_id` that could allow `gpu_id` to reach `client`'s backing.
+    pub fn client_has_gpu_dependency(&self, client: u32, gpu_id: u32) -> bool {
+        if client == 0 || gpu_id == 0 {
+            return false;
+        }
+        self.server.client_has_gpu_dep(client, gpu_id)
+            || self
+                .classes
+                .entries()
+                .any(|entry| entry.client == client && entry.gpu_id == gpu_id)
+            || self.classes.memory.client_has_gpu(client, gpu_id)
+            || self.classes.has_client_gpu_backing_ref(client, gpu_id)
     }
 
     /// Returns `true` if `client` is a live client owned by `owner`.
@@ -4397,11 +4494,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         minor: u32,
     ) -> usize {
-        self.gpu_release_full_except(os, engine, minor, |_| false)
+        self.gpu_release_full_except(os, engine, minor, |_, _| false)
     }
 
-    /// [`Self::gpu_release_full`] skipping devices whose client satisfies `should_skip_client`.
-    pub fn gpu_release_full_except<F: FnMut(u32) -> bool>(
+    /// [`Self::gpu_release_full`] skipping devices whose `(client, owner)` satisfies `should_skip_client`.
+    pub fn gpu_release_full_except<F: FnMut(u32, Option<u64>) -> bool>(
         &mut self,
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
@@ -4440,11 +4537,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         gpu_id: u32,
     ) -> usize {
-        self.detach_full_except(os, engine, gpu_id, |_| false)
+        self.detach_full_except(os, engine, gpu_id, |_, _| false)
     }
 
-    /// [`Self::detach_full`] skipping devices whose client satisfies `should_skip_client`.
-    pub fn detach_full_except<F: FnMut(u32) -> bool>(
+    /// [`Self::detach_full`] skipping devices whose `(client, owner)` satisfies `should_skip_client`.
+    pub fn detach_full_except<F: FnMut(u32, Option<u64>) -> bool>(
         &mut self,
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
@@ -4453,10 +4550,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) -> usize {
         self.gpu_nice.remove_gpu(gpu_id);
         let mut freed = 0;
-        while let Some(device) = self
-            .classes
-            .device_on_matching(gpu_id, |c| !should_skip_client(c))
-        {
+        loop {
+            let server = &self.server;
+            let Some(device) = self
+                .classes
+                .device_on_matching(gpu_id, |c| !should_skip_client(c, server.client_owner(c)))
+            else {
+                break;
+            };
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -4473,7 +4574,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             freed += 1;
         }
-        self.classes.remove_gpu(gpu_id);
+        let server = &self.server;
+        self.classes
+            .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
         self.classes.channels.recover_retired_channels_with_memory(
             engine,
             &mut self.classes.memory,

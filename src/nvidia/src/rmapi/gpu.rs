@@ -3436,6 +3436,7 @@ fn fb_info_v2_with_arch_heap(
     fb_info_v2_with_arch_heap_opt(
         bars,
         usable_vram_bytes,
+        explicit_heap_bytes,
         allocated_vram_bytes,
         heap_stats,
         Some((bus_width, ram_type, fbp_count, ltc_mask, l2_size)),
@@ -3447,6 +3448,7 @@ fn fb_info_v2_with_arch_heap(
 fn fb_info_v2_with_arch_heap_opt(
     bars: &PciBars,
     usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     heap_stats: Option<(u64, u64, u64)>,
     topology: Option<(u32, u32, u32, u32, u32)>,
@@ -4618,13 +4620,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// Resolves the SplitVAS/default page directory and owning GPU for `(client, va_space_handle)`,
     /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
-    pub fn resolve_space_page_dir_with_gpu(
+    ///
+    /// Returns `Err(status::OBJECT_NOT_FOUND)` if `va_space_handle != 0` names an explicit VA space
+    /// (not `Constructed::DeviceDefault`) with no recorded page directory, so callers never fall
+    /// back to the device default space (`space_pdb == 0`) for an explicit VA space.
+    pub fn resolve_space_page_dir_checked_with_gpu(
         &self,
         client: u32,
         va_space_handle: u32,
         device_handle: u32,
         virt_or_dma_handle: u32,
-    ) -> Option<(u32, PageDir)> {
+    ) -> Result<Option<(u32, PageDir)>, NvStatus> {
+        let device_default = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| {
+                entry.client == client
+                    && entry.handle == device_handle
+                    && entry.kind == Kind::Device
+            })
+            .copied()
+            .or_else(|| self.ancestor_device(client, virt_or_dma_handle))
+            .or_else(|| self.ancestor_device(client, va_space_handle));
         if va_space_handle != 0 {
             if let Some(dir) = self.space_directory(client, va_space_handle) {
                 let dir_gpu = self
@@ -4635,34 +4653,46 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             .map(|d| d.gpu_id)
                     })
                     .unwrap_or(0);
-                return Some((dir_gpu, dir));
+                return Ok(Some((dir_gpu, dir)));
             }
-            let is_device_default = self.spaces.iter().flatten().any(|entry| {
-                entry.client == client
-                    && entry.handle == va_space_handle
-                    && matches!(entry.space, Constructed::DeviceDefault)
-            });
-            if !is_device_default {
-                return None;
+            let space_entry = self
+                .spaces
+                .iter()
+                .flatten()
+                .find(|entry| entry.client == client && entry.handle == va_space_handle)
+                .copied();
+            match space_entry.map(|entry| entry.space) {
+                Some(Constructed::DeviceDefault) => {}
+                Some(Constructed::New(vas)) => {
+                    if vas.externally_owned
+                        || device_default.is_some_and(|d| d.default_pdb.is_some())
+                    {
+                        return Err(status::OBJECT_NOT_FOUND);
+                    }
+                    return Ok(None);
+                }
+                None => return Err(status::OBJECT_NOT_FOUND),
             }
         }
-        self.entries
-            .iter()
-            .flatten()
-            .find(|entry| {
-                entry.client == client
-                    && entry.handle == device_handle
-                    && entry.kind == Kind::Device
-            })
-            .and_then(|entry| entry.default_pdb.map(|pdb| (entry.gpu_id, pdb)))
-            .or_else(|| {
-                self.ancestor_device(client, virt_or_dma_handle)
-                    .and_then(|d| d.default_pdb.map(|pdb| (d.gpu_id, pdb)))
-            })
-            .or_else(|| {
-                self.ancestor_device(client, va_space_handle)
-                    .and_then(|d| d.default_pdb.map(|pdb| (d.gpu_id, pdb)))
-            })
+        Ok(device_default.and_then(|d| d.default_pdb.map(|pdb| (d.gpu_id, pdb))))
+    }
+    /// Resolves the SplitVAS/default page directory and owning GPU for `(client, va_space_handle)`,
+    /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
+    pub fn resolve_space_page_dir_with_gpu(
+        &self,
+        client: u32,
+        va_space_handle: u32,
+        device_handle: u32,
+        virt_or_dma_handle: u32,
+    ) -> Option<(u32, PageDir)> {
+        self.resolve_space_page_dir_checked_with_gpu(
+            client,
+            va_space_handle,
+            device_handle,
+            virt_or_dma_handle,
+        )
+        .ok()
+        .flatten()
     }
     /// Resolves the SplitVAS/default page directory for `(client, va_space_handle)`,
     /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
@@ -5289,6 +5319,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
         self.remove(client, handle)
     }
+    pub fn has_client_gpu_backing_ref(&self, client: u32, gpu_id: u32) -> bool {
+        if client == 0 || gpu_id == 0 {
+            return false;
+        }
+        self.dma_maps
+            .iter()
+            .flatten()
+            .any(|rec| rec.client == client && (rec.gpu == gpu_id || rec.phys_gpu == gpu_id))
+            || self
+                .mapper_live_maps
+                .iter()
+                .flatten()
+                .any(|rec| rec.client == client && (rec.gpu_id == gpu_id || rec.phys_gpu == gpu_id))
+            || self
+                .mem_mappers
+                .iter()
+                .flatten()
+                .any(|entry| entry.client == client && entry.gpu_id == gpu_id)
+            || self.sem_surfs.iter().flatten().any(|entry| {
+                entry.client == client && (entry.sem_gpu == gpu_id || entry.max_gpu == gpu_id)
+            })
+    }
     pub fn remove_client(&mut self, client: u32) {
         if client == 0 {
             return;
@@ -5315,11 +5367,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     pub fn remove_gpu(&mut self, gpu_id: u32) {
+        self.remove_gpu_except(gpu_id, |_| false);
+    }
+    pub fn remove_gpu_except(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip_client: impl FnMut(u32) -> bool,
+    ) {
         if gpu_id == 0 {
             return;
         }
         for slot in self.entries.iter_mut() {
-            if slot.is_some_and(|entry| entry.gpu_id == gpu_id) {
+            if slot.is_some_and(|entry| entry.gpu_id == gpu_id && !should_skip_client(entry.client))
+            {
                 if let Some(entry) = slot.take() {
                     let (c, h) = (entry.client, entry.handle);
                     for s in self.spaces.iter_mut() {
@@ -7660,7 +7720,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 continue;
             }
             let st = self.unmap_range_for_pdb(r.gpu_id, r.space_pdb, r.va, r.size);
-            if st == status::OK || !self.engine.address_space_active(r.gpu_id) {
+            if st == status::OK
+                || (self.engine.has_engine() && !self.engine.address_space_active(r.gpu_id))
+            {
                 self.classes.mapper_live_maps[idx] = None;
                 self.unpin_and_release_backing(r.phys_gpu, r.phys_size, r.phys_backing);
             }
@@ -7674,7 +7736,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 continue;
             }
             let st = self.unmap_range_for_pdb(rec.gpu, rec.space_pdb, rec.va, rec.size);
-            if st == status::OK || !self.engine.address_space_active(rec.gpu) {
+            if st == status::OK
+                || (self.engine.has_engine() && !self.engine.address_space_active(rec.gpu))
+            {
                 self.classes.dma_maps[idx] = None;
                 if let Some(b) = rec.phys_backing {
                     self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
@@ -7921,18 +7985,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if (virt_off & page_mask) != 0 || (phys_off & page_mask) != 0 || (size & page_mask) != 0 {
             return status::INVALID_ARGUMENT;
         }
-        let space_pdb =
-            match self
-                .classes
-                .resolve_space_page_dir_with_gpu(client, space, mapper.device, h_virt)
-            {
-                Some((_, dir)) if dir.sysmem => return status::NOT_SUPPORTED,
-                Some((dir_gpu, _)) if dir_gpu != 0 && dir_gpu != mapper.gpu_id => {
-                    return status::INVALID_ARGUMENT;
-                }
-                Some((_, dir)) => dir.address,
-                None => 0,
-            };
+        let space_pdb = match self.classes.resolve_space_page_dir_checked_with_gpu(
+            client,
+            space,
+            mapper.device,
+            h_virt,
+        ) {
+            Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
+            Ok(Some((dir_gpu, _))) if dir_gpu != 0 && dir_gpu != mapper.gpu_id => {
+                return status::INVALID_ARGUMENT;
+            }
+            Ok(Some((_, dir))) => dir.address,
+            Ok(None) => 0,
+            Err(st) => return st,
+        };
         let pte_adjust = phys_off & 0xfff;
         let phys_off_aligned = phys_off & !0xfff;
         let Some(raw_va) = virt_range.base.checked_add(virt_off) else {
@@ -8304,18 +8370,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if (virt_off & page_mask) != 0 || (size & page_mask) != 0 {
             return status::INVALID_ARGUMENT;
         }
-        let space_pdb =
-            match self
-                .classes
-                .resolve_space_page_dir_with_gpu(client, space, mapper.device, h_virt)
-            {
-                Some((_, dir)) if dir.sysmem => return status::NOT_SUPPORTED,
-                Some((dir_gpu, _)) if dir_gpu != 0 && dir_gpu != mapper.gpu_id => {
-                    return status::INVALID_ARGUMENT;
-                }
-                Some((_, dir)) => dir.address,
-                None => 0,
-            };
+        let space_pdb = match self.classes.resolve_space_page_dir_checked_with_gpu(
+            client,
+            space,
+            mapper.device,
+            h_virt,
+        ) {
+            Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
+            Ok(Some((dir_gpu, _))) if dir_gpu != 0 && dir_gpu != mapper.gpu_id => {
+                return status::INVALID_ARGUMENT;
+            }
+            Ok(Some((_, dir))) => dir.address,
+            Ok(None) => 0,
+            Err(st) => return st,
+        };
         let Some(raw_va) = virt_range.base.checked_add(virt_off) else {
             return status::INVALID_ARGUMENT;
         };
@@ -9159,7 +9227,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     || rec.resolved_mem == object.handle)
             {
                 let st = self.unmap_range_for_pdb(rec.gpu, rec.space_pdb, rec.va, rec.size);
-                if st == status::OK || !self.engine.address_space_active(rec.gpu) {
+                if st == status::OK
+                    || (self.engine.has_engine() && !self.engine.address_space_active(rec.gpu))
+                {
                     self.classes.dma_maps[idx] = None;
                     if let Some(b) = rec.phys_backing {
                         self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
@@ -9186,7 +9256,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if !r.pending_cleanup && r.client == object.client && r.h_virt == object.handle
                     {
                         let st = self.unmap_range_for_pdb(r.gpu_id, r.space_pdb, r.va, r.size);
-                        if st == status::OK || !self.engine.address_space_active(r.gpu_id) {
+                        if st == status::OK
+                            || (self.engine.has_engine()
+                                && !self.engine.address_space_active(r.gpu_id))
+                        {
                             self.classes.mapper_live_maps[idx] = None;
                             self.unpin_and_release_backing(r.phys_gpu, r.phys_size, r.phys_backing);
                         } else {

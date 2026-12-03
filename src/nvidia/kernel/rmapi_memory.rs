@@ -573,6 +573,21 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut
     DmaMapLedger::pop_for_dev(slots.as_mut_slice(), dev_ptr as usize) as *mut c_void
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_for_each_alloc(
+    alloc_ptr: *mut c_void,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
+    DmaMapLedger::for_each_for_alloc(slots.as_slice(), alloc_ptr as usize, |dm_ptr| unsafe {
+        cb(dm_ptr as *mut c_void, ctx);
+    });
+}
+
 fn insert_file_map(
     mut insert: impl FnMut(&mut [Option<FileMappingRecord>]) -> Result<(), bool>,
 ) -> i32 {

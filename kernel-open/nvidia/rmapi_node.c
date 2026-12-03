@@ -663,6 +663,7 @@ void *nv_rs_dma_reg_find(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 bool nv_rs_dma_reg_insert(void *alloc_ptr, u32 gpu_id, void *dev_ptr, void *dm_ptr);
 void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr);
 void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr);
+void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *dm_ptr, void *ctx), void *ctx);
 
 struct nv_rs_rmapi_dma_map {
     struct device *dev;
@@ -2269,6 +2270,43 @@ void nv_rs_rmapi_os_kernel_unmap(u64 token)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
+struct nv_rs_dma_sync_ctx {
+    u64 start_pg;
+    u64 end_pg;
+};
+
+static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
+{
+    struct nv_rs_rmapi_dma_map *dm = dm_ptr;
+    struct nv_rs_dma_sync_ctx *ctx = ctx_ptr;
+    u64 end = ctx->end_pg < dm->count ? ctx->end_pg : (dm->count ? dm->count - 1 : 0);
+    u64 i;
+    if (!dm->count || ctx->start_pg >= dm->count)
+        return;
+    for (i = ctx->start_pg; i <= end; i++) {
+        if (dm->encoded[i]) {
+            dma_sync_single_for_cpu(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                                    PAGE_SIZE, DMA_BIDIRECTIONAL);
+        }
+    }
+}
+
+static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
+{
+    struct nv_rs_rmapi_dma_map *dm = dm_ptr;
+    struct nv_rs_dma_sync_ctx *ctx = ctx_ptr;
+    u64 end = ctx->end_pg < dm->count ? ctx->end_pg : (dm->count ? dm->count - 1 : 0);
+    u64 i;
+    if (!dm->count || ctx->start_pg >= dm->count)
+        return;
+    for (i = ctx->start_pg; i <= end; i++) {
+        if (dm->encoded[i]) {
+            dma_sync_single_for_device(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                                       PAGE_SIZE, DMA_BIDIRECTIONAL);
+        }
+    }
+}
+
 /* Kernel write into a system-memory allocation (e.g. 0xc36f0108 notifier update). */
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length)
 {
@@ -2292,8 +2330,16 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
                 if (!alloc->kernel)
                     rc = NV_RS_STATUS_NO_MEMORY;
             }
-            if (!rc)
+            if (!rc) {
                 memcpy((u8 *)alloc->kernel + offset, bytes, length);
+                if (length > 0) {
+                    struct nv_rs_dma_sync_ctx sync_ctx = {
+                        .start_pg = offset >> PAGE_SHIFT,
+                        .end_pg = (offset + length - 1) >> PAGE_SHIFT,
+                    };
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
+                }
+            }
         }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -2326,8 +2372,17 @@ u32 nv_rs_rmapi_os_kernel_read(u64 token, u64 offset, u8 *bytes, size_t length)
                 if (!alloc->kernel)
                     rc = NV_RS_STATUS_NO_MEMORY;
             }
-            if (!rc)
-                memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
+            if (!rc) {
+                if (length > 0) {
+                    struct nv_rs_dma_sync_ctx sync_ctx = {
+                        .start_pg = offset >> PAGE_SHIFT,
+                        .end_pg = (offset + length - 1) >> PAGE_SHIFT,
+                    };
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                    memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
+                }
+            }
         }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);

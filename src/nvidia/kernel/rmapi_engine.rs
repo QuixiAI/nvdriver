@@ -524,6 +524,8 @@ pub struct LiveEngine {
     pub last_pmu_rpc: [u8; 16],
     pub last_throttle: ThermalThrottleLevel,
     pub last_map_unconfirmed: bool,
+    /// Reclaimed 4 KiB page-table pages from `unmap_in_pdb` ready for reuse by `walk_or_alloc_v2_pte4k`.
+    pub free_pt_4k: KernelVec<u64>,
 }
 
 impl LiveEngine {
@@ -597,6 +599,7 @@ impl LiveEngine {
             last_pmu_rpc: [0; 16],
             last_throttle: ThermalThrottleLevel::Nominal,
             last_map_unconfirmed: false,
+            free_pt_4k: KernelVec::new(),
         }
     }
 
@@ -627,6 +630,7 @@ impl LiveEngine {
         self.tsg_gr_ctxs.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.free_pt_4k.clear_and_free();
         for rl in self.uvm_rl_entries.iter_mut() {
             rl.clear_and_free();
         }
@@ -1216,6 +1220,23 @@ impl LiveEngine {
         Some(self.rm_default_pdb)
     }
 
+    fn alloc_vram_pt(&mut self, bytes: u64) -> Option<u64> {
+        if bytes == 0x1000 {
+            if let Some(reused) = self.free_pt_4k.pop() {
+                return Some(reused);
+            }
+        }
+        // Keep up to 16 MiB headroom above `vram_floor` so explicit-PDB page tables
+        // cannot starve channel instance blocks, runlists, or GR context buffers.
+        let next = self.vram_cursor.checked_sub(bytes)? & !0xfff;
+        let pt_floor = self.vram_floor.saturating_add(0x100_0000);
+        if next < pt_floor {
+            return None;
+        }
+        self.vram_cursor = next;
+        Some(next)
+    }
+
     /// Walks (allocating intermediate tables in VRAM as needed) the 5-level GV100 MMU v2
     /// page table from `pde3` to the 4 KiB PTE table covering `va`.
     #[inline(never)]
@@ -1226,7 +1247,7 @@ impl LiveEngine {
             if (existing & 0x3) == 2 {
                 Some((existing >> 8) << 12)
             } else {
-                let page = self.alloc_vram(bytes, 0x1000)?;
+                let page = self.alloc_vram_pt(bytes)?;
                 self.pramin_zero(page, bytes);
                 self.pramin_write64(entry_addr, ((page >> 12) << 8) | 2);
                 Some(page)
@@ -1381,6 +1402,11 @@ impl LiveEngine {
     /// covering `va`, returning `None` if any intermediate table is absent.
     #[inline(never)]
     fn walk_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
+        self.walk_v2_pte4k_with_slot(pde3, va).map(|(_, pte4k)| pte4k)
+    }
+
+    #[inline(never)]
+    fn walk_v2_pte4k_with_slot(&self, pde3: u64, va: u64) -> Option<(u64, u64)> {
         let read_next = |entry_addr: u64| -> Option<u64> {
             let existing = u64::from(self.pramin_read32(entry_addr))
                 | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
@@ -1397,11 +1423,23 @@ impl LiveEngine {
         let i1 = (va >> 29) & 0x1ff;
         let pde0 = read_next(pde1 + i1 * 8)?;
         let i0 = (va >> 21) & 0xff;
-        read_next(pde0 + i0 * 16 + 8)
+        let pde0_slot = pde0 + i0 * 16 + 8;
+        let pte4k = read_next(pde0_slot)?;
+        Some((pde0_slot, pte4k))
+    }
+
+    fn pte4k_all_zero(&self, pte4k: u64) -> bool {
+        for idx in 0..512u64 {
+            let addr = pte4k + idx * 8;
+            if self.pramin_read32(addr) != 0 || self.pramin_read32(addr + 4) != 0 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Clears 4 KiB PTEs covering `[va_base, va_base + ceil_4k(size))` in `pde3`
-    /// and invalidates the MMU TLB.
+    /// and invalidates the MMU TLB, reclaiming any empty 4 KiB leaf page tables.
     #[inline(never)]
     pub fn unmap_in_pdb(&mut self, pde3: u64, va_base: u64, size: u64) -> NvStatus {
         if !self.active || self.pci.is_null() || pde3 == 0 {
@@ -1426,20 +1464,50 @@ impl LiveEngine {
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
             return status::INVALID_ARGUMENT;
         }
+        let mut empty_tables = AutoKernelVec::<(u64, u64)>::new();
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
-            if let Some(pte4k) = self.walk_v2_pte4k(pde3, va) {
+            if let Some((pde0_slot, pte4k)) = self.walk_v2_pte4k_with_slot(pde3, va) {
                 for i in 0..chunk {
                     self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                }
+                if (chunk == 512 || self.pte4k_all_zero(pte4k))
+                    && !empty_tables
+                        .0
+                        .as_slice()
+                        .iter()
+                        .any(|&(_, t)| t == pte4k)
+                {
+                    let _ = empty_tables.0.push((pde0_slot, pte4k));
                 }
             }
             idx += chunk;
         }
         self.flush_bus();
-        self.flush_tlb_checked(pde3)
+        let st = self.flush_tlb_checked(pde3);
+        if st != status::OK {
+            return st;
+        }
+        if !empty_tables.0.as_slice().is_empty() {
+            for &(pde0_slot, _) in empty_tables.0.as_slice() {
+                self.pramin_write64(pde0_slot, 0);
+            }
+            self.flush_bus();
+            if self.flush_tlb_checked(pde3) == status::OK {
+                for &(_, pte4k) in empty_tables.0.as_slice() {
+                    let _ = self.free_pt_4k.push(pte4k);
+                }
+            } else {
+                for &(pde0_slot, pte4k) in empty_tables.0.as_slice() {
+                    self.pramin_write64(pde0_slot, ((pte4k >> 12) << 8) | 2);
+                }
+                self.flush_bus();
+            }
+        }
+        status::OK
     }
 
     /// Pre-allocates intermediate MMU v2 page tables for `[va_base, va_base + ceil_4k(size))`
@@ -6700,5 +6768,26 @@ mod tests {
         let mut timeout_sleeps = 0u32;
         assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn alloc_vram_pt_preserves_headroom_and_reuses_reclaimed_4k_tables() {
+        let mut eng = LiveEngine::new();
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1100_2000;
+
+        // First two 4 KiB PT allocations succeed down to vram_floor + 16 MiB.
+        let p1 = eng.alloc_vram_pt(0x1000).unwrap();
+        let p2 = eng.alloc_vram_pt(0x1000).unwrap();
+        assert_eq!((p1, p2), (0x1100_1000, 0x1100_0000));
+        // Next PT allocation stops at the 16 MiB reserve, leaving general alloc_vram headroom.
+        assert_eq!(eng.alloc_vram_pt(0x1000), None);
+        assert!(eng.alloc_vram(0x10_0000, 0x1000).is_some());
+
+        // Reclaimed 4 KiB tables pushed into free_pt_4k are reused even at the reserve boundary.
+        assert!(eng.free_pt_4k.push(p1).is_some());
+        assert_eq!(eng.alloc_vram_pt(0x1000), Some(p1));
+        assert_eq!(eng.alloc_vram_pt(0x1000), None);
+        eng.clear_and_free();
     }
 }

@@ -181,6 +181,8 @@ pub struct Freed {
     pub client: bool,
 }
 
+const MAX_CLIENT_GPUS: usize = 8;
+
 #[derive(Clone, Copy)]
 struct Client {
     handle: u32,
@@ -189,6 +191,10 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
+    /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
+    gpus: [u32; MAX_CLIENT_GPUS],
+    gpus_overflow: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -402,6 +408,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_owner(handle) == Some(caller.owner)
+    }
+    /// Records that `handle` (a live client) has bound resources, backings, DMA mappings, or
+    /// GSP state reachable by `gpu_id`.
+    pub fn record_client_gpu(&mut self, handle: u32, gpu_id: u32) {
+        if handle == 0 || gpu_id == 0 {
+            return;
+        }
+        let Some(slot) = self.client_slot(handle) else {
+            return;
+        };
+        let Some(client) = self.clients[slot].as_mut() else {
+            return;
+        };
+        if client.gpus_overflow || client.gpus.contains(&gpu_id) {
+            return;
+        }
+        if let Some(empty) = client.gpus.iter_mut().find(|g| **g == 0) {
+            *empty = gpu_id;
+        } else {
+            client.gpus_overflow = true;
+        }
+    }
+    /// Returns `true` if `handle` has recorded a dependency on `gpu_id` (or exceeded
+    /// `MAX_CLIENT_GPUS`, falling back conservatively to all GPUs).
+    pub fn client_has_gpu_dep(&self, handle: u32, gpu_id: u32) -> bool {
+        if handle == 0 || gpu_id == 0 {
+            return false;
+        }
+        let Some(slot) = self.client_slot(handle) else {
+            return false;
+        };
+        self.clients[slot]
+            .as_ref()
+            .is_some_and(|client| client.gpus_overflow || client.gpus.contains(&gpu_id))
     }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
@@ -741,6 +781,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pid: caller.pid,
             generator: 0,
             share: ShareList::new(),
+            gpus: [0; MAX_CLIENT_GPUS],
+            gpus_overflow: false,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());

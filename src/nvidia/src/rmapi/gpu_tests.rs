@@ -13891,7 +13891,7 @@ fn greptile_4780919552_retained_gsp_client_pins_buffers_across_close() {
 
     // Device release skipping retained GSP client keeps c1's buffer and DMA mapping pinned.
     assert_eq!(
-        node.gpu_release_full_except(&mut os, &mut eng, 0, |c| c == c1),
+        node.gpu_release_full_except(&mut os, &mut eng, 0, |c, _| c == c1),
         0
     );
     assert_eq!(os.live_toks, std::vec![1]);
@@ -13899,6 +13899,440 @@ fn greptile_4780919552_retained_gsp_client_pins_buffers_across_close() {
 
     // Once GSP confirms free / teardown quiesces, close_client_full unmaps and releases tok 1.
     assert!(node.close_client_full(&mut os, &mut eng, c1));
+    assert!(os.live_toks.is_empty());
+    assert_eq!(eng.unmaps, std::vec![(0x10_0000, 0x1_2000_0000, 0x1000)]);
+}
+
+#[test]
+fn coderabbit_6165998768_no_engine_preserves_pending_cleanup_and_explicit_vas_requires_pdb() {
+    use crate::rmapi::channel::{
+        ContextBuffer, Engine, GrObject, Instance, KernelIds, NoEngine, PageDir, Phase,
+        RamfcPolicy, CONTEXT_BUFFERS, RUNQUEUES,
+    };
+    use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken, VideoRegion};
+    use nv_rs_abi::NvStatus;
+
+    #[derive(Default)]
+    struct TestOs {
+        next_tok: u64,
+        live_toks: std::vec::Vec<OsToken>,
+    }
+    impl OsMemory for TestOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.next_tok += 1;
+            self.live_toks.push(self.next_tok);
+            Ok(self.next_tok)
+        }
+        fn free_pages(&mut self, _: u32, tok: OsToken, _: u64, _: bool, _: u32) {
+            self.live_toks.retain(|&t| t != tok);
+        }
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    #[derive(Default)]
+    struct FailUnmapEng {
+        fail_unmap: bool,
+        unmaps: std::vec::Vec<(u64, u64, u64)>,
+    }
+    impl Engine for FailUnmapEng {
+        fn present(&self, _: u32) -> bool {
+            true
+        }
+        fn kernel_ids(&mut self, _: u32) -> KernelIds {
+            KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 0x1000,
+            }
+        }
+        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn ramfc_policy(&mut self, g: u32) -> RamfcPolicy {
+            NoEngine.ramfc_policy(g)
+        }
+        fn timestamp(&mut self, g: u32) -> [u32; 2] {
+            NoEngine.timestamp(g)
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            Some(0x1000)
+        }
+        fn default_page_dir(&mut self, _: u32) -> Option<u64> {
+            Some(0x10_0000)
+        }
+        fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+            Ok([0x200_0000, 0x201_0000])
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
+            Ok(Instance {
+                address: 0x300_0000,
+                aperture: crate::mmu::ramin::Aperture::Video,
+            })
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
+        fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> NvStatus {
+            status::OK
+        }
+        fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
+        fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> NvStatus {
+            status::OK
+        }
+        fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn instance_flush(&mut self, _: u32, _: Instance) {}
+        fn instance_modify(&mut self, _: u32, _: Instance, _: u32, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+            status::OK
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+            status::OK
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus {
+            status::OK
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
+            Ok((
+                crate::rmapi::channel::DEFAULT_TIMESLICE_TIMEOUT,
+                crate::rmapi::channel::DEFAULT_TIMESLICE_SCALE,
+            ))
+        }
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+            status::OK
+        }
+        fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
+            status::OK
+        }
+        fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [ContextBuffer; CONTEXT_BUFFERS],
+        ) -> Result<usize, NvStatus> {
+            Ok(0)
+        }
+        fn map_space_sysmem_with_flags(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: OsToken,
+            _: u64,
+            _: u64,
+            _: u8,
+            _: bool,
+            _: bool,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn unmap_space(&mut self, _: u32, pdb: u64, va: u64, size: u64) -> NvStatus {
+            if self.fail_unmap {
+                return status::TIMEOUT;
+            }
+            self.unmaps.push((pdb, va, size));
+            status::OK
+        }
+    }
+
+    let mut node: ControlNode<8, 64> = ControlNode::new();
+    let mut gpu = v100(0);
+    let mut facts = GpuFacts::new(0x1700_00a1, 0x2504_10de, 0x1249_10de, 0xa1);
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: (1u64 << 30) - 1,
+    });
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let who = caller(88, false, 1);
+    let c = root(&mut node, &who);
+    let mut os = TestOs::default();
+    let mut eng = FailUnmapEng::default();
+    let mut writes = UserWrites::default();
+
+    let alloc_for = |node: &mut ControlNode<8, 64>,
+                     os: &mut TestOs,
+                     eng: &mut dyn Engine,
+                     parent: u32,
+                     h: u32,
+                     cls: u32,
+                     p: &mut [u8]|
+     -> u32 {
+        let mut top = [0u8; 0x30];
+        top[0..4].copy_from_slice(&c.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[8..12].copy_from_slice(&h.to_le_bytes());
+        top[12..16].copy_from_slice(&cls.to_le_bytes());
+        if !p.is_empty() {
+            top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        }
+        let mut w = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                os,
+                eng,
+                &Call {
+                    caller: who,
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                },
+                &mut top,
+                p,
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        word(&top, 40)
+    };
+
+    assert_eq!(
+        alloc_for(
+            &mut node,
+            &mut os,
+            &mut eng,
+            c,
+            0x1001,
+            CLASS_DEVICE,
+            &mut [0; 56]
+        ),
+        0
+    );
+    assert_eq!(
+        node.classes.set_device_default_directory(
+            c,
+            0x1001,
+            Some(PageDir {
+                address: 0x10_0000,
+                entries: 512,
+                sysmem: false,
+            })
+        ),
+        status::OK
+    );
+    // Explicit 0x90f1 VA space WITHOUT a recorded page directory must fail 0x57 instead of
+    // mapping into the device default space.
+    assert_eq!(
+        alloc_for(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x1001,
+            0x90f1_0001,
+            0x90f1,
+            &mut [0; 56]
+        ),
+        0
+    );
+    let mut virt_no_pdb = [0u8; memory::PARAMS];
+    virt_no_pdb[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    virt_no_pdb[8..12].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+    virt_no_pdb[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    virt_no_pdb[108..112].copy_from_slice(&0x90f1_0001u32.to_le_bytes());
+    assert_eq!(
+        alloc_for(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x1001,
+            0x50a1,
+            memory::CLASS_VIRTUAL,
+            &mut virt_no_pdb
+        ),
+        0
+    );
+
+    let mut sys_p = [0u8; 128];
+    sys_p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+    sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+    assert_eq!(
+        alloc_for(&mut node, &mut os, &mut eng, 0x1001, 0x3e01, 0x3e, &mut sys_p),
+        0
+    );
+
+    let mut bad_map = [0u8; 64];
+    bad_map[0..4].copy_from_slice(&c.to_le_bytes());
+    bad_map[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    bad_map[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
+    bad_map[12..16].copy_from_slice(&0x3e01u32.to_le_bytes());
+    bad_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller: who,
+                escape: 0x57,
+                control_node: true,
+            },
+            &mut bad_map,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&bad_map, 0x38), status::OBJECT_NOT_FOUND.0);
+
+    // Now test NoEngine pending_cleanup retention: map on default space, fail unmap on free,
+    // then run close_with (which passes NoEngine) — tok 1 must STAY pinned until real eng unmaps.
+    assert_eq!(
+        alloc_for(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x1001,
+            0x7001,
+            0x70,
+            &mut [0; 24]
+        ),
+        0
+    );
+    let mut map_def = [0u8; 64];
+    map_def[0..4].copy_from_slice(&c.to_le_bytes());
+    map_def[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    map_def[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+    map_def[12..16].copy_from_slice(&0x3e01u32.to_le_bytes());
+    map_def[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    map_def[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+    map_def[0x30..0x38].copy_from_slice(&0x1_2000_0000u64.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller: who,
+                escape: 0x57,
+                control_node: true,
+            },
+            &mut map_def,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&map_def, 0x38), 0);
+
+    eng.fail_unmap = true;
+    let mut free_top = [0u8; 16];
+    free_top[0..4].copy_from_slice(&c.to_le_bytes());
+    free_top[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    free_top[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller: who,
+                escape: escape::RM_FREE,
+                control_node: true,
+            },
+            &mut free_top,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(os.live_toks, std::vec![1]);
+
+    // NoEngine detach/close must NOT drop pending_cleanup records or unpin tok 1.
+    node.close_with(&mut os, who.owner);
+    assert_eq!(os.live_toks, std::vec![1]);
+
+    // Real engine recovery drains pending cleanup and releases tok 1.
+    eng.fail_unmap = false;
+    node.detach_full(&mut os, &mut eng, 0xb300);
     assert!(os.live_toks.is_empty());
     assert_eq!(eng.unmaps, std::vec![(0x10_0000, 0x1_2000_0000, 0x1000)]);
 }

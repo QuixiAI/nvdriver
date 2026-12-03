@@ -762,6 +762,12 @@ pub trait Engine {
     fn address_space_active(&self, gpu: u32) -> bool {
         self.present(gpu)
     }
+
+    /// Returns `true` when this `Engine` implementation represents a real hardware/pool engine
+    /// capable of verifying GPU address-space liveness (false for `NoEngine`).
+    fn has_engine(&self) -> bool {
+        true
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -775,6 +781,9 @@ pub trait RunlistOwner {
 /// NOT_SUPPORTED, so none of the other methods is ever reached.
 pub struct NoEngine;
 impl Engine for NoEngine {
+    fn has_engine(&self) -> bool {
+        false
+    }
     fn present(&self, _: u32) -> bool {
         false
     }

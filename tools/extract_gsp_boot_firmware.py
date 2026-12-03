@@ -39,14 +39,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import struct
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_620_SRC = Path("/usr/src/nvidia-620.73.04")
-DEFAULT_OBJECT = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 MAGIC = b"NVRSGB01"
 
 CHIPS = {
@@ -336,33 +335,30 @@ def _assemble_pack(chip_id: int, sections: list[tuple[int, bytes]], digest: byte
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--620-src", dest="src_620", type=Path, default=None,
-                    help="Path to NVIDIA 620.73.04 open-gpu-kernel-modules source root")
+                    help="Path to NVIDIA 620.73.04 open-gpu-kernel-modules source root (or set NV_RS_620_SRC)")
     ap.add_argument("--rm-object", type=Path, default=None,
-                    help="Path to unstripped 580.178.04 nv-kernel.o_binary")
+                    help="Path to unstripped 580.178.04 nv-kernel.o_binary (or set NV_RS_ORIGINAL_BINARY)")
     ap.add_argument("--chip", choices=sorted(CHIPS), default="ga102")
     ap.add_argument("-o", "--out", type=Path, default=None)
     args = ap.parse_args()
 
-    if args.src_620 is not None:
-        pack, src_sha = build_pack_from_620_src(args.src_620, args.chip)
+    env_620 = os.environ.get("NV_RS_620_SRC")
+    env_rm_obj = os.environ.get("NV_RS_ORIGINAL_BINARY")
+    src_620 = args.src_620 or (Path(env_620) if env_620 else None)
+    rm_object = args.rm_object or (Path(env_rm_obj) if env_rm_obj else None)
+
+    if src_620 is not None:
+        pack, src_sha = build_pack_from_620_src(src_620, args.chip)
         out_path = args.out or (ROOT / f"target/firmware/nvidia/nvdriver/{args.chip}_boot.fw")
-        source_desc = f"620-src={args.src_620} payload_sha256={src_sha.hex()[:16]}..."
-    elif args.rm_object is not None:
-        blob = args.rm_object.read_bytes()
+        source_desc = f"620-src={src_620} payload_sha256={src_sha.hex()[:16]}..."
+    elif rm_object is not None:
+        blob = rm_object.read_bytes()
         syms = _parse_elf_symbols(blob)
         pack = build_pack_from_object(blob, syms, args.chip)
         out_path = args.out or (ROOT / f"target/firmware/nvidia-rs/580.178.04/{args.chip}_boot.fw")
-        source_desc = f"rm-object={args.rm_object}"
-    elif DEFAULT_620_SRC.is_dir():
-        pack, src_sha = build_pack_from_620_src(DEFAULT_620_SRC, args.chip)
-        out_path = args.out or (ROOT / f"target/firmware/nvidia/nvdriver/{args.chip}_boot.fw")
-        source_desc = f"620-src={DEFAULT_620_SRC} payload_sha256={src_sha.hex()[:16]}..."
+        source_desc = f"rm-object={rm_object}"
     else:
-        blob = DEFAULT_OBJECT.read_bytes()
-        syms = _parse_elf_symbols(blob)
-        pack = build_pack_from_object(blob, syms, args.chip)
-        out_path = args.out or (ROOT / f"target/firmware/nvidia-rs/580.178.04/{args.chip}_boot.fw")
-        source_desc = f"rm-object={DEFAULT_OBJECT}"
+        ap.error("pass --620-src (or set NV_RS_620_SRC) or --rm-object (or set NV_RS_ORIGINAL_BINARY)")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(pack)

@@ -350,6 +350,21 @@ impl DmaMapLedger {
         }
         0
     }
+
+    pub fn for_each_for_alloc(
+        slots: &[Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        mut cb: impl FnMut(usize),
+    ) {
+        if alloc_ptr == 0 {
+            return;
+        }
+        for rec in slots.iter().flatten() {
+            if rec.alloc_ptr == alloc_ptr && rec.dm_ptr != 0 {
+                cb(rec.dm_ptr);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

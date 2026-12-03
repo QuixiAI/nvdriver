@@ -2321,6 +2321,15 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
+    pub fn client_has_gpu(&self, client: u32, gpu_id: u32) -> bool {
+        if client == 0 || gpu_id == 0 {
+            return false;
+        }
+        self.objects
+            .iter()
+            .flatten()
+            .any(|object| object.client == client && object.gpu == gpu_id)
+    }
     pub fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Object> {
         self.objects
             .iter_mut()

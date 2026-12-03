@@ -3265,9 +3265,11 @@ impl LiveGspSession {
         self.rusd_initialized = false;
         self.last_rusd_polled_mask = 0;
         let mut idx = 0usize;
-        while idx < self.registered_clients.len() {
-            self.registered_clients[idx] = core::hint::black_box(0);
-            idx += 1;
+        if !self.dma_retained {
+            while idx < self.registered_clients.len() {
+                self.registered_clients[idx] = core::hint::black_box(0);
+                idx += 1;
+            }
         }
         self.vram_floor = core::hint::black_box(0);
         self.vram_cursor = core::hint::black_box(0);
@@ -3314,7 +3316,14 @@ impl LiveGspSession {
         }
         idx = 0;
         while idx < self.channels.len() {
-            release_channel_pins(&mut self.channels[idx]);
+            if !self.dma_retained {
+                release_channel_pins(&mut self.channels[idx]);
+                self.channels[idx].err_has = core::hint::black_box(false);
+                self.channels[idx].err_is_video = core::hint::black_box(false);
+                self.channels[idx].err_tok_or_phys = core::hint::black_box(0);
+                self.channels[idx].err_off = core::hint::black_box(0);
+                self.channels[idx].err_len = core::hint::black_box(0);
+            }
             self.channels[idx].client = core::hint::black_box(0);
             self.channels[idx].parent = core::hint::black_box(0);
             self.channels[idx].device = core::hint::black_box(0);
@@ -3323,11 +3332,6 @@ impl LiveGspSession {
             self.channels[idx].engine_type = core::hint::black_box(0);
             self.channels[idx].internal_grp_id = core::hint::black_box(0);
             self.channels[idx].notif_index = core::hint::black_box(1);
-            self.channels[idx].err_has = core::hint::black_box(false);
-            self.channels[idx].err_is_video = core::hint::black_box(false);
-            self.channels[idx].err_tok_or_phys = core::hint::black_box(0);
-            self.channels[idx].err_off = core::hint::black_box(0);
-            self.channels[idx].err_len = core::hint::black_box(0);
             self.channels[idx].inst_vram = core::hint::black_box(0);
             self.channels[idx].mthdbuf = core::hint::black_box(0);
             self.channels[idx].mthdbuf_size = core::hint::black_box(0);
@@ -4404,18 +4408,50 @@ pub fn free_client_on_all_sessions(client: u32) -> Result<(), NvStatus> {
     }
 }
 
-/// Returns `true` if `client` is still registered on any active GSP session or any session
-/// failed to quiesce PCI bus-mastering DMA during teardown (`dma_retained`).
+/// Returns `true` if any GSP session failed to quiesce PCI bus-mastering DMA during teardown
+/// (`dma_retained`), even if no session is currently active.
+pub fn any_dma_retained_session() -> bool {
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions.iter().any(|s| s.dma_retained)
+}
+
+/// Returns `true` if `client` is still registered on any active GSP session, or if any
+/// unquiesced (`dma_retained`) session can still reach `client`'s backing (either via
+/// `s.has_client(client)` or `client_can_reach_gpu(s.gpu_id)`).
 #[inline(never)]
-pub fn client_active_on_any_session_or_dma_retained(client: u32) -> bool {
+pub fn client_active_on_any_session_or_dma_retained<F: FnMut(u32) -> bool>(
+    client: u32,
+    mut client_can_reach_gpu: F,
+) -> bool {
     if client == 0 {
         return false;
     }
     let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
-    pool.sessions
-        .iter()
-        .any(|s| s.dma_retained || (s.active && s.has_client(client)))
+    pool.sessions.iter().any(|s| {
+        (s.active && s.has_client(client))
+            || (s.dma_retained
+                && (s.has_client(client) || (s.gpu_id != 0 && client_can_reach_gpu(s.gpu_id))))
+    })
+}
+
+/// Returns `true` if any unquiesced (`dma_retained`) GSP session can still reach `client`'s
+/// backing (either via `s.has_client(client)` or `client_can_reach_gpu(s.gpu_id)`).
+#[inline(never)]
+pub fn client_retained_by_dma_session<F: FnMut(u32) -> bool>(
+    client: u32,
+    mut client_can_reach_gpu: F,
+) -> bool {
+    if client == 0 {
+        return false;
+    }
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions.iter().any(|s| {
+        s.dma_retained
+            && (s.has_client(client) || (s.gpu_id != 0 && client_can_reach_gpu(s.gpu_id)))
+    })
 }
 
 /// Returns `true` if `gpu_id` has an active GSP session holding `client` or failed to quiesce
@@ -4453,10 +4489,30 @@ pub fn teardown_all_gsp_sessions() {
     let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
-        if session.active {
+        if session.active || session.dma_retained {
             session.teardown();
         }
     }
+}
+
+/// Retires `(client, parent, object)` on `gpu_id`'s active GSP session or records it in
+/// `leaked_remote_objects` if remote `FREE` fails, preventing handle reuse before retirement.
+#[inline(never)]
+pub fn retire_or_track_remote_alloc(gpu_id: u32, client: u32, parent: u32, object: u32) {
+    if client == 0 || object == 0 {
+        return;
+    }
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu_mut(gpu_id) else {
+        return;
+    };
+    if !session.active || session.pci.is_null() || session.workspace.is_null() {
+        return;
+    }
+    let ws = unsafe { &mut *session.workspace };
+    let mut host = GspPciHost::with_ws(session.pci, ws);
+    retire_or_track_remote_object(session, &mut host, ws, client, parent, object);
 }
 
 #[inline(never)]
@@ -9602,7 +9658,6 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                     setup_gsp_nonstall_events(session);
                     Some((usable_base, video_end))
                 } else {
-                    session.active = false;
                     session.teardown();
                     None
                 }
@@ -9672,6 +9727,38 @@ const fn resolved_abi_tag(abi: GspAbiVersion) -> u32 {
     match abi {
         GspAbiVersion::R580 => 580,
         GspAbiVersion::R620 => 620,
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_SESSIONS_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_clear_sessions() {
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    for s in pool.sessions.iter_mut() {
+        *s = LiveGspSession::empty();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_session(
+    slot: usize,
+    gpu_id: u32,
+    active: bool,
+    dma_retained: bool,
+    clients: &[u32],
+) {
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let s = &mut pool.sessions[slot];
+    *s = LiveGspSession::empty();
+    s.gpu_id = gpu_id;
+    s.active = active;
+    s.dma_retained = dma_retained;
+    for &c in clients {
+        let _ = s.record_client(c);
     }
 }
 
@@ -10811,8 +10898,11 @@ mod tests {
 
     #[test]
     fn gsp_session_queries_and_teardown_release_guard_cleanly() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
         assert!(!has_active_session(0x0007_0000));
         assert!(!any_active_session());
+        assert!(!any_dma_retained_session());
         assert!(!has_session_for(0x0007_0000));
         assert_eq!(free_client_on_all_sessions(0xc1d0_0001), Ok(()));
         teardown_gsp_rm(0x0007_0000);
@@ -10824,5 +10914,53 @@ mod tests {
             remove_client_tracking(0xc1d0_0001);
         }
         assert!(!TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn dma_retained_session_predicates_are_gpu_scoped_and_preserve_registered_clients() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0007_0000;
+        const GPU_B: u32 = 0x0008_0000;
+        const CLIENT_A: u32 = 0xc1d0_00a1;
+        const CLIENT_B: u32 = 0xc1d0_00b1;
+
+        // GPU A failed teardown with `dma_retained = true` and `active = false`;
+        // GPU B is not retained.
+        test_set_session(0, GPU_A, false, true, &[CLIENT_A]);
+        test_set_session(1, GPU_B, false, false, &[]);
+
+        assert!(!any_active_session());
+        assert!(any_dma_retained_session());
+
+        // Client A reachable via GPU A (both registered_clients and GPU dependency) is retained.
+        assert!(client_retained_by_dma_session(CLIENT_A, |gid| gid == GPU_A));
+        assert!(client_active_on_any_session_or_dma_retained(
+            CLIENT_A,
+            |gid| gid == GPU_A
+        ));
+        // Even if registered_clients were empty, a ControlNode GPU dependency on GPU A retains it.
+        test_set_session(0, GPU_A, false, true, &[]);
+        assert!(client_retained_by_dma_session(CLIENT_A, |gid| gid == GPU_A));
+
+        // Client B only touched GPU B: GPU A's retained DMA must NEVER block Client B.
+        assert!(!client_retained_by_dma_session(CLIENT_B, |gid| gid == GPU_B));
+        assert!(!client_active_on_any_session_or_dma_retained(
+            CLIENT_B,
+            |gid| gid == GPU_B
+        ));
+
+        // Unsuccessful teardown (dma_retained = true) must preserve registered_clients, while
+        // a subsequent quiesced teardown (pci == null && no dma resources) clears them.
+        let mut s = LiveGspSession::empty();
+        s.gpu_id = GPU_A;
+        s.dma_retained = true;
+        assert!(s.record_client(CLIENT_A));
+        // With dma_retained kept when a fake pci/shared isn't set, simulate quiesced teardown:
+        s.teardown();
+        assert!(!s.dma_retained);
+        assert!(!s.has_client(CLIENT_A));
+
+        test_clear_sessions();
     }
 }
