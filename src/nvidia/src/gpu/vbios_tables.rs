@@ -280,8 +280,143 @@ fn validate_channel_table(image: &[u8], offset: usize) -> Option<(usize, Located
     (active != 0).then_some((active, table))
 }
 
+/// The clock-policy tables the OEM driver reads from VBIOS `P+0x00`
+/// (Performance) and `P+0x38` (Base Clock/P-State).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosClocks {
+    pub performance_max_mhz: u32,
+    pub pstate_gpc_mhz: u32,
+    pub pstate_xbar_mhz: u32,
+    pub pstate_gpc_r1_mhz: u32,
+    pub pstate_sys_mhz: u32,
+}
+
+/// Parse the Performance and Base Clock/P-State tables from a PROM image.
+/// The Performance table's last row carries the stock maximum in its third
+/// `u16` (`MHz / 4`); P-State rows 0..3 carry GPC header, XBAR, GPC R1 and
+/// SYS with the frequency in the low 15 bits. Locations are found by their
+/// headers and plausibility, not by fixed PROM offsets.
+pub fn parse_clocks(image: &[u8]) -> Option<VbiosClocks> {
+    for offset in 0..image.len().saturating_sub(6) {
+        if image[offset] != 0x50 {
+            continue;
+        }
+        let Some((performance_max_mhz, end)) = validate_performance(image, offset) else {
+            continue;
+        };
+        let Some(pstate) = locate_pstate(image, end) else {
+            continue;
+        };
+        return Some(VbiosClocks {
+            performance_max_mhz,
+            pstate_gpc_mhz: pstate[0],
+            pstate_xbar_mhz: pstate[1],
+            pstate_gpc_r1_mhz: pstate[2],
+            pstate_sys_mhz: pstate[3],
+        });
+    }
+    None
+}
+
+fn validate_performance(image: &[u8], offset: usize) -> Option<(u32, usize)> {
+    let header = usize::from(*image.get(offset + 1)?);
+    let entry = usize::from(*image.get(offset + 2)?);
+    let count = usize::from(*image.get(offset + 3)?);
+    let sub_size = usize::from(*image.get(offset + 4)?);
+    let sub_count = usize::from(*image.get(offset + 5)?);
+    if !(4..=32).contains(&header)
+        || !(1..=16).contains(&entry)
+        || !(1..=16).contains(&count)
+        || !(1..=16).contains(&sub_size)
+        || !(1..=16).contains(&sub_count)
+    {
+        return None;
+    }
+    let stride = entry.checked_add(sub_size.checked_mul(sub_count)?)?;
+    if stride == 0 || stride > 256 {
+        return None;
+    }
+    let last = offset
+        .checked_add(header)?
+        .checked_add(count.saturating_sub(1).checked_mul(stride)?)?;
+    let third = last.checked_add(entry)?.checked_add(4)?;
+    let value = u16::from_le_bytes([*image.get(third)?, *image.get(third + 1)?]);
+    let max_mhz = u32::from(value) * 4;
+    if !(200..=4000).contains(&max_mhz) {
+        return None;
+    }
+    let end = last.checked_add(entry)?.checked_add(6)?;
+    (end <= image.len()).then_some((max_mhz, end))
+}
+
+fn locate_pstate(image: &[u8], after: usize) -> Option<[u32; 4]> {
+    let limit = after
+        .saturating_add(0x100)
+        .min(image.len().saturating_sub(6));
+    for offset in after..limit {
+        if image[offset] != 0x20 {
+            continue;
+        }
+        let header = usize::from(*image.get(offset + 1)?);
+        let entry = usize::from(*image.get(offset + 2)?);
+        let count = usize::from(*image.get(offset + 3)?);
+        let sub_size = usize::from(*image.get(offset + 4)?);
+        let sub_count = usize::from(*image.get(offset + 5)?);
+        if !(4..=64).contains(&header)
+            || entry > 16
+            || !(4..=16).contains(&count)
+            || !(2..=16).contains(&sub_size)
+            || !(1..=16).contains(&sub_count)
+        {
+            continue;
+        }
+        let stride = entry.checked_add(sub_size.checked_mul(sub_count)?)?;
+        if stride == 0 || stride > 256 {
+            continue;
+        }
+        let end = offset
+            .checked_add(header)?
+            .checked_add(count.checked_mul(stride)?)?;
+        if end > image.len() {
+            continue;
+        }
+        let mut clocks = [0u32; 4];
+        let mut valid = true;
+        for (index, clock) in clocks.iter_mut().enumerate() {
+            let Some(row) = offset
+                .checked_add(header)
+                .and_then(|v| v.checked_add(index.checked_mul(stride)?))
+            else {
+                valid = false;
+                break;
+            };
+            let Some(sub) = row.checked_add(entry) else {
+                valid = false;
+                break;
+            };
+            let Some(bytes) = image.get(sub..sub + 4) else {
+                valid = false;
+                break;
+            };
+            let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let mhz = u32::from(raw & 0x7fff);
+            if !(100..=2500).contains(&mhz) {
+                valid = false;
+                break;
+            }
+            *clock = mhz;
+        }
+        if valid {
+            return Some(clocks);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     fn volt_fixture() -> [u8; 10 + 2 * 28] {
@@ -391,5 +526,71 @@ mod tests {
         let tables = VbiosTables::from_rom(&image);
         assert_eq!(tables.volt_device_count, 2);
         assert_eq!(tables.volt_devices[0].volt_step_uv, 5_000);
+    }
+
+    fn clocks_fixture() -> [u8; 0x400] {
+        // Performance at 0x40 with the real PCIe-32GB header values:
+        // hs=10, entry=3, rows=4, sub=6x10, stride=63; last row max 345
+        // (1380 MHz). P-State follows after the real 54-byte gap:
+        // hs=18, entry=1, rows=10, sub=4x10, stride=41.
+        let mut image = [0u8; 0x400];
+        let q = 0x40usize;
+        image[q..q + 6].copy_from_slice(&[0x50, 10, 3, 4, 6, 10]);
+        let last = q + 10 + 3 * 63;
+        image[last + 3 + 4..last + 3 + 6].copy_from_slice(&345u16.to_le_bytes());
+        let p = last + 3 + 6 + 0x36;
+        image[p..p + 6].copy_from_slice(&[0x20, 18, 1, 10, 4, 10]);
+        for (index, mhz) in [1230u16, 1380, 1230, 1380].into_iter().enumerate() {
+            let row = p + 18 + index * 41;
+            let raw = if index % 2 == 0 { mhz | 0x8000 } else { mhz };
+            image[row + 1..row + 3].copy_from_slice(&raw.to_le_bytes());
+        }
+        image
+    }
+
+    #[test]
+    fn parses_the_real_performance_and_pstate_values() {
+        let clocks = parse_clocks(&clocks_fixture()).expect("clocks must parse");
+        assert_eq!(clocks.performance_max_mhz, 1380);
+        assert_eq!(clocks.pstate_gpc_mhz, 1230);
+        assert_eq!(clocks.pstate_xbar_mhz, 1380);
+        assert_eq!(clocks.pstate_gpc_r1_mhz, 1230);
+        assert_eq!(clocks.pstate_sys_mhz, 1380);
+    }
+
+    #[test]
+    fn malformed_clocks_contribute_nothing() {
+        assert_eq!(parse_clocks(&[]), None);
+        assert_eq!(parse_clocks(&[0u8; 64]), None);
+        let mut image = clocks_fixture();
+        image[0x40 + 1] = 0; // header size 0
+        assert_eq!(parse_clocks(&image), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn parses_the_real_rom_when_nv_rs_vbios_rom_is_set() {
+        let Ok(path) = std::env::var("NV_RS_VBIOS_ROM") else {
+            return;
+        };
+        let image = std::fs::read(path).expect("rom");
+        let clocks = parse_clocks(&image).expect("real ROM clocks");
+        assert_eq!(clocks.performance_max_mhz, 1380);
+        assert_eq!(clocks.pstate_gpc_mhz, 1230);
+        assert_eq!(clocks.pstate_xbar_mhz, 1380);
+        assert_eq!(clocks.pstate_gpc_r1_mhz, 1230);
+        assert_eq!(clocks.pstate_sys_mhz, 1380);
+    }
+
+    #[test]
+    fn p0_targets_match_the_pcie_vbios_entries() {
+        use crate::gpu::gv100_p0_boost::{ndiv_to_khz, P0_SYS_NDIV, P0_XBAR_NDIV, STOCK_GPC_NDIV};
+        let clocks = parse_clocks(&clocks_fixture()).expect("clocks must parse");
+        assert_eq!(ndiv_to_khz(P0_XBAR_NDIV) / 1000, clocks.pstate_xbar_mhz);
+        assert_eq!(ndiv_to_khz(P0_SYS_NDIV) / 1000, clocks.pstate_sys_mhz);
+        assert_eq!(
+            ndiv_to_khz(STOCK_GPC_NDIV) / 1000,
+            clocks.performance_max_mhz
+        );
     }
 }
