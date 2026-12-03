@@ -498,3 +498,18 @@ The GP100 handoff and GP104 PMU-bind guests were prepared with module
 SHA-256 63e777f6b392ce995c4beca6a68f6a3eb3b7794b0b592823d9841f0b7c5658cc.
 Neither guest was run with a physical GPU for this revision. CUDA and
 model inference remain unverified.
+
+## GP104 primary FBQ before PMU INIT
+
+The signed-SEC2 private path can stage and read back the primary FBQ
+and its page-table backing in one retained transaction. This opt-in
+checkpoint leaves the Falcon stopped. The firmware start ABI, the
+second surface, fresh INIT, CUDA and model inference stay unverified.
+
+Linux 7.0.0-44: 1351 Rust tests passed (154 ignored), the exact signed
+archive test passed separately, and 34 existing guest tool tests passed.
+Module static checks and the UVM bridge passed, including 77/77 stock
+CRCs. A QEMU boot without PCI passthrough rejected the new option
+without signed ACR and when combined with bind-only; the test also
+confirmed that the module did not remain loaded. This did not exercise
+FBQ writes on a physical GPU. Module SHA-256 dbaeaeec0d2a30c3951c9ef129ac436f12d62cb30ef09d1766bbbed2c64d4e4a.
