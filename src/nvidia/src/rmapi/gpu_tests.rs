@@ -3575,6 +3575,43 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         }
     }
 
+    // NV04_DISPLAY_COMMON (0x73): a placeholder for GSP-RM's object on a GSP-RM GPU; a GV100 still refuses it.
+    for (boot0, expected) in [
+        (0x1b50_00a1u32, status::OK.0),
+        (0x1770_00a1, status::OK.0),
+        (0x1400_00a1, status::NOT_SUPPORTED.0),
+    ] {
+        let (mut node, cl, dev, _) = setup(boot0);
+        let c = caller(0x9001, false, 1);
+        assert_eq!(
+            alloc_obj(&mut node, c, cl, dev, 0xbeef_0073, 0x73, &[]),
+            expected
+        );
+    }
+
+    // BLACKWELL_INLINE_TO_MEMORY_A (0xcd40) below a channel (0xca6f) on a GB205.
+    {
+        let (mut node, cl, dev, _) = setup(0x1b50_00a1);
+        let c = caller(0x9001, false, 1);
+        for (parent, handle, class, bytes) in [
+            (dev, 0xbeef_0100u32, 0xca6f, 368),
+            (0xbeef_0100, 0xbeef_cd40, 0xcd40, 16),
+        ] {
+            assert_eq!(
+                alloc_obj(
+                    &mut node,
+                    c,
+                    cl,
+                    parent,
+                    handle,
+                    class,
+                    &[0u8; 368][..bytes]
+                ),
+                status::OK.0
+            );
+        }
+    }
+
     // 2. Root controls 0x102 (CPU_INFO), 0x204 (DEVICE_IDS), 0x301 (GSYNC_ATTACHED_IDS).
     let (mut node, cl, dev, sub) = setup(0x1770_00a1);
     let c = caller(0x9001, false, 1);

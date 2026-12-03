@@ -61,6 +61,7 @@ fn is_gsp_gr_class(class: u32) -> bool {
         class,
         0x902d
             | 0xa140
+            | 0xcd40
             | 0xc5c0
             | 0xc6c0
             | 0xc7c0
@@ -1579,7 +1580,7 @@ pub(crate) fn post(
 
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
 fn gsp_only(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x9096)
+    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x9096 | 0x73)
         || is_gsp_channel_class(class)
         || is_gsp_gr_class(class)
         || is_gsp_copy_class(class)
@@ -1888,8 +1889,8 @@ fn post_alloc(
                 .unwrap_or(0),
             )
         }
-        // pure GSP-side objects below a mirrored subdevice: NV2081_BINAPI, GF100_ZBC_CLEAR
-        0x2081 | 0x9096 => {
+        // pure GSP-side objects below a mirrored device or subdevice: NV2081_BINAPI, GF100_ZBC_CLEAR, NV04_DISPLAY_COMMON
+        0x2081 | 0x9096 | 0x73 => {
             let sub = find(client, parent)?;
             let g = ga10x::get(sub.gpu)?;
             let p = scratch(params.len().min(256));

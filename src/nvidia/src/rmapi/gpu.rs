@@ -5499,11 +5499,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // channels, compute/3D and copy objects, and events below them.
         if matches!(
             object.class,
-            0xa06c
+            // NV04_DISPLAY_COMMON: in GSP-RM's class list, and libGLX_nvidia gives up when it cannot make it
+            0x73
+                | 0xa06c
                 | 0x9067
                 | 0x902d
                 | 0x9072
                 | 0xa140
+                | 0xcd40
                 | 0xc46f
                 | 0xc56f
                 | 0xc86f
