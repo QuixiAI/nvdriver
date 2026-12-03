@@ -10,11 +10,14 @@ import shutil
 import subprocess
 import tempfile
 
-from p104_devinit_guest import BDF, MODES, RESERVE_RESULT, STAGE_RESULT, add_reservation_options, parse_sha256, reservation_parameters
+from p104_devinit_guest import (
+    BDF, FIRMWARE_ROOT, MODES, OWNER_MODES, RESERVATION_MODES, SIGNED_INPUTS,
+    add_reservation_options, owner_result, parse_sha256, reservation_parameters, signed_input_valid,
+)
 from run_vfio_guest import ROOT, build_initramfs, build_qemu_cmd, build_vfio_device_arg
 
 
-def qemu_plan(out, qemu):
+def qemu_plan(out, qemu, *, signed=False):
     ports = [f"pcie-root-port,id=rp{i},slot={i + 1},chassis={i + 1},bus=pcie.0" for i in range(3)]
     pci = [word for port in ports for word in ("-device", port)]
     pci += ["-device", build_vfio_device_arg(BDF, "rp2")]
@@ -26,14 +29,15 @@ def qemu_plan(out, qemu):
     repo_share = args.index(f"local,path={ROOT},mount_tag=repo,security_model=none")
     del args[repo_share - 1 : repo_share + 1]
     args[-1] += " p104_devinit_guest=1"
+    if signed:
+        args[-1] += f" firmware_class.path={FIRMWARE_ROOT}"
     return args
 
 
 def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") / BDF):
     serial = shlex.quote(str(out / 'serial.log'))
-    stage_only = mode in ("stage-only", "reserve-only")
-    result = RESERVE_RESULT if mode == "reserve-only" else STAGE_RESULT
-    verdict = shlex.quote(result if stage_only else f"P104_DEVINIT_RESULT {mode} ok")
+    stage_only = mode in OWNER_MODES
+    verdict = shlex.quote(owner_result(mode) if stage_only else f"P104_DEVINIT_RESULT {mode} ok")
     result_filter = (
         "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else "grep '^P104_DEVINIT_RESULT '"
     )
@@ -65,7 +69,10 @@ def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") /
     ))
 
 
-def prepare(mode, out, qemu, module, expected_sha256, *, reservation=()):
+def prepare(mode, out, qemu, module, expected_sha256, *, reservation=(), signed_inputs=()):
+    signed = mode == "signed-only"
+    if (signed and len(signed_inputs) != len(SIGNED_INPUTS)) or (not signed and signed_inputs):
+        raise SystemExit("refused: both firmware inputs are required only for signed-only")
     if not qemu.is_file() or not os.access(qemu, os.X_OK):
         raise SystemExit("refused: QEMU path is not executable")
 
@@ -87,17 +94,25 @@ def prepare(mode, out, qemu, module, expected_sha256, *, reservation=()):
             "/usr/bin/python3", "-I", "-B", "/bin/p104_devinit_guest.py",
             mode, "--expected-sha256", expected_sha256, *reservation,
         ])
+        guest_files = {
+            "bin/p104_devinit_guest.py": Path(__file__).with_name("p104_devinit_guest.py"),
+            "kmods/nvidia_rs.ko": snapshot,
+        }
+        if signed:
+            for source, (name, size, digest) in zip(signed_inputs, SIGNED_INPUTS, strict=True):
+                captured = Path(work) / name
+                shutil.copyfile(source, captured)
+                if not signed_input_valid(captured, size, digest):
+                    raise SystemExit(f"refused: invalid signed SEC2 input {name}")
+                guest_files[f"{FIRMWARE_ROOT.lstrip('/')}/nvidia-rs/gp104-signed/{name}"] = captured
         build_initramfs(
             guest_cmd, "", "gp104-devinit", out, out / "initramfs.cpio.gz",
-            guest_files={
-                "bin/p104_devinit_guest.py": Path(__file__).with_name("p104_devinit_guest.py"),
-                "kmods/nvidia_rs.ko": snapshot,
-            },
+            guest_files=guest_files,
             kernel_image=out / "vmlinuz",
         )
 
     launcher = out / "launch.sh"
-    launcher.write_text(guarded_launcher(qemu_plan(out, qemu), out, mode))
+    launcher.write_text(guarded_launcher(qemu_plan(out, qemu, signed=signed), out, mode))
     subprocess.run(["sh", "-n", out / "root/init"], check=True)
     subprocess.run(["sh", "-n", launcher], check=True)
     print(f"Prepared only. Future launch: sh {shlex.quote(str(launcher))}")
@@ -112,16 +127,23 @@ def main():
     parser.add_argument("--module", type=Path, default=ROOT / "kernel-open/nvidia_rs.ko")
     parser.add_argument("--expected-sha256", required=True, type=parse_sha256)
     add_reservation_options(parser)
+    parser.add_argument("--firmware-pack", type=Path)
+    parser.add_argument("--wpr-image", type=Path)
     args = parser.parse_args()
+    supplied = (args.firmware_pack, args.wpr_image)
+    if args.mode == "signed-only" and None in supplied:
+        parser.error("signed-only requires --firmware-pack and --wpr-image")
+    if args.mode != "signed-only" and any(supplied):
+        parser.error("firmware inputs require signed-only")
     reservation_parameters(parser, args)
     reservation = ()
-    if args.mode == "reserve-only":
+    if args.mode in RESERVATION_MODES:
         reservation = (
             "--scratch-mb", str(args.scratch_mb), "--confirmed-fb-mb", str(args.confirmed_fb_mb),
             "--vram-limit-mb", str(args.vram_limit_mb),
         )
     prepare(args.mode, args.out.resolve(), args.qemu.absolute(), args.module, args.expected_sha256,
-            reservation=reservation)
+            reservation=reservation, signed_inputs=supplied if args.mode == "signed-only" else ())
 
 
 if __name__ == "__main__":

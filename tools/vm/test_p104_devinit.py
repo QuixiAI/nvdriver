@@ -314,6 +314,46 @@ class StageOnlyTests(unittest.TestCase):
         )
         emit.assert_called_once_with(guest.RESERVE_RESULT, flush=True)
 
+    def test_signed_requires_fresh_exact_wpr_bounds_and_distinct_stage(self):
+        token = "fresh-signed-probe"
+        prefix = "nvidia_rs 0000:03:00.0: bringup note "
+        scratch = (prefix + "4c470360 00001fc8", prefix + "4c470361 00001fd0")
+        wpr = (prefix + "4c470394 001fcd00", prefix + "4c470395 001fcde0")
+        held = self.terminal.replace("stage=5", "stage=11").replace("acr=scratch-unregistered", "acr=wpr-held")
+        records = (token, *scratch, *wpr, held)
+        guest.validate_stage_log("\n".join(records), token, expected_range=(8136, 8144), signed=True)
+        for notes in ((token, *scratch, held), (*records, wpr[1]), (wpr[1], *records[:-2], held),
+                      (*records[:-1], held.replace("stage=11", "stage=9")),
+                      (*records[:-2], wpr[1].replace("001fcde0", "001fcdef"), held)):
+            with self.subTest(notes=notes), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log("\n".join(notes), token, expected_range=(8136, 8144), signed=True)
+        with self.assertRaises(guest.AttemptUnconfirmed):
+            guest.validate_stage_log("\n".join(records), token, expected_range=(8136, 8144))
+
+    def test_signed_firmware_inputs_are_checked_in_guest_before_load(self):
+        firmware = self.root / guest.FIRMWARE_ROOT.lstrip("/") / "nvidia-rs/gp104-signed"
+        firmware.mkdir(parents=True)
+        option = self.root / "sys/module/firmware_class/parameters/path"
+        option.parent.mkdir(parents=True)
+        payload = b"fixture signed firmware"
+        fixture = (("gp10x.fw", len(payload), hashlib.sha256(payload).hexdigest()),)
+        (firmware / "gp10x.fw").write_bytes(payload)
+        with patch.object(guest, "SIGNED_INPUTS", fixture):
+            option.write_text("/lib/firmware\n")
+            with self.assertRaisesRegex(guest.Refused, "lookup path is not pinned"):
+                guest.verify_signed_inputs(self.root)
+            option.write_text(guest.FIRMWARE_ROOT + "\n")
+            guest.verify_signed_inputs(self.root)
+            (firmware / "gp10x.fw").write_bytes(payload + b"bad")
+            with self.assertRaisesRegex(guest.Refused, "wrong signed SEC2 input"):
+                guest.verify_signed_inputs(self.root)
+
+    def test_signed_plan_uses_guest_private_firmware_directory(self):
+        qemu = self.root / "qemu"
+        signed = prepare.qemu_plan(self.root, qemu, signed=True)
+        self.assertIn("firmware_class.path=/gp104-firmware", signed[-1])
+        self.assertNotIn("firmware_class.path=", prepare.qemu_plan(self.root, qemu)[-1])
+
     def test_stage_launcher_refuses_shared_group_before_start(self):
         (self.dev / "driver").symlink_to(self.root / "vfio-pci")
         (self.group_members / "0000:03:00.1").symlink_to(self.root / "sibling")
