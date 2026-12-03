@@ -350,3 +350,7 @@ impl<T: OwnedBar0Transport> Attempt<T> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "gp100_vfio_devinit_tests.rs"]
+mod tests;

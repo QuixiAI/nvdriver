@@ -1,11 +1,8 @@
-#[path = "../src/nvidia/src/gpu/gp100_cold_devinit.rs"]
-mod gp100_cold_devinit;
-#[path = "../src/nvidia/src/gpu/gp100_vbios_devinit.rs"]
-mod gp100_vbios_devinit;
-#[path = "../src/nvidia/src/gpu/gp100_vfio_devinit.rs"]
-mod gp100_vfio_devinit;
-use gp100_cold_devinit::{Phase, Transport};
-use gp100_vfio_devinit::*;
+extern crate std;
+
+use super::super::gp100_cold_devinit::{Phase, Transport};
+use super::*;
+use std::{boxed::Box, vec};
 
 struct Fake {
     prom: Box<[u8; PROM_BYTES]>,
@@ -109,10 +106,7 @@ impl OwnedBar0Transport for Fake {
         d.copy_from_slice(self.prom.as_ref());
         Ok(())
     }
-    fn prom_provenance(
-        &mut self,
-        saved: &[u8; PROM_BYTES],
-    ) -> Result<PromProvenance, u32> {
+    fn prom_provenance(&mut self, saved: &[u8; PROM_BYTES]) -> Result<PromProvenance, u32> {
         if saved != self.prom.as_ref() {
             return Err(89);
         }
@@ -140,6 +134,7 @@ fn rom() -> Box<[u8; PROM_BYTES]> {
 }
 
 #[test]
+#[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn inspect_is_read_only() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut a = Attempt::new(Fake::new(rom()));
@@ -154,7 +149,7 @@ fn inspect_is_read_only() {
 #[test]
 fn exact_opt_in_required() {
     let mut s = Box::new([0; PROM_BYTES]);
-    let mut a = Attempt::new(Fake::new(rom()));
+    let mut a = Attempt::new(Fake::new(Box::new([0; PROM_BYTES])));
     assert_eq!(a.run_once("wrong", &mut s).unwrap_err().code(), 1002);
     assert_eq!(a.transport().writes, 0);
     assert!(a.into_clean_transport().is_ok())
@@ -162,7 +157,7 @@ fn exact_opt_in_required() {
 #[test]
 fn dma_refused_before_write() {
     let mut s = Box::new([0; PROM_BYTES]);
-    let mut f = Fake::new(rom());
+    let mut f = Fake::new(Box::new([0; PROM_BYTES]));
     f.dma = true;
     let mut a = Attempt::new(f);
     assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1004);
@@ -170,6 +165,7 @@ fn dma_refused_before_write() {
     assert_eq!(a.state(), State::Refused)
 }
 #[test]
+#[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn first_write_error_quarantines() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut f = Fake::new(rom());
@@ -180,6 +176,7 @@ fn first_write_error_quarantines() {
     assert!(a.into_clean_transport().is_err())
 }
 #[test]
+#[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn complete_holds_and_matches_measured_stock_cstatus() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut f = Fake::new(rom());
@@ -202,6 +199,7 @@ fn complete_holds_and_matches_measured_stock_cstatus() {
 }
 
 #[test]
+#[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn different_raw_cstatus_is_retained_but_not_memory_ready() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut f = Fake::new(rom());
@@ -222,6 +220,7 @@ fn different_raw_cstatus_is_retained_but_not_memory_ready() {
 }
 
 #[test]
+#[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn inspected_can_repeat_full_preflight_then_consume_once() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut f = Fake::new(rom());
@@ -249,6 +248,7 @@ fn inspected_can_repeat_full_preflight_then_consume_once() {
     assert_eq!(a.transport().consumes, 1);
 }
 #[test]
+#[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn absent_physical_post_quarantines() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut f = Fake::new(rom());
@@ -266,7 +266,7 @@ fn absent_physical_post_quarantines() {
 #[test]
 fn wrong_prom_refused_without_write() {
     let mut s = Box::new([0; PROM_BYTES]);
-    let mut f = Fake::new(rom());
+    let mut f = Fake::new(Box::new([0; PROM_BYTES]));
     f.prom[0] ^= 1;
     f.provenance.authenticated_sha256 = [0; 32];
     let mut a = Attempt::new(f);
@@ -275,6 +275,7 @@ fn wrong_prom_refused_without_write() {
 }
 
 #[test]
+#[ignore = "requires a captured ROM in GP100_PROM; run with --ignored"]
 fn unauthenticated_raw_tail_is_not_a_parser_or_launch_input() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut f = Fake::new(rom());
@@ -291,7 +292,8 @@ fn unauthenticated_raw_tail_is_not_a_parser_or_launch_input() {
 #[test]
 #[ignore = "requires two captured ROMs; provide GP100_PROM and GP100_PROM_ALT and run with --ignored"]
 fn both_captured_roms_have_one_identical_authenticated_devinit_plan() {
-    let other = std::env::var_os("GP100_PROM_ALT").expect("GP100_PROM_ALT must identify the second capture");
+    let other = std::env::var_os("GP100_PROM_ALT")
+        .expect("GP100_PROM_ALT must identify the second capture");
     let first = rom();
     let second: Box<[u8; PROM_BYTES]> = std::fs::read(other)
         .unwrap()
@@ -306,16 +308,8 @@ fn both_captured_roms_have_one_identical_authenticated_devinit_plan() {
     );
     let mut a = gp100_vbios_devinit::empty_plan(&first[..AUTHENTICATED_BYTES]);
     let mut b = gp100_vbios_devinit::empty_plan(&second[..AUTHENTICATED_BYTES]);
-    gp100_vbios_devinit::parse_authenticated_into(
-        &first[..AUTHENTICATED_BYTES],
-        &mut a,
-    )
-    .unwrap();
-    gp100_vbios_devinit::parse_authenticated_into(
-        &second[..AUTHENTICATED_BYTES],
-        &mut b,
-    )
-    .unwrap();
+    gp100_vbios_devinit::parse_authenticated_into(&first[..AUTHENTICATED_BYTES], &mut a).unwrap();
+    gp100_vbios_devinit::parse_authenticated_into(&second[..AUTHENTICATED_BYTES], &mut b).unwrap();
     assert_eq!(a, b);
     assert_eq!(a.declared_end, gp100_vbios_devinit::GP100_PCIR_CHAIN_BYTES);
     assert_eq!(a.source_end(), AUTHENTICATED_BYTES);
