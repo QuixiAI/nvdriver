@@ -3062,6 +3062,15 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
+        // GR-FIRST (2026-12-03): the falcons must exist before ANY PFIFO
+        // activity from this takeover - a drain or CCSR churn submit against
+        // a silent FECS parks bit31 and poisons the GR for the whole boot
+        // (the boot-silence wall, problems.md). This is the earliest point
+        // where pci + arch_mode are valid; boot_minimal is one-shot and
+        // skips when MB0 is already 1 (userspace pre-boot).
+        if self.arch_mode.is_pascal() {
+            self.ensure_fecs_booted();
+        }
         self.num_channels = profile.max_channels;
         let total = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes
