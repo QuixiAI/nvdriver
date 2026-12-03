@@ -19,6 +19,8 @@ from run_vfio_guest import ROOT, build_initramfs, build_qemu_cmd, build_vfio_dev
 
 
 P100_HOST_BDF = "0000:02:00.0"
+P100_FIRMWARE_SIZE = 98216
+P100_FIRMWARE_SHA256 = "b61c875bf3baeee493bc446c128b8f7a16ba86fe43c802fe41d5f4c4480e8f5c"
 PCI_FIELDS = ("vendor", "device", "subsystem_vendor", "subsystem_device")
 
 
@@ -80,10 +82,13 @@ def guarded_launcher(args, out, mode, *, card="p104", pci_path=None):
     ))
 
 
-def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservation=(), signed_inputs=()):
+def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservation=(),
+            signed_inputs=(), gp100_firmware=None):
     if mode not in (P100_MODES if card == "p100" else MODES):
         raise SystemExit(f"refused: unsupported {card.upper()} diagnostic mode {mode}")
     signed = mode in SIGNED_MODES
+    if (card == "p100" and mode == "handoff-only") != (gp100_firmware is not None):
+        raise SystemExit("refused: GP100 handoff-only requires exactly one GP100 firmware pack")
     if (signed and len(signed_inputs) != len(SIGNED_INPUTS)) or (not signed and signed_inputs):
         raise SystemExit("refused: both firmware inputs are required for signed ACR modes only")
     if mode in RESERVATION_MODES and not reservation:
@@ -104,6 +109,12 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
         if vermagic.split()[0] != os.uname().release:
             raise SystemExit("refused: module and guest kernel release differ")
 
+        if gp100_firmware is not None:
+            gp100_snapshot = Path(work) / "gp100.fw"
+            shutil.copyfile(gp100_firmware, gp100_snapshot)
+            if not signed_input_valid(gp100_snapshot, P100_FIRMWARE_SIZE, P100_FIRMWARE_SHA256):
+                raise SystemExit("refused: GP100 handoff firmware differs from the checked 580.178.04 pack")
+
         out.mkdir(parents=True)
         guest_script = f"{card}_devinit_guest.py"
         command = ["/usr/bin/python3"]
@@ -116,6 +127,8 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
         }
         if card == "p100":
             guest_files[f"bin/{guest_script}"] = Path(__file__).with_name(guest_script)
+        if gp100_firmware is not None:
+            guest_files[f"{FIRMWARE_ROOT.lstrip('/')}/nvidia-rs/580.178.04/gp100.fw"] = gp100_snapshot
         if signed:
             for source, (name, size, digest) in zip(signed_inputs, SIGNED_INPUTS, strict=True):
                 captured = Path(work) / name
@@ -130,7 +143,8 @@ def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservatio
         )
 
     launcher = out / "launch.sh"
-    launcher.write_text(guarded_launcher(qemu_plan(out, qemu, card=card, signed=signed), out, mode, card=card))
+    args = qemu_plan(out, qemu, card=card, signed=signed or gp100_firmware is not None)
+    launcher.write_text(guarded_launcher(args, out, mode, card=card))
     subprocess.run(["sh", "-n", out / "root/init"], check=True)
     subprocess.run(["sh", "-n", launcher], check=True)
     print(f"Prepared only. Future launch: sh {shlex.quote(str(launcher))}")
@@ -150,10 +164,15 @@ def main():
     parser.add_argument("--wpr-image", type=Path)
     args = parser.parse_args()
     supplied = (args.firmware_pack, args.wpr_image)
-    if args.mode in SIGNED_MODES and None in supplied:
-        parser.error("signed ACR requires --firmware-pack and --wpr-image")
-    if args.mode not in SIGNED_MODES and any(supplied):
-        parser.error("firmware inputs require a signed ACR mode")
+    gp100_handoff = args.card == "p100" and args.mode == "handoff-only"
+    if gp100_handoff:
+        if args.firmware_pack is None or args.wpr_image is not None:
+            parser.error("GP100 handoff-only requires --firmware-pack without --wpr-image")
+    elif args.mode in SIGNED_MODES:
+        if None in supplied:
+            parser.error("signed ACR requires --firmware-pack and --wpr-image")
+    elif any(supplied):
+        parser.error("firmware inputs require a signed ACR or GP100 handoff-only mode")
     reservation_parameters(parser, args)
     reservation = ()
     if args.mode in RESERVATION_MODES:
@@ -162,7 +181,8 @@ def main():
             "--vram-limit-mb", str(args.vram_limit_mb),
         )
     prepare(args.mode, args.out.resolve(), args.qemu.absolute(), args.module, args.expected_sha256,
-            card=args.card, reservation=reservation, signed_inputs=supplied if args.mode in SIGNED_MODES else ())
+            card=args.card, reservation=reservation, signed_inputs=supplied if args.mode in SIGNED_MODES else (),
+            gp100_firmware=args.firmware_pack if gp100_handoff else None)
 
 
 if __name__ == "__main__":
