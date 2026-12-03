@@ -1,16 +1,12 @@
-//! Full GV100 PMU Task Stack (`VFE` -> `THERM` -> `VOLT` -> `CLK` -> `PMGR` -> `PERF`).
+//! **Superseded (2026-12-04).** The 580.178.04 VFIO trace (issue #136)
+//! and the `_nv017931rm` class map show the real PMU units are `0x14`
+//! THERM, `0x0d` CLK, `0x13` PERF and `0x0e` VOLT. The `0x0b/0x08/0x0c`
+//! IDs below came from a speculative `rmpmucmdif.h` reading and do not
+//! match the binary; do not build RPCs from them. Use `pmu_therm_clk`
+//! and `pmu_volt` for the confirmed builders.
 //!
-//! Coordinates the exact `580.178.04` PMU prerequisite initialization order so that:
-//! 1. `VFE` (`0x0b`, the `GV100_VF_INIT_SEQUENCE` VFE_VAR/EQU unit) evaluates
-//!    silicon voltage/frequency equations,
-//! 2. `THERM` (`0x08`) activates hardware thermal channels & policies,
-//! 3. `VOLT` (`RM_PMU_UNIT_VOLT = 0x0e`) loads `VOLT_DEVICE` / `VOLT_RAIL` / `VOLT_POLICY`,
-//! 4. `CLK` (`0x0c`) loads `CLK_DOMAIN` / `CLK_PROG` / `CLK_VF_POINT`,
-//! 5. `PMGR` (`RM_PMU_UNIT_PMGR = 0x18`) loads `PWR_DEVICE` / `PWR_CHANNEL` / `PWR_POLICY`
-//!    for real hardware power-limit capping (`nvidia-smi -pl`),
-//! 6. `PERF` (`0x13`, the BOARDOBJ group unit at object `+0xa0`) enables dynamic
-//!    V/F boost up to `1530 MHz`
-//!    (`NDIV = 204`) with strict voltage-before-frequency ramping.
+//! Full GV100 PMU Task Stack scaffold (`VFE` -> `THERM` -> `VOLT` ->
+//! `CLK` -> `PMGR` -> `PERF`).
 
 use crate::gpu::pmu_pmgr::{FUNC_PMGR_LOAD, UNIT_PMGR};
 use crate::gpu::pmu_volt::{
@@ -19,7 +15,9 @@ use crate::gpu::pmu_volt::{
 };
 use nv_rs_abi::NvStatus;
 
-/// Stock `580.178.04` PMU unit IDs (`rmpmucmdif.h`).
+/// Old scaffold IDs from a speculative `rmpmucmdif.h` reading. The trace
+/// shows THERM `0x14` and CLK `0x0d`; these values are retained only for
+/// the unported scaffold and must not reach an RPC.
 pub const UNIT_CLK: u8 = 0x0c;
 pub const UNIT_PERF: u8 = 0x13;
 pub const UNIT_THERM: u8 = 0x08;
