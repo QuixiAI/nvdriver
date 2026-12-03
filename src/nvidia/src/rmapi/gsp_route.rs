@@ -28,11 +28,11 @@ use nv_rs_abi::NvStatus;
 /// Maximum `(gpu_id, hClient)` mirrored root pairs tracked concurrently.
 pub const MAX_GSP_CLIENTS: usize = 128;
 /// Maximum `(hClient, hObject) -> (gpu_id, hClass)` GSP-owned handles tracked concurrently.
-pub const MAX_GSP_OBJECTS: usize = 8192;
+pub const MAX_GSP_OBJECTS: usize = 16384;
 /// Maximum distinct GSP-RM GPUs a single client can target concurrently.
 pub const MAX_CLIENT_GPUS: usize = 8;
 /// Maximum GSP-tracked memory allocations (VIDMEM `0x40` + host sysmem `0x3e`/`0x71`).
-pub const MAX_GSP_MEMORIES: usize = 4096;
+pub const MAX_GSP_MEMORIES: usize = 8192;
 /// Maximum GSP-tracked GPFIFO channels (`0xc56f` etc.) for UVM channel retention.
 pub const MAX_GSP_CHANNELS: usize = 1024;
 /// Maximum GSP-tracked TSG channel groups (`0xa06c`) with promoted fault method buffers.
@@ -42,7 +42,7 @@ pub const MAX_GSP_VASPACES: usize = 128;
 /// Maximum active BAR1 CPU mappings of GSP-owned `0x40` video memory objects.
 pub const MAX_GSP_BAR1_MAPS: usize = 1024;
 /// Maximum concurrent CPU-RM contiguous `0x40` VIDMEM allocations tracked per driver.
-pub const MAX_GSP_FB_ALLOCS: usize = 4096;
+pub const MAX_GSP_FB_ALLOCS: usize = 8192;
 
 /// NVOS21/NVOS64 root client classes.
 pub const CLASS_DEVICE: u32 = 0x0080;
@@ -4436,15 +4436,15 @@ pub enum FbUnpin {
 }
 
 /// Power-of-two open-addressing hash table capacity for active FB allocations
-/// (<= 50% load factor at `MAX_GSP_FB_ALLOCS` = 4096).
-const GSP_FB_ALLOC_BUCKETS: usize = 8192;
+/// (<= 50% load factor at `MAX_GSP_FB_ALLOCS` = 8192).
+const GSP_FB_ALLOC_BUCKETS: usize = 16384;
 const GSP_FB_ALLOC_MASK: usize = GSP_FB_ALLOC_BUCKETS - 1;
 /// Pool of disjoint free-extent nodes across all GPUs. After [`GspFbAllocator::compact_join`] a
 /// region holds at most (its live allocations) + 1 + 2 x (its special extents) free extents
 /// (see [`GspFbAllocator::insert_free_extent`]); with the per-region caps on special extents
 /// that is at most `MAX_GSP_FB_ALLOCS + MAX_CLIENT_GPUS + 2 * (64 + 34) * MAX_CLIENT_GPUS`
-/// (5672) nodes for all regions together, plus the one an insert adds.
-const GSP_FB_MAX_FREE_EXTENTS: usize = 8192;
+/// (9768) nodes for all regions together, plus the one an insert adds.
+const GSP_FB_MAX_FREE_EXTENTS: usize = 16384;
 /// Live SCRUB extents a region may hold: [`GspFbAllocator::claim_for_scrub`] stops at this cap.
 pub const FB_MAX_SCRUB_EXTENTS: u32 = 64;
 /// QUARANTINE extents per region and session the node bound allows for: two per lane round
@@ -4863,7 +4863,7 @@ impl GspFbRegion {
 /// Spans 100% of the GSP-reported usable FB region `[usable_base, usable_limit]`
 /// (keeping only the 2 MiB offset-0 guard so base 0 is never handed out), preserves
 /// bottom-up contiguous 512 MiB / 2 MiB / 64 KiB aligned placement, tracks up to
-/// `MAX_GSP_FB_ALLOCS` (4096) concurrent live allocations with O(1) hash lookup and
+/// `MAX_GSP_FB_ALLOCS` (8192) concurrent live allocations with O(1) hash lookup and
 /// backward-shift deletion, and coalesces adjacent freed extents immediately.
 ///
 /// Scrub tracking (stock scrubs every free with the copy engine, `pmaFreePages` ->
@@ -5224,8 +5224,8 @@ impl GspFbAllocator {
     /// apart only when one of them is special, so the extents of a region number at most its
     /// gaps + 1 + 2 x its special extents, and every gap holds a live allocation or the range
     /// being inserted. Over all regions that is at most `MAX_GSP_FB_ALLOCS + MAX_CLIENT_GPUS +
-    /// 2 * (FB_MAX_SCRUB_EXTENTS + FB_MAX_QUARANTINE_EXTENTS) * MAX_CLIENT_GPUS` (5672), and the
-    /// insert needs one more node than that: below `GSP_FB_MAX_FREE_EXTENTS` (8192). The caps
+    /// 2 * (FB_MAX_SCRUB_EXTENTS + FB_MAX_QUARANTINE_EXTENTS) * MAX_CLIENT_GPUS` (9768), and the
+    /// insert needs one more node than that: below `GSP_FB_MAX_FREE_EXTENTS` (16384). The caps
     /// on special extents are kept by [`Self::claim_for_scrub`] (SCRUB) and by the kernel's
     /// scrub breaker (QUARANTINE).
     #[inline(never)]
@@ -7626,13 +7626,23 @@ mod tests {
     /// default 2 MiB `libtest` debug thread stack (`#![forbid(unsafe_code)]`-safe).
     #[inline(never)]
     fn new_fb() -> std::boxed::Box<GspFbAllocator> {
-        std::boxed::Box::new(GspFbAllocator::new())
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| std::boxed::Box::new(GspFbAllocator::new()))
+            .unwrap()
+            .join()
+            .unwrap()
     }
 
     /// Heap-allocates `GspRouteTable` for unit tests (see `new_fb`).
     #[inline(never)]
     fn new_rt() -> std::boxed::Box<GspRouteTable> {
-        std::boxed::Box::new(GspRouteTable::new())
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| std::boxed::Box::new(GspRouteTable::new()))
+            .unwrap()
+            .join()
+            .unwrap()
     }
     use crate::inventory;
     use crate::rmapi::gpu::{GpuFacts, PciBars};
@@ -8100,7 +8110,7 @@ mod tests {
     /// a slot, the next record reuses it, and the table is full again.
     #[test]
     fn bar1_mapping_table_refuses_at_capacity_and_reuses_a_freed_slot() {
-        let mut rt = GspRouteTable::new();
+        let mut rt = new_rt();
         let (client, gpu) = (0xc1d0_7b01u32, 0x7b00u32);
         let map = |i: usize| GspBar1Mapping {
             client,
@@ -13998,7 +14008,7 @@ mod tests {
 
         // Scenario (a): 45 GiB weights + 30 GiB KV (>64 MiB chunks) + late 4 MiB FlashInfer
         // workspace on an 80 GiB GPU with 64 GiB BAR1 -> late 4 MiB lands < 64 GiB!
-        let mut fb = std::boxed::Box::new(GspFbAllocator::new());
+        let mut fb = new_fb();
         assert!(fb.seed_gpu(1, 0, (80 * GIB) - 1));
         assert!(fb.set_bar1_limit(1, 64 * GIB));
         for _ in 0..75 {
@@ -14019,7 +14029,7 @@ mod tests {
 
         // Scenario (b): 75 GiB fill (using 64 MiB promoted chunks + spill) preserves >= 1 GiB
         // reserve below 64 GiB; a late 128 MiB IPC buffer (>64 MiB cap) lands >= 64 GiB top-down!
-        let mut fb2 = std::boxed::Box::new(GspFbAllocator::new());
+        let mut fb2 = new_fb();
         assert!(fb2.seed_gpu(1, 0, (80 * GIB) - 1));
         assert!(fb2.set_bar1_limit(1, 64 * GIB));
         let mut spilled_above = 0usize;
@@ -14062,7 +14072,7 @@ mod tests {
     #[test]
     fn f9_peer_quarantine_survives_purge_and_reseed_until_accessor_all_pdb_flush() {
         const MIB: u64 = 1 << 20;
-        let mut fb = std::boxed::Box::new(GspFbAllocator::new());
+        let mut fb = new_fb();
         assert!(fb.seed_gpu(1, 0, (64 * MIB) - 1));
         let (off, sz, _) = fb.alloc(1, 2 * MIB, 2 * MIB, 0x100).unwrap();
         assert_eq!(off, 2 * MIB);
@@ -14090,7 +14100,7 @@ mod tests {
 
     #[test]
     fn f2_track_object_refuses_different_class_overwrite() {
-        let mut routes = std::boxed::Box::new(GspRouteTable::new());
+        let mut routes = new_rt();
         assert!(routes.track_object(0x100, 0x200, 1, 0x40));
         assert!(routes.track_object(0x100, 0x200, 1, 0x40)); // same class idempotent
         assert!(!routes.track_object(0x100, 0x200, 1, 0xc56f)); // different class refused!
@@ -14099,7 +14109,7 @@ mod tests {
 
     #[test]
     fn vidmem_pin_entries_stay_separate_from_primary_vidmem_lifecycle() {
-        let mut rt = GspRouteTable::new();
+        let mut rt = new_rt();
         let gpu = 0x8100;
         let fb = 0x4000_0000;
         let primary = GspMemoryMeta {
