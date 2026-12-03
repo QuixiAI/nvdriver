@@ -36,6 +36,11 @@ def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") /
     result_filter = (
         "grep -E '^P104_(SAME_OWNER|DEVINIT)_RESULT '" if stage_only else "grep '^P104_DEVINIT_RESULT '"
     )
+    group_guard = """members=$(ls -1 "$dev/iommu_group/devices") || exit 1
+[ "$members" = "$(basename "$dev")" ] || {
+    echo 'Refused: the P104 must be the only function in its host IOMMU group' >&2
+    exit 1
+}""" if stage_only else ""
     return "\n".join((
         "#!/bin/sh",
         "set -eu",
@@ -48,6 +53,7 @@ def guarded_launcher(args, out, mode, *, pci_path=Path("/sys/bus/pci/devices") /
     echo 'Refused: expected the exact P104 already owned by vfio-pci' >&2
     exit 1
 }""",
+        group_guard,
         f"mkdir {shlex.quote(str(out / 'started'))}",
         f"echo 'Serial log:' {serial}",
         f"{shlex.join(args)} > {serial} 2>&1 || exit 2",

@@ -154,6 +154,9 @@ class StageOnlyTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.dev = self.root / guest.BDF
         self.dev.mkdir()
+        self.group_members = self.dev / "iommu_group" / "devices"
+        self.group_members.mkdir(parents=True)
+        (self.group_members / guest.BDF).symlink_to(self.dev)
         (self.root / "dev").mkdir()
         for name, value in zip(("vendor", "device", "subsystem_vendor", "subsystem_device"), guest.PCI_IDS):
             (self.dev / name).write_text(value)
@@ -265,6 +268,19 @@ class StageOnlyTests(unittest.TestCase):
                 result = subprocess.run(["sh", "-c", launch], capture_output=True)
                 self.assertEqual(result.returncode, expected)
                 (self.dev / "driver").unlink()
+
+    def test_stage_launcher_refuses_shared_group_before_start(self):
+        (self.dev / "driver").symlink_to(self.root / "vfio-pci")
+        (self.group_members / "0000:03:00.1").symlink_to(self.root / "sibling")
+        out = self.root / "attempt"
+        out.mkdir()
+        launch = prepare.guarded_launcher(
+            ["printf", "%s\n", guest.STAGE_RESULT], out, "stage-only", pci_path=self.dev
+        )
+        result = subprocess.run(["sh", "-c", launch], capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"only function in its host IOMMU group", result.stderr)
+        self.assertFalse((out / "started").exists())
 
 
 class DigestTests(unittest.TestCase):

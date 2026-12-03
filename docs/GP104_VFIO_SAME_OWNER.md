@@ -74,11 +74,20 @@ probe_gp104_sec2_bind and probe_gp104_sec2_hs. Its physical
 sec2-wpr-capture-03 shows signed status zero, SEC2 HALTED and
 stable WPR1 [0x1fcd00000, 0x1fcde0000), followed by -EBUSY.
 The instance/table cleanup passed. The protected payload was
-retained. A separate verified GP104 unload/detach and a genuine
-FECS result are required before runtime admission. The observed
-stock POST transition proves the capacity prerequisite on this
-guest. It establishes no signed DEVINIT result for nvidia_rs or
-GP104 FECS readiness.
+retained. A runtime continuation requires genuine FECS readiness
+and an allocator reservation that excludes the protected payload
+and every still-referenced scratch range for their full lifetime.
+Verified unload and detach are required before restoring or returning
+those ranges to the allocator. The observed stock POST transition
+proves the capacity prerequisite on this guest. It establishes no
+signed DEVINIT result for nvidia_rs or GP104 FECS readiness.
+
+Nouveau selects the GP102 ACR implementation for GP104 and keeps
+WPR active while its loaded firmware is in use. Signed load targets
+SEC2. Signed unload is a separate PMU application using the board's
+unload firmware and an expected completion mailbox of 0x1d. The
+offline retirement fixture still requires disabled WPR and detach
+before restoring scratch. [GP104 device selection](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c#L2126-L2156) · [ACR firmware selection](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c#L167-L181) · [ACR lifetime](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/subdev/acr/base.c#L70-L158)
 
 ## Driver handoff alternative
 
