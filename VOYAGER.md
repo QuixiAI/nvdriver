@@ -118,7 +118,7 @@ Voyager deltas (this host, this fork):
 
 ## Phase 1 test (GPU1 only, mixed bind)
 
-1. Stop the active 120B route (currently OSS120 `ft serve` on `:8020`),
+1. Stop the active route (currently Bonsai 2.5, `lmctl use voyager/bonsai25-27b`),
    `nvidia-persistenced` and netdata (their open fds block the sysfs unbind);
    keep stock `nvidia` on GPU0. `dsx` is stopped and is not the route.
 2. Firmware pack:
