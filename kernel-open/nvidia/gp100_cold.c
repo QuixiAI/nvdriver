@@ -474,6 +474,10 @@ static int prepare_private_handoff(struct gp100_cold_device *cold,
     dev_info(&cold->pdev->dev,
              "cold DEVINIT pre-ACR checkpoint: boot0=%08x post=%08x cstatus=%08x dma=absent runtime=blocked\n",
              pre_acr.boot0, pre_acr.post, pre_acr.cstatus);
+    dev_info(&cold->pdev->dev,
+             "cold DEVINIT firmware checkpoint: records=%u image=%u metadata=%u signatures=%x runtime=blocked\n",
+             pre_acr.records, pre_acr.image_decoded_bytes,
+             pre_acr.metadata_bytes, pre_acr.signature_mask);
     cold->qualified = true;
     return 0;
 out_close_held:

@@ -35,6 +35,18 @@ pub struct ProbeInfo {
     pub boot1: u32,
     pub boot42: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100PreAcrCheckpoint {
+    pub boot0: u32,
+    pub post: u32,
+    pub cstatus: u32,
+    pub records: u32,
+    pub image_decoded_bytes: u32,
+    pub metadata_bytes: u32,
+    pub signature_mask: u32,
+}
 /// Immutable facts captured from this driver's actual retained Linux PCI
 /// device before publication. The GPU ID is distinct from an RM instance or
 /// device-group ID, and from the private generation-tagged storage key.
@@ -1260,7 +1272,7 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_private_gp100_handoff(
 pub unsafe extern "C" fn nv_rs_gpu_private_gp100_pre_acr_check(
     storage: *mut KernelGpu,
     pci: *mut c_void,
-    output: *mut nv_rs_core::gpu::gp100_pre_acr::Sample,
+    output: *mut Gp100PreAcrCheckpoint,
 ) -> i32 {
     unsafe {
         if !valid(storage) || pci.is_null() || output.is_null() {
@@ -1295,13 +1307,38 @@ pub unsafe extern "C" fn nv_rs_gpu_private_gp100_pre_acr_check(
         };
         let first = match sample() { Ok(value) => value, Err(error) => return error };
         let second = match sample() { Ok(value) => value, Err(error) => return error };
-        match nv_rs_core::gpu::gp100_pre_acr::validate(first, second, qualified) {
-            Ok(accepted) => {
-                ptr::write(output, accepted);
-                0
-            }
-            Err(_) => -5,
-        }
+        let accepted = match nv_rs_core::gpu::gp100_pre_acr::validate(first, second, qualified) {
+            Ok(accepted) => accepted,
+            Err(_) => return -5,
+        };
+        // The firmware loader may sleep, but no BAR0/register lock or DMA owner
+        // is held. This validates inputs only; no Falcon is started.
+        let loaded = match crate::firmware_pack::LoadedPack::request_legacy(
+            pci,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100,
+        ) {
+            Ok(loaded) => loaded,
+            Err(crate::firmware_pack::Error::Request(error)) => return error,
+            Err(crate::firmware_pack::Error::Format(_)) => return -22,
+        };
+        let pack = match loaded.pack() {
+            Ok(pack) => pack,
+            Err(_) => return -22,
+        };
+        let inventory = match nv_rs_core::gpu::firmware_pack::gp100_acr_inventory(&pack) {
+            Ok(inventory) => inventory,
+            Err(_) => return -2,
+        };
+        ptr::write(output, Gp100PreAcrCheckpoint {
+            boot0: accepted.boot0,
+            post: accepted.post,
+            cstatus: accepted.cstatus,
+            records: inventory.records,
+            image_decoded_bytes: inventory.image_decoded_bytes,
+            metadata_bytes: inventory.metadata_bytes,
+            signature_mask: inventory.signature_mask,
+        });
+        0
     }
 }
 

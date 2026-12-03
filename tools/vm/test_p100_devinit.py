@@ -18,6 +18,8 @@ RUN = ("run: error=0 state=5 io=0 consumed=1 phase=9 last_read=100ce0:00000209 "
 AFTER = "after: boot0=130000a1 post=00000002 mailbox=00002000 pfb=00000209"
 PRE_ACR = ("pre-ACR checkpoint: boot0=130000a1 post=00000002 "
            "cstatus=00000209 dma=absent runtime=blocked")
+FIRMWARE = ("firmware checkpoint: records=10 image=12288 metadata=36 "
+            "signatures=3 runtime=blocked")
 
 
 class GuestTests(unittest.TestCase):
@@ -146,7 +148,7 @@ class GuestTests(unittest.TestCase):
 
     def test_handoff_mode_requires_prepared_private_owner(self):
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
-        self.results["run-once"] = (RUN, AFTER, PRE_ACR, handoff)
+        self.results["run-once"] = (RUN, AFTER, PRE_ACR, FIRMWARE, handoff)
         self.invoke("handoff-only")
         self.assertEqual(self.actions, [("load", self.module), ("write", "inspect"), ("write", "run-once")])
 
@@ -154,12 +156,16 @@ class GuestTests(unittest.TestCase):
         marker = "exact-handoff-marker"
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
         invalid = (
-            (RUN, AFTER, handoff), (RUN, PRE_ACR, AFTER, handoff),
-            (RUN, AFTER, PRE_ACR, PRE_ACR, handoff),
-            (RUN, AFTER, PRE_ACR, handoff, handoff),
-            (RUN, AFTER, PRE_ACR.replace("post=00000002", "post=00000003"), handoff),
-            (RUN, AFTER, PRE_ACR, handoff.replace(str(guest.HANDOFF_BYTES), "1")),
-            (RUN, AFTER, PRE_ACR, handoff.replace("runtime=blocked", "runtime=ready")),
+            (RUN, AFTER, PRE_ACR, handoff),
+            (RUN, PRE_ACR, AFTER, FIRMWARE, handoff),
+            (RUN, AFTER, PRE_ACR, PRE_ACR, FIRMWARE, handoff),
+            (RUN, AFTER, PRE_ACR, FIRMWARE, FIRMWARE, handoff),
+            (RUN, AFTER, PRE_ACR, FIRMWARE, handoff, handoff),
+            (RUN, AFTER, PRE_ACR.replace("post=00000002", "post=00000003"), FIRMWARE, handoff),
+            (RUN, AFTER, PRE_ACR, FIRMWARE.replace("records=10", "records=9"), handoff),
+            (RUN, AFTER, PRE_ACR, FIRMWARE.replace("signatures=3", "signatures=1"), handoff),
+            (RUN, AFTER, PRE_ACR, FIRMWARE, handoff.replace(str(guest.HANDOFF_BYTES), "1")),
+            (RUN, AFTER, PRE_ACR, FIRMWARE, handoff.replace("runtime=blocked", "runtime=ready")),
         )
         with contextlib.redirect_stdout(io.StringIO()):
             for records in invalid:
@@ -167,7 +173,7 @@ class GuestTests(unittest.TestCase):
                     log = "\n".join((marker, *(guest.PREFIX + line for line in records)))
                     guest.evidence(log, marker, "run", None, handoff=True)
             log = "\n".join((marker, *(guest.PREFIX + line for line in
-                                           (RUN, AFTER, PRE_ACR, handoff))))
+                                           (RUN, AFTER, PRE_ACR, FIRMWARE, handoff))))
             with self.assertRaises(guest.Unconfirmed):
                 guest.evidence(log, marker, "run", None)
 
@@ -175,7 +181,7 @@ class GuestTests(unittest.TestCase):
         marker = "fresh-pre-acr-marker"
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
         stale = "\n".join((guest.PREFIX + PRE_ACR, marker,
-                            *(guest.PREFIX + line for line in (RUN, AFTER, handoff))))
+                            *(guest.PREFIX + line for line in (RUN, AFTER, FIRMWARE, handoff))))
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(guest.Unconfirmed):
             guest.evidence(stale, marker, "run", None, handoff=True)
 
@@ -183,13 +189,13 @@ class GuestTests(unittest.TestCase):
         marker = "fresh-positive-pre-acr-marker"
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
         log = "\n".join((marker, *(guest.PREFIX + line for line in
-                                       (RUN, AFTER, PRE_ACR, handoff))))
+                                       (RUN, AFTER, PRE_ACR, FIRMWARE, handoff))))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             guest.evidence(log, marker, "run", None, handoff=True)
         self.assertIn(
             f"P100_DEVINIT_HANDOFF bytes={guest.HANDOFF_BYTES} "
-            "pre_acr=verified runtime=blocked",
+            "pre_acr=verified firmware_inventory=verified runtime=blocked",
             output.getvalue(),
         )
 

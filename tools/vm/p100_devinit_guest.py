@@ -31,6 +31,7 @@ FIELDS = (
 )
 AFTER = r"after: boot0=130000a1 post=([0-9a-f]{8}) mailbox=([0-9a-f]{8}) pfb=00000209"
 PRE_ACR = r"pre-ACR checkpoint: boot0=130000a1 post=([0-9a-f]{8}) cstatus=00000209 dma=absent runtime=blocked"
+FIRMWARE = r"firmware checkpoint: records=(10) image=(12288) metadata=(36) signatures=(3) runtime=blocked"
 REFUSAL = r"refusal: action=(inspect|run) stage=([a-z-]+) errno=(-[1-9][0-9]*) consumed=0"
 PROBE_REFUSAL = re.compile(
     rf"(?:{DRIVER}|pci) {re.escape(BDF)}: cold DEVINIT probe refusal: stage=([a-z0-9-]+) errno=(-[1-9][0-9]*)"
@@ -98,19 +99,24 @@ def evidence(log, marker, action, write_error, *, handoff=False):
     handoff_records = [(i, line) for i, line in enumerate(records) if line.startswith("handoff: ")]
     pre_acr_records = [(i, re.fullmatch(PRE_ACR, line)) for i, line in enumerate(records)
                        if line.startswith("pre-ACR checkpoint: ")]
+    firmware_records = [(i, re.fullmatch(FIRMWARE, line)) for i, line in enumerate(records)
+                        if line.startswith("firmware checkpoint: ")]
     if handoff:
         expected = f"handoff: bytes={HANDOFF_BYTES} runtime=blocked"
         if (len(pre_acr_records) != 1 or not pre_acr_records[0][1]
                 or pre_acr_records[0][0] <= samples[0][0]
                 or pre_acr_records[0][1].group(1) != result["post"]
+                or len(firmware_records) != 1 or not firmware_records[0][1]
+                or firmware_records[0][0] <= pre_acr_records[0][0]
                 or len(handoff_records) != 1
-                or handoff_records[0][0] <= pre_acr_records[0][0]
+                or handoff_records[0][0] <= firmware_records[0][0]
                 or handoff_records[0][1] != expected):
-            raise Unconfirmed("missing, duplicate or wrong private handoff after verified POST")
-        print(f"P100_DEVINIT_HANDOFF bytes={HANDOFF_BYTES} pre_acr=verified runtime=blocked",
+            raise Unconfirmed("missing, duplicate or wrong firmware-qualified private handoff")
+        print(f"P100_DEVINIT_HANDOFF bytes={HANDOFF_BYTES} pre_acr=verified "
+              "firmware_inventory=verified runtime=blocked",
               flush=True)
-    elif handoff_records or pre_acr_records:
-        raise Unconfirmed("private handoff or pre-ACR checkpoint observed outside handoff-only")
+    elif handoff_records or pre_acr_records or firmware_records:
+        raise Unconfirmed("private handoff checkpoint observed outside handoff-only")
 
 
 def check_device(root, dev, *, bound):
