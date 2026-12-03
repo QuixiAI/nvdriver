@@ -91,6 +91,12 @@ to the GPU gets at most the firmware framebuffer. To load the other modules anyw
   `nvidia_drm`) to `nvidia_rs`, so the stock module's module list loads nothing else (not
   `nvidia_rs_modeset` or `nvidia_rs_drm`, which `install.sh` does not load either). It also
   loads `nvidia_rs` explicitly, because it has no PCI aliases and never autoloads.
+- The stock module names (`-` or `_` spelling, plus `nvidia_peermem`) removed from
+  `boot.initrd.kernelModules` and `boot.initrd.availableKernelModules`, for example when an
+  early-KMS setup lists them or a specialisation inherits them from the stock host config. The
+  package has no `.ko` under those names, and the initrd's module closure is resolved without the
+  aliases, so it would fail to build. `nvidia_rs` loads after the initrd. Other initrd modules are
+  kept, and a configuration that does not use nvdriver's package is left alone.
 - `options nvidia_rs ...`, from `hardware.nvdriver.moduleParams`, which starts with these
   defaults:
 

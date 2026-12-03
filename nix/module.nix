@@ -4,6 +4,7 @@
 #  - stock module names (nvidia, nvidia_uvm, nvidia_modeset, nvidia_drm) resolve to nvidia_rs,
 #    which never autoloads. Like install.sh, only nvidia_rs is loaded: nvidia_rs_modeset and
 #    nvidia_rs_drm are installed, but load only when asked for by name
+#  - those stock names dropped from the initrd module lists, where nothing provides them
 #  - nvidia_rs parameters: GPUs to own, GSP-RM boot path and ABI, reported driver version
 #  - /dev/nvidia-rs-* bind-mounted onto the /dev/nvidia* paths libcuda and NVML open
 #  - install.sh's /dev/char/195:* links (#178), and with nvidia-container-toolkit a read-only
@@ -47,6 +48,16 @@
       mount --bind "$src" "$dst"
     '';
   };
+
+  # the modules nixpkgs' NVIDIA open/mod packages ship and nvdriver's replace; modprobe treats
+  # - and _ alike, so both spellings
+  stockModules = lib.unique (lib.concatMap (m: [m (lib.replaceStrings ["_"] ["-"] m)]) [
+    "nvidia"
+    "nvidia_uvm"
+    "nvidia_modeset"
+    "nvidia_drm"
+    "nvidia_peermem"
+  ]);
 
   renderValue = v:
     if lib.isBool v
@@ -99,6 +110,15 @@ in {
         "alias nvidia_drm nvidia_rs"
         "options nvidia_rs ${lib.concatStringsSep " " (lib.mapAttrsToList (k: v: "${k}=${renderValue v}") config.hardware.nvdriver.moduleParams)}"
       ];
+      # Stock names an early-KMS setup lists for the initrd (or a specialisation inherits from the
+      # stock host config) have no .ko here, and the initrd's module closure is resolved without
+      # the aliases above, so it would fail to build. nvidia_rs loads in stage 2 instead.
+      initrd = let
+        off = lib.genAttrs stockModules (_: lib.mkForce false);
+      in {
+        kernelModules = off;
+        availableKernelModules = off;
+      };
     };
 
     # nvidia-rs/580.178.04/*.fw, next to the stock GSP firmware hardware.nvidia installs

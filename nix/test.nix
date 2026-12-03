@@ -24,6 +24,8 @@
     hardware.nvidia.open = open;
     hardware.nvidia.package = nvdriver.lib.nvidiaPackage config.boot.kernelPackages args;
     hardware.nvdriver.moduleParams.system_memory_pool_retain_mb = 0;
+    # an early-KMS host config: the stock names must drop out of the initrd, the rest stay
+    boot.initrd.kernelModules = ["nvidia" "nvidia_modeset" "nvidia-uvm" "nvidia_drm" "dm_mod"];
   };
 in
   pkgs.testers.runNixOSTest {
@@ -38,6 +40,11 @@ in
       inherit (nodes.machine.hardware.nvidia.package) version;
       stableVersion = nodes.stable.hardware.nvidia.package.version;
     in ''
+      with subtest("the initrd keeps its modules but not the stock NVIDIA names"):
+          initrd = ${builtins.toJSON (nodes.machine.boot.initrd.kernelModules ++ nodes.machine.boot.initrd.availableKernelModules)}
+          assert "dm_mod" in initrd, initrd
+          assert not any(m.replace("-", "_").startswith("nvidia") for m in initrd), initrd
+
       start_all()
       machine.wait_for_unit("multi-user.target")
       stable.wait_for_unit("multi-user.target")
