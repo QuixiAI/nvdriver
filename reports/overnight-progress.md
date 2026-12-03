@@ -19,7 +19,7 @@ Done today:
 - Perf classes corrected to `0x1c,0x1b,0x19,0x1a`; class map for 105
   groups; THERM/CLK surfaces documented; INIT node callbacks resolved.
 - Gate: 1331 tests / 0 failed, module
-  `993f72071be187e160f4023897424a9b7a2b251e7b705ca2c1625ba98b2e790e`.
+  `716591f2b7f81d47d3e9ab03a6ab1ee8c10d5b5696d69f7f917ca8278b4f4358`.
 - Backup `/v/backups/voyager-stack-20261203-2109` (1.6 G, mirrored).
 
 ## Next
@@ -44,7 +44,7 @@ Done today:
   `0x0d` func 0xa, with byte-exact tests. The CLK domain bytes 5/6 match
   the trace's two #35/#36 commands.
 - Gate: **1334 tests / 0 failed**, module
-  `7b55cb60b9e7d918003ff009c72424f0129d3bf6424d4135025033b31f988b05`.
+  `716591f2b7f81d47d3e9ab03a6ab1ee8c10d5b5696d69f7f917ca8278b4f4358`.
 - Still missing: THERM func 3 (#23), CLK func 0x0b (#258).
 
 ## 22:05 UTC — builder sweep

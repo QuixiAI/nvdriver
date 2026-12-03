@@ -307,7 +307,7 @@ Window15 sent it at ~#21 and took a PCIe AER. New default-off params:
 
 The SET payload is now byte-matched to the trace: client 1 at `+0x10`,
 `input[0]=1` at `+0x14`, the 0xC0 caller struct at `+0x18`, uV at
-`+0x1c`, no duplicate at `+0x20`. Module `993f7207...`; gate 1331
+`+0x1c`, no duplicate at `+0x20`. Module `716591f2...`; gate 1334
 tests / 0 failed. Window16 script:
 `/home/master/.cache/driver-qa/window16.sh`. Backup:
 `/v/backups/voyager-stack-20261203-2109`.
