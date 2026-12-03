@@ -35,11 +35,18 @@ queued command nodes, then call every client's vtable `+0x68`**. This matches
   - `+0x08` = count
   - `+0x0c` = index
   - `+0x10` = active flag
-  - `+0x18` = callback pointer
-- For an active node it increments `+0x0c`; when `index == count` it calls
-  `callback(*(container + 0x80), 1)` through `__x86_indirect_thunk_rax`.
-  `index > count` is an error. The callback pointer is the node's `+0x18`,
-  not a data table — these nodes are deferred RPC posters, not byte arrays.
+  - `+0x18` = the `rsi` value passed to `_nv052999rm` at build time; the
+    drain calls it through `__x86_indirect_thunk_rax` when `index == count`.
+- For an active node it increments `+0x0c`; `index > count` is an error.
+  The call is `fn(*(container + 0x80), 1)`.
+
+Open point: some builders pass `rsi = 0` (e.g. `_nv060690rm` at
+`0x9d756e`), so a node built that way would call address 0 if it ever
+reached `index == count`. Either those nodes never reach their count in
+the INIT pass, or `+0x18` is filled by another path. The exact trigger
+semantics therefore need one runtime confirmation before the port
+depends on them; the two-phase structure (drain 45 nodes, then client
+vtable `+0x68` walk) is confirmed.
 
 ## `_nv052999rm` (nm `0x5e7560`) — node builder
 
