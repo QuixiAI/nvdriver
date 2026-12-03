@@ -689,3 +689,20 @@ Seven first-open fixtures and six table-generator fixtures passed.
 The guest RMAPI C test passed compilation with warnings treated as
 errors. Both normal-runtime images were prepared using module
 SHA-256 a97ced7f84ab7d1f98d92b3c03e9329b67bf766ebbfe3cd0ea01793a9ce6b825. This round did not switch physical GPUs.
+
+## GP100 firmware inventory before ACR
+
+After stable post-DEVINIT snapshots, the private GP100 handoff now checks
+the installed firmware archive under the retained PCI owner. The pinned
+580.178.04 pack contains ten records. The GP100 ACR image declares a
+12,288-byte decoded image and 36 bytes of metadata, with both signature
+records present and the patch location in bounds. This is an inventory
+check; it performs no ACR launch or DMA and keeps runtime blocked.
+
+The kernel passed 1372 Rust tests, plus a separate test of the extracted
+firmware pack. The 52 guest tests passed, alongside final module static
+and UVM bridge checks with 77/77 stock CRCs. The handoff guest contains
+the pinned GP100 pack and module SHA-256 99392c14de7e7377116849dc5be2297ed698001055dfd0c1f0946b4beb744602.
+Staging rejected the GP104 pack in its place. An EDU-only QEMU launch
+refused the wrong PCI identity before reaching device or firmware access.
+No physical ACR or CUDA test was run for this checkpoint.
