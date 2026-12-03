@@ -1535,3 +1535,32 @@ validators. Workspace tests passed (1,486 passed, 156 ignored),
 the kernel module static gate passed, and the UVM and modeset
 bridges matched 77/77 and 2/2 reference CRCs respectively.
 The warm physical comparison above used the preceding source.
+
+### P100 warm timeout with CUDA and ioctl capture
+
+The warm VFIO comparison was repeated with the same `f430013a`
+module. Stock again verified all 4,096 bytes and left POST
+`2` and CSTATUS `0x209` after release. With normal nvdriver
+and BAR1 USERD initialized, the captured application output
+records `cuInit = 0` and `cuDeviceGet = 0`. The process
+timed out during the next operation, context retention.
+
+The bounded userspace hook recorded 37 address-space queries
+`0xd01`, 37 mapping calls `0x4e`, and 53
+`MC_SERVICE_INTERRUPTS` calls (`0x20801702`). All 18 of the last
+recorded calls were the interrupt service escape and each had
+transport return code zero. The hook changes the observed userspace
+environment. The preceding uninstrumented run reproduced the
+timeout. These observations identify the polling loop without
+establishing which GPU operation was still pending.
+
+The host returned to NVIDIA 580.178.04 without reboot.
+Comparison serial SHA-256:
+`b3f37cd52b7dcf84dcabede6cfc6ae7a4c54905eebb8e0aaac10670e60b81a4a`.
+
+On P104 a separate stage-5 capacity probe completed, but the
+guest could not transition from its private owner into a normal
+driver load. Module removal while that owner was live returned
+EAGAIN. The guest driver suppresses PCI bind/unbind attributes,
+so the explicit unbind attempt stopped at the expected guard.
+No runtime CUDA result was produced by that comparison.
