@@ -119,6 +119,13 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz: u32);
+    fn nv_rs_p0_gpc_clamp_log(
+        gpu_id: u32,
+        req_ndiv: u32,
+        req_khz: u32,
+        applied_ndiv: u32,
+        applied_khz: u32,
+    );
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -2647,35 +2654,46 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 if unsafe { nv_rs_v100_pmu_power() } {
                                     runtime_pmu_power_bringup(&mut io);
                                 }
-                                let target_gpc = if req_gpc > 172 && !volt_raised {
-                                    172
-                                } else {
-                                    req_gpc
-                                };
-                                let mut p0_restore = {
-                                    match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                        io.registers,
-                                        target_gpc,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    ) {
-                                        nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
-                                            saved,
-                                            gpc_from_khz,
-                                            gpc_to_khz,
-                                            xbar_to_khz,
-                                        } => {
-                                            unsafe {
-                                                nv_rs_p0_boost_log(
-                                                    gpc_from_khz,
-                                                    gpc_to_khz,
-                                                    xbar_to_khz,
-                                                );
+                                // The cap is driver policy; when it lowers the operator's
+                                // request and the capped clock is in effect, say so next to
+                                // the boost line instead of letting that line look like the
+                                // outcome of the request (#367).
+                                let mut gpc_clamp_notice =
+                                    nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new();
+                                let mut p0_restore = None;
+                                let mut p0_boost_khz = None;
+                                let gpc_step = {
+                                    let registers = &mut *io.registers;
+                                    gpc_clamp_notice.retune(req_gpc, volt_raised, 0, false, |ndiv| {
+                                        match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                            registers,
+                                            ndiv,
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
+                                        ) {
+                                            nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                saved,
+                                                gpc_from_khz,
+                                                gpc_to_khz,
+                                                xbar_to_khz,
+                                            } => {
+                                                p0_restore = Some(saved);
+                                                p0_boost_khz =
+                                                    Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
+                                                true
                                             }
-                                            Some(saved)
+                                            _ => false,
                                         }
-                                        _ => None,
-                                    }
+                                    })
                                 };
+                                let target_gpc = gpc_step.target;
+                                if gpc_step.report_clamp {
+                                    log_p0_gpc_clamp(io.registers.pci_token(), req_gpc, target_gpc);
+                                }
+                                if let Some((gpc_from_khz, gpc_to_khz, xbar_to_khz)) = p0_boost_khz {
+                                    unsafe {
+                                        nv_rs_p0_boost_log(gpc_from_khz, gpc_to_khz, xbar_to_khz);
+                                    }
+                                }
                                 let mut applied_gpc_ndiv = target_gpc;
                                 let init_hbm_snap =
                                     effective_v100_hbm_ndiv(io.registers.pci_token());
@@ -2747,34 +2765,52 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
                                         effective_v100_p0_gpc_ndiv(regs.pci_token());
-                                    let new_gpc = if new_req_gpc > 172 && !volt_raised {
-                                        172
-                                    } else {
-                                        new_req_gpc
-                                    };
-                                    if new_gpc != applied_gpc_ndiv && new_gpc > 0 {
-                                        if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
-                                            gpc_from_khz,
-                                            gpc_to_khz,
-                                            xbar_to_khz,
-                                            ..
-                                        } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                            regs,
-                                            new_gpc,
-                                            |us| unsafe { nv_rs_os_busy_us(us) },
-                                        ) {
-                                            applied_gpc_ndiv = new_gpc;
-                                            if let Some(ref mut st) = p0_restore {
-                                                st.max_gpc_ndiv = new_gpc;
-                                                st.cur_gpc_ndiv = new_gpc;
+                                    let boost_active = p0_restore.is_some();
+                                    let mut retune_khz = None;
+                                    let gpc_step = gpc_clamp_notice.retune(
+                                        new_req_gpc,
+                                        volt_raised,
+                                        applied_gpc_ndiv,
+                                        boost_active,
+                                        |ndiv| {
+                                            if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                gpc_from_khz,
+                                                gpc_to_khz,
+                                                xbar_to_khz,
+                                                ..
+                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                regs,
+                                                ndiv,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            ) {
+                                                retune_khz =
+                                                    Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
+                                                true
+                                            } else {
+                                                false
                                             }
-                                            unsafe {
-                                                nv_rs_p0_boost_log(
-                                                    gpc_from_khz,
-                                                    gpc_to_khz,
-                                                    xbar_to_khz,
-                                                );
-                                            }
+                                        },
+                                    );
+                                    let new_gpc = gpc_step.target;
+                                    if gpc_step.retuned {
+                                        applied_gpc_ndiv = gpc_step.applied;
+                                        if let Some(ref mut st) = p0_restore {
+                                            st.max_gpc_ndiv = gpc_step.applied;
+                                            st.cur_gpc_ndiv = gpc_step.applied;
+                                        }
+                                    }
+                                    // Only after the write succeeded, or when the active
+                                    // boost already sits at the cap: never before (#367).
+                                    if gpc_step.report_clamp {
+                                        log_p0_gpc_clamp(
+                                            regs.pci_token(),
+                                            new_req_gpc,
+                                            gpc_step.applied,
+                                        );
+                                    }
+                                    if let Some((gpc_from_khz, gpc_to_khz, xbar_to_khz)) = retune_khz {
+                                        unsafe {
+                                            nv_rs_p0_boost_log(gpc_from_khz, gpc_to_khz, xbar_to_khz);
                                         }
                                     }
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
@@ -3636,6 +3672,21 @@ fn effective_v100_p0_gpc_ndiv(pci: *mut c_void) -> u16 {
         }
     }
     unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16
+}
+
+/// Reports a `v100_p0_gpc_ndiv` request that the boot-voltage cap lowered (#367).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn log_p0_gpc_clamp(pci: *mut c_void, requested: u16, applied: u16) {
+    unsafe {
+        nv_rs_p0_gpc_clamp_log(
+            nv_rs_pci_gpu_id(pci),
+            u32::from(requested),
+            nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(requested),
+            u32::from(applied),
+            nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(applied),
+        );
+    }
 }
 
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
