@@ -7,7 +7,14 @@ set -uo pipefail
 LOG=/home/quack/dev/rs-up.log
 {
 echo "=== rs-up $(date) ==="
-if lsmod | grep -q "^nvidia_rs"; then echo "rs-up: already loaded"; exit 0; fi
+if lsmod | grep -q "^nvidia_rs"; then
+  DR0=$(basename "$(readlink /sys/bus/pci/devices/0000:17:00.0/driver 2>/dev/null)")
+  if [ "$DR0" = nvidia_rs ]; then echo "rs-up: already loaded and bound"; exit 0; fi
+  echo "rs-up: nvidia_rs loaded but device driven by $DR0 - redoing the swap"
+  systemctl stop nvidia-persistenced 2>/dev/null || true
+  fuser -k /dev/nvidia* 2>/dev/null || true; sleep 1
+  echo 0000:17:00.0 | tee /sys/bus/pci/drivers/nvidia/unbind 2>/dev/null || true
+fi
 systemctl stop nvidia-persistenced 2>/dev/null || true
 pkill -x nvidia-persistenced 2>/dev/null || true
 fuser -k /dev/nvidia* 2>/dev/null || true; sleep 1
@@ -16,6 +23,14 @@ if [ -e /sys/bus/pci/drivers/nvidia/0000:17:00.0 ]; then
   echo 0000:17:00.0 | tee /sys/bus/pci/drivers/nvidia/unbind >/dev/null
 fi
 for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do rmmod $m 2>/dev/null || true; done
+# HOLD THE LINE: something auto-loads stock nvidia.ko during the rmmod->insmod
+# gap (udev/modprobe, 2026-12-03: stock grabbed the device in 1 s and the
+# whole session ran on stock while we believed it was RS). Loop until clear.
+for i in 1 2 3 4 5 6; do
+  lsmod | grep -q '^nvidia ' || break
+  rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia 2>/dev/null || true
+  sleep 0.5
+done
 sleep 1
 BOOT0=$(timeout 10 python3 -c "
 import mmap,os,struct
@@ -47,7 +62,19 @@ insmod /home/quack/nvdriver-build/nvdriver/kernel-open/nvidia_rs.ko pci_target="
 cd /home/quack/nvdriver-build/nvdriver || exit 1
 for n in nvidia0 nvidiactl nvidia-uvm nvidia-uvm-tools nvidia-modeset; do umount -f /dev/$n 2>/dev/null || true; rm -f /dev/$n 2>/dev/null || true; done
 bash tools/bind_dev_nodes.sh --bind >/dev/null 2>&1
-echo "rs-up: DONE nvidia_rs live, FECS golden"
+# VERIFIED BIND: the device itself must be driven by nvidia_rs - not the
+# module merely being loaded.
+for i in 1 2 3; do
+  DR=$(basename "$(readlink /sys/bus/pci/devices/0000:17:00.0/driver 2>/dev/null)")
+  [ "$DR" = nvidia_rs ] && break
+  rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia 2>/dev/null || true
+  echo 0000:17:00.0 > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
+  sleep 1
+done
+DR=$(basename "$(readlink /sys/bus/pci/devices/0000:17:00.0/driver 2>/dev/null)")
+[ "$DR" = nvidia_rs ] || { echo "rs-up: device driven by $DR, not nvidia_rs"; fallback_to_stock; exit 0; }
+rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia 2>/dev/null || true
+echo "rs-up: DONE nvidia_rs live AND BOUND, FECS golden"
 } > "$LOG" 2>&1
 tail -3 "$LOG"
 grep -q "DONE" "$LOG"
