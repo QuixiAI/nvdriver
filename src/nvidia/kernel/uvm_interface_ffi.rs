@@ -73,6 +73,7 @@ pub(crate) unsafe fn gp104_scratch_pma_clean(gpu: u32) -> bool {
 pub(crate) unsafe fn register_gp104_scratch(
     lease: &crate::gpu::GpuLease,
     desc: UvmGpuDescriptor,
+    acr: &crate::gp104_sec2::Retained,
 ) -> Result<(), NvStatus> {
     use nv_rs_core::uvm::interface_dispatch::{PmaOwner, NV_ERR_INVALID_OBJECT_HANDLE};
 
@@ -80,7 +81,10 @@ pub(crate) unsafe fn register_gp104_scratch(
         .pci_identity()
         .map_err(|_| NV_ERR_INVALID_OBJECT_HANDLE)?;
     let key = crate::gpu_registry::key_for(lease).map_err(|_| NV_ERR_INVALID_OBJECT_HANDLE)?;
-    if desc.gpu_id != pci.gpu_id() {
+    let fixed_limit = u64::from(crate::adapter_start::effective_vram_limit_mb(
+        lease.pci_token(),
+    )) << 20;
+    if desc.gpu_id != pci.gpu_id() || fixed_limit == 0 || desc.fb_size_bytes != fixed_limit {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let reservation = crate::gpu_registry::live_gp104_reservation(PmaOwner {
@@ -88,6 +92,9 @@ pub(crate) unsafe fn register_gp104_scratch(
         generation: key.generation(),
     })
     .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+    if acr.pma_binding(lease) != Some(reservation) {
+        return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+    }
     let iface = unsafe { iface_mut() };
     iface.add_gp104_scratch_gpu(desc, reservation)?;
     iface.set_gpu_pma_base(&desc.uuid, (desc.fb_size_bytes / 2) & !0x1f_ffff);

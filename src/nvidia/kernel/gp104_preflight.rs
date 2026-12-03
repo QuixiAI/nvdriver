@@ -275,7 +275,7 @@ fn sample_plan(
     Plan::from_snapshot(pci_id, boot, cstatus, 0, count, wpr).map_err(|_| -22)
 }
 
-fn check_issuer_limit(plan: Plan, limit_mb: u32) -> Result<(), i32> {
+pub(super) fn check_issuer_limit(plan: Plan, limit_mb: u32) -> Result<AllocationBounds, i32> {
     // Reject the legacy fallback and validate all three actual consumer
     // boundaries from the configured ceiling rather than from the plan.
     if !(256..=plan.limit_mb()).contains(&limit_mb) {
@@ -283,14 +283,15 @@ fn check_issuer_limit(plan: Plan, limit_mb: u32) -> Result<(), i32> {
     }
     let limit = u64::from(limit_mb) * MIB;
     let (cursor, _, last) = legacy_vram_window(limit);
-    if !plan.excludes(AllocationBounds {
+    let bounds = AllocationBounds {
         engine_cursor: cursor,
         rm_video_last: last,
         uvm_max_address: limit - 1,
-    }) {
+    };
+    if !plan.excludes(bounds) {
         return Err(-22);
     }
-    Ok(())
+    Ok(bounds)
 }
 
 fn log_range(lease: &GpuLease, plan: Plan) {
@@ -306,6 +307,10 @@ fn log_range(lease: &GpuLease, plan: Plan) {
 struct WprFailure {
     errno: i32,
     restore: Option<i32>,
+}
+
+pub(super) fn private_wpr(registers: &mut LockedGpuRegisters) -> Result<[u32; 4], i32> {
+    read_stable_wpr(registers).map_err(|error| error.restore.unwrap_or(error.errno))
 }
 
 fn checked_word(word: u32) -> Result<u32, i32> {

@@ -599,6 +599,10 @@ fn private_reserve_proves_empty_issuers_and_requires_the_real_cap() {
         gp104_preflight::registered_range(lease.gp104_scratch_preflight().load(Ordering::Acquire))
             .unwrap();
     assert_eq!((span.start >> 20, span.end >> 20), (8128, 8144));
+    let binding = registry::private_gp104_reservation(p.key, &lease).unwrap();
+    assert_eq!(binding.range, span);
+    assert_eq!(binding.owner.generation, p.key.generation());
+    assert_eq!(binding.owner.slot, p.key.index());
     assert_eq!(reserve(), -16);
     assert!(registry::keys().iter().all(Option::is_none));
     assert!(
@@ -650,6 +654,7 @@ fn retired_private_generation_cannot_commit_reservation_metadata() {
     let mut next = Prepared::new_kind(true);
     assert_eq!(next.reserve_private(), 0);
     assert_eq!(next.key.index(), key.index());
+    assert_eq!(registry::private_gp104_reservation(key, &lease), Err(-19));
     assert_eq!(
         registry::commit_private(key, &lease, || panic!("stale commit")),
         Err(-19)

@@ -176,10 +176,21 @@ impl AcrIo<u64> for Model<'_> {
         assert_eq!(layout, self.layout);
         self.load_calls += 1;
         if let Some(firmware) = self.firmware {
-            let mut registers = ReplayRegs::new(layout);
-            let result = bound::run_bound(&mut registers, firmware, || true).map_err(|_| -5)?;
+            let at = |address: u64| self.memory[((address - self.scratch.start) / 4) as usize];
+            assert_eq!(
+                at(layout.sec2_instance + 0x200),
+                (layout.sec2_tables.start as u32) | 0xc00
+            );
+            assert_eq!(at(layout.sec2_tables.start + 0x4000), 0);
+            assert_ne!(at(layout.sec2_tables.start + 0x4008), 0);
+            assert_ne!(at(layout.sec2_tables.start + 0x4028), 0);
+            assert_eq!(at(layout.sec2_tables.start + 0x4030), 0);
+            assert_eq!(at(layout.wpr.start), at(layout.shadow.start));
+            assert_ne!(at(layout.wpr.start), 0x1234_abcd);
+            let mut registers = ReplayRegs::detached(layout);
+            bound::bootstrap(&mut registers, firmware, || {}).map_err(|_| -5)?;
             assert!(registers.started());
-            return Ok(result.0);
+            return Ok(0);
         }
         self.load_status
     }
@@ -516,13 +527,7 @@ fn gp104_gate_keeps_quarantine_on_restore_mismatch_or_late_uncertainty() {
 }
 
 fn published_layout() -> Layout {
-    Layout {
-        wpr: range(0x1_fcd0_0000, 0xe0000),
-        shadow: range(0x1_fce0_0000, 0xe0000),
-        hs_image: range(0x1_fcf0_0000, 0x4300),
-        sec2_tables: range(0x1_fcf1_0000, 0x6000),
-        sec2_instance: 0x1_fcf1_5000,
-    }
+    bound::CAPTURE_LAYOUT
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -569,6 +574,18 @@ fn verify_graphics_payloads(wpr: &[u8]) {
 }
 
 #[test]
+fn gp104_load_rechecks_owner_after_reading_protected_wpr() {
+    let (plan, mut model) = fixture();
+    model.lose_owner_on_wpr_read = Some(4);
+    assert_eq!(
+        failure(plan, &mut model, Stage::WprAfterLoad),
+        Cause::WrongOwner
+    );
+    assert_eq!(model.load_calls, 1);
+    assert_eq!(model.restore_calls, 0);
+}
+
+#[test]
 #[ignore = "requires archived proprietary GP104 pack and WPR image"]
 fn gp104_archived_signed_sec2_and_graphics_wpr() {
     let pack_bytes = std::fs::read(std::env::var_os("NV_RS_GP104_FIRMWARE").unwrap()).unwrap();
@@ -584,7 +601,7 @@ fn gp104_archived_signed_sec2_and_graphics_wpr() {
     let prepared = bound::prepare(
         &pack,
         false,
-        layout,
+        &layout,
         request.attributes,
         &mut workspace,
         &mut image,
@@ -596,27 +613,39 @@ fn gp104_archived_signed_sec2_and_graphics_wpr() {
     let plan = plan();
     let mut model = Model::new(plan, layout);
     model.firmware = Some(&prepared);
-    let mut staged = vec![0; model.memory.len()];
-    for (address, bytes) in [
-        (layout.wpr.start, wpr.as_slice()),
-        (layout.shadow.start, wpr.as_slice()),
-        (layout.hs_image.start, prepared.image()),
-    ] {
-        let offset = ((address - model.scratch.start) / 4) as usize;
-        for (i, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            staged[offset + i] = u32::from_le_bytes(*bytes);
-        }
+    let mut wpr_words = vec![0; request.allocation_bytes as usize / 4];
+    for (out, bytes) in wpr_words.iter_mut().zip(wpr.as_chunks::<4>().0) {
+        *out = u32::from_le_bytes(*bytes);
     }
-    // A fake bound transport models the already-premapped tables. It does
-    // not assert that these table pages or their TLB flush exist on silicon.
+    let hs_words: std::vec::Vec<_> = prepared
+        .image()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&word| u32::from_le_bytes(word))
+        .collect();
+    let mut tables = vec![0; 0x6000 / 4];
+    bound::compose_tables(&prepared, &mut tables).unwrap();
+    let snapshot_words = model.memory.len();
     let mut scratch = Scratch::capture(
         model.scratch.start,
         model.owner,
         &mut model,
-        vec![0; staged.len()].into_boxed_slice(),
+        vec![0; snapshot_words].into_boxed_slice(),
     )
     .unwrap();
-    scratch.stage(&mut model, &staged).unwrap();
+    verify_before_staging(&scratch, plan, layout, &mut model).unwrap();
+    scratch
+        .stage_spans(
+            &mut model,
+            &[
+                (layout.wpr.start, &wpr_words),
+                (layout.shadow.start, &wpr_words),
+                (layout.hs_image.start, &hs_words),
+                (layout.sec2_tables.start, &tables),
+            ],
+        )
+        .unwrap();
     let accepted = accept_load(&mut scratch, plan, layout, &mut model).unwrap();
     assert_eq!(accepted.accepted().wpr, layout.wpr);
     assert_eq!(accepted.accepted().sec2.instance, 0x401f_cf15);

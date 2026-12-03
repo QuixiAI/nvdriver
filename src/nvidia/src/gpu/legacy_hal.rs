@@ -787,6 +787,7 @@ pub mod mmu_v2_pascal {
         table: u64,
         data: u64,
         pages: u16,
+        va: u64,
     }
 
     impl Bar1VramSpan {
@@ -795,11 +796,17 @@ pub mod mmu_v2_pascal {
         pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
 
         pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
+            Self::with_va(table, data, bytes, Self::VA)
+        }
+
+        pub(crate) fn with_va(table: u64, data: u64, bytes: u64, va: u64) -> Option<Self> {
             if table == 0
                 || data == 0
                 || bytes == 0
                 || bytes > Self::VA
-                || (table | data | bytes) & (Self::PAGE - 1) != 0
+                || (table | data | bytes | va) & (Self::PAGE - 1) != 0
+                || va >> 49 != 0
+                || (va & (Self::VA - 1)) + bytes > Self::VA
             {
                 return None;
             }
@@ -812,6 +819,7 @@ pub mod mmu_v2_pascal {
                 table,
                 data,
                 pages: (bytes / Self::PAGE) as u16,
+                va,
             })
         }
 
@@ -831,12 +839,11 @@ pub mod mmu_v2_pascal {
                 vol_small: false,
                 addr_small: self.table + 4 * Self::PAGE,
             });
-            // VA = 2 MiB uses PDE0 index 1 and zero for the upper indices.
             [
-                (0, single(1)),
-                (Self::PAGE, single(2)),
-                (2 * Self::PAGE, single(3)),
-                (3 * Self::PAGE + 16 + 8, dual[1]),
+                ((self.va >> 47 & 3) * 8, single(1)),
+                (Self::PAGE + (self.va >> 38 & 0x1ff) * 8, single(2)),
+                (2 * Self::PAGE + (self.va >> 29 & 0x1ff) * 8, single(3)),
+                (3 * Self::PAGE + (self.va >> 21 & 0xff) * 16 + 8, dual[1]),
             ]
         }
 
@@ -860,7 +867,7 @@ pub mod mmu_v2_pascal {
             });
             // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
             // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
-            Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+            Some((4 * Self::PAGE + 8 * ((self.va >> 12 & 0x1ff) + page), word & !(3 << 1)))
         }
     }
 

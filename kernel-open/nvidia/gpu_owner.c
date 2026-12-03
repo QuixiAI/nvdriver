@@ -995,6 +995,15 @@ int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *owner, struct nv_rs_pc
     return nv_rs_gp104_reserve_private(pci, &owner->key, posted_cstatus);
 }
 
+int nv_rs_gpu_owner_bootstrap_gp104(struct nv_rs_gpu_owner *owner, struct nv_rs_pci *pci,
+        const struct firmware *pack, const struct firmware *wpr, void **retained)
+{
+    if (!owner || !owner->private_owner || owner->pci != pci || !pack || !wpr)
+        return -EINVAL;
+    return nv_rs_gp104_bootstrap_private(pci, &owner->key, pack->data, pack->size,
+                                         wpr->data, wpr->size, retained);
+}
+
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner)
 {
     return owner && !owner->private_owner ? owner->gpu : NULL;

@@ -4,6 +4,7 @@
 #include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -38,6 +39,10 @@ MODULE_PARM_DESC(gp104_vfio_target, "P104 VFIO DEVINIT diagnostic (guest 0000:03
 static char *gp104_same_owner_target = "";
 module_param(gp104_same_owner_target, charp, 0400);
 MODULE_PARM_DESC(gp104_same_owner_target, "P104 DEVINIT under nvidia_rs PCI ownership, stop before WPR (guest 0000:03:00.0 only)");
+
+static bool gp104_same_owner_signed_acr;
+module_param(gp104_same_owner_signed_acr, bool, 0400);
+MODULE_PARM_DESC(gp104_same_owner_signed_acr, "P104 same-owner signed SEC2 and retained WPR; no FECS or runtime");
 
 static const u8 board_digest[SHA256_DIGEST_SIZE] = {
     0xd7, 0x12, 0x9f, 0x46, 0xb2, 0x1c, 0x6c, 0x1b,
@@ -323,11 +328,16 @@ enum gp104_probe_checkpoint {
     GP104_PRIVATE_OWNER = 7,
     GP104_PRIVATE_SCRATCH_REJECTED = 8,
     GP104_PRIVATE_SCRATCH_RESERVED = 9,
+    GP104_PRIVATE_ACR_REJECTED = 10,
+    GP104_PRIVATE_ACR_HELD = 11,
 };
 
 struct gp104_same_owner {
     struct nv_rs_gp104_probe_owner owner;
     struct nv_rs_gpu_owner *private_gpu;
+    /* Retained snapshot and owner on success or any possibly partial write.
+     * Only a future verified retirement may consume it, including on remove. */
+    void *acr_hold;
     u64 generation;
     struct gp104_cold io;
     struct gp104_cold_outcome outcome;
@@ -479,6 +489,59 @@ static int same_owner_prepare_gpu(struct gp104_same_owner *s,
     return nv_rs_gpu_owner_check_private(s->private_gpu, pci, &s->generation);
 }
 
+static bool firmware_matches(const struct firmware *fw, size_t size,
+        const u8 expected[SHA256_DIGEST_SIZE])
+{
+    u8 digest[SHA256_DIGEST_SIZE];
+
+    if (fw->size != size)
+        return false;
+    sha256(fw->data, fw->size, digest);
+    return !memcmp(digest, expected, sizeof(digest));
+}
+
+static int same_owner_signed_acr(struct gp104_same_owner *s, struct nv_rs_pci *pci)
+{
+    static const u8 pack_digest[SHA256_DIGEST_SIZE] = {
+        0x41, 0xfc, 0xdb, 0x55, 0x11, 0x94, 0xee, 0x3d,
+        0xfd, 0x65, 0x23, 0x27, 0x37, 0xda, 0x81, 0x17,
+        0x6f, 0xc7, 0x7a, 0xa3, 0x96, 0x2a, 0x45, 0x09,
+        0xd5, 0x2b, 0x6e, 0x9b, 0x80, 0x80, 0x67, 0x39,
+    };
+    static const u8 wpr_digest[SHA256_DIGEST_SIZE] = {
+        0xad, 0xeb, 0xb1, 0x0f, 0x68, 0xe6, 0x95, 0xa6,
+        0xbf, 0xe2, 0x8a, 0x9a, 0xc2, 0x20, 0xa2, 0xfd,
+        0xe2, 0xba, 0x03, 0x0f, 0xa8, 0x11, 0xfd, 0x28,
+        0xed, 0xf3, 0xa2, 0x8a, 0x97, 0x63, 0x77, 0x8f,
+    };
+    const struct firmware *pack, *wpr;
+    struct device *device = &s->io.pdev->dev;
+    int error;
+
+    if (s->acr_hold)
+        return -EBUSY;
+    error = request_firmware_direct(&pack, "nvidia-rs/gp104-signed/gp10x.fw", device);
+    if (error)
+        return error;
+    error = request_firmware_direct(&wpr, "nvidia-rs/gp104-signed/wpr.bin", device);
+    if (error)
+        goto release_pack;
+    if (!firmware_matches(pack, 135832, pack_digest) ||
+        !firmware_matches(wpr, 811008, wpr_digest)) {
+        error = -EINVAL;
+        goto release_wpr;
+    }
+    error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
+    if (!error)
+        error = nv_rs_gpu_owner_bootstrap_gp104(s->private_gpu, pci, pack, wpr,
+                                               &s->acr_hold);
+release_wpr:
+    release_firmware(wpr);
+release_pack:
+    release_firmware(pack);
+    return error;
+}
+
 int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
 {
     struct gp104_same_owner *s = &same_owner;
@@ -532,6 +595,14 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
                     if (!error) {
                         s->checkpoint = GP104_PRIVATE_SCRATCH_RESERVED;
                         error = -EOPNOTSUPP;
+                        if (gp104_same_owner_signed_acr) {
+                            s->checkpoint = GP104_PRIVATE_ACR_REJECTED;
+                            error = same_owner_signed_acr(s, pci);
+                            if (!error) {
+                                s->checkpoint = GP104_PRIVATE_ACR_HELD;
+                                error = -EOPNOTSUPP;
+                            }
+                        }
                     }
                 }
             }
@@ -546,6 +617,9 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
              s->outcome.fb_raw, s->post_sampled, s->last_post.pci_quiet,
              s->last_post.post, s->last_post.cstatus, s->last_post.mailbox,
              (unsigned long long)s->generation,
+             s->checkpoint == GP104_PRIVATE_ACR_HELD ? "wpr-held" :
+             s->checkpoint == GP104_PRIVATE_ACR_REJECTED ?
+             (s->acr_hold ? "retained-error" : "not-started") :
              s->checkpoint == GP104_PRIVATE_SCRATCH_RESERVED ? "scratch-private" :
              (s->checkpoint == GP104_SCRATCH_UNREGISTERED ||
               s->checkpoint == GP104_PRIVATE_SCRATCH_REJECTED) ?

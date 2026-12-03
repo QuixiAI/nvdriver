@@ -1,7 +1,6 @@
 //! GP104 acceptance and retirement inside an already owned scratch transaction.
 //!
 //! The transport is scoped to the same serialized owner for the entire call.
-//! Only the mock transport is wired. The PCI probe remains stopped at POST.
 
 use core::ops::DerefMut;
 
@@ -131,7 +130,7 @@ fn inside(inner: Range, outer: Range) -> bool {
 }
 
 impl Layout {
-    fn fits(self, scratch: Range) -> bool {
+    pub(super) fn fits(self, scratch: Range) -> bool {
         let spans = [
             (self.wpr, WPR_GRANULE),
             (self.shadow, WPR_GRANULE),
@@ -289,6 +288,38 @@ impl<Owner, S: DerefMut<Target = [u32]>> HeldAcr<'_, Owner, S> {
     }
 }
 
+/// Check the archived direct-bind preconditions before touching any scratch payload.
+pub fn verify_before_staging<Owner, S: DerefMut<Target = [u32]>>(
+    scratch: &Scratch<Owner, S>,
+    plan: Plan,
+    layout: Layout,
+    io: &mut impl AcrIo<Owner>,
+) -> Result<(), Failure> {
+    if scratch.phase() != Phase::Captured {
+        return Err(Stage::Admission.fail(Cause::ScratchPhase(scratch.phase())));
+    }
+    verify_load_inputs(scratch, plan, layout, io)
+}
+
+fn verify_load_inputs<Owner, S: DerefMut<Target = [u32]>>(
+    scratch: &Scratch<Owner, S>,
+    plan: Plan,
+    layout: Layout,
+    io: &mut impl AcrIo<Owner>,
+) -> Result<(), Failure> {
+    use Stage::*;
+    check_owner(scratch, io, Admission)?;
+    require_reservation(io, plan, Admission)?;
+    if !inside(scratch.span(), plan.scratch()) || !layout.fits(scratch.span()) {
+        return Err(Admission.fail(Cause::Bounds));
+    }
+    if stable_wpr(io, WprBeforeLoad)? != [None, None] {
+        return Err(WprBeforeLoad.fail(Cause::WprProtection));
+    }
+    check_owner(scratch, io, Sec2BeforeLoad)?;
+    require_sec2_detached(io, Sec2BeforeLoad)
+}
+
 /// Confirm the signed load and keep its active WPR and backing intact.
 pub fn accept_load<'a, Owner, S: DerefMut<Target = [u32]>>(
     scratch: &'a mut Scratch<Owner, S>,
@@ -325,17 +356,7 @@ fn load<Owner, S: DerefMut<Target = [u32]>>(
 ) -> Result<AcceptedLoad, Failure> {
     use Stage::*;
 
-    check_owner(scratch, io, Admission)?;
-    require_reservation(io, plan, Admission)?;
-    if !inside(scratch.span(), plan.scratch()) || !layout.fits(scratch.span()) {
-        return Err(Admission.fail(Cause::Bounds));
-    }
-
-    if stable_wpr(io, WprBeforeLoad)? != [None, None] {
-        return Err(WprBeforeLoad.fail(Cause::WprProtection));
-    }
-    check_owner(scratch, io, Sec2BeforeLoad)?;
-    require_sec2_detached(io, Sec2BeforeLoad)?;
+    verify_load_inputs(scratch, plan, layout, io)?;
     check_owner(scratch, io, Sec2Load)?;
     let status = Sec2Load.io(io.load_signed_sec2(layout))?;
     if status != 0 {
@@ -346,6 +367,7 @@ fn load<Owner, S: DerefMut<Target = [u32]>>(
     if stable_wpr(io, WprAfterLoad)? != [Some(layout.wpr), None] {
         return Err(WprAfterLoad.fail(Cause::WprProtection));
     }
+    check_owner(scratch, io, WprAfterLoad)?;
 
     Ok(AcceptedLoad {
         sec2,

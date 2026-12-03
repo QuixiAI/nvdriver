@@ -1,0 +1,443 @@
+//! Explicit same-owner GP104 SEC2 load. All backing is VRAM. A consumed attempt
+//! retains its original words and owner until a future verified retirement.
+
+use crate::{
+    adapter_start::effective_vram_limit_mb,
+    gp104_preflight::{check_issuer_limit, private_wpr},
+    gp104_scratch_io::Gp104ScratchIo,
+    gpu::GpuLease,
+    gpu_registry::{self, Key},
+};
+use core::{
+    ffi::c_void,
+    ops::{Deref, DerefMut},
+    ptr::NonNull,
+    slice,
+};
+use nv_rs_core::{
+    gpu::{
+        firmware_pack::Pack,
+        firmware_unpack::Workspace,
+        gp104_acr_gate::{self as gate, AcceptedLoad, Admission, Layout, Sec2},
+        gp104_scratch::{Scratch, ScratchIo},
+        gp104_sec2_bound::{self as sec2, PreparedHs, CAPTURE_LAYOUT},
+        gp104_top_reservation::{AllocationBounds, Plan, TARGET_PCI_ID},
+        lsf_entry::AllocationRequest,
+        vbios_devinit::REG_DEVINIT_COMPLETED,
+    },
+    mmu::vram::{Range, LOCAL_MEMORY_RANGE},
+    uvm::interface_dispatch::PmaScratchReservation,
+};
+
+unsafe extern "C" {
+    fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
+    fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_os_busy_us(us: u32);
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+}
+
+const FRAMEBUFFER: u64 = 8192 << 20;
+const WPR_INPUT_BYTES: usize = 811008;
+const MIN_PACK_BYTES: usize = 135832;
+
+struct Words {
+    raw: NonNull<u32>,
+    count: usize,
+}
+
+impl Words {
+    fn new(count: usize) -> Result<Self, i32> {
+        let bytes = count.checked_mul(4).ok_or(-22)?;
+        let raw = NonNull::new(unsafe { nv_rs_uvm_kvzalloc(bytes) }.cast()).ok_or(-12)?;
+        Ok(Self { raw, count })
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        unsafe { slice::from_raw_parts_mut(self.raw.as_ptr().cast(), self.count * 4) }
+    }
+}
+
+impl Deref for Words {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        unsafe { slice::from_raw_parts(self.raw.as_ptr(), self.count) }
+    }
+}
+
+impl DerefMut for Words {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        unsafe { slice::from_raw_parts_mut(self.raw.as_ptr(), self.count) }
+    }
+}
+
+impl Drop for Words {
+    fn drop(&mut self) {
+        unsafe { nv_rs_uvm_kvfree(self.raw.as_ptr().cast()) }
+    }
+}
+
+/// The private probe retains this allocation even if attach or WPR ownership
+/// is unconfirmed after a write. No RM/UVM descriptor exists during this hold.
+pub(crate) struct Retained {
+    scratch: Scratch<GpuLease, Words>,
+    binding: PmaScratchReservation,
+    accepted: Option<AcceptedLoad>,
+}
+
+impl Retained {
+    pub(crate) fn pma_binding(&self, lease: &GpuLease) -> Option<PmaScratchReservation> {
+        let accepted = self.accepted?;
+        let root = self.binding.range;
+        if !self
+            .scratch
+            .owner()
+            .is_some_and(|owner| owner.same_owner(lease))
+            || accepted.wpr.start < root.start
+            || accepted.wpr.end > root.end
+        {
+            return None;
+        }
+        Some(self.binding)
+    }
+}
+
+struct Transport<'a, 'r> {
+    io: Gp104ScratchIo<'r>,
+    lease: &'a GpuLease,
+    key: Key,
+    binding: PmaScratchReservation,
+    bounds: AllocationBounds,
+    prepared: &'a PreparedHs<'a>,
+}
+
+impl ScratchIo<GpuLease> for Transport<'_, '_> {
+    fn matches_owner(&self, owner: &GpuLease) -> bool {
+        self.io.matches_owner(owner)
+            && gpu_registry::private_gp104_reservation(self.key, owner)
+                .is_ok_and(|binding| binding == self.binding)
+    }
+
+    fn read_word(&mut self, address: u64) -> Result<u32, i32> {
+        self.io.read_word(address)
+    }
+
+    fn read_words(&mut self, address: u64, words: &mut [u32]) -> Result<(), i32> {
+        self.io.read_words(address, words)?;
+        // The archive rejected wholly unreadable PRAMIN payload pages.
+        // The bulk capture also spans holes, so only check pages that
+        // intersect payloads. Normal word-for-word write verification is
+        // allowed to read 0xffffffff as an actual data word.
+        let layout = CAPTURE_LAYOUT;
+        if address == layout.wpr.start
+            && words.len()
+                == span_words(Range {
+                    start: address,
+                    end: layout.sec2_tables.end,
+                })
+        {
+            for (index, page) in words.chunks(1024).enumerate() {
+                let start = address + index as u64 * 4096;
+                let is_payload = [
+                    layout.wpr,
+                    layout.shadow,
+                    layout.hs_image,
+                    layout.sec2_tables,
+                ]
+                .iter()
+                .any(|span| start < span.end && span.start < start + 4096);
+                if is_payload
+                    && page
+                        .iter()
+                        .all(|&word| word == u32::MAX || word >> 20 == 0xbad)
+                {
+                    return Err(-5);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_words(&mut self, address: u64, words: &[u32]) -> Result<(), i32> {
+        self.io.write_words(address, words)
+    }
+
+    fn verify_detached(&mut self) -> Result<(), i32> {
+        Err(-95)
+    }
+}
+
+impl gate::AcrIo<GpuLease> for Transport<'_, '_> {
+    fn admission(&mut self, reservation: Range) -> Result<Admission, i32> {
+        if reservation != self.binding.range || !self.matches_owner(self.lease) {
+            return Err(-19);
+        }
+        let io = self.io.registers();
+        Ok(Admission {
+            boot0: io.read(0)?,
+            post: io.read(REG_DEVINIT_COMPLETED)?,
+            cstatus: io.read(LOCAL_MEMORY_RANGE)?,
+            bounds: self.bounds,
+        })
+    }
+
+    fn sec2(&mut self) -> Result<Sec2, i32> {
+        let io = self.io.registers();
+        Ok(Sec2 {
+            cpuctl: io.read(0x87100)?,
+            mailbox0: io.read(0x87040)?,
+            mailbox1: io.read(0x87044)?,
+            instance: io.read(0x87054)?,
+            context_state: io.read(0x870dc)?,
+        })
+    }
+
+    fn wpr(&mut self) -> Result<[u32; 4], i32> {
+        private_wpr(self.io.registers())
+    }
+
+    fn load_signed_sec2(&mut self, layout: Layout) -> Result<u32, i32> {
+        if layout != CAPTURE_LAYOUT || !self.matches_owner(self.lease) {
+            return Err(-19);
+        }
+        sec2::bootstrap(self.io.registers(), self.prepared, || unsafe {
+            nv_rs_os_busy_us(1)
+        })
+        .map(|()| 0)
+        .map_err(|error| {
+            note(self.lease.pci_token(), 0x4c47_0392, error.stage as u32);
+            note(self.lease.pci_token(), 0x4c47_0393, error.status.0);
+            if error.status.0 == 0x65 {
+                -110
+            } else {
+                -5
+            }
+        })
+    }
+
+    fn retire_signed(&mut self, _: Layout) -> Result<(), i32> {
+        Err(-95)
+    }
+}
+
+fn note(pci: *mut c_void, code: u32, value: u32) {
+    unsafe { nv_rs_bringup_note(pci, code, value) };
+}
+
+fn gate_error(pci: *mut c_void, failure: gate::Failure) -> i32 {
+    note(pci, 0x4c47_0391, failure.stage as u32);
+    match failure.cause {
+        gate::Cause::Transport(err) => err,
+        gate::Cause::WrongOwner => -19,
+        _ => -5,
+    }
+}
+
+fn span_words(range: Range) -> usize {
+    ((range.end - range.start) / 4) as usize
+}
+
+#[inline(never)]
+fn init_workspace(storage: &mut Words) -> &mut Workspace {
+    use core::{mem::MaybeUninit, ptr};
+    static TEMPLATE: Workspace = Workspace::new();
+    const _: () = assert!(core::mem::align_of::<Workspace>() <= core::mem::align_of::<u32>());
+    let source = ptr::addr_of!(TEMPLATE).cast::<MaybeUninit<u8>>();
+    let target = storage.raw.as_ptr().cast::<MaybeUninit<u8>>();
+    for index in 0..core::mem::size_of::<Workspace>() {
+        unsafe { ptr::write_volatile(target.add(index), ptr::read_volatile(source.add(index))) };
+    }
+    unsafe { &mut *storage.raw.as_ptr().cast::<Workspace>() }
+}
+
+#[inline(never)]
+fn execute(
+    lease: &GpuLease,
+    key: Key,
+    pack: &Pack<'_>,
+    wpr_input: &[u8],
+    out: &mut *mut c_void,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    let binding = gpu_registry::private_gp104_reservation(key, lease)?;
+    let layout = &CAPTURE_LAYOUT;
+    if layout.wpr.start < binding.range.start || layout.sec2_tables.end > binding.range.end {
+        return Err(-22);
+    }
+    let mut wpr = Words::new(span_words(layout.wpr))?;
+    let request =
+        AllocationRequest::for_lsf(wpr_input.len() as u32, false, false, false).map_err(|_| -22)?;
+    if request.allocation_bytes as usize != wpr.count * 4 {
+        return Err(-22);
+    }
+    for (out, input) in wpr.bytes_mut().iter_mut().zip(wpr_input) {
+        *out = core::hint::black_box(*input);
+    }
+    // Workspace uses zero as its initial value. Keep the existing constructor
+    // and allocate it off-stack for the hardened kernel build.
+    let mut workspace_storage = Words::new(core::mem::size_of::<Workspace>().div_ceil(4))?;
+    let workspace = init_workspace(&mut workspace_storage);
+    let mut image = Words::new(span_words(layout.hs_image))?;
+    let mut loader = Words::new(4096 / 4)?;
+    let mut tables = Words::new(span_words(layout.sec2_tables))?;
+    let snapshot = Words::new(span_words(Range {
+        start: layout.wpr.start,
+        end: layout.sec2_tables.end,
+    }))?;
+
+    let mut registers = unsafe { lease.lock_register_io()? };
+    // Same exact fuse register and debug selector as the archived GP104 preparation.
+    let fuse = registers.read(0x10_ac08)?;
+    if fuse == u32::MAX || fuse >> 20 == 0xbad {
+        return Err(-5);
+    }
+    let prepared = sec2::prepare(
+        pack,
+        fuse & 0x10_0000 != 0,
+        layout,
+        request.attributes,
+        workspace,
+        image.bytes_mut(),
+        loader.bytes_mut(),
+    )
+    .map_err(|_| -22)?;
+    sec2::compose_tables(&prepared, &mut tables).map_err(|_| -22)?;
+    let wpr_on_entry = private_wpr(&mut registers)?;
+    let cstatus = registers.read(LOCAL_MEMORY_RANGE)?;
+    let count = ((binding.range.end - binding.range.start) >> 20) as u32;
+    let plan = Plan::from_snapshot(
+        TARGET_PCI_ID,
+        lease.boot()?.boot0,
+        cstatus,
+        0,
+        count,
+        wpr_on_entry,
+    )
+    .map_err(|_| -22)?;
+    if plan.scratch() != binding.range {
+        return Err(-22);
+    }
+    let bounds = check_issuer_limit(plan, effective_vram_limit_mb(pci))?;
+    let io = unsafe {
+        Gp104ScratchIo::attach(
+            lease,
+            &mut registers,
+            binding.range.start..binding.range.end,
+            FRAMEBUFFER,
+            None,
+        )?
+    };
+    let mut transport = Transport {
+        io,
+        lease,
+        key,
+        binding,
+        bounds,
+        prepared: &prepared,
+    };
+    retain_and_load(&mut transport, plan, snapshot, &wpr, &tables, out)
+}
+
+#[inline(never)]
+fn retain_and_load(
+    transport: &mut Transport<'_, '_>,
+    plan: Plan,
+    snapshot: Words,
+    wpr: &Words,
+    tables: &Words,
+    out: &mut *mut c_void,
+) -> Result<(), i32> {
+    let lease = transport.lease;
+    let pci = lease.pci_token();
+    let key = transport.key;
+    let binding = transport.binding;
+    let layout = CAPTURE_LAYOUT;
+    let scratch = Scratch::capture(layout.wpr.start, lease.try_clone()?, transport, snapshot)
+        .map_err(|_| -5)?;
+    gate::verify_before_staging(&scratch, plan, layout, transport)
+        .map_err(|error| gate_error(pci, error))?;
+    let raw = NonNull::new(
+        unsafe { nv_rs_uvm_kvzalloc(core::mem::size_of::<Retained>()) }.cast::<Retained>(),
+    )
+    .ok_or(-12)?;
+    unsafe {
+        raw.as_ptr().write(Retained {
+            scratch,
+            binding,
+            accepted: None,
+        });
+    }
+    *out = raw.as_ptr().cast();
+    let state = unsafe { &mut *raw.as_ptr() };
+    note(pci, 0x4c47_0390, 1);
+    let hs = transport.prepared.image();
+    let hs_words = unsafe { slice::from_raw_parts(hs.as_ptr().cast::<u32>(), hs.len() / 4) };
+    state
+        .scratch
+        .stage_spans(
+            transport,
+            &[
+                (layout.wpr.start, wpr),
+                (layout.shadow.start, wpr),
+                (layout.hs_image.start, hs_words),
+                (layout.sec2_tables.start, tables),
+            ],
+        )
+        .map_err(|error| match error {
+            nv_rs_core::gpu::gp104_scratch::Error::Io(err) => err,
+            _ => -5,
+        })?;
+    note(pci, 0x4c47_0390, 2);
+    let accepted = gate::accept_load(&mut state.scratch, plan, layout, transport)
+        .map_err(|error| gate_error(pci, error))?
+        .accepted();
+    gpu_registry::commit_private(key, lease, || {
+        state.accepted = Some(accepted);
+    })?;
+    note(pci, 0x4c47_0394, (accepted.wpr.start >> 12) as u32);
+    note(pci, 0x4c47_0395, (accepted.wpr.end >> 12) as u32);
+    Ok(())
+}
+
+/// # Safety
+/// C passes the checked private owner's key and immutable, SHA-verified
+/// firmware bytes. The one-shot probe retains out across every dirty failure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_bootstrap_private(
+    pci: *mut c_void,
+    key: *const Key,
+    fw: *const u8,
+    fw_len: usize,
+    wpr: *const u8,
+    wpr_len: usize,
+    out: *mut *mut c_void,
+) -> i32 {
+    if key.is_null()
+        || !key.is_aligned()
+        || out.is_null()
+        || !out.is_aligned()
+        || fw.is_null()
+        || fw_len != MIN_PACK_BYTES
+        || wpr.is_null()
+        || wpr_len != WPR_INPUT_BYTES
+    {
+        return -22;
+    }
+    let out = unsafe { &mut *out };
+    if !out.is_null() {
+        return -16;
+    }
+    let key = unsafe { key.read() };
+    let result = (|| {
+        let lease = unsafe { gpu_registry::acquire_private(key, pci)? };
+        let pack = Pack::parse(unsafe { slice::from_raw_parts(fw, fw_len) }).map_err(|_| -22)?;
+        execute(
+            &lease,
+            key,
+            &pack,
+            unsafe { slice::from_raw_parts(wpr, wpr_len) },
+            out,
+        )
+    })();
+    result.map_or_else(|error| error, |()| 0)
+}

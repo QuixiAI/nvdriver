@@ -195,6 +195,33 @@ pub(crate) unsafe fn acquire_private(key: Key, pci: *mut c_void) -> Result<GpuLe
     unsafe { GpuLease::acquire_pinned(slot.gpu) }
 }
 
+/// Resolve the same reservation the guarded PMA publisher will later need,
+/// while keeping it inaccessible to public UVM lookup.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn private_gp104_reservation(
+    key: Key,
+    lease: &GpuLease,
+) -> Result<nv_rs_core::uvm::interface_dispatch::PmaScratchReservation, i32> {
+    use nv_rs_core::uvm::interface_dispatch::{PmaOwner, PmaScratchReservation};
+    let mut lock = Locked::acquire();
+    let slot = private_slot(&mut lock, key, lease.pci_token())?;
+    if !lease.matches_storage(slot.gpu) {
+        return Err(-19);
+    }
+    lease.identity()?;
+    let range = crate::gp104_preflight::registered_range(
+        lease.gp104_scratch_preflight().load(Ordering::Acquire),
+    )
+    .ok_or(-95)?;
+    Ok(PmaScratchReservation {
+        owner: PmaOwner {
+            slot: key.index(),
+            generation: key.generation(),
+        },
+        range,
+    })
+}
+
 /// Commit metadata while serialized against private generation retirement.
 /// commit must only store metadata and must not acquire locks or perform I/O.
 #[cfg(not(nv_rs_edu_guest))]

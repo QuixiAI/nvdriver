@@ -237,12 +237,11 @@ Failures preserve the original error and stage, quarantine the
 transaction, and block repeat entry. Successful completion
 permits the caller to release the restored scratch transaction.
 The allocator reservation remains the caller's responsibility.
-The production PRAMIN backend still has no verified GP104 detach
-callback, and the same-owner PCI probe has no live signed ACR
-load/retire transport or registered scratch lease. Stage 5 now records
-verified POST and the private generation. The ACR stage numbers above
-come from the offline gate and are a separate namespace.
-The gate neither asks for FECS nor grants runtime admission.
+The GP104 PRAMIN backend has no verified signed retirement/detach callback.
+The same-owner probe exposes a separate explicit signed-load step described
+below. Stage 5 records verified POST and the private generation. The offline
+ACR stage numbers above are a separate namespace and grant no FECS or runtime
+admission.
 
     cargo test --offline -p nv-rs-core gp104
     python3 tests/offline/gp104_preflight_fixture.py
@@ -255,16 +254,10 @@ The archived proprietary load leaf is now in
 Its source is probe_gp104_sec2_hs and gp104_run_bound_hs from the
 local capture tree over 712c63ec. The corresponding source blobs
 are fac7bfb39a985e546c1dfa45abb85c674056a8d8 and
-24708c8f4aff97e9b850fbfe6815c71b6b961b84. The leaf prepares the
-signed HS image and descriptor, decodes the SEC2 bootloader,
-requires the exact already-bound instance, and preserves the
-archived pending mailbox and bounded halt wait. It does not claim
-to create the SEC2 tables, flush them, bind the instance or retire
-the protected region. The old capture did those operations in
-separate layers. The archive replay supplies a verified POST
-sample, an explicitly modeled registered scratch, the saved
-proprietary pack and WPR bytes, and a fake already-bound SEC2
-transport.
+24708c8f4aff97e9b850fbfe6815c71b6b961b84. The leaf prepares the signed HS image and descriptor and decodes the SEC2
+bootloader. The full bootstrap uses the same archived GP104 table layout,
+instance bind/IRQ acknowledgement and FB/TLB flush ordering. Offline replay
+uses an emulated transport and the saved proprietary pack and WPR bytes.
 
 The standalone load-acceptance handle records observed SEC2 and
 WPR completion and keeps the scratch in the Protected phase. A
@@ -385,8 +378,7 @@ transaction covering the engine, RM VideoRegion and UVM PMA. It
 must retain the single reservation record on KernelGpu and reuse
 the immutable ceiling. It may release the private fence only as
 those issuers are made reachable at the accepted generation.
-The signed SEC2 and FECS transports remain separate, before ordinary
-activation.
+Signed SEC2 and FECS remain separate stages before ordinary activation.
 
 The archived firmware replay also requires SEC2 bootloader bundle
 0x011401d8 tags 0x23 and 0x12. The installed 10-record 580.178.04
@@ -396,5 +388,50 @@ fixture it fails at prepare(Layout). The 26-record archival input
 (SHA256 5834596ad86bf41e225f802f914e43a17e2fcd7823ebb50b0d998441994f872c)
 and the minimal 12-record input from the independent extractor change
 b0fb67a (SHA256 41fcdb551194ee3dfd65232737da81176fc77aa3962a4509d52b6e9b80806739)
-both pass the offline replay. These inputs are independent of the
-private-owner checkpoint.
+both passed the archived leaf replay. The full private bootstrap pins the
+minimal input below.
+
+## Explicit signed SEC2 load on the private owner
+
+gp104_same_owner_signed_acr is a distinct default-off opt-in inside the
+existing VFIO-only same-owner path. The probe must reach stage 9 first, then
+reconfirm POST with the exact original PCI lease after loading the two
+inputs. The module requests these files directly, without fallback:
+
+- nvidia-rs/gp104-signed/gp10x.fw, 135832 bytes, SHA256
+  41fcdb551194ee3dfd65232737da81176fc77aa3962a4509d52b6e9b80806739.
+  This is the 12-record pack from b0fb67a.
+- nvidia-rs/gp104-signed/wpr.bin, 811008 bytes, SHA256
+  adebb10f68e695a6bfe28a9ac220a2fde2ba030fa811fd28edf3a28a9763778f.
+  This is the captured/raw WPR payload. It is padded in CPU memory to
+  the archival 0xe0000 allocation width and staged into WPR and shadow.
+
+The paths and digests are part of the diagnostic's input contract.
+No files are installed by the probe. The entire archival layout must fit
+the private range: WPR at 0x1fcd00000, shadow at 0x1fce00000, HS image at
+0x1fcf00000, tables/RAMIN at 0x1fcf10000/0x1fcf15000. RAMIN maps the HS
+image at Falcon VA 0x1000 through the archived five-page Pascal V2 tree.
+The transport captures PRAMIN, validates the pre-load detached state,
+retains the snapshot before the first scratch write, stages four spans
+and compares each word. It then flushes FB/TLB, binds while halted,
+acknowledges the context transition and starts signed SEC2. Success
+requires HALTED, mailbox0/1 zero, the exact instance, idle context
+state, the exact WPR1 interval and disabled WPR2, and a final live
+private-generation check. All allocations and Falcon tables are VRAM
+backed. The probe has no DMA context and leaves Bus Master clear.
+That electrical/hardware combination was not tested by this change.
+
+Stage 10 reports an errno; a retained-error marker means the owner
+keeps the snapshot and possibly still referenced VRAM. Stage 11,
+acr=wpr-held, rc=-EOPNOTSUPP and runtime=blocked means the signed load
+was accepted and WPR remains live. 0x4c470390 marks staging entry/
+completion, 0x4c470391 reports the acceptance stage on failure, and
+0x4c470392/393 report flush/bind/launch phase and status. 0x4c470394/395
+report accepted WPR start/exclusive end in 4 KiB units.
+
+The successful hold carries the exact PmaScratchReservation into
+register_gp104_scratch. The publisher requires a matching accepted
+load, public generation, GPU ID and immutable framebuffer ceiling.
+It is unreachable while the slot is private, including after stage 11.
+The probe cannot start FECS, register a PMA device, release the
+protected backing, or restore snapshot data on uncertain detach.

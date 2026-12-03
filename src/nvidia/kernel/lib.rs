@@ -59,6 +59,8 @@ mod gp104_scratch_io;
 mod gp104_cold;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_preflight;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp104_sec2;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]

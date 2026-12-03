@@ -18,6 +18,13 @@ pub trait ScratchIo<Owner> {
     /// Read a VRAM word. Report failed or unavailable accesses as errors.
     fn read_word(&mut self, address: u64) -> Result<u32, i32>;
 
+    fn read_words(&mut self, address: u64, words: &mut [u32]) -> Result<(), i32> {
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = self.read_word(address + index as u64 * 4)?;
+        }
+        Ok(())
+    }
+
     /// Write consecutive VRAM words. An error may leave a written prefix.
     fn write_words(&mut self, address: u64, words: &[u32]) -> Result<(), i32>;
 
@@ -89,14 +96,16 @@ impl<Owner, S: DerefMut<Target = [u32]>> Scratch<Owner, S> {
         {
             return Err(Error::InvalidRange);
         }
-        for (index, word) in snapshot.iter_mut().enumerate() {
-            *word = io.read_word(base + index as u64 * 4).map_err(Error::Io)?;
-        }
+        io.read_words(base, &mut snapshot).map_err(Error::Io)?;
         Ok(Self {
             base,
             phase: Phase::Captured,
             owned: Some((owner, snapshot)),
         })
+    }
+
+    pub fn owner(&self) -> Option<&Owner> {
+        self.owned.as_ref().map(|(owner, _)| owner)
     }
 
     pub fn phase(&self) -> Phase {
@@ -146,6 +155,43 @@ impl<Owner, S: DerefMut<Target = [u32]>> Scratch<Owner, S> {
         Ok(())
     }
 
+    /// Stage only named spans. The snapshot pins the whole interval so an
+    /// uncertain write retains the original owner even when it touches one span.
+    pub fn stage_spans(
+        &mut self,
+        io: &mut impl ScratchIo<Owner>,
+        spans: &[(u64, &[u32])],
+    ) -> Result<(), Error> {
+        if self.phase != Phase::Captured {
+            return Err(Error::InvalidPhase(self.phase));
+        }
+        if !self.matches_session(io) {
+            return Err(Error::WrongOwner);
+        }
+        let limit = self.span().end;
+        let mut previous_end = self.base;
+        if spans.is_empty() {
+            return Err(Error::InvalidRange);
+        }
+        for &(start, words) in spans {
+            if words.is_empty() || start < previous_end || start & 3 != 0 {
+                return Err(Error::InvalidRange);
+            }
+            previous_end = u64::try_from(words.len())
+                .ok()
+                .and_then(|words| words.checked_mul(4))
+                .and_then(|bytes| start.checked_add(bytes))
+                .filter(|&end| end <= limit)
+                .ok_or(Error::InvalidRange)?;
+        }
+        self.phase = Phase::NeedsRestore;
+        for &(start, words) in spans {
+            write_and_verify(io, start, words)?;
+        }
+        self.phase = Phase::Staged;
+        Ok(())
+    }
+
     /// Restore the snapshot only after the backend proves detachment.
     /// A failed proof, write, or readback leaves the transaction quarantined.
     /// Recovery may retry, including rechecking detachment on every attempt.
@@ -187,15 +233,20 @@ fn write_and_verify<Owner>(
     image: &[u32],
 ) -> Result<(), Error> {
     backend.write_words(base, image).map_err(Error::Io)?;
-    for (index, &expected) in image.iter().enumerate() {
-        let address = base + index as u64 * 4;
-        let actual = backend.read_word(address).map_err(Error::Io)?;
-        if actual != expected {
-            return Err(Error::Readback {
-                address,
-                expected,
-                actual,
-            });
+    const VERIFY_WORDS: usize = 32;
+    let mut readback = [0; VERIFY_WORDS];
+    for (index, expected) in image.chunks(VERIFY_WORDS).enumerate() {
+        let start = base + (index * VERIFY_WORDS) as u64 * 4;
+        let read = &mut readback[..expected.len()];
+        backend.read_words(start, read).map_err(Error::Io)?;
+        for (offset, (&expected, &actual)) in expected.iter().zip(read.iter()).enumerate() {
+            if actual != expected {
+                return Err(Error::Readback {
+                    address: start + offset as u64 * 4,
+                    expected,
+                    actual,
+                });
+            }
         }
     }
     Ok(())

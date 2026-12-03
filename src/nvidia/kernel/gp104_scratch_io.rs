@@ -58,6 +58,10 @@ impl<'a> Gp104ScratchIo<'a> {
         })
     }
 
+    pub(crate) fn registers(&mut self) -> &mut LockedGpuRegisters {
+        self.pramin.io
+    }
+
     /// The caller must retain this on failure instead of accepting a new
     /// session's selector as the original. This is separate from VRAM detach.
     pub(crate) fn selector_fault(&self) -> Option<SelectorFault> {
@@ -77,6 +81,10 @@ impl ScratchIo<GpuLease> for Gp104ScratchIo<'_> {
 
     fn read_word(&mut self, address: u64) -> Result<u32, i32> {
         self.pramin.read_word(address)
+    }
+
+    fn read_words(&mut self, address: u64, words: &mut [u32]) -> Result<(), i32> {
+        self.pramin.read_words(address, words)
     }
 
     fn write_words(&mut self, address: u64, words: &[u32]) -> Result<(), i32> {
@@ -208,6 +216,23 @@ impl<R: Registers> CheckedPramin<R> {
             // Like upstream pramin_read32_checked, this is VRAM payload:
             // a BAR access error is distinct from a legitimate all-ones word.
             pramin.io.read(APERTURE + (address & OFFSET_MASK) as u32)
+        })
+    }
+
+    fn read_words(&mut self, address: u64, words: &mut [u32]) -> Result<(), i32> {
+        self.check_span(address, words.len())?;
+        self.with_window(|pramin, saved| {
+            let mut selected = None;
+            for (index, word) in words.iter_mut().enumerate() {
+                let physical = address + index as u64 * 4;
+                let selector = (saved & !BASE_MASK) | (physical >> 16) as u32;
+                if selected != Some(selector) {
+                    pramin.set_selector(selector)?;
+                    selected = Some(selector);
+                }
+                *word = pramin.io.read(APERTURE + (physical & OFFSET_MASK) as u32)?;
+            }
+            Ok(())
         })
     }
 
