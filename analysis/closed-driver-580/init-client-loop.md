@@ -1,0 +1,63 @@
+# INIT client loop (580.178.04): `_nv051824rm` -> `_nv053004rm` -> `_nv052999rm`
+
+Disassembly of the unstripped original object on 2026-12-03 (nm addresses;
+Ghidra rebases by 0x3207f0).
+
+## `_nv051824rm` (nm `0x9f6e40`) — the loop entry
+
+```
+rdi = gpu/rm object, rsi = PMU object
+rdi = *(rdi + 0x4118)              ; the client-list container
+esi = 0x2d                         ; node count passed to the poster
+call _nv053004rm
+if (ret != 0) return ret
+r13 = *(pmu + 0x18d8)              ; client list head
+while (r13) {
+    rax = *(r13)                   ; client vtable
+    rdi = gpu; rsi = r13
+    call *(rax + 0x68)             ; client init callback
+    if (ret != 0) return ret
+    r13 = *(r13 + 0x88)            ; next
+}
+return 0
+```
+
+So the OEM order inside the INIT interrupt pass is: **first drain the 45
+queued command nodes, then call every client's vtable `+0x68`**. This matches
+`volt-init-rea.md`; the loop is two phases, not one flat command list.
+
+## `_nv053004rm` (nm `0x5e78b0`) — node-queue drain
+
+- `si` must be <= 0x3f; the vector lives at `container + 0x48`.
+- It resolves/creates the vector entries with `0x40` as the element size
+  (`_nv017897rm`), then walks a snapshot of the vector.
+- Each node (`0x40` bytes):
+  - `+0x08` = count
+  - `+0x0c` = index
+  - `+0x10` = active flag
+  - `+0x18` = callback pointer
+- For an active node it increments `+0x0c`; when `index == count` it calls
+  `callback(*(container + 0x80), 1)` through `__x86_indirect_thunk_rax`.
+  `index > count` is an error. The callback pointer is the node's `+0x18`,
+  not a data table — these nodes are deferred RPC posters, not byte arrays.
+
+## `_nv052999rm` (nm `0x5e7560`) — node builder
+
+- Allocates/zeros a `0x40`-byte node.
+- `+0x08` = count from the underlying vector/table, `+0x0c` = 0.
+- `+0x18` = the callback pointer (argument `rsi`), not a table.
+- `+0x10` = 1 once the node is found/linked; adds it to the container at
+  `+0x58` when the search fails.
+- The caller (`_nv060941rm` device, `_nv060971rm` rail, `_nv060945rm` policy)
+  passes the client's poster callback here.
+
+## Consequence for the port
+
+The stock INIT pass is a **deferred-callback queue** (45 nodes) followed by a
+call to each registered client's vtable `+0x68`. Reproducing the OEM V/F path
+means creating the client objects and their poster callbacks, not only posting
+the surface tables. The VOLT poster `_nv060700rm` is one of those clients
+(`+0x152` gate, three `BOARDOBJ_GRP_CMD` posts); Therm/Clock are siblings in
+the same list. `_nv053004rm`'s callback indirection also explains why a bare
+unit command can be accepted while the same command from the OEM queue is
+framed differently.
