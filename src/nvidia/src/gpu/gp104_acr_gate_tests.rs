@@ -664,3 +664,68 @@ fn gp104_archived_signed_sec2_and_graphics_wpr() {
     );
     assert_eq!(model.restore_calls, 0);
 }
+
+#[test]
+#[ignore = "requires the exact GP104 signed-only initramfs pack and WPR"]
+fn gp104_signed_only_kernel_image_buffer_needs_private_tail() {
+    use crate::gpu::{acr_load, nvdec_hs_run};
+
+    let pack_bytes = std::fs::read(std::env::var_os("NV_RS_GP104_FIRMWARE").unwrap()).unwrap();
+    let wpr = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_BLOB").unwrap()).unwrap();
+    assert_eq!((pack_bytes.len(), wpr.len()), (135832, 811008));
+    let pack = Pack::parse(&pack_bytes).unwrap();
+    let request = AllocationRequest::for_lsf(wpr.len() as u32, false, false, false).unwrap();
+    let layout = bound::CAPTURE_LAYOUT;
+    assert_eq!(
+        u64::from(request.allocation_bytes),
+        layout.wpr.end - layout.wpr.start,
+    );
+    let plan = Plan::from_snapshot(
+        super::super::gp104_top_reservation::TARGET_PCI_ID,
+        BOOT0,
+        CSTATUS,
+        0,
+        8,
+        DISABLED,
+    )
+    .unwrap();
+    assert_eq!(plan.scratch(), range(8136 << 20, 8 << 20));
+    assert!(plan.excludes(plan.expected_bounds()));
+    assert!(plan.scratch().start <= layout.wpr.start);
+    assert!(layout.sec2_tables.end <= plan.scratch().end);
+
+    let image_bytes = (layout.hs_image.end - layout.hs_image.start) as usize;
+    let tail_bytes = nvdec_hs_run::SCRATCH_TAIL_BYTES;
+    assert_eq!((image_bytes, tail_bytes), (0x4300, 0x300));
+    for debug in [false, true] {
+        let mut workspace = Workspace::new();
+        let mut image = vec![0; image_bytes];
+        let mut loader = vec![0; 4096];
+        assert!(matches!(
+            bound::prepare(
+                &pack,
+                debug,
+                &layout,
+                request.attributes,
+                &mut workspace,
+                &mut image,
+                &mut loader,
+            ),
+            Err(acr_load::Error::Falcon(nvdec_hs_run::Error::Buffer))
+        ));
+        image.resize(image_bytes + tail_bytes, 0);
+        let prepared = bound::prepare(
+            &pack,
+            debug,
+            &layout,
+            request.attributes,
+            &mut workspace,
+            &mut image,
+            &mut loader,
+        )
+        .unwrap();
+        assert_eq!(prepared.image().len(), image_bytes);
+        let mut tables = vec![0; ((layout.sec2_tables.end - layout.sec2_tables.start) / 4) as usize];
+        bound::compose_tables(&prepared, &mut tables).unwrap();
+    }
+}

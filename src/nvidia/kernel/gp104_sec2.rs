@@ -24,6 +24,7 @@ use nv_rs_core::{
         gp104_sec2_bound::{self as sec2, PreparedHs, CAPTURE_LAYOUT},
         gp104_top_reservation::{AllocationBounds, Plan, TARGET_PCI_ID},
         lsf_entry::AllocationRequest,
+        nvdec_hs_run::SCRATCH_TAIL_BYTES,
         vbios_devinit::REG_DEVINIT_COMPLETED,
     },
     mmu::vram::{Range, LOCAL_MEMORY_RANGE},
@@ -299,7 +300,9 @@ fn execute(
     // and allocate it off-stack for the hardened kernel build.
     let mut workspace_storage = Words::new(core::mem::size_of::<Workspace>().div_ceil(4))?;
     let workspace = init_workspace(&mut workspace_storage);
-    let mut image = Words::new(span_words(layout.hs_image))?;
+    // The decoder keeps signatures and metadata in CPU scratch after the HS
+    // image. PreparedHs exposes only the decoded image for VRAM staging.
+    let mut image = Words::new(span_words(layout.hs_image) + SCRATCH_TAIL_BYTES.div_ceil(4))?;
     let mut loader = Words::new(4096 / 4)?;
     let mut tables = Words::new(span_words(layout.sec2_tables))?;
     let snapshot = Words::new(span_words(Range {
