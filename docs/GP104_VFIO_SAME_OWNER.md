@@ -435,3 +435,63 @@ load, public generation, GPU ID and immutable framebuffer ceiling.
 It is unreachable while the slot is private, including after stage 11.
 The probe cannot start FECS, register a PMA device, release the
 protected backing, or restore snapshot data on uncertain detach.
+
+
+## Private GP104 LSF v2 PMU FBQ
+
+The opt-in parameter `gp104_same_owner_pmu_preflight=1` selects
+same-owner stage 14 after the existing SHA-checked signed ACR path.
+The PMU observation and FECS size modes are mutually exclusive.
+It revalidates the private lease and held WPR on both sides of the
+observation. It reads PMU control, hardware config and the GP104 FBQ
+cursors. Neither PMU MMIO nor FBQ memory is written. The existing
+WPR check uses its usual selector and restore.
+
+Diagnostic fields
+
+- `4c4703a0` marks the result. 1 means archive layout refused,
+  2 means unavailable sample or invalid cursor, 3 means PMU
+  control/config differs from the stock observation, and 4 means
+  stock-shaped sample but no proved private FBQ binding.
+- `4c4703a1` holds the valid bits for the eight registers.
+- `4c4703a2` through `4c4703a9` hold control, hardware config,
+  HPQ head, LPQ head, HPQ tail, LPQ tail, message head and message
+  tail in order.
+
+Stock 580.178.04 selector `0x1f` replay calls `_nv052461rm` with
+queue 1 (LPQ, stack argument seven), scratch 0 and a 24-byte ACR
+command for both FECS (2) and
+GPCCS (3). `_nv052160rm` returns command head base `0x10a4a0`,
+tail base `0x10a4b0`, stride 4 and message cursors `0x10a4c8` /
+`0x10a4cc`. The stock PMU queue watch shows live cursor movement on
+Pascal's banks. The oracle sets ready and WPR registered in software.
+With the latter clear, `_nv016743rm` returns 0x56 before either Falcon
+command. Stock disassembly at `_nv016743rm+0x173` shows LPQ
+for registration as well. `_nv016932rm` resolves WPR region 1 and
+the archive offset inside it. The private layout places the archive
+at offset zero. The bootstrap replay starts after registration.
+
+A second stock replay starts with the registration bit clear and
+supplies only the descriptor outputs (1, 0) as a fixture. The original
+code sends function 0 on LPQ with the bit clear. Injecting an OK
+firmware reply sets the bit before the FECS bootstrap submission.
+Injecting status 0x56 leaves only the region command and produces
+0xffff. These are command-path results with emulated firmware replies.
+The stock object SHA-256 is
+5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b.
+
+The core provider requires fresh INIT in an exclusively bound FBQ,
+then a matched, successful region reply before FECS and GPCCS.
+A bad or absent reply ends the attempt without issuing later commands.
+A command receipt requires a separate Falcon liveness check. The
+existing probe has no production `OwnedFbq` implementation. A future
+provider must retain the PMU RAMIN/FBIF and the stock-sized
+`0x207a00` queue mapping under the same private lease, prove the
+GP104 PMU LS start arguments and receive INIT on that mapping.
+The archived GP104 bind experiment restored the temporary instance
+before returning and contains no INIT. Its observed instance word
+`0x401fcd00` resolves to VRAM `0x1fcd00000`. That is the first
+page of the protected region in `gp104_sec2_bound::CAPTURE_LAYOUT`.
+Reusing the archived placement would overwrite the signed WPR.
+The next binding needs a nonoverlapping RAMIN, page table and FBQ
+layout in the private reservation.

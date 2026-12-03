@@ -19,6 +19,7 @@ use nv_rs_core::{
         firmware_pack::Pack,
         firmware_unpack::Workspace,
         gp104_acr_gate::{self as gate, AcceptedLoad, Admission, Layout, Sec2},
+        gp104_pmu,
         gp104_scratch::{Scratch, ScratchIo},
         gp104_sec2_bound::{self as sec2, PreparedHs, CAPTURE_LAYOUT},
         gp104_top_reservation::{AllocationBounds, Plan, TARGET_PCI_ID},
@@ -84,6 +85,7 @@ pub(crate) struct Retained {
     scratch: Scratch<GpuLease, Words>,
     binding: PmaScratchReservation,
     accepted: Option<AcceptedLoad>,
+    pmu_input: Option<gp104_pmu::Firmware>,
     fecs_attempted: bool,
     fecs_context_bytes: Option<u32>,
 }
@@ -271,6 +273,7 @@ fn execute(
     if layout.wpr.start < binding.range.start || layout.sec2_tables.end > binding.range.end {
         return Err(-22);
     }
+    let pmu_input = gp104_pmu::Firmware::from_archive(wpr_input);
     let mut wpr = Words::new(span_words(layout.wpr))?;
     let request =
         AllocationRequest::for_lsf(wpr_input.len() as u32, false, false, false).map_err(|_| -22)?;
@@ -342,7 +345,15 @@ fn execute(
         bounds,
         prepared: &prepared,
     };
-    retain_and_load(&mut transport, plan, snapshot, &wpr, &tables, out)
+    retain_and_load(
+        &mut transport,
+        plan,
+        snapshot,
+        &wpr,
+        &tables,
+        pmu_input,
+        out,
+    )
 }
 
 #[inline(never)]
@@ -352,6 +363,7 @@ fn retain_and_load(
     snapshot: Words,
     wpr: &Words,
     tables: &Words,
+    pmu_input: Option<gp104_pmu::Firmware>,
     out: &mut *mut c_void,
 ) -> Result<(), i32> {
     let lease = transport.lease;
@@ -372,6 +384,7 @@ fn retain_and_load(
             scratch,
             binding,
             accepted: None,
+            pmu_input,
             fecs_attempted: false,
             fecs_context_bytes: None,
         });
@@ -448,6 +461,52 @@ impl nv_rs_core::gpu::gp104_fecs::HeldIo for FecsIo<'_> {
     }
 }
 
+// Observation only: the SEC2 hold does not establish a PMU FBQ binding.
+// Even an already-running PMU and plausible cursors cannot authorize INIT ACK.
+fn pmu_preflight(io: &mut FecsIo<'_>, pci: *mut c_void, signed_input: bool) -> Result<(), i32> {
+    use nv_rs_core::gpu::{gp104_fecs::HeldIo, pmu_fbq as fbq, registers::RegisterIo};
+    io.verify_hold()?;
+    if !signed_input {
+        note(pci, 0x4c47_03a0, 1);
+        return Err(-22);
+    }
+    let offsets = [
+        gp104_pmu::PMU_CPUCTL,
+        gp104_pmu::PMU_HWCFG,
+        fbq::GP104_COMMAND_HEAD,
+        fbq::GP104_COMMAND_HEAD + 4,
+        fbq::GP104_COMMAND_TAIL,
+        fbq::GP104_COMMAND_TAIL + 4,
+        fbq::MSGQ_HEAD,
+        fbq::MSGQ_TAIL,
+    ];
+    let mut valid = 0;
+    let mut samples = [0; 8];
+    for (index, offset) in offsets.into_iter().enumerate() {
+        if let Ok(value) = io.read32(offset) {
+            if value != u32::MAX && value >> 20 != 0xbad {
+                valid |= 1 << index;
+            }
+            samples[index] = value;
+            note(pci, 0x4c47_03a2 + index as u32, value);
+        }
+    }
+    note(pci, 0x4c47_03a1, valid);
+    io.verify_hold()?;
+    let (stage, error) = if valid != 0xff
+        || samples[2..].iter().any(|cursor| *cursor >= fbq::ELEMENTS)
+    {
+        (2, -5)
+    } else if samples[0] != gp104_pmu::STOCK_PMU_CPUCTL || samples[1] != gp104_pmu::STOCK_PMU_HWCFG
+    {
+        (3, -11)
+    } else {
+        (4, -95)
+    };
+    note(pci, 0x4c47_03a0, stage);
+    Err(error)
+}
+
 /// # Safety
 /// Caller serializes the private probe and provides the original retained
 /// ACR object. Restoration, publication and module removal are excluded.
@@ -456,6 +515,7 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
     pci: *mut c_void,
     key: *const Key,
     hold: *mut Retained,
+    inspect_pmu: bool,
 ) -> i32 {
     if key.is_null() || !key.is_aligned() || hold.is_null() || !hold.is_aligned() {
         return -22;
@@ -481,6 +541,9 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
             binding: hold.binding,
             accepted,
         };
+        if inspect_pmu {
+            return pmu_preflight(&mut io, pci, hold.pmu_input.is_some());
+        }
         hold.fecs_attempted = true;
         match nv_rs_core::gpu::gp104_fecs::discover(&mut io, || unsafe { nv_rs_os_sleep_us(2000) })
         {

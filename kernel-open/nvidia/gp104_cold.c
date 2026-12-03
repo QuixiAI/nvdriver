@@ -48,6 +48,10 @@ static bool gp104_same_owner_fecs_probe;
 module_param(gp104_same_owner_fecs_probe, bool, 0400);
 MODULE_PARM_DESC(gp104_same_owner_fecs_probe, "P104 private FECS size query after verified ACR on an already-running FECS");
 
+static bool gp104_same_owner_pmu_preflight;
+module_param(gp104_same_owner_pmu_preflight, bool, 0400);
+MODULE_PARM_DESC(gp104_same_owner_pmu_preflight, "P104 private GP104 PMU FBQ inspection after verified signed ACR");
+
 static const u8 board_digest[SHA256_DIGEST_SIZE] = {
     0xd7, 0x12, 0x9f, 0x46, 0xb2, 0x1c, 0x6c, 0x1b,
     0x38, 0x7a, 0x6b, 0xde, 0xac, 0x35, 0x15, 0xd3,
@@ -336,6 +340,7 @@ enum gp104_probe_checkpoint {
     GP104_PRIVATE_ACR_HELD = 11,
     GP104_PRIVATE_FECS_REJECTED = 12,
     GP104_PRIVATE_FECS_REPLIED = 13,
+    GP104_PRIVATE_PMU_PREFLIGHT = 14,
 };
 
 struct gp104_same_owner {
@@ -548,6 +553,35 @@ release_pack:
     return error;
 }
 
+static int same_owner_after_signed(struct gp104_same_owner *s, struct nv_rs_pci *pci)
+{
+    struct pci_dev *pdev = s->io.pdev;
+    int error, pci_error;
+    bool pmu = gp104_same_owner_pmu_preflight;
+
+    error = pci_snapshot(pdev, true);
+    s->last_post.pci_quiet = !error;
+    if (error)
+        return error;
+
+    s->checkpoint = GP104_PRIVATE_ACR_HELD;
+    if (!pmu && !gp104_same_owner_fecs_probe)
+        return -EOPNOTSUPP;
+    s->checkpoint = pmu ? GP104_PRIVATE_PMU_PREFLIGHT : GP104_PRIVATE_FECS_REJECTED;
+    error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
+    if (!error)
+        error = nv_rs_gpu_owner_probe_gp104_fecs(s->private_gpu, pci, s->acr_hold, pmu);
+    pci_error = pci_snapshot(pdev, true);
+    s->last_post.pci_quiet = !pci_error;
+    if (error)
+        return error;
+    if (pci_error)
+        return pci_error;
+    if (!pmu)
+        s->checkpoint = GP104_PRIVATE_FECS_REPLIED;
+    return -EOPNOTSUPP;
+}
+
 int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
 {
     struct gp104_same_owner *s = &same_owner;
@@ -605,27 +639,7 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
                             s->checkpoint = GP104_PRIVATE_ACR_REJECTED;
                             error = same_owner_signed_acr(s, pci);
                             if (!error) {
-                                error = pci_snapshot(pdev, true);
-                                s->last_post.pci_quiet = !error;
-                                if (!error) {
-                                    s->checkpoint = GP104_PRIVATE_ACR_HELD;
-                                    error = -EOPNOTSUPP;
-                                    if (gp104_same_owner_fecs_probe) {
-                                        s->checkpoint = GP104_PRIVATE_FECS_REJECTED;
-                                        error = nv_rs_gp104_probe_confirm_post(&s->owner, pci);
-                                        if (!error)
-                                            error = nv_rs_gpu_owner_probe_gp104_fecs(
-                                                s->private_gpu, pci, s->acr_hold);
-                                        if (!error) {
-                                            error = pci_snapshot(pdev, true);
-                                            s->last_post.pci_quiet = !error;
-                                        }
-                                        if (!error) {
-                                            s->checkpoint = GP104_PRIVATE_FECS_REPLIED;
-                                            error = -EOPNOTSUPP;
-                                        }
-                                    }
-                                }
+                                error = same_owner_after_signed(s, pci);
                             }
                         }
                     }
@@ -643,7 +657,8 @@ int nv_rs_gp104_same_owner_probe(struct pci_dev *pdev)
              s->last_post.post, s->last_post.cstatus, s->last_post.mailbox,
              (unsigned long long)s->generation,
              (s->checkpoint == GP104_PRIVATE_ACR_HELD ||
-              s->checkpoint == GP104_PRIVATE_FECS_REPLIED) ? "wpr-held" :
+              s->checkpoint == GP104_PRIVATE_FECS_REPLIED ||
+              s->checkpoint == GP104_PRIVATE_PMU_PREFLIGHT) ? "wpr-held" :
              s->checkpoint == GP104_PRIVATE_FECS_REJECTED ? "retained" :
              s->checkpoint == GP104_PRIVATE_ACR_REJECTED ?
              (s->acr_hold ? "retained-error" : "not-started") :
@@ -861,7 +876,10 @@ static struct pci_driver gp104_cold_driver = {
 
 bool nv_rs_gp104_same_owner_options_valid(void)
 {
-    if (gp104_same_owner_fecs_probe && !gp104_same_owner_signed_acr)
+    if ((gp104_same_owner_fecs_probe || gp104_same_owner_pmu_preflight) &&
+        !gp104_same_owner_signed_acr)
+        return false;
+    if (gp104_same_owner_fecs_probe && gp104_same_owner_pmu_preflight)
         return false;
     if (gp104_same_owner_signed_acr &&
         (!nv_rs_gp104_same_owner_enabled() || !nv_rs_gp104_scratch_preflight_mb()))
