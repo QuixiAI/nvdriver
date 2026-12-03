@@ -239,18 +239,19 @@ pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, Hb
     Ok(HbmCoeff(first))
 }
 
+/// Writes `coeff` and waits for every partition to lock and read it back. `Err(Some(fault))`
+/// means the `PMC_BOOT_0` canary refused the card before the write, so `coeff` was never
+/// written; `Err(None)` means it failed at or after the write.
 fn program_coeff(
     io: &mut impl RegisterIo,
     coeff: HbmCoeff,
     mut delay_us: impl FnMut(u32),
-) -> Option<u32> {
+) -> Result<u32, Option<HbmSurveyFault>> {
+    canary_fault(io).map_err(Some)?;
+    io.write32(HBMPLL_COEFF_MC, coeff.0).map_err(|_| None)?;
+    safe_read(io, fbpa_coeff(0)).ok_or(None)?;
     if !check_canary(io) {
-        return None;
-    }
-    io.write32(HBMPLL_COEFF_MC, coeff.0).ok()?;
-    let _ = safe_read(io, fbpa_coeff(0))?;
-    if !check_canary(io) {
-        return None;
+        return Err(None);
     }
     let mut elapsed_us = 0u32;
     for _ in 0..LOCK_TIMEOUT_POLLS {
@@ -265,16 +266,15 @@ fn program_coeff(
             }
         }
         if all_locked {
-            let confirmed = survey_gv100_hbm(io)?;
-            if confirmed == coeff {
-                return Some(elapsed_us);
-            }
-            return None;
+            return match survey_gv100_hbm(io) {
+                Some(confirmed) if confirmed == coeff => Ok(elapsed_us),
+                _ => Err(None),
+            };
         }
         delay_us(LOCK_POLL_US);
         elapsed_us = elapsed_us.saturating_add(LOCK_POLL_US);
     }
-    None
+    Err(None)
 }
 
 /// Attempts to raise a GV100 card's HBM2 clock to `target_ndiv` (default `78` = 1053 MHz).
@@ -291,9 +291,11 @@ pub fn unlock_gv100_hbm(
     unlock_gv100_hbm_noted(io, target_ndiv, delay_us).0
 }
 
-/// [`unlock_gv100_hbm`] plus the read that stopped it before any PLL write, when one did:
-/// with `Skipped` the failed `PMC_BOOT_0` canary, with `FailedRolledBack` the refused survey.
-/// `None` beside `FailedRolledBack` means the target was written and the rollback verified.
+/// [`unlock_gv100_hbm`] plus the read that stopped it before the target write, when one did:
+/// with `Skipped` the failed `PMC_BOOT_0` canary, with `FailedRolledBack` the refused survey
+/// or the `PMC_BOOT_0` canary just before the target write (the rollback then ran and was
+/// verified). `None` beside `FailedRolledBack` means the target was written and the rollback
+/// verified.
 /// Same register accesses in the same order as before; the fault is taken from them.
 fn unlock_gv100_hbm_noted(
     io: &mut impl RegisterIo,
@@ -322,17 +324,15 @@ fn unlock_gv100_hbm_noted(
         return (HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None);
     }
     let to = from.with_ndiv(target);
-    let status = match program_coeff(io, to, &mut delay_us) {
-        Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
-        None => {
-            if program_coeff(io, from, &mut delay_us).is_some() {
-                HbmUnlockStatus::FailedRolledBack
-            } else {
-                HbmUnlockStatus::FailedUnverified { from }
-            }
-        }
-    };
-    (status, None)
+    match program_coeff(io, to, &mut delay_us) {
+        Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
+        // The rollback runs either way; a canary refusal before the target write is kept so
+        // a verified rollback of a target that was never written is not logged as one.
+        Err(refused) => match program_coeff(io, from, &mut delay_us) {
+            Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
+            Err(_) => (HbmUnlockStatus::FailedUnverified { from }, refused),
+        },
+    }
 }
 
 /// Restores a GV100 card's HBM2 clock back to `original` on driver teardown.
@@ -341,7 +341,7 @@ pub fn restore_gv100_hbm(
     original: HbmCoeff,
     delay_us: impl FnMut(u32),
 ) -> bool {
-    program_coeff(io, original, delay_us).is_some()
+    program_coeff(io, original, delay_us).is_ok()
 }
 
 /// Programs GV100 HBM2 PLL to `target_ndiv` in `[MIN_STOCK_NDIV, MAX_SAFE_NDIV]`
@@ -354,8 +354,9 @@ pub fn set_gv100_hbm_ndiv(
     set_gv100_hbm_ndiv_noted(io, target_ndiv, delay_us).0
 }
 
-/// [`set_gv100_hbm_ndiv`] plus the survey fault that made it return `FailedRolledBack`
-/// before any PLL write; `None` there means the target was written and the rollback verified.
+/// [`set_gv100_hbm_ndiv`] plus the survey or `PMC_BOOT_0` canary fault that stopped it
+/// before the target write; `None` beside `FailedRolledBack` means the target was written and
+/// the rollback verified.
 fn set_gv100_hbm_ndiv_noted(
     io: &mut impl RegisterIo,
     target_ndiv: u8,
@@ -380,17 +381,15 @@ fn set_gv100_hbm_ndiv_noted(
         return (HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None);
     }
     let to = from.with_ndiv(target);
-    let status = match program_coeff(io, to, &mut delay_us) {
-        Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
-        None => {
-            if program_coeff(io, from, &mut delay_us).is_some() {
-                HbmUnlockStatus::FailedRolledBack
-            } else {
-                HbmUnlockStatus::FailedUnverified { from }
-            }
-        }
-    };
-    (status, None)
+    match program_coeff(io, to, &mut delay_us) {
+        Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
+        // The rollback runs either way; a canary refusal before the target write is kept so
+        // a verified rollback of a target that was never written is not logged as one.
+        Err(refused) => match program_coeff(io, from, &mut delay_us) {
+            Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
+            Err(_) => (HbmUnlockStatus::FailedUnverified { from }, refused),
+        },
+    }
 }
 
 /// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
@@ -646,8 +645,9 @@ pub enum HbmOutcome {
     AlreadyAtTarget = 2,
     /// New NDIV programmed, locked and read back on every partition.
     Unlocked = 3,
-    /// A survey refused the card before any PLL write (the baseline survey, or the one a
-    /// start or step runs first); nothing was written and writes stay inhibited.
+    /// A survey refused the card before the target write (the baseline survey, the one a
+    /// start or step runs first, or the `PMC_BOOT_0` canary just before the target write);
+    /// the target was never written, the clock is unchanged and writes stay inhibited.
     SurveyFailed = 4,
     /// PLL did not lock or read back at the target; verified back at the previous clock.
     RolledBack = 5,
@@ -731,7 +731,7 @@ impl HbmSession {
             HbmUnlockStatus::FailedRolledBack => {
                 let after = survey_gv100_hbm_checked(io);
                 let (state, khz, survey_fault) = match (fault, after) {
-                    // Refused before any write: not a rollback, whatever the survey after says.
+                    // Refused before the target write: not a rollback, whatever the survey after says.
                     (Some(refused), Ok(cur)) => {
                         (HbmSessionState::SurveyFailed, cur.khz(), Some(refused))
                     }
@@ -757,7 +757,7 @@ impl HbmSession {
                     baseline: Some(from),
                     current_khz: 0,
                     backoff,
-                    survey_fault: None,
+                    survey_fault: fault,
                 },
                 st,
             ),
@@ -822,7 +822,7 @@ impl HbmSession {
             }
             HbmUnlockStatus::FailedRolledBack => {
                 let after = survey_gv100_hbm_checked(io);
-                // Refused before any write: a survey failure, not a rollback.
+                // Refused before the target write: a survey failure, not a rollback.
                 self.state = match (fault, &after) {
                     (Some(_), _) => HbmSessionState::SurveyFailed,
                     (None, Ok(_)) => HbmSessionState::RolledBack,
@@ -2314,6 +2314,48 @@ mod tests {
         assert_eq!(gpu.gpu.gpu.writes, 0);
         assert_eq!(sess.outcome(st, 80), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::SurveyFailed, 877_500)
+        );
+    }
+
+    #[test]
+    fn hbm_canary_refusal_before_the_target_write_is_not_a_rollback() {
+        let canary = Some(HbmSurveyFault {
+            kind: HbmSurveyFaultKind::CanaryMismatch,
+            fbpa: HbmSurveyFault::NO_FBPA,
+            value: u32::MAX,
+        });
+        // PMC_BOOT_0 reads: 1-2 start survey, 3 unlock canary, 4-5 unlock survey, 6 the
+        // canary just before the NDIV 82 write (fails once), 7-10 the rollback to NDIV 65
+        // (canary, canary after the write, readback survey), 11-12 the survey after.
+        // NDIV 82 was never written, so the verified rollback must not be logged as one.
+        let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 6, 7, u32::MAX);
+        let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!((gpu.watch_reads, gpu.gpu.gpu.writes), (12, 1));
+        assert_eq!(HbmCoeff(gpu.gpu.gpu.coeff[0]).ndiv(), 65);
+        assert_ne!(sess.outcome(st, 82), HbmOutcome::RolledBack);
+        assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.survey_fault, canary);
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::SurveyFailed, 877_500)
+        );
+
+        // Same for a live step: reads 1-2 start survey, 3-4 step survey, 5 the canary just
+        // before the NDIV 80 write (fails once), then a verified rollback and a good survey.
+        let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 5, 6, u32::MAX);
+        let (mut sess, _) = HbmSession::begin(&mut gpu, 0, |_| {});
+        let st = sess
+            .on_user_write(&mut gpu, 80, |_| {})
+            .expect("step attempted");
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(gpu.gpu.gpu.writes, 1);
+        assert_ne!(sess.outcome(st, 80), HbmOutcome::RolledBack);
+        assert_eq!(sess.outcome(st, 80), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.survey_fault, canary);
         assert_eq!(
             (sess.state, sess.current_khz),
             (HbmSessionState::SurveyFailed, 877_500)
