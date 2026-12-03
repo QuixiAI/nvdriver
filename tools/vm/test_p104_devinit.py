@@ -352,6 +352,37 @@ class StageOnlyTests(unittest.TestCase):
             with self.subTest(notes=notes), self.assertRaises(guest.AttemptUnconfirmed):
                 guest.validate_stage_log("\n".join(notes), token, expected_range=(8136, 8144), signed=True, fecs=True)
 
+    def test_pmu_observation_requires_wpr_and_all_fresh_registers(self):
+        token = "fresh-pmu-observation"
+        prefix = "nvidia_rs 0000:03:00.0: bringup note "
+        scratch = (prefix + "4c470360 00001fc8", prefix + "4c470361 00001fd0")
+        wpr = (prefix + "4c470394 001fcd00", prefix + "4c470395 001fcde0")
+        config = 0x400e0100
+        values = (0x40, config, 0xf, 5, 0xf, 5, 0xe, 0xe)
+        sample = tuple(f"{prefix}{0x4c4703a2 + i:08x} {word:08x}" for i, word in enumerate(values))
+        mask = prefix + "4c4703a1 000000ff"
+        state = prefix + "4c4703a0 00000004"
+        terminal = self.terminal.replace("stage=5", "stage=14").replace("acr=scratch-unregistered", "acr=wpr-held")
+        base = (token, *scratch, *wpr)
+        guest.validate_stage_log("\n".join((*base, *sample, mask, state, terminal)), token,
+                                 expected_range=(8136, 8144), signed=True, pmu=True)
+        cold = (sample[0].replace("00000040", "00000000"), *sample[1:])
+        guest.validate_stage_log("\n".join((*base, *cold, mask, state.replace("00000004", "00000003"),
+                                            terminal.replace("rc=-95", "rc=-11"))), token,
+                                 expected_range=(8136, 8144), signed=True, pmu=True)
+        for notes in (
+            (*base, *sample[:-1], mask, state, terminal),
+            (*base, *sample, sample[0], mask, state, terminal),
+            (*base, *sample, mask.replace("000000ff", "0000007f"), state, terminal),
+            (*base, *sample, mask, state, terminal.replace("rc=-95", "rc=-11")),
+            (*base, *cold, mask, state, terminal),
+            (*base, *sample[:-1], sample[-1].replace("0000000e", "00000010"), mask, state, terminal),
+            (token, *sample, *scratch, *wpr, mask, state, terminal),
+        ):
+            with self.subTest(notes=notes), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log("\n".join(notes), token, expected_range=(8136, 8144),
+                                         signed=True, pmu=True)
+
     def test_signed_firmware_inputs_are_checked_in_guest_before_load(self):
         firmware = self.root / guest.FIRMWARE_ROOT.lstrip("/") / "nvidia-rs/gp104-signed"
         firmware.mkdir(parents=True)
