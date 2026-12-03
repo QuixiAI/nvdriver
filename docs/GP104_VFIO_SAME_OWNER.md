@@ -495,3 +495,49 @@ page of the protected region in `gp104_sec2_bound::CAPTURE_LAYOUT`.
 Reusing the archived placement would overwrite the signed WPR.
 The next binding needs a nonoverlapping RAMIN, page table and FBQ
 layout in the private reservation.
+
+
+## Private GP104 PMU FBQ bind
+
+`gp104_same_owner_pmu_bind=1` requires the existing private GP104
+reservation and successful signed SEC2 ACR. It is exclusive with
+PMU preflight and the FECS size query. PCI config must confirm the
+exact function, memory decode, Bus Master clear and no pending PCIe
+transactions both before and after the operation. The same private
+owner, POST, SEC2 instance/stop state and WPR are revalidated in Rust.
+Stage 15 is the bind attempt. Stage 16 means the stopped PMU read back
+the exact binding and PCI remained quiescent. The driver still stops
+there with `-EOPNOTSUPP` and keeps the private allocation.
+
+For the captured 8 GiB layout, the PMU RAMIN and tables occupy
+`[0x1fcaf1000, 0x1fcaf8000)`. The FBQ payload is `0x207a00`
+bytes at VA `0x04000000`. Its 520 mapped pages occupy
+`[0x1fcaf8000, 0x1fcd00000)` in VRAM. All mapped pages, including
+the partial last page, fit in the already excluded range. The
+placement rejects overlap with every SEC2 capture span. It refuses
+any reservation that does not contain both sets of spans. With the
+8 GiB native cursor, at least 6 MiB of reservation is needed.
+
+The table format and stopped-engine bind handshake follow
+`db720ba-pascal-pmu-vram-stage17.patch` (SHA-256
+`a60969ce3443202fa826d52876c10458efbcfd10256116e30c33bf66cb3c5109`)
+and the P104 stage-17 dmesg at notes `4c470110`–`4c470132`.
+The prior hardware run used a different, overlapping instance and
+then restored it. This path snapshots the new seven table pages and
+checks readback before PMU MMIO. It retains the private owner,
+snapshot, binding attempt and any unresolved PRAMIN selector fault.
+There is no detach or release on error. FBQ pages remain untouched
+at bind, and the next stage must initialize them before starting PMU.
+
+`4c4703b0` reports snapshot start (1), verified tables (2) or
+accepted bind (3). `4c4703b1` and `4c4703b2` record the table and
+FBQ base page numbers. `4c4703b3` and `4c4703b4` record the failed
+bind stage and status. `4c4703b5` records the exact accepted instance.
+
+The 580.178.04 selector-0x1f oracle selects `_nv052150rm` for
+PMU slot `0x3f0`. Disassembly reduces it to status `0x56`.
+The existing GV100 start replays `_nv051841rm` at that slot and
+cannot provide the GP104 argument image. Recover the GP104 caller
+that provides the LSF v2 light-secure start, its argument bytes and
+transfer-index programming before enabling INIT and FBQ traffic.
+The bind does not write BOOTVEC, DMEM arguments or CPUCTL start.

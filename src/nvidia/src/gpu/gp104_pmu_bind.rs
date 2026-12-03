@@ -1,0 +1,297 @@
+//! Bind-only GP104 leaf. The seven-page layout and PMU handshake come from
+//! the archived db720ba stage-17 P104 bind. The caller pins its snapshot and
+//! all mapped VRAM before entering. No Falcon start or detach is performed.
+
+use super::{
+    gp104_pmu, gp104_sec2_bound as sec2, pmu_bar2, pmu_ls_start as pmu, registers::RegisterIo,
+};
+use crate::{
+    mmu::{bar2_setup::directory_pointer, ramin, vram::Range},
+    uvm::{mmu_v2, va_space::Protection},
+};
+use nv_rs_abi::NvStatus;
+
+const PAGE: u64 = 4096;
+const LIMIT: u64 = 1 << 40;
+pub const TABLE_BYTES: u64 = 7 * PAGE;
+const FBQ_BYTES: u64 = gp104_pmu::SURFACE_BYTES as u64;
+const FBQ_MAPPED: u64 = FBQ_BYTES.div_ceil(PAGE) * PAGE;
+const PMU_CTX_REQUEST: u32 = pmu::PMU_BASE + 0x54;
+const PMU_IRQ_STATUS: u32 = pmu::PMU_BASE + 0x08;
+const POLLS: usize = 1000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Placement {
+    start: u64,
+}
+
+impl Placement {
+    pub fn from_reservation(reserved: Range) -> Option<Self> {
+        let sec2 = sec2::CAPTURE_LAYOUT;
+        let instance_end = sec2.sec2_instance.checked_add(PAGE)?;
+        let blocked = [
+            sec2.wpr,
+            sec2.shadow,
+            sec2.hs_image,
+            sec2.sec2_tables,
+            Range {
+                start: sec2.sec2_instance,
+                end: instance_end,
+            },
+        ];
+        let end = sec2.wpr.start;
+        let start = end.checked_sub(TABLE_BYTES + FBQ_MAPPED)?;
+        if reserved.start == 0
+            || (reserved.start | reserved.end | start | end) & (PAGE - 1) != 0
+            || reserved.end > LIMIT
+            || start < reserved.start
+            || end > reserved.end
+            || blocked.into_iter().any(|span| {
+                span.start >= span.end
+                    || span.start < reserved.start
+                    || span.end > reserved.end
+                    || (start < span.end && span.start < end)
+            })
+        {
+            return None;
+        }
+        Some(Self { start })
+    }
+
+    pub const fn tables(self) -> Range {
+        Range {
+            start: self.start,
+            end: self.start + TABLE_BYTES,
+        }
+    }
+
+    pub const fn fbq(self) -> Range {
+        let start = self.tables().end;
+        Range {
+            start,
+            end: start + FBQ_MAPPED,
+        }
+    }
+
+    pub const fn root(self) -> u64 {
+        self.start + PAGE
+    }
+
+    pub const fn instance(self) -> u32 {
+        pmu::instance_word(self.start)
+    }
+
+    /// The table image maps only the FBQ, rounded out to full 4 KiB pages.
+    /// GPU VA starts at the same address as the captured bind-only path.
+    pub fn compose(self, words: &mut [u32]) -> Result<(), NvStatus> {
+        if words.len() as u64 != TABLE_BYTES / 4 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let pdb = ramin::encode_pdb(
+            Some(ramin::RootDescriptor {
+                dma_address: self.root(),
+                aperture: ramin::Aperture::Video,
+                volatile: false,
+            }),
+            ramin::Target::Base,
+            false,
+            ramin::BaseFeatures {
+                version2: true,
+                big_page_64k: true,
+            },
+        )
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        for word in &mut *words {
+            *word = core::hint::black_box(0);
+        }
+        let mut store = |at: u64, value: u64| {
+            let at = at as usize / 4;
+            words[at] = value as u32;
+            words[at + 1] = (value >> 32) as u32;
+        };
+        store(
+            0x200,
+            u64::from(pdb.low.value) | (u64::from(pdb.high.value) << 32),
+        );
+        store(0x208, pmu_bar2::VA_LIMIT);
+        for page in 1..=3 {
+            store(
+                page * PAGE,
+                directory_pointer(self.start + (page + 1) * PAGE),
+            );
+        }
+        for leaf in 0..2 {
+            let entry = pmu_bar2::VA_START / 0x20_0000 + leaf;
+            store(
+                4 * PAGE + 16 * entry + 8,
+                directory_pointer(self.start + (5 + leaf) * PAGE),
+            );
+        }
+        for page in 0..FBQ_MAPPED / PAGE {
+            let physical = self.fbq().start + page * PAGE;
+            let pte = mmu_v2::make_pte_4k(physical, true, Protection::ReadWriteAtomic, true);
+            if pte != (physical >> 4) | 1 {
+                return Err(pmu::INVALID_STATE);
+            }
+            store(5 * PAGE + page * 8, pte);
+        }
+        Ok(())
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    Admission = 1,
+    Reset = 2,
+    Flush = 3,
+    Bind = 4,
+    Readback = 5,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Failure {
+    pub stage: Stage,
+    pub status: NvStatus,
+}
+
+fn read(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
+    let value = io.read32(reg)?;
+    if value == u32::MAX || value >> 20 == 0xbad {
+        Err(pmu::INVALID_STATE)
+    } else {
+        Ok(value)
+    }
+}
+
+fn require(condition: bool) -> Result<(), NvStatus> {
+    if condition {
+        Ok(())
+    } else {
+        Err(pmu::INVALID_STATE)
+    }
+}
+
+fn unbound(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    require(
+        read(io, pmu::REG_10A050)? == 0
+            && read(io, PMU_CTX_REQUEST)? == 0
+            && read(io, pmu::INSTANCE)? == 0
+            && read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH == 0,
+    )
+}
+
+fn stopped(io: &mut impl RegisterIo, after_reset: bool) -> Result<(), NvStatus> {
+    let control = read(io, pmu::CPUCTL)?;
+    require(
+        (control == 0x10 || (after_reset && control == 0x20))
+            && read(io, pmu::IDLESTATE)? & 0xffff == 0
+            && read(io, pmu::DMACTL)? & 6 == 0,
+    )
+}
+
+/// Read-only entry gate. The observed 0x20 state requires a fresh reset
+/// before it can count as stopped.
+pub fn inspect(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    unbound(io)?;
+    let control = read(io, pmu::CPUCTL)?;
+    require(
+        (control == 0x10 || control == 0x20)
+            && read(io, pmu::IDLESTATE)? & 0xffff == 0
+            && (control == 0x20 || read(io, pmu::DMACTL)? & 6 == 0),
+    )
+}
+
+fn reset(io: &mut impl RegisterIo, delay: &mut impl FnMut(u32)) -> Result<(), NvStatus> {
+    read(io, pmu::REG_1221FC)?;
+    require(read(io, pmu::ENGINE_RESET_STATUS)? & 0x10 != 0)?;
+    let saved = read(io, pmu::ENGINE_RESET)?;
+    require(saved & 1 == 0)?;
+    io.write32(pmu::ENGINE_RESET, saved | 1)?;
+    require(read(io, pmu::ENGINE_RESET)? == saved | 1)?;
+    delay(10);
+    io.write32(pmu::ENGINE_RESET, saved)?;
+    require(read(io, pmu::ENGINE_RESET)? == saved)?;
+    for _ in 0..POLLS {
+        if read(io, pmu::DMACTL)? & 6 == 0 {
+            return stopped(io, true);
+        }
+        delay(10);
+    }
+    Err(pmu::TIMEOUT)
+}
+
+fn bind_idle(
+    io: &mut impl RegisterIo,
+    word: u32,
+    delay: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    let itfen = read(io, pmu::ITFEN)?;
+    let debug = read(io, pmu::DEBUG1)?;
+    io.write32(pmu::ITFEN, itfen | 1)?;
+    io.write32(pmu::DEBUG1, debug | 0x1_0000)?;
+    io.write32(PMU_CTX_REQUEST, word)?;
+    io.write32(pmu::INSTANCE, word)?;
+    let mut acknowledged = false;
+    for _ in 0..POLLS {
+        require(read(io, PMU_CTX_REQUEST)? == word)?;
+        let attached = read(io, pmu::REG_10A050)?;
+        require(attached == 0 || attached == word)?;
+        if attached == word {
+            if read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH != 0 {
+                io.write32(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH)?;
+            }
+            return Ok(());
+        }
+        if !acknowledged && read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH != 0 {
+            io.write32(pmu::CTXACK, 2)?;
+            acknowledged = true;
+        }
+        delay(10);
+    }
+    Err(pmu::TIMEOUT)
+}
+
+/// The caller must retain the scratch before any MMIO write, including a
+/// failed reset, flush or partial bind. Quiescence and the owner/POST/WPR
+/// proofs must span this call. No recovery or release is implied on failure.
+pub fn bind(
+    io: &mut impl RegisterIo,
+    placement: Placement,
+    mut delay: impl FnMut(u32),
+) -> Result<u32, Failure> {
+    let mut stage = Stage::Admission;
+    let result = (|| {
+        inspect(io)?;
+        let needs_reset = read(io, pmu::CPUCTL)? == 0x20;
+        if needs_reset {
+            stage = Stage::Reset;
+            reset(io, &mut delay)?;
+        }
+        stopped(io, needs_reset)?;
+        unbound(io)?;
+        stage = Stage::Flush;
+        sec2::flush(io, placement.root(), &mut || delay(1))?;
+        unbound(io)?;
+        stopped(io, needs_reset)?;
+        stage = Stage::Bind;
+        let word = placement.instance();
+        bind_idle(io, word, &mut delay)?;
+        stage = Stage::Readback;
+        require(
+            read(io, pmu::REG_10A050)? == word
+                && read(io, PMU_CTX_REQUEST)? == word
+                && read(io, pmu::INSTANCE)? == word
+                && read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH == 0
+                && read(io, pmu::ITFEN)? & 1 != 0
+                && read(io, pmu::DEBUG1)? & 0x1_0000 != 0,
+        )?;
+        stopped(io, needs_reset)?;
+        Ok(word)
+    })();
+    result.map_err(|status| Failure { stage, status })
+}
+
+#[cfg(test)]
+#[path = "gp104_pmu_bind_tests.rs"]
+mod tests;

@@ -22,7 +22,7 @@ bool nv_rs_gpu_registry_private_p104(u32 gpu_id);
 int nv_rs_gp104_reserve_private(struct nv_rs_pci *,const struct nv_rs_gpu_key *,u32 posted_cstatus);
 int nv_rs_gp104_bootstrap_private(struct nv_rs_pci *, const struct nv_rs_gpu_key *,
         const u8 *, size_t, const u8 *, size_t, void **);
-int nv_rs_gp104_probe_private_fecs(struct nv_rs_pci *, const struct nv_rs_gpu_key *, void *, bool);
+int nv_rs_gp104_probe_private_fecs(struct nv_rs_pci *, const struct nv_rs_gpu_key *, void *, unsigned int);
 int nv_rs_gpu_registry_retire(void *storage,const struct nv_rs_gpu_key *);
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *);
 bool nv_rs_hardware_inventory(void);

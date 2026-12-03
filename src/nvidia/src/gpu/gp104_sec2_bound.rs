@@ -281,7 +281,11 @@ fn poll(
     Err(flcn::TIMEOUT)
 }
 
-fn flush(io: &mut impl RegisterIo, root: u64, delay: &mut impl FnMut()) -> Result<(), NvStatus> {
+pub(super) fn flush(
+    io: &mut impl RegisterIo,
+    root: u64,
+    delay: &mut impl FnMut(),
+) -> Result<(), NvStatus> {
     use super::legacy_hal::{mmu_v2_pascal as mmu, MmioOp};
     const FB_FLUSH: u32 = 0x70000;
     let mut wait = |io: &mut _, reg, bits, set| {

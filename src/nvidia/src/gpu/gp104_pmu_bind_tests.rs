@@ -1,0 +1,188 @@
+extern crate std;
+
+use super::*;
+use crate::gpu::legacy_hal::mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL;
+use std::{collections::BTreeMap, vec, vec::Vec};
+
+const RESERVATION: Range = Range {
+    start: 0x1_fc90_0000,
+    end: 0x1_fd00_0000,
+};
+
+#[test]
+fn placement_and_all_mapped_pages_exclude_the_exact_sec2_layout() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    assert_eq!(
+        place.tables(),
+        Range {
+            start: 0x1_fcaf_1000,
+            end: 0x1_fcaf_8000
+        }
+    );
+    assert_eq!(
+        place.fbq(),
+        Range {
+            start: 0x1_fcaf_8000,
+            end: 0x1_fcd0_0000
+        }
+    );
+    assert_eq!(place.instance(), 0x401f_caf1);
+    let mut words = vec![u32::MAX; TABLE_BYTES as usize / 4];
+    place.compose(&mut words).unwrap();
+    let get = |byte: u64| {
+        let index = byte as usize / 4;
+        u64::from(words[index]) | (u64::from(words[index + 1]) << 32)
+    };
+    assert_eq!(get(0x208), pmu_bar2::VA_LIMIT);
+    assert_eq!(get(PAGE), directory_pointer(place.root() + PAGE));
+    assert_eq!(
+        get(4 * PAGE + 16 * 32 + 8),
+        directory_pointer(place.tables().start + 5 * PAGE)
+    );
+    assert_eq!(
+        get(4 * PAGE + 16 * 33 + 8),
+        directory_pointer(place.tables().start + 6 * PAGE)
+    );
+    for page in 0..FBQ_MAPPED / PAGE {
+        assert_eq!(
+            get(5 * PAGE + 8 * page),
+            ((place.fbq().start + PAGE * page) >> 4) | 1
+        );
+    }
+    assert_eq!(get(5 * PAGE + 8 * (FBQ_MAPPED / PAGE)), 0);
+    assert_eq!(
+        get(5 * PAGE + 0xff8),
+        (((place.fbq().start + PAGE * 511) >> 4) | 1)
+    );
+    assert_eq!(get(6 * PAGE), (((place.fbq().start + PAGE * 512) >> 4) | 1));
+    for bad in [
+        Range {
+            start: place.tables().start + PAGE,
+            ..RESERVATION
+        },
+        Range {
+            end: sec2::CAPTURE_LAYOUT.sec2_instance,
+            ..RESERVATION
+        },
+        Range {
+            start: RESERVATION.start + 1,
+            ..RESERVATION
+        },
+        Range {
+            end: u64::MAX,
+            ..RESERVATION
+        },
+    ] {
+        assert!(Placement::from_reservation(bad).is_none());
+    }
+}
+
+struct Device {
+    regs: BTreeMap<u32, u32>,
+    writes: Vec<(u32, u32)>,
+    no_ack: bool,
+    fail_write: Option<u32>,
+}
+
+impl Device {
+    fn new() -> Self {
+        Self {
+            regs: [
+                (pmu::CPUCTL, 0x20),
+                (pmu::ENGINE_RESET_STATUS, 0x77),
+                (NV_PFB_PRI_MMU_CTRL, 0x01_8000),
+            ]
+            .into(),
+            writes: Vec::new(),
+            no_ack: false,
+            fail_write: None,
+        }
+    }
+}
+
+impl RegisterIo for Device {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        Ok(*self.regs.get(&offset).unwrap_or(&0))
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes.push((offset, value));
+        if offset == 0x70000 {
+            return Ok(());
+        }
+        self.regs.insert(offset, value);
+        if offset == pmu::INSTANCE && !self.no_ack {
+            self.regs.insert(PMU_IRQ_STATUS, pmu::IRQ_CONTEXT_SWITCH);
+        }
+        if offset == pmu::CTXACK && value == 2 {
+            self.regs
+                .insert(pmu::REG_10A050, self.regs[&PMU_CTX_REQUEST]);
+        }
+        if offset == pmu::IRQSCLR {
+            self.regs.insert(PMU_IRQ_STATUS, 0);
+        }
+        if self.fail_write == Some(offset) {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn archived_gp104_bind_is_bounded_and_leaves_the_exact_instance_stopped() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    let mut io = Device::new();
+    assert_eq!(bind(&mut io, place, |_| {}), Ok(place.instance()));
+    for (offset, value) in [
+        (pmu::ENGINE_RESET, 1),
+        (pmu::ENGINE_RESET, 0),
+        (pmu::ITFEN, 1),
+        (pmu::DEBUG1, 0x1_0000),
+        (PMU_CTX_REQUEST, place.instance()),
+        (pmu::INSTANCE, place.instance()),
+        (pmu::CTXACK, 2),
+        (pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH),
+    ] {
+        assert!(io.writes.contains(&(offset, value)));
+    }
+    assert!(!io
+        .writes
+        .iter()
+        .any(|&(reg, _)| [pmu::CPUCTL, pmu::BOOTVEC, pmu::DMEMC, pmu::DMEMD].contains(&reg)));
+    assert_eq!(io.regs[&pmu::REG_10A050], place.instance());
+}
+
+#[test]
+fn foreign_stale_and_partial_bind_never_produce_a_receipt() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    for (reg, value) in [
+        (pmu::CPUCTL, 0x40),
+        (pmu::INSTANCE, 1),
+        (PMU_IRQ_STATUS, 8),
+        (PMU_CTX_REQUEST, 0xbadf_1301),
+    ] {
+        let mut io = Device::new();
+        io.regs.insert(reg, value);
+        assert_eq!(
+            bind(&mut io, place, |_| {}).unwrap_err().stage,
+            Stage::Admission
+        );
+        assert!(io.writes.is_empty());
+    }
+    let mut io = Device::new();
+    io.fail_write = Some(PMU_CTX_REQUEST);
+    assert_eq!(bind(&mut io, place, |_| {}).unwrap_err().stage, Stage::Bind);
+    assert_eq!(io.regs[&PMU_CTX_REQUEST], place.instance());
+    assert!(!io.writes.iter().any(|&(reg, _)| reg == pmu::INSTANCE));
+    let mut io = Device::new();
+    io.no_ack = true;
+    let mut waited = 0;
+    let error = bind(&mut io, place, |us| waited += us).unwrap_err();
+    assert_eq!((error.stage, error.status), (Stage::Bind, pmu::TIMEOUT));
+    assert!(waited <= 10 * (POLLS as u32 + 2));
+    assert_eq!(io.regs[&pmu::INSTANCE], place.instance());
+    assert_eq!(
+        bind(&mut io, place, |_| {}).unwrap_err().stage,
+        Stage::Admission
+    );
+}
