@@ -1,5 +1,6 @@
 //! Fail-closed GP100 VFIO DEVINIT lifecycle over one driver-owned BAR0 lease.
-//! No Linux/live constructor is supplied until physical PIO semantics are measured.
+//! The opt-in GP100 PCI driver uses this lifecycle for its private DEVINIT
+//! probe. Public runtime admission remains separate.
 
 use super::{gp100_cold_devinit, gp100_vbios_devinit};
 

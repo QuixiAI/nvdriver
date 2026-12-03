@@ -13,7 +13,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 /* Exclusive BAR0, with no ReBAR reconfiguration. */
 int nv_rs_pci_open_gp104_probe(struct pci_dev *, struct nv_rs_pci **);
 /* Wraps an existing exclusive driver's BAR0 mapping. It owns only its pci_dev
- * reference and must be released before that driver unmaps/releases BAR0. */
+ * reference. The caller must block and drain BAR0 access before unmapping.
+ * Cleanup may retain a reference after the mapping becomes inaccessible. */
 int nv_rs_pci_borrow_bar0(struct pci_dev *, void *, u64, struct nv_rs_pci **);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);

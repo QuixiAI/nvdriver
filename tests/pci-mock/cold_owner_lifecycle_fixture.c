@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -15,7 +16,7 @@ static unsigned int driver_unregister_calls;
 static unsigned int pending_owners;
 static bool stale_generation;
 static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t pending_changed = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t pending_changed;
 static unsigned int async_failures;
 static int queue_init_result;
 static int driver_register_result;
@@ -29,8 +30,8 @@ static void queue_destroy(void)
 {
     struct timespec deadline;
 
-    assert(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
-    deadline.tv_sec++;
+    assert(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
+    deadline.tv_sec += 15;
     assert(pthread_mutex_lock(&pending_lock) == 0);
     while (pending_owners)
         assert(pthread_cond_timedwait(&pending_changed, &pending_lock,
@@ -86,6 +87,13 @@ static void *persistent_conflict_worker(void *unused)
 
 int main(void)
 {
+    pthread_condattr_t attr;
+
+    assert(pthread_condattr_init(&attr) == 0);
+    assert(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+    assert(pthread_cond_init(&pending_changed, &attr) == 0);
+    assert(pthread_condattr_destroy(&attr) == 0);
+
     reset();
     queue_init_result = -ENOMEM;
     assert(nv_rs_cold_owner_register(&ops) == -ENOMEM);
@@ -126,6 +134,7 @@ int main(void)
     assert(queue_destroy_calls == 1 && pending_owners == 0);
     assert(async_failures == NV_RS_TERMINAL_RETIRE_MAX_FAILURES);
 
+    assert(pthread_cond_destroy(&pending_changed) == 0);
     puts("cold owner lifecycle: 24 checks passed");
     return 0;
 }

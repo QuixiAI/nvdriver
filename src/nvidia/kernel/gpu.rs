@@ -1141,7 +1141,8 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
 
 /// # Safety
 /// Same ownership contract as nv_rs_gpu_prepare_owned. Caller holds the exact
-/// exclusive GP104 PCI lease, has proved POST and keeps bus mastering disabled.
+/// exclusive PCI lease for the GP100 or GP104, establishes the required POST
+/// state, and keeps PCI bus mastering disabled.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_prepare_private_owned(
     pci: *mut c_void,

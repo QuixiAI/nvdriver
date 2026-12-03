@@ -279,6 +279,7 @@ int main(void)
 
     start(&f);
     f.execute_error = -ETIMEDOUT;
+    mmio[1] = 0;
     CHECK(nv_rs_gp104_probe_devinit(&f.owner) == -ETIMEDOUT);
     CHECK(mmio[1] == 0x1234 && !f.post_reads && !f.publications);
     check_quarantined(&f);

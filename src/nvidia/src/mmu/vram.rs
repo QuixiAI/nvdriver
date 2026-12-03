@@ -119,7 +119,8 @@ pub fn read_vram_bytes_for_family(
 }
 
 /// Maximum raw register/value pairs exported by one GP100 FBPA topology snapshot.
-/// The snapshot is diagnostic only and is never used for VRAM admission.
+/// This reader captures raw evidence without deciding capacity. The diagnostic
+/// exporter reports it and the private handoff validates it before admitting VRAM.
 pub const GP100_FBPA_SNAPSHOT_MAX_RECORDS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
