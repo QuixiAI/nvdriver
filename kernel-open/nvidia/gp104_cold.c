@@ -289,12 +289,15 @@ int nv_rs_gp104_cold_consume(struct gp104_cold *ctx)
 
 int nv_rs_gp104_cold_finish(struct gp104_cold *ctx)
 {
+    int error;
+
     /*
      * This experiment stops at DEVINIT. Leave the owner quarantined and
      * enforce that the PCI function still cannot initiate host DMA.
      * The external session must monitor the board and arrange recovery.
      */
-    return pci_snapshot(ctx->pdev, true);
+    error = pci_snapshot(ctx->pdev, true);
+    return error ? note_transport(ctx, error) : 0;
 }
 
 int nv_rs_gp104_cold_delay(struct gp104_cold *ctx, u32 us)
