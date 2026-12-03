@@ -1446,10 +1446,23 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             let cpuctl = self.registers.read32(0x0010_a100).unwrap_or(0);
             let head = self.registers.read32(pmu_fbq::MSGQ_HEAD).unwrap_or(0);
             let tail = self.registers.read32(pmu_fbq::MSGQ_TAIL).unwrap_or(0);
+            // `io.halted()` is not reached in this phase (no interrupt entry),
+            // so take the same EXCI/PC reads here. 0x0e is the OEM PC read;
+            // 0x15 is Scottcjn's (issue #353) LS-image PC.
+            let exci = self.registers.read32(0x0010_a0d0).unwrap_or(0);
+            let dbg = self.registers.read32(0x0010_a094).unwrap_or(0);
+            let _ = self.registers.write32(0x0010_a200, 0x0000_0e08);
+            let pc0e = self.registers.read32(0x0010_a20c).unwrap_or(0);
+            let _ = self.registers.write32(0x0010_a200, 0x0000_1508);
+            let pc15 = self.registers.read32(0x0010_a20c).unwrap_or(0);
             self.parts.notes.note(0x504d_00b0, irq);
             self.parts.notes.note(0x504d_00b1, cpuctl);
             self.parts.notes.note(0x504d_00b2, head);
             self.parts.notes.note(0x504d_00b3, tail);
+            self.parts.notes.note(0x504d_00b8, exci);
+            self.parts.notes.note(0x504d_00b9, dbg);
+            self.parts.notes.note(0x504d_00ba, pc0e);
+            self.parts.notes.note(0x504d_00bb, pc15);
         }
     }
     /// Name the reply-queue refusal instead of leaving a bare `Err(0x56)`.
