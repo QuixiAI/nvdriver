@@ -8,7 +8,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition, gp107_clock_vfe,
-    gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_mclk_p0,
+    gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_fan, gp10x_mclk_p0,
     gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
@@ -106,6 +106,7 @@ unsafe extern "C" {
     fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
+    fn nv_rs_gp10x_fan_pmu() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
@@ -462,8 +463,84 @@ impl BoardGroups {
     }
 
     #[inline(never)]
+    fn try_load_fan(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, rom: &[u8],
+    ) -> Result<bool, NvStatus> {
+        if !gp10x_fan::is_supported_vbios(rom) {
+            io.note(0x4c47_0220, 1);
+            return Ok(false);
+        }
+        let pwm_cfg0 = io.register(gp10x_fan::PWM_CONFIG_REG)?;
+        let therm_ref = io.register(gp10x_fan::THERM_REF_REG)?;
+        if !gp10x_fan::registers_match(pwm_cfg0, therm_ref) {
+            io.note(0x4c47_0220, 2);
+            return Ok(false);
+        }
+        let mut cooler = ImageBuffer::allocate(gp10x_fan::COOLER_GROUP_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let mut policy = ImageBuffer::allocate(gp10x_fan::POLICY_GROUP_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        gp10x_fan::serialize_cooler(rom, cooler.bytes_mut())?;
+        gp10x_fan::serialize_policy(rom, policy.bytes_mut())?;
+
+        if let Err(status) = Self::upload_group(
+            io,
+            transport,
+            gp10x_fan::UNIT_FAN,
+            gp10x_fan::CLASS_COOLER,
+            gp10x_fan::COOLER_SURFACE_OFFSET,
+            gp10x_fan::COOLER_SCRATCH_BYTES,
+            cooler.bytes(),
+            0x4c47_0221,
+        ) {
+            return if transport.has_failed() { Err(status) } else { Ok(false) };
+        }
+        if let Err(status) = Self::upload_group(
+            io,
+            transport,
+            gp10x_fan::UNIT_FAN,
+            gp10x_fan::CLASS_POLICY,
+            gp10x_fan::POLICY_SURFACE_OFFSET,
+            gp10x_fan::POLICY_SCRATCH_BYTES,
+            policy.bytes(),
+            0x4c47_0222,
+        ) {
+            return if transport.has_failed() { Err(status) } else { Ok(false) };
+        }
+        let mut load_rpc = gp10x_fan::build_load_rpc(true);
+        let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut load_rpc)?;
+        io.note(0x4c47_0223, status.0);
+        if status == NvStatus::OK {
+            Ok(true)
+        } else if transport.has_failed() {
+            Err(status)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn unload_fan(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        let mut unload_rpc = gp10x_fan::build_load_rpc(false);
+        let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut unload_rpc)?;
+        io.note(0x4c47_0224, status.0);
+        if status == NvStatus::OK { Ok(()) } else { Err(status) }
+    }
+
+    fn note_fan_pwm(io: &mut ProbeIo<'_, '_>, note_div: u32, note_duty: u32) {
+        if let Ok(div) = io.register(gp10x_fan::PWM_CONFIG_REG) {
+            io.note(note_div, div);
+        }
+        if let Ok(duty) = io.register(0x10_eb14) {
+            io.note(note_duty, duty);
+        }
+    }
+
+    #[inline(never)]
     fn load_tables(
         &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, vin: bool,
+        fan_loaded: &mut bool,
     ) -> Result<Option<ClockTables<'_>>, NvStatus> {
         let Some(clock) = &self.clock else {
             self.load_voltage(io, transport)?;
@@ -482,6 +559,9 @@ impl BoardGroups {
             rest = tail;
             Self::upload_group(io, transport, 0x14, group.class, group.offset,
                 group.scratch, payload, 0x4c47_019f + index as u32)?;
+        }
+        if unsafe { nv_rs_gp10x_fan_pmu() } != 0 {
+            *fan_loaded = Self::try_load_fan(io, transport, clock.rom.bytes())?;
         }
         let mut fll = None;
         let mut vf_points = None;
@@ -757,6 +837,7 @@ pub(super) struct Session {
     framebuffer: Framebuffer,
     transport: pmu_fbq::Transport,
     gating: [u32; GATING_REGISTERS.len()],
+    fan_loaded: bool,
 }
 
 impl Session {
@@ -765,6 +846,7 @@ impl Session {
             framebuffer,
             transport: pmu_fbq::Transport::for_gp107(),
             gating: [0; GATING_REGISTERS.len()],
+            fan_loaded: false,
         }
     }
 
@@ -808,10 +890,14 @@ impl Session {
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
         let baseline = read_clock_state(&mut io, board.fll_group()).map_err(errno)?;
-        let result = Self::configure_runtime_clock(&mut io, &mut self.transport, board);
+        let result = Self::configure_runtime_clock(&mut io, &mut self.transport, board, &mut self.fan_loaded);
         match result {
             Ok(clock) => Ok(Some(clock)),
             Err(error) => {
+                if self.fan_loaded && !self.transport.has_failed() {
+                    let _ = BoardGroups::unload_fan(&mut io, &mut self.transport);
+                    self.fan_loaded = false;
+                }
                 let cleanup = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
                     .and_then(|()| verify_clock_state(&mut io, &baseline));
                 if let Err(status) = cleanup {
@@ -827,8 +913,9 @@ impl Session {
     #[inline(never)]
     fn configure_runtime_clock<'a>(
         io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, board: &'a BoardGroups,
+        fan_loaded: &mut bool,
     ) -> Result<RuntimeClock<'a>, i32> {
-        let tables = board.load_tables(io, transport, true)
+        let tables = board.load_tables(io, transport, true, fan_loaded)
             .and_then(|tables| tables.ok_or(INVALID_STATE)).map_err(errno)?;
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
         gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
@@ -989,10 +1076,22 @@ impl Session {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
+        let was_fan_loaded = self.fan_loaded;
+        if was_fan_loaded {
+            BoardGroups::note_fan_pwm(&mut io, 0x4c47_0225, 0x4c47_0226);
+            if !self.transport.has_failed() {
+                let _ = BoardGroups::unload_fan(&mut io, &mut self.transport);
+            }
+            self.fan_loaded = false;
+            BoardGroups::note_fan_pwm(&mut io, 0x4c47_022b, 0x4c47_022c);
+        }
         io.stop(&mut self.transport).map_err(|status| {
             io.note(0x4c47_00d3, status.0);
             errno(status)
         })?;
+        if was_fan_loaded {
+            BoardGroups::note_fan_pwm(&mut io, 0x4c47_0231, 0x4c47_0232);
+        }
         self.transport.shut_down();
         Ok(())
     }
