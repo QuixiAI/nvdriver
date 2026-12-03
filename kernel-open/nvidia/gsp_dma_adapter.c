@@ -12,6 +12,11 @@
 
 extern void *nv_rs_pci_pdev(struct nv_rs_pci *p);
 
+/* GSP Radix3 firmware tables and message queues always use 4 KiB entries,
+ * independent of the host kernel PAGE_SIZE (4 KiB / 16 KiB / 64 KiB). */
+#define NV_GSP_PAGE_SHIFT 12U
+#define NV_GSP_PAGE_SIZE  (1UL << NV_GSP_PAGE_SHIFT)
+
 struct nv_rs_gsp_radix3 {
 	struct nv_rs_pci *pci;
 	struct device *dev;
@@ -36,11 +41,11 @@ void nv_rs_gsp_radix3_free(void *handle)
 	if (!r)
 		return;
 	if (r->lvl0_cpu)
-		dma_free_coherent(r->dev, PAGE_SIZE, r->lvl0_cpu, r->lvl0_dma);
+		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE, r->lvl0_cpu, r->lvl0_dma);
 	if (r->lvl1_cpu && r->lvl1_dmas) {
 		for (i = 0; i < r->num_lvl1; ++i) {
 			if (r->lvl1_cpu[i])
-				dma_free_coherent(r->dev, PAGE_SIZE,
+				dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
 						  r->lvl1_cpu[i],
 						  r->lvl1_dmas[i]);
 		}
@@ -48,7 +53,7 @@ void nv_rs_gsp_radix3_free(void *handle)
 	if (r->lvl2_cpu && r->lvl2_dmas) {
 		for (i = 0; i < r->num_lvl2; ++i) {
 			if (r->lvl2_cpu[i])
-				dma_free_coherent(r->dev, PAGE_SIZE,
+				dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
 						  r->lvl2_cpu[i],
 						  r->lvl2_dmas[i]);
 		}
@@ -78,10 +83,17 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			   size_t fw_len, u64 *out_lvl0_dma, void **out_handle)
 {
 	struct nv_rs_gsp_radix3 *r;
-	size_t num_pages, last, num_lvl1, num_lvl2, i;
+	size_t num_gsp_pages, num_host_pages, last, num_lvl1, num_lvl2, i;
+	size_t last_off, last_hp, last_page_off;
+	u64 last_gsp_dma;
+
+	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
+		     (PAGE_SIZE & (NV_GSP_PAGE_SIZE - 1)));
 
 	if (!pci || !fw_bytes || fw_len == 0 || !out_lvl0_dma || !out_handle)
 		return -EINVAL;
+	if (fw_len > SIZE_MAX - PAGE_SIZE)
+		return -EFBIG;
 	*out_lvl0_dma = 0;
 	*out_handle = NULL;
 	if (!nv_rs_pci_get(pci))
@@ -91,8 +103,9 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		return -ENODEV;
 	}
 
-	num_pages = (fw_len + PAGE_SIZE - 1) >> PAGE_SHIFT;
-	last = num_pages - 1;
+	num_gsp_pages = (fw_len + NV_GSP_PAGE_SIZE - 1) >> NV_GSP_PAGE_SHIFT;
+	num_host_pages = (fw_len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	last = num_gsp_pages - 1;
 	if (((last >> 27) + 1) != 1) {
 		nv_rs_pci_put(pci);
 		return -EFBIG;
@@ -107,12 +120,12 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	}
 	r->pci = pci;
 	r->dev = nv_rs_pci_device(pci);
-	r->num_data = num_pages;
+	r->num_data = num_host_pages;
 	r->num_lvl2 = num_lvl2;
 	r->num_lvl1 = num_lvl1;
 
-	r->data_pages = kvcalloc(num_pages, sizeof(*r->data_pages), GFP_KERNEL);
-	r->data_dmas = kvcalloc(num_pages, sizeof(*r->data_dmas), GFP_KERNEL);
+	r->data_pages = kvcalloc(num_host_pages, sizeof(*r->data_pages), GFP_KERNEL);
+	r->data_dmas = kvcalloc(num_host_pages, sizeof(*r->data_dmas), GFP_KERNEL);
 	r->lvl2_cpu = kvcalloc(num_lvl2, sizeof(*r->lvl2_cpu), GFP_KERNEL);
 	r->lvl2_dmas = kvcalloc(num_lvl2, sizeof(*r->lvl2_dmas), GFP_KERNEL);
 	r->lvl1_cpu = kvcalloc(num_lvl1, sizeof(*r->lvl1_cpu), GFP_KERNEL);
@@ -122,10 +135,10 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		nv_rs_gsp_radix3_free(r);
 		return -ENOMEM;
 	}
-	for (i = 0; i < num_pages; ++i)
+	for (i = 0; i < num_host_pages; ++i)
 		r->data_dmas[i] = DMA_MAPPING_ERROR;
 
-	for (i = 0; i < num_pages; ++i) {
+	for (i = 0; i < num_host_pages; ++i) {
 		size_t off = i << PAGE_SHIFT;
 		size_t chunk = min_t(size_t, PAGE_SIZE, fw_len - off);
 		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
@@ -154,7 +167,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		u64 *pt;
 		size_t j, base = i * 512;
 
-		r->lvl2_cpu[i] = dma_alloc_coherent(r->dev, PAGE_SIZE,
+		r->lvl2_cpu[i] = dma_alloc_coherent(r->dev, NV_GSP_PAGE_SIZE,
 						    &r->lvl2_dmas[i],
 						    GFP_KERNEL);
 		if (!r->lvl2_cpu[i]) {
@@ -162,15 +175,20 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			return -ENOMEM;
 		}
 		pt = r->lvl2_cpu[i];
-		for (j = 0; j < 512 && base + j < num_pages; ++j)
-			pt[j] = (u64)r->data_dmas[base + j];
+		for (j = 0; j < 512 && base + j < num_gsp_pages; ++j) {
+			size_t gsp_off = (base + j) << NV_GSP_PAGE_SHIFT;
+			size_t hp = gsp_off >> PAGE_SHIFT;
+			size_t page_off = gsp_off & (PAGE_SIZE - 1);
+
+			pt[j] = (u64)r->data_dmas[hp] + (u64)page_off;
+		}
 	}
 
 	for (i = 0; i < num_lvl1; ++i) {
 		u64 *pt;
 		size_t j, base = i * 512;
 
-		r->lvl1_cpu[i] = dma_alloc_coherent(r->dev, PAGE_SIZE,
+		r->lvl1_cpu[i] = dma_alloc_coherent(r->dev, NV_GSP_PAGE_SIZE,
 						    &r->lvl1_dmas[i],
 						    GFP_KERNEL);
 		if (!r->lvl1_cpu[i]) {
@@ -182,7 +200,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			pt[j] = (u64)r->lvl2_dmas[base + j];
 	}
 
-	r->lvl0_cpu = dma_alloc_coherent(r->dev, PAGE_SIZE, &r->lvl0_dma,
+	r->lvl0_cpu = dma_alloc_coherent(r->dev, NV_GSP_PAGE_SIZE, &r->lvl0_dma,
 					 GFP_KERNEL);
 	if (!r->lvl0_cpu) {
 		nv_rs_gsp_radix3_free(r);
@@ -192,9 +210,12 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		((u64 *)r->lvl0_cpu)[i] = (u64)r->lvl1_dmas[i];
 
 	dma_wmb();
+	last_off = (num_gsp_pages - 1) << NV_GSP_PAGE_SHIFT;
+	last_hp = last_off >> PAGE_SHIFT;
+	last_page_off = last_off & (PAGE_SIZE - 1);
+	last_gsp_dma = (u64)r->data_dmas[last_hp] + (u64)last_page_off;
 	nv_rs_gsp_log(pci, 125, (u32)((u64)r->data_dmas[0] >> 32), (u32)r->data_dmas[0]);
-	nv_rs_gsp_log(pci, 126, (u32)((u64)r->data_dmas[num_pages - 1] >> 32),
-		      (u32)r->data_dmas[num_pages - 1]);
+	nv_rs_gsp_log(pci, 126, (u32)(last_gsp_dma >> 32), (u32)last_gsp_dma);
 	*out_lvl0_dma = (u64)r->lvl0_dma;
 	*out_handle = r;
 	return 0;
@@ -205,8 +226,9 @@ struct nv_rs_gsp_queue {
 	struct device *dev;
 	struct page **pages;
 	dma_addr_t *dmas;
-	size_t num_pages;
-	size_t cmdq_pages;
+	size_t num_host_pages;
+	size_t total_bytes;
+	size_t cmdq_bytes;
 	u8 *vmap_ptr;
 };
 
@@ -220,7 +242,7 @@ void nv_rs_gsp_queue_free(void *handle)
 	if (q->vmap_ptr)
 		vunmap(q->vmap_ptr);
 	if (q->pages && q->dmas) {
-		for (i = 0; i < q->num_pages; ++i) {
+		for (i = 0; i < q->num_host_pages; ++i) {
 			if (q->dmas[i] != DMA_MAPPING_ERROR && q->pages[i])
 				dma_unmap_page(q->dev, q->dmas[i], PAGE_SIZE,
 					       DMA_BIDIRECTIONAL);
@@ -241,14 +263,19 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 			  void **out_handle)
 {
 	struct nv_rs_gsp_queue *q;
-	size_t q_pages, pt_pages, total_pages, i;
+	size_t q_pages, pt_pages, total_gsp_pages, total_bytes, num_host_pages, i;
 	u64 *pt;
+
+	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
+		     (PAGE_SIZE & (NV_GSP_PAGE_SIZE - 1)));
 
 	if (!pci || !out_pt_dma || !out_vmap || !out_total_bytes ||
 	    !out_pt_entries || !out_handle)
 		return -EINVAL;
-	if ((cmdq_bytes & (PAGE_SIZE - 1)) || (statq_bytes & (PAGE_SIZE - 1)) ||
-	    cmdq_bytes < 2 * PAGE_SIZE || statq_bytes < 2 * PAGE_SIZE)
+	if ((cmdq_bytes & (NV_GSP_PAGE_SIZE - 1)) ||
+	    (statq_bytes & (NV_GSP_PAGE_SIZE - 1)) ||
+	    cmdq_bytes < 2 * NV_GSP_PAGE_SIZE ||
+	    statq_bytes < 2 * NV_GSP_PAGE_SIZE)
 		return -EINVAL;
 
 	*out_pt_dma = 0;
@@ -264,16 +291,18 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 		return -ENODEV;
 	}
 
-	q_pages = ((size_t)cmdq_bytes + (size_t)statq_bytes) >> PAGE_SHIFT;
-	pt_pages = ((q_pages * sizeof(u64)) + PAGE_SIZE - 1) >> PAGE_SHIFT;
-	pt_pages = (((q_pages + pt_pages) * sizeof(u64)) + PAGE_SIZE - 1) >> PAGE_SHIFT;
-	total_pages = q_pages + pt_pages;
-	/* Note: `pt` maps `total_pages` entries (including the PT page itself at [0]),
-	 * matching GspMsgQueuesInit (`numPtes` fits in 1 page = 512 u64s for 256K+512K = 193). */
-	if (pt_pages != 1 || total_pages > 512) {
+	q_pages = ((size_t)cmdq_bytes + (size_t)statq_bytes) >> NV_GSP_PAGE_SHIFT;
+	pt_pages = ((q_pages * sizeof(u64)) + NV_GSP_PAGE_SIZE - 1) >> NV_GSP_PAGE_SHIFT;
+	pt_pages = (((q_pages + pt_pages) * sizeof(u64)) + NV_GSP_PAGE_SIZE - 1) >> NV_GSP_PAGE_SHIFT;
+	total_gsp_pages = q_pages + pt_pages;
+	/* Note: `pt` maps `total_gsp_pages` 4 KiB entries (including the PT page itself at [0]),
+	 * matching GspMsgQueuesInit (`numPtes` fits in 1 4 KiB page = 512 u64s for 256K+512K = 193). */
+	if (pt_pages != 1 || total_gsp_pages > 512) {
 		nv_rs_pci_put(pci);
 		return -EINVAL;
 	}
+	total_bytes = total_gsp_pages << NV_GSP_PAGE_SHIFT;
+	num_host_pages = (total_bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
 	q = kzalloc(sizeof(*q), GFP_KERNEL);
 	if (!q) {
@@ -282,18 +311,19 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 	}
 	q->pci = pci;
 	q->dev = nv_rs_pci_device(pci);
-	q->num_pages = total_pages;
-	q->cmdq_pages = (size_t)cmdq_bytes >> PAGE_SHIFT;
-	q->pages = kvcalloc(total_pages, sizeof(*q->pages), GFP_KERNEL);
-	q->dmas = kvcalloc(total_pages, sizeof(*q->dmas), GFP_KERNEL);
+	q->num_host_pages = num_host_pages;
+	q->total_bytes = total_bytes;
+	q->cmdq_bytes = cmdq_bytes;
+	q->pages = kvcalloc(num_host_pages, sizeof(*q->pages), GFP_KERNEL);
+	q->dmas = kvcalloc(num_host_pages, sizeof(*q->dmas), GFP_KERNEL);
 	if (!q->pages || !q->dmas) {
 		nv_rs_gsp_queue_free(q);
 		return -ENOMEM;
 	}
-	for (i = 0; i < total_pages; ++i)
+	for (i = 0; i < num_host_pages; ++i)
 		q->dmas[i] = DMA_MAPPING_ERROR;
 
-	for (i = 0; i < total_pages; ++i) {
+	for (i = 0; i < num_host_pages; ++i) {
 		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
 		dma_addr_t dma;
 
@@ -311,28 +341,33 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 		q->dmas[i] = dma;
 	}
 
-	q->vmap_ptr = vmap(q->pages, total_pages, VM_MAP, PAGE_KERNEL);
+	q->vmap_ptr = vmap(q->pages, num_host_pages, VM_MAP, PAGE_KERNEL);
 	if (!q->vmap_ptr) {
 		nv_rs_gsp_queue_free(q);
 		return -ENOMEM;
 	}
 	pt = (u64 *)q->vmap_ptr;
-	for (i = 0; i < total_pages; ++i)
-		pt[i] = (u64)q->dmas[i];
+	for (i = 0; i < total_gsp_pages; ++i) {
+		size_t gsp_off = i << NV_GSP_PAGE_SHIFT;
+		size_t hp = gsp_off >> PAGE_SHIFT;
+		size_t page_off = gsp_off & (PAGE_SIZE - 1);
 
-	for (i = 0; i < total_pages; ++i)
+		pt[i] = (u64)q->dmas[hp] + (u64)page_off;
+	}
+
+	for (i = 0; i < num_host_pages; ++i)
 		dma_sync_single_for_device(q->dev, q->dmas[i], PAGE_SIZE,
 					   DMA_BIDIRECTIONAL);
 	dma_wmb();
 
-	nv_rs_gsp_log(pci, 123, (u32)((u64)q->dmas[1] >> 32), (u32)q->dmas[1]);
-	nv_rs_gsp_log(pci, 124, (u32)((u64)q->dmas[total_pages - 1] >> 32),
-		      (u32)q->dmas[total_pages - 1]);
+	nv_rs_gsp_log(pci, 123, (u32)(pt[1] >> 32), (u32)pt[1]);
+	nv_rs_gsp_log(pci, 124, (u32)(pt[total_gsp_pages - 1] >> 32),
+		      (u32)pt[total_gsp_pages - 1]);
 
 	*out_pt_dma = (u64)q->dmas[0];
 	*out_vmap = q->vmap_ptr;
-	*out_total_bytes = total_pages << PAGE_SHIFT;
-	*out_pt_entries = (u32)total_pages;
+	*out_total_bytes = total_bytes;
+	*out_pt_entries = (u32)total_gsp_pages;
 	*out_handle = q;
 	return 0;
 }
@@ -340,33 +375,42 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 void nv_rs_gsp_queue_sync_write(void *handle)
 {
 	struct nv_rs_gsp_queue *q = handle;
-	size_t i, end;
+	size_t off, end;
 
 	if (!q)
 		return;
 	dma_wmb();
-	/* Only sync host-written cmdq pages (pages 1..1+cmdq_pages); never sync
-	 * device-written statq pages here so bounced DMA cannot overwrite pending
-	 * GSP status writes. */
-	end = min_t(size_t, q->num_pages, 1 + q->cmdq_pages);
-	for (i = 1; i < end; ++i)
-		dma_sync_single_for_device(q->dev, q->dmas[i], PAGE_SIZE,
-					   DMA_BIDIRECTIONAL);
+	/* Only sync the host-written cmdq byte range [4 KiB, 4 KiB + cmdq_bytes);
+	 * syncing exact sub-ranges avoids clobbering adjacent statq 4 KiB slots
+	 * that share a 16 KiB or 64 KiB host page on non-4K kernels. */
+	off = NV_GSP_PAGE_SIZE;
+	end = min_t(size_t, q->total_bytes, NV_GSP_PAGE_SIZE + q->cmdq_bytes);
+	while (off < end) {
+		size_t hp = off >> PAGE_SHIFT;
+		size_t page_off = off & (PAGE_SIZE - 1);
+		size_t chunk = min_t(size_t, PAGE_SIZE - page_off, end - off);
+
+		dma_sync_single_for_device(q->dev, q->dmas[hp] + page_off,
+					   chunk, DMA_BIDIRECTIONAL);
+		off += chunk;
+	}
 }
 
 void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off)
 {
 	struct nv_rs_gsp_queue *q = handle;
-	size_t page_idx;
+	size_t gsp_off, hp, page_off;
 
 	if (!q)
 		return;
-	page_idx = byte_off >> PAGE_SHIFT;
-	if (page_idx >= q->num_pages)
+	gsp_off = byte_off & ~(NV_GSP_PAGE_SIZE - 1);
+	if (gsp_off >= q->total_bytes)
 		return;
+	hp = gsp_off >> PAGE_SHIFT;
+	page_off = gsp_off & (PAGE_SIZE - 1);
 	dma_wmb();
-	dma_sync_single_for_device(q->dev, q->dmas[page_idx], PAGE_SIZE,
-				   DMA_BIDIRECTIONAL);
+	dma_sync_single_for_device(q->dev, q->dmas[hp] + page_off,
+				   NV_GSP_PAGE_SIZE, DMA_BIDIRECTIONAL);
 }
 
 void nv_rs_gsp_queue_sync_read(void *handle)
@@ -376,7 +420,7 @@ void nv_rs_gsp_queue_sync_read(void *handle)
 
 	if (!q)
 		return;
-	for (i = 0; i < q->num_pages; ++i)
+	for (i = 0; i < q->num_host_pages; ++i)
 		dma_sync_single_for_cpu(q->dev, q->dmas[i], PAGE_SIZE,
 					DMA_BIDIRECTIONAL);
 	dma_rmb();

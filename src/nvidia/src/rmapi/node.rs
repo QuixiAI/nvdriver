@@ -1067,7 +1067,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let is_user_shared_data = self
             .server
             .object(client, handle)
-            .is_some_and(|o| o.class == memory::CLASS_USER_SHARED_DATA);
+            .is_some_and(|o| o.class == memory::CLASS_USER_SHARED_DATA)
+            || matches!(object.backing, Backing::System { shared: true, .. });
         let flags = if is_user_shared_data {
             if (flags & 3) == 2 {
                 return status::INVALID_FLAGS;
@@ -3441,9 +3442,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             let class = match mem.backing {
                 memory::Backing::Video { .. } => memory::CLASS_VIDEO,
-                memory::Backing::System { .. } | memory::Backing::UserPages { .. } => {
-                    memory::CLASS_SYSTEM
-                }
+                memory::Backing::System { shared: true, .. } => return status::INVALID_ARGUMENT,
+                memory::Backing::System { shared: false, .. }
+                | memory::Backing::UserPages { .. } => memory::CLASS_SYSTEM,
                 _ => return status::OBJECT_NOT_FOUND,
             };
             let Some(desc) = resources::lookup(class) else {

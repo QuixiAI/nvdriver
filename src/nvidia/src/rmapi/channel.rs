@@ -1663,9 +1663,11 @@ impl<A: RmAlloc> Table<A> {
             return Ok(None);
         };
         match memory.backing {
+            Backing::System { shared: true, .. } => Err(status::INVALID_ARGUMENT),
             Backing::System {
                 pages,
                 kernel_mapped,
+                shared: false,
                 ..
             } => Ok(Some(Notifier {
                 memory: handle,
@@ -1980,9 +1982,14 @@ impl<A: RmAlloc> Table<A> {
                     };
                     (base, addr, Aperture::Video, memory.handle, 0, None)
                 }
+                Backing::System { shared: true, .. } => {
+                    cleanup_rm_group(self, engine);
+                    return status::INVALID_ARGUMENT;
+                }
                 Backing::System {
                     pages,
                     kernel_mapped,
+                    shared: false,
                     ..
                 } if request.allow_sysmem_userd => {
                     if !in_bounds {

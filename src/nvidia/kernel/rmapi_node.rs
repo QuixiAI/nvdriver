@@ -646,7 +646,11 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
         }
         let obj = (&*ptr).classes.memory.find(client, handle)?;
         match obj.backing {
-            nv_rs_core::rmapi::memory::Backing::System { pages, .. }
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages,
+                shared: false,
+                ..
+            }
             | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
                 Some((false, obj.gpu, pages, obj.size, 0))
             }
@@ -1598,8 +1602,14 @@ pub(crate) unsafe fn lookup_context_dma_or_memory(
             avail
         };
         match obj.backing {
+            nv_rs_core::rmapi::memory::Backing::System { shared: true, .. } => {
+                Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT)
+            }
             nv_rs_core::rmapi::memory::Backing::System {
-                pages, contiguous, ..
+                pages,
+                contiguous,
+                shared: false,
+                ..
             } => Ok(Some((
                 is_ctxdma, false, obj.gpu, pages, dma_offset, len, contiguous,
             ))),
@@ -1647,7 +1657,14 @@ pub(crate) unsafe fn lookup_channel_userd(
             return Err(nv_rs_core::rmapi::status::INVALID_ADDRESS);
         }
         match obj.backing {
-            nv_rs_core::rmapi::memory::Backing::System { pages, .. }
+            nv_rs_core::rmapi::memory::Backing::System { shared: true, .. } => {
+                Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT)
+            }
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages,
+                shared: false,
+                ..
+            }
             | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
                 Ok(Some((false, obj.gpu, pages, obj.size)))
             }

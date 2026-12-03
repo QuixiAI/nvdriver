@@ -1994,9 +1994,14 @@ fn channel(
             wr(p, 0, resolved_err);
             if let Some(m) = node.classes.memory.find(client, resolved_err) {
                 match m.backing {
-                    nv_rs_core::rmapi::memory::Backing::System { pages, .. }
-                        if ctx_off < m.size =>
-                    {
+                    nv_rs_core::rmapi::memory::Backing::System { shared: true, .. } => {
+                        return Ok(ST_INVALID_ARGUMENT);
+                    }
+                    nv_rs_core::rmapi::memory::Backing::System {
+                        pages,
+                        shared: false,
+                        ..
+                    } if ctx_off < m.size => {
                         let page_idx = ctx_off >> 12;
                         let page_off = ctx_off & 0xfff;
                         if unsafe {
@@ -2213,6 +2218,10 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. }
         | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
+            let is_shared = matches!(
+                backing,
+                nv_rs_core::rmapi::memory::Backing::System { shared: true, .. }
+            );
             let default_gpu_cacheable = matches!(
                 backing,
                 nv_rs_core::rmapi::memory::Backing::System {
@@ -2233,6 +2242,7 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
             else {
                 return Some(ST_INVALID_ARGUMENT);
             };
+            let eff_ro = read_only || is_shared;
             let start_page = mem_off_aligned >> 12;
             let mut r = Ok(());
             while mapped < pages_count {
@@ -2250,7 +2260,7 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
                     pa,
                     true,
                     resolved_kind,
-                    read_only,
+                    eff_ro,
                     volatile,
                 ) {
                     r = Err(e);
