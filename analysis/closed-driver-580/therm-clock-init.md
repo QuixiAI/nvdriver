@@ -63,13 +63,14 @@ class byte was not captured).
 The trace's classes 1-5 and 6 match the registrations, so unit `0x0d` =
 CLK is confirmed [T+O].
 
-### Open: the class 5 size variant
+### Class 5 size resolved: `0x20220`
 
-Two constructors register the same surface `0x8a370` with different
-sizes (`0x20220` vs `0x10110`). They are alternative shapes selected by
-GPU/config; which one runs on a V100-PCIE-32GB is not yet known. The
-trace's #34 request length would settle it (ask Cool3reeze). Do not post
-class 5 until then.
+`_nv020035rm` (the `0x10110` variant) has **zero relocations and zero
+section-relative references** in 580.178.04: it is dead code in this
+build. The live constructor is `_nv020041rm` (`0x20220`, slots `0x20`),
+called from all three config branches of `_nv020032rm` (`+0x518`,
+`+0x516`, `+0x514`). The class-5 group size is therefore `0x20220` for
+this driver; variant B should not be used.
 
 ## Recovered RPC builders (2026-12-04)
 

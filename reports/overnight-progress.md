@@ -71,6 +71,12 @@ Done today:
   #257 before #259.
 - Gate: **1334 tests / 0 failed**, module `c9c4b584...`.
 
+## 22:50 UTC — CLK class 5 size resolved
+
+- `_nv020035rm` (size `0x10110`) has zero references; the live
+  constructor is `_nv020041rm` (`0x20220`) in all three `_nv020032rm`
+  config branches. Class 5 uses `0x20220`.
+
 ## Next
 
 1. Locate THERM func 3 / CLK func 0x0b via a generic helper (or trace).
