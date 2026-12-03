@@ -694,3 +694,32 @@ volt_groups=1 volt_init=1 runtime_engines=1`, first open through
 before the open. A success shows `PMU CMDSTEP` statuses `0` and a
 `pwm_before -> pwm_after` duty change; a halt shows the group's CMDSTEP
 `0xd6` plus the EXCI/PC dump, and `414300ff` decides the rollback.
+
+## 2026-12-03 HW window: in-INIT post does not halt, it times out
+
+First open of `nvidia_rs` `2db8e074...` on GPU1 (`03:00.0`) with
+`v100_p0_volt_uv=768750 volt_groups=1 volt_init=1 runtime_engines=1`,
+route stopped, stock holders (`nvidia-persistenced`, netdata) stopped
+first. The full log is `/home/master/.cache/driver-qa/dmesg-20261203-voltinit.log`.
+
+The VOLT group post ran from `init_done` and returned:
+
+```
+PMU CMDSTEP gpu=0x00000300 unit=0xe func=0x0 step=16 status=0x65
+GV100 PMU VOLT gpu=0x00000300 load=0xc0c0c065 get=0xc0 set=0xffff uv=718750->768750 period=160 vid0_pwm1=0x00000043->0x00000043
+```
+
+`0x65` is `pmu_fbq::TIMEOUT`, not a PMU halt (the `0x56`/EXCI path): the
+DEVICE group was posted, the PMU did not service it within the
+`fixed.default_us` interval, `execute_with_scratch_data` marked the
+transport failed (step 16), and the rest of the sequence read `0xc0`.
+There is **no** `504d0063/64/66` dump: this placement avoided the halt.
+The teardown then raised `414300ff dead0007` (ACR regions still set)
+because the failed transport skipped the ACR unload, so the GPU must be
+cold power cycled per the standing rule.
+
+Next fix: the INIT-time post needs a longer wait than the default
+timeout (the OEM's `_nv052461rm` caller resumes the PMU with its own
+interval) and a TIMEOUT that does not poison the transport. Test with a
+`volt_timeout_us` override around the in-INIT post, then re-check whether
+the DEVICE group replies `0`.

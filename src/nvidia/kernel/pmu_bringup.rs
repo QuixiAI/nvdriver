@@ -1474,10 +1474,17 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         let dbg = self.registers.read32(0x0010_a094).unwrap_or(0);
         let _ = self.registers.write32(0x0010_a200, 0x0000_0e08);
         let pc = self.registers.read32(0x0010_a20c).unwrap_or(0);
+        // Issue #353 (Scottcjn, V100-SXM2): ICD index 0x15 returns a PC
+        // inside the PMU LS image (0x25d86) where index 0x0e returns the
+        // bootloader-range 0x560. Log both; 0x6b is unused by the public
+        // diagnostic notes (0x67/0x68) and the halt-clear pair (0x69/0x6a).
+        let _ = self.registers.write32(0x0010_a200, 0x0000_1508);
+        let pc15 = self.registers.read32(0x0010_a20c).unwrap_or(0);
         self.parts.notes.note(NOTE_DUMP, 0x200);
         self.parts.notes.note(NOTE_DUMP + 1, exci);
         self.parts.notes.note(NOTE_DUMP + 2, dbg);
         self.parts.notes.note(NOTE_DUMP + 3, pc);
+        self.parts.notes.note(NOTE_DUMP + 8, pc15);
         // `_nv052476rm` ends with `_nv053912rm(0x10a100, 0, 2, 0)`. The
         // exact width/sequence is not proven, so the clear is opt-in: the
         // ACR unload runs on the PMU, and clearing the halt status may let
