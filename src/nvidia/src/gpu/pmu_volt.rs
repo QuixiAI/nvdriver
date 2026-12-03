@@ -314,7 +314,11 @@ pub fn write_volt_device_pwm_entry(
     for b in buf.iter_mut() {
         *b = core::hint::black_box(zero);
     }
-    buf[0x00] = 0x03; // super.type = VOLT_DEVICE_TYPE_PWM
+    // The VBIOS P[27] entry this writer serializes begins `02 00 80 00 ...`
+    // and `_nv018078rm` copies the object's super.type from the VBIOS, not a
+    // 0x03 constant. The PMU handler at 0x25d80 continues only when this byte
+    // is 2 (it executes `exit` otherwise).
+    buf[0x00] = 0x02; // super.type = VOLT_DEVICE_TYPE_PWM (VBIOS byte)
     buf[0x01] = 0x01; // VBIOS[0x00]
     buf[0x02] = 0x01; // VBIOS[0x58]
     buf[0x03] = 0xff; // VBIOS[0x59] = d0 >> 24
@@ -715,7 +719,7 @@ mod tests {
     fn volt_device_entry_matches_the_board_vf_table() {
         let mut entry = [0u8; VOLT_DEVICE_ENTRY_BYTES];
         write_volt_device_pwm_entry(&mut entry, &VbiosVoltConfig::gv100_v100_pcie());
-        assert_eq!(entry[0..5], [0x03, 0x01, 0x01, 0xff, 0x01]);
+        assert_eq!(entry[0..5], [0x02, 0x01, 0x01, 0xff, 0x01]);
         assert_eq!(
             u32::from_le_bytes(entry[0x08..0x0c].try_into().unwrap()),
             300_000
