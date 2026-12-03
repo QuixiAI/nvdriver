@@ -1340,3 +1340,24 @@ bytes behind the DMA addresses. The main image identities still
 require separate confirmation before replacing the current PIO
 runner. This is a stock-trace analysis, with no new firmware
 execution or CUDA result on nvdriver.
+
+The first launch's sizes also match the board's SHA-pinned VBIOS
+BIT p application 4. The 256-byte boot span and the `0x3820`
+code span round to descriptor lengths `0x100` and `0x3900`.
+The original data, BIT I tables and scripts total `0x4039`
+bytes and round to `0x4100`. The app-1 code span yields a
+different length. This validates the sizes, while the actual
+DMA contents are still unobserved.
+
+### Sync b89fb55 and EDU check
+
+Upstream `b89fb55` merges PR #415, which adds an assertion for
+`GF100_ZBC_CLEAR (0x9096)` to the guest RMAPI test. It changes no
+production driver source. The merged tree's module, static gate,
+and UVM bridge checks passed, including 77/77 stock CRCs.
+The guest RMAPI userspace program compiled with warnings treated
+as errors. The EDU fixture also needed its terminal owner header
+staged and an unused UVM-map stub removed. With those corrections,
+its build reached modpost but failed because the guest does not
+link the hardware-only private-owner functions referenced by its
+copied C adapters. The new EDU assertion has not run on this tree.
