@@ -647,9 +647,8 @@ pub trait Engine {
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
 
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and propagates TLB flush errors.
-    fn unmap_default_vram_checked(&mut self, gpu: u32, va: u64, size: u64) -> NvStatus {
-        self.unmap_default_vram(gpu, va, size);
-        status::OK
+    fn unmap_default_vram_checked(&mut self, _gpu: u32, _va: u64, _size: u64) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// Pre-allocates intermediate page tables covering `[va, va + size)` in `pdb_phys`
@@ -682,10 +681,13 @@ pub trait Engine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
-        _pte_kind: u8,
-        _read_only: bool,
-        _volatile: bool,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
     ) -> NvStatus {
+        if pte_kind != 0 || read_only || !volatile {
+            return status::NOT_SUPPORTED;
+        }
         if pdb_phys == 0 {
             self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
         } else {
@@ -717,9 +719,12 @@ pub trait Engine {
         vram_phys: u64,
         size: u64,
         pte_kind: u8,
-        _read_only: bool,
-        _volatile: bool,
+        read_only: bool,
+        volatile: bool,
     ) -> NvStatus {
+        if read_only || volatile {
+            return status::NOT_SUPPORTED;
+        }
         if pdb_phys == 0 {
             self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
         } else {
@@ -732,10 +737,25 @@ pub trait Engine {
         status::NOT_SUPPORTED
     }
 
+    /// Clears any stale unconfirmed-rollback marker for `gpu` before starting a new map attempt.
+    fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}
+
+    /// Consumes and returns `true` if the most recent mapping failure on `gpu` left newly written
+    /// PTEs installed in an active address space because rollback TLB invalidation could not be
+    /// confirmed.
+    fn take_last_map_unconfirmed(&mut self, _gpu: u32) -> bool {
+        self.last_map_unconfirmed()
+    }
+
     /// Returns `true` if the most recent mapping failure left newly written PTEs installed in an
     /// active address space because rollback TLB invalidation could not be confirmed.
     fn last_map_unconfirmed(&self) -> bool {
         false
+    }
+
+    /// Updates the GPU's `RM_USER_SHARED_DATA` (`0x00de`) polled telemetry mask.
+    fn request_user_shared_data_poll(&mut self, _gpu: u32, _polled_data_mask: u64) -> NvStatus {
+        status::OK
     }
 
     /// Returns `true` if `gpu` has an active hardware/GSP address space whose PTEs are still live.

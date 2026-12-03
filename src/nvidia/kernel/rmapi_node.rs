@@ -3445,17 +3445,24 @@ unsafe fn execute_gsp_compute_map(node: *mut Node, caller: &Caller, top: &mut [u
         let space_dir =
             (&*node)
                 .classes
-                .resolve_space_page_dir(client, va_space_handle, dev_handle, dma);
+                .resolve_space_page_dir_with_gpu(client, va_space_handle, dev_handle, dma);
         let mut st = nv_rs_abi::NvStatus::OK;
         let mut va = 0u64;
         let space_pdb = match space_dir {
-            Some(dir) if dir.sysmem => {
+            Some((_, dir)) if dir.sysmem => {
                 st = nv_rs_core::rmapi::status::NOT_SUPPORTED;
                 0
             }
-            Some(dir) => dir.address,
+            Some((dir_gpu, _)) if dir_gpu != gpu_id => {
+                st = nv_rs_abi::NvStatus::INVALID_ARGUMENT;
+                0
+            }
+            Some((_, dir)) => dir.address,
             None => 0,
         };
+        if st == nv_rs_abi::NvStatus::OK && dma_mem.is_some_and(|m| m.gpu != gpu_id) {
+            st = nv_rs_abi::NvStatus::INVALID_ARGUMENT;
+        }
         if st == nv_rs_abi::NvStatus::OK {
             if let Some(nv_rs_core::rmapi::memory::Backing::Virtual {
                 range: Some(range), ..
@@ -3817,9 +3824,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     if mirror_alloc {
                                         gsp_alloc_handled_gpu = Some(handled_gpu);
                                     } else if mirror_free {
-                                        if gsp_st != nv_rs_abi::NvStatus::OK {
+                                        let remote_retired = gsp_st == nv_rs_abi::NvStatus::OK
+                                            || gsp_st == nv_rs_abi::NvStatus(0x57);
+                                        if !remote_retired {
                                             // Keep CPU-RM object synchronized with GSP-RM: do not
-                                            // destroy the local mirror when GSP rejected FREE.
+                                            // destroy the local mirror when GSP has not confirmed FREE.
                                             let b = gsp_st.0.to_le_bytes();
                                             top[12] = b[0];
                                             top[13] = b[1];

@@ -26,6 +26,11 @@ pub trait V2TableHost {
     fn free_vram(&mut self, _phys: u64, _bytes: u64) {}
     fn sysmem_dma(&mut self, page_index: u64) -> Option<u64>;
     fn flush_and_invalidate(&mut self, pde3: u64) -> NvStatus;
+    /// Reserves capacity for at least `additional` deferred table-free records before
+    /// detaching empty page tables from their parent entries.
+    fn reserve_deferred_table_frees(&mut self, _additional: usize) -> bool {
+        true
+    }
     /// Records a detached page-table VRAM block whose parent entry is already cleared,
     /// to be freed once a subsequent TLB invalidation or MMU teardown succeeds.
     fn defer_table_free(&mut self, _pde3: u64, _phys: u64, _bytes: u64) {}
@@ -34,10 +39,10 @@ pub trait V2TableHost {
     fn drain_deferred_table_frees(&mut self, _pde3: u64) {}
     fn journal_clear(&mut self) {}
     fn journal_reserve_ptes(&mut self, _count: usize) -> bool {
-        true
+        false
     }
     fn journal_push_pte(&mut self, _addr: u64, _old_val: u64) -> bool {
-        true
+        false
     }
     fn journal_pop_pte(&mut self) -> Option<(u64, u64)> {
         None
@@ -327,6 +332,10 @@ impl FreeBatch {
         host.drain_deferred_table_frees(pde3);
         self.len = 0;
         NvStatus::OK
+    }
+
+    fn prepare_detach(&mut self, host: &mut impl V2TableHost) -> bool {
+        host.reserve_deferred_table_frees(self.len.saturating_add(1))
     }
 
     fn push(&mut self, host: &mut impl V2TableHost, pde3: u64, phys: u64, bytes: u64) {
@@ -857,12 +866,12 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                     for s in (big_idx * 16)..((big_idx + count) * 16) {
                         write64(host, pte4k + s * 8, 0);
                     }
-                    if is_zero_region(host, pte4k, 512) {
+                    if is_zero_region(host, pte4k, 512) && batch.prepare_detach(host) {
                         write64(host, slot_addr + 8, 0);
                         batch.push(host, pde3, pte4k, PAGE_4K);
                     }
                 }
-                if is_zero_region(host, pt_big, 32) {
+                if is_zero_region(host, pt_big, 32) && batch.prepare_detach(host) {
                     write64(host, slot_addr, 0);
                     batch.push(host, pde3, pt_big, PAGE_4K);
                 }
@@ -880,14 +889,14 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
                     for i in 0..chunk {
                         write64(host, pte4k + (pte_start + i) * 8, 0);
                     }
-                    if is_zero_region(host, pte4k, 512) {
+                    if is_zero_region(host, pte4k, 512) && batch.prepare_detach(host) {
                         write64(host, slot_addr + 8, 0);
                         batch.push(host, pde3, pte4k, PAGE_4K);
                     }
                 }
                 if has_pt_big {
                     let pt_big = entry_phys(big_entry);
-                    if is_zero_region(host, pt_big, 32) {
+                    if is_zero_region(host, pt_big, 32) && batch.prepare_detach(host) {
                         write64(host, slot_addr, 0);
                         batch.push(host, pde3, pt_big, PAGE_4K);
                     }
@@ -897,7 +906,11 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
             }
         }
         // Reclaim empty non-server-reserved PDE0s (`0x1_0000_0000..0x1_2000_0000` is owned by SplitVAS).
-        if slot_emptied && (cur_va >> 29) != 8 && is_zero_region(host, pde0, 512) {
+        if slot_emptied
+            && (cur_va >> 29) != 8
+            && is_zero_region(host, pde0, 512)
+            && batch.prepare_detach(host)
+        {
             let i3 = (cur_va >> 47) & 0x3;
             let i2 = (cur_va >> 38) & 0x1ff;
             let i1 = (cur_va >> 29) & 0x1ff;
@@ -925,6 +938,7 @@ mod tests {
         alloc_count: usize,
         freed: Vec<(u64, u64)>,
         pending_frees: Vec<(u64, u64, u64)>,
+        pending_free_cap: Option<usize>,
         pte_journal: Vec<(u64, u64)>,
         dma_journal: Vec<u64>,
         unconfirmed: bool,
@@ -944,6 +958,7 @@ mod tests {
                 alloc_count: 0,
                 freed: Vec::new(),
                 pending_frees: Vec::new(),
+                pending_free_cap: None,
                 pte_journal: Vec::new(),
                 dma_journal: Vec::new(),
                 unconfirmed: false,
@@ -1040,6 +1055,12 @@ mod tests {
             } else {
                 self.flush_status
             }
+        }
+        fn reserve_deferred_table_frees(&mut self, additional: usize) -> bool {
+            if let Some(cap) = self.pending_free_cap {
+                return self.pending_frees.len().saturating_add(additional) <= cap;
+            }
+            true
         }
         fn defer_table_free(&mut self, pde3: u64, phys: u64, bytes: u64) {
             self.pending_frees.push((pde3, phys, bytes));
@@ -1497,6 +1518,7 @@ mod tests {
         struct FlakySysmemHost {
             inner: MockV2Host,
             calls: usize,
+            pte_journal: Vec<(u64, u64)>,
         }
         impl V2TableHost for FlakySysmemHost {
             fn read32(&mut self, phys: u64) -> u32 {
@@ -1522,11 +1544,26 @@ mod tests {
             fn flush_and_invalidate(&mut self, pde3: u64) -> NvStatus {
                 self.inner.flush_and_invalidate(pde3)
             }
+            fn journal_clear(&mut self) {
+                self.pte_journal.clear();
+            }
+            fn journal_reserve_ptes(&mut self, count: usize) -> bool {
+                self.pte_journal.reserve(count);
+                true
+            }
+            fn journal_push_pte(&mut self, addr: u64, old_val: u64) -> bool {
+                self.pte_journal.push((addr, old_val));
+                true
+            }
+            fn journal_pop_pte(&mut self) -> Option<(u64, u64)> {
+                self.pte_journal.pop()
+            }
         }
 
         let mut host = FlakySysmemHost {
             inner: MockV2Host::new(),
             calls: 0,
+            pte_journal: Vec::new(),
         };
         let pde3 = host.inner.alloc_pdb();
         assert_eq!(
@@ -1542,5 +1579,87 @@ mod tests {
             ),
             status::INVALID_ADDRESS
         );
+        assert!(
+            host.inner.translate(pde3, 0x2_0000_0000).is_none(),
+            "failed pass-2 lookup must roll back the first page's PTE"
+        );
+    }
+
+    #[test]
+    fn v2_requires_real_pte_journal_and_preserves_tables_when_defer_reserve_fails() {
+        struct NoJournalHost(MockV2Host);
+        impl V2TableHost for NoJournalHost {
+            fn read32(&mut self, phys: u64) -> u32 {
+                self.0.read32(phys)
+            }
+            fn write32(&mut self, phys: u64, val: u32) {
+                self.0.write32(phys, val);
+            }
+            fn zero(&mut self, phys: u64, bytes: u64) {
+                self.0.zero(phys, bytes);
+            }
+            fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
+                self.0.alloc_vram(bytes, align)
+            }
+            fn sysmem_dma(&mut self, page_index: u64) -> Option<u64> {
+                self.0.sysmem_dma(page_index)
+            }
+            fn flush_and_invalidate(&mut self, pde3: u64) -> NvStatus {
+                self.0.flush_and_invalidate(pde3)
+            }
+        }
+
+        let mut no_j = NoJournalHost(MockV2Host::new());
+        let pde3_nj = no_j.0.alloc_pdb();
+        assert_eq!(
+            map_vram_range(
+                &mut no_j,
+                pde3_nj,
+                0x2_0000_0000,
+                0x0400_0000,
+                PAGE_4K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            status::NO_MEMORY
+        );
+        assert!(no_j.0.translate(pde3_nj, 0x2_0000_0000).is_none());
+
+        // When deferred-free storage cannot be reserved before detachment, unmap_range clears
+        // leaf PTEs without clearing parent directory links so tables are not leaked.
+        let mut host = MockV2Host::new();
+        let pde3 = host.alloc_pdb();
+        assert_eq!(
+            map_vram_range(
+                &mut host,
+                pde3,
+                0x2_0000_0000,
+                0x0400_0000,
+                PAGE_4K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        host.pending_free_cap = Some(0);
+        host.flush_status = NvStatus(0x65);
+        assert_eq!(
+            unmap_range(&mut host, pde3, 0x2_0000_0000, PAGE_4K),
+            NvStatus(0x65)
+        );
+        assert!(host.translate(pde3, 0x2_0000_0000).is_none());
+        assert!(host.pending_frees.is_empty());
+        // Retry once capacity + flush recover: the still-attached tables are reclaimed.
+        host.pending_free_cap = None;
+        host.flush_status = NvStatus::OK;
+        host.freed.clear();
+        assert_eq!(
+            unmap_range(&mut host, pde3, 0x2_0000_0000, PAGE_4K),
+            NvStatus::OK
+        );
+        assert!(host.freed.iter().any(|&(_, sz)| sz == PAGE_4K));
+        assert!(host.freed.iter().any(|&(_, sz)| sz == 0x2000));
     }
 }

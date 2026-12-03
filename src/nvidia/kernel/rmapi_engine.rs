@@ -6618,11 +6618,37 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn clear_last_map_unconfirmed(&mut self, gpu: u32) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.last_map_unconfirmed = false;
+        }
+        crate::gsp_bringup::clear_last_map_unconfirmed(gpu);
+    }
+
+    fn take_last_map_unconfirmed(&mut self, gpu: u32) -> bool {
+        let eng_unconfirmed = if let Some(e) = self.by_gpu_mut(gpu) {
+            let v = e.last_map_unconfirmed;
+            e.last_map_unconfirmed = false;
+            v
+        } else {
+            false
+        };
+        eng_unconfirmed || crate::gsp_bringup::take_last_map_unconfirmed(gpu)
+    }
+
     fn last_map_unconfirmed(&self) -> bool {
         self.engines
             .iter()
             .any(|e| e.active && e.last_map_unconfirmed)
             || crate::gsp_bringup::last_map_unconfirmed()
+    }
+
+    fn request_user_shared_data_poll(&mut self, gpu: u32, polled_data_mask: u64) -> NvStatus {
+        if crate::gsp_bringup::has_active_session(gpu) {
+            crate::gsp_bringup::set_user_shared_data_poll(gpu, polled_data_mask)
+        } else {
+            status::OK
+        }
     }
 
     fn address_space_active(&self, gpu: u32) -> bool {

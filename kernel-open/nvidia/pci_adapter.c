@@ -15,6 +15,7 @@
 #include <linux/spinlock.h>
 #include <linux/kref.h>
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
 #include <linux/vgaarb.h>
@@ -371,9 +372,36 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     int error = 0;
     if (!p) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (enable) pci_set_master(p->pdev);
-    else pci_clear_master(p->pdev);
+    if (nv_rs_pci_is_removed(p)) {
+        error = -ENODEV;
+    } else if (enable) {
+        pci_set_master(p->pdev);
+    } else {
+        pci_clear_master(p->pdev);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+        {
+            u16 cmd = 0;
+            if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) != 0 ||
+                (cmd & PCI_COMMAND_MASTER) != 0) {
+                error = -EIO;
+            } else if (pci_is_pcie(p->pdev)) {
+                u16 devsta = 0;
+                unsigned int poll;
+                for (poll = 0; poll < 500; poll++) {
+                    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta) != 0)
+                        break;
+                    if (!(devsta & PCI_EXP_DEVSTA_TRPND))
+                        break;
+                    udelay(100);
+                }
+                if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta) == 0 &&
+                    (devsta & PCI_EXP_DEVSTA_TRPND) != 0) {
+                    error = -EBUSY;
+                }
+            }
+        }
+#endif
+    }
     mutex_unlock(&p->access);
     return error;
 }

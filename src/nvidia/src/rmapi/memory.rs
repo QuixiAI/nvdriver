@@ -2238,6 +2238,14 @@ impl<A: RmAlloc> Table<A> {
     /// virtual allocations using `same_space(obj_client, gpu_id, space_handle)` so
     /// duplicated VA-space handles across clients and equivalent default-space handles
     /// share a single reservation ledger.
+    pub fn clear_scratch(&mut self) {
+        self.scratch.clear();
+    }
+
+    pub fn push_scratch(&mut self, ext: Extent) -> bool {
+        self.scratch.try_push(ext)
+    }
+
     pub fn virtual_alloc_reserved_matching(
         &mut self,
         block: &mut [u8],
@@ -2246,6 +2254,28 @@ impl<A: RmAlloc> Table<A> {
         extra_reserved: Option<Extent>,
         turing_plus: bool,
         same_space: impl Fn(u32, u32, u32) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_matching_with_pending(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            turing_plus,
+            same_space,
+            |_| true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn virtual_alloc_reserved_matching_with_pending(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        turing_plus: bool,
+        same_space: impl Fn(u32, u32, u32) -> bool,
+        mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
         if let Some(res) = reserved {
@@ -2257,6 +2287,10 @@ impl<A: RmAlloc> Table<A> {
             if !self.scratch.try_push(extra) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
+        }
+        let scratch = &mut self.scratch;
+        if !push_pending(&mut |ext| scratch.try_push(ext)) {
+            return Err(status::INSUFFICIENT_RESOURCES);
         }
         for object in self.objects.iter().flatten() {
             if let Backing::Virtual {
