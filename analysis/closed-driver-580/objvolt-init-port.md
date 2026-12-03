@@ -760,3 +760,51 @@ remaining difference from the OEM, and the likely reason the PMU's
 command processor is not running yet. Next port step: `_nv051847rm`'s
 1-4 before `init_done` (log the INIT message bytes and the `0x10610`
 magic first).
+
+## Fourth window: the in-INIT halt is the firmware's own exit path
+
+The timeout probe now reads the PMU's own state on steps 15/16. Result on
+GPU1 with `volt_groups=1 volt_init=1 volt_wait_us=2000000`:
+
+```
+504d00b0 00000051   IRQSTAT (halt | external error | message)
+504d00b1 00000050   CPUCTL  (halted)
+504d00b2 00000001   MSGQ head
+504d00b3 00000001   MSGQ tail
+504d00b6 00000000   build-magic wait (us)
+504d00b7 a7c66ad2   build magic at surface 0x10610 (present)
+504d00b8 00000011   EXCI 0x11
+504d00b9 00000000   DBG
+504d00ba 00000560   PC through ICD 0x0e
+504d00bb 00025d86   PC through ICD 0x15
+```
+
+This matches the public V100-SXM2 data point (Scottcjn, issue #353)
+exactly. So the in-INIT placement does **not** avoid the halt: it only hid
+it, because `pmu_level::interrupt_pass` samples PMC only and the
+transport's `interrupt_entry` is unset in this phase, so `io.halted()`
+never ran. The DEVICE group is the trigger on both boards.
+
+The PMU LS image is local: `gv100.fw` record 66 (`desc 0x114f6f8`, bundle
+`0x1143718`, tag `0x23`, 288,512 bytes decoded, raw DEFLATE). Envydis
+(`-m falcon -V fuc5 -b 0 -i`) disassembles it at base 0 (the reset stub is
+`mov $r0 0x5e00; mov $sp $r0; lcall 0x5e10`). At the reported PC:
+
+```
+00025d80: ld b8 $r9 D[$r12]
+00025d82: bra b8 $r9 0x2 e 0x25d9a
+00025d86: cmp b8 $r9 0x2
+00025d89: bra b 0x25da4
+...
+00025da4: exit
+```
+
+`exit` is the Falcon halt instruction. The routine exits when the state
+byte at `[$r12]` is not `2`; the `cmp` at 0x25d86 is the fall-through. This
+is a firmware-controlled fatal/exit path, not an instruction fault, and
+TRAP0 is how the halt is reported. The next target is the byte at `$r12`
+(which structure the parser is reading) and why the VOLT group leaves it
+other than 2. The magic/build handshake is not the gate: it was present
+(waited 0) and the build record was read.
+
+Cold power cycle required again (`414300ff dead0007`).
