@@ -166,3 +166,42 @@ opening GPU devices. The integrated driver at `09d2ec6f` built for Linux
 7.0.0-44-generic and passed the static gate. The unchanged Rust test
 sources passed 1286 tests, with 150 ignored. The USERD C fixture also
 passed after the final merge.
+
+## Cold-start VFIO comparison and model control
+
+P100 and P104 were tested separately in four VFIO guests using the same
+QEMU topology and kernel for each card. The NVIDIA control used 580.178.04.
+The nvdriver comparison used diagnostic source `e3e9d5c0`.
+
+| Card | NVIDIA control | nvdriver comparison |
+| --- | --- | --- |
+| Tesla P100 PCIe 16 GB | POST advanced from 0 to 2. CSTATUS advanced from 0 to 0x209. CUDA context, allocation, memset and 4096-byte readback passed. | POST and CSTATUS stayed at 0. No BAR1 USERD mapping was established. GPFIFO allocation returned RM status 0x56, and CUDA context creation returned 801. |
+| P104-100 8 GB | POST advanced from 0 to 2. CSTATUS advanced from 0 to 0x208. The same CUDA and readback checks passed. | The scratch preflight stopped before WPR when it read zero capacity. This run did not exercise the separate signed DEVINIT diagnostic. |
+
+After restoring NVIDIA, each card independently generated eight tokens
+from the same Stories15M Q4_0 GGUF with llama.cpp b12359. Both produced
+identical output and offloaded all seven layers. The first prompt
+evaluation took 24.4 s on P100 and 15.6 s on P104. A repeat gave
+122 ms and 110 ms. The acceptance script allows 50 s for completion and
+requires the expected PCI device, verified CUDA readback and cleanup,
+a nonzero final CUDA model allocation and 7/7 layer offload.
+
+## Validation of the updated source
+
+The source commit `b9ecb8f5` has the same Git tree as the tested local
+revision `d71b3799`. Its base is upstream `6a8a0bc`. The update adds GP100
+ROM parsing and a test-transport DEVINIT sequence, opt-in P104 VFIO
+diagnostics and a guest CUDA and model acceptance check.
+
+The test run passed 1,323 Rust tests with 151 ignored, seven standalone
+GP100 parser and sequence tests, and five acceptance tests including both
+NVIDIA stock model captures. The matching P104 ROM fixture passed on the
+prior integrated revision. The module built for Linux 7.0.0-44-generic
+and passed the static gate. IBT was disabled in that kernel configuration.
+The module SHA-256 was
+`9e7c690d62ec9cbfc19562772f5796acc13ba14583c57d34b4d1119fb6c246cf`.
+The module extracted from each prepared P104 guest archive matched it.
+
+The P104 signed DEVINIT attempt and CUDA context creation on nvdriver
+remain open hardware checks, along with nvdriver model inference on both
+cards. Both cards were restored to NVIDIA after the comparison.
