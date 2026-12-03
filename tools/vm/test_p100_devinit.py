@@ -16,6 +16,8 @@ INSPECT = ("inspect: error=0 state=1 io=0 consumed=0 phase=0 last_read=100ce0:00
 RUN = ("run: error=0 state=5 io=0 consumed=1 phase=9 last_read=100ce0:00000209 "
        "last_write=10a100 post=00000002 cstatus=00000209 memory_ready=1")
 AFTER = "after: boot0=130000a1 post=00000002 mailbox=00002000 pfb=00000209"
+PRE_ACR = ("pre-ACR checkpoint: boot0=130000a1 post=00000002 "
+           "cstatus=00000209 dma=absent runtime=blocked")
 
 
 class GuestTests(unittest.TestCase):
@@ -144,7 +146,7 @@ class GuestTests(unittest.TestCase):
 
     def test_handoff_mode_requires_prepared_private_owner(self):
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
-        self.results["run-once"] = (RUN, AFTER, handoff)
+        self.results["run-once"] = (RUN, AFTER, PRE_ACR, handoff)
         self.invoke("handoff-only")
         self.assertEqual(self.actions, [("load", self.module), ("write", "inspect"), ("write", "run-once")])
 
@@ -152,18 +154,44 @@ class GuestTests(unittest.TestCase):
         marker = "exact-handoff-marker"
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
         invalid = (
-            (RUN, AFTER), (RUN, handoff, AFTER), (RUN, AFTER, handoff, handoff),
-            (RUN, AFTER, handoff.replace(str(guest.HANDOFF_BYTES), "1")),
-            (RUN, AFTER, handoff.replace("runtime=blocked", "runtime=ready")),
+            (RUN, AFTER, handoff), (RUN, PRE_ACR, AFTER, handoff),
+            (RUN, AFTER, PRE_ACR, PRE_ACR, handoff),
+            (RUN, AFTER, PRE_ACR, handoff, handoff),
+            (RUN, AFTER, PRE_ACR.replace("post=00000002", "post=00000003"), handoff),
+            (RUN, AFTER, PRE_ACR, handoff.replace(str(guest.HANDOFF_BYTES), "1")),
+            (RUN, AFTER, PRE_ACR, handoff.replace("runtime=blocked", "runtime=ready")),
         )
         with contextlib.redirect_stdout(io.StringIO()):
             for records in invalid:
                 with self.subTest(records=records), self.assertRaises(guest.Unconfirmed):
                     log = "\n".join((marker, *(guest.PREFIX + line for line in records)))
                     guest.evidence(log, marker, "run", None, handoff=True)
-            log = "\n".join((marker, *(guest.PREFIX + line for line in (RUN, AFTER, handoff))))
+            log = "\n".join((marker, *(guest.PREFIX + line for line in
+                                           (RUN, AFTER, PRE_ACR, handoff))))
             with self.assertRaises(guest.Unconfirmed):
                 guest.evidence(log, marker, "run", None)
+
+    def test_handoff_pre_acr_must_be_fresh_after_marker(self):
+        marker = "fresh-pre-acr-marker"
+        handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
+        stale = "\n".join((guest.PREFIX + PRE_ACR, marker,
+                            *(guest.PREFIX + line for line in (RUN, AFTER, handoff))))
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(guest.Unconfirmed):
+            guest.evidence(stale, marker, "run", None, handoff=True)
+
+    def test_handoff_emits_verified_pre_acr_from_fresh_block(self):
+        marker = "fresh-positive-pre-acr-marker"
+        handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
+        log = "\n".join((marker, *(guest.PREFIX + line for line in
+                                       (RUN, AFTER, PRE_ACR, handoff))))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            guest.evidence(log, marker, "run", None, handoff=True)
+        self.assertIn(
+            f"P100_DEVINIT_HANDOFF bytes={guest.HANDOFF_BYTES} "
+            "pre_acr=verified runtime=blocked",
+            output.getvalue(),
+        )
 
     def test_p100_plan_attaches_only_host_p100_under_first_root_port(self):
         args = prepare.qemu_plan(self.root, Path("/usr/bin/qemu"), card="p100")
