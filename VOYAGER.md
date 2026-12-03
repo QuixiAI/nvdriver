@@ -116,6 +116,18 @@ Voyager deltas (this host, this fork):
   state, not into GV100 first-open; Phase 1 verifies the VBIOS curve and real
   temperatures before any fan patch is considered.
 
+## Window 2026-12-03b: volt_probe halts on a read-only VOLT GET
+
+`volt_probe=1` (unit `0x0e`, func 4, no group surface) halted the PMU before
+any reply: `CMDSTEP unit=0xe func=0x4 step=64 status=0xd6`, dump `EXCI=0x11`,
+`PC=0xf70`. The ACR unit (`0x0a`) had just serviced Falcon requests on the
+same transport, so the LPQ/envelope is fine; unit `0x0e` has no constructed
+object and the PMU faults on dispatch. Conclusion: the constructors and the
+`_nv053004rm` INIT client loop are mandatory; no direct-command shortcut
+exists. Teardown again raised `414300ff dead0007`, so GPU1 is left unbound
+and a cold power off is required. Dmesg:
+`/home/master/.cache/driver-qa/dmesg-20261203-voltprobe.log`.
+
 ## Window 2026-12-03: post-init INIT groups still refused (0xd6)
 
 The `552b20e0...` build (`init_groups=1`, `volt_groups=0`, three fixes) ran on

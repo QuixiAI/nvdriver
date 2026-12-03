@@ -500,3 +500,25 @@ refused regardless of timing; the OEM posts through the INIT client loop
 
 The teardown again raised `414300ff dead0007`; GPU1 was left unbound, no
 stock rebind, cold power off required.
+
+## 2026-12-03 volt_probe: unit 0x0e halts on a read-only command
+
+`volt_probe=1` issued `VOLT_RAIL_GET_VOLTAGE` (unit `0x0e`, func 4, no
+BOARDOBJGRP, no scratch) immediately after `wait_init`. The PMU halted before
+replying: `CMDSTEP unit=0xe func=0x4 step=64 status=0xd6` (`0x80|0x56` from
+the halt handler), dump `504d0063=0x200`, `EXCI=0x11`, `PC=0xf70`. The same
+transport had just serviced the ACR unit (`0x0a`) Falcon requests after
+`wait_init`, so the LPQ path and envelope are sound; unit `0x0e` itself has
+no constructed object, and the PMU takes an exception on dispatch.
+
+Conclusion: no direct PMU unit command can be used as a shortcut. The order
+is fixed by the OEM: the constructors (`_nv060941rm`/`_nv060968rm`/
+`_nv060945rm`, which call `_nv000275rm` and register the group at the
+super-surface offset `0x1e4b50`/`0x1e5770`/`0x1e5360` through
+`_nv017931rm`), the `+0x152` gate, and the `_nv053004rm` INIT client loop
+must exist before any VOLT RPC. The `+0x152` object graph is the gate, not a
+formality.
+
+Teardown again raised `41430076=1` + `414300ff dead0007`; GPU1 was left
+unbound (no stock rebind), the fork module removed cleanly. Cold power off
+required. Dmesg: `/home/master/.cache/driver-qa/dmesg-20261203-voltprobe.log`.
