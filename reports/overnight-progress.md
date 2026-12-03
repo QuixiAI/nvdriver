@@ -38,12 +38,21 @@ Done today:
   `upstream/pmu-fixes` (and the rest of the refs).
 - External `/v` access works under the redteam agent.
 
+## 21:55 UTC — THERM/CLK RPC builders
+
+- Added `pmu_therm_clk`: unit `0x14` funcs 6/0xa/4/0xb/2/5 and unit
+  `0x0d` func 0xa, with byte-exact tests. The CLK domain bytes 5/6 match
+  the trace's two #35/#36 commands.
+- Gate: **1334 tests / 0 failed**, module
+  `7b55cb60b9e7d918003ff009c72424f0129d3bf6424d4135025033b31f988b05`.
+- Still missing: THERM func 3 (#23), CLK func 0x0b (#258).
+
 ## Next
 
-1. Finish the `?` class-map entries (copy-out registrations whose class
-   byte is outside the 0x140 window).
-2. Keep the gate green; refresh the backup at 05:30.
-3. Morning #136 update.
+1. Locate THERM func 3 / CLK func 0x0b builders.
+2. Annotate the remaining copy-out class-map entries as inferred.
+3. Keep the gate green; refresh the backup at 05:30.
+4. Morning #136 update.
 
 ## Blockers
 
