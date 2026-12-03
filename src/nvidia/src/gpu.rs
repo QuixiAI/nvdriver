@@ -57,6 +57,7 @@ pub mod engine_set_tables;
 #[cfg(test)]
 mod fake_gsp;
 pub mod falcon_boot;
+pub mod falcon_bl_dmem;
 pub mod falcon_imem;
 pub mod falcon_ls_start;
 pub mod fan_cooler;

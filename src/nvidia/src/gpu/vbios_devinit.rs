@@ -986,17 +986,24 @@ pub fn pack_devinit_buffers(
 
 /// Exact `_nv000286rm` 0x54-byte `RM_FLCN_BL_DMEM_DESC` for PMU HS Devinit.
 pub fn build_pmu_bl_desc(packed: &PackedDevinit, code_dma: u64, data_dma: u64) -> [u8; 0x54] {
-    let mut desc = [0u8; 0x54];
-    desc[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
-    desc[0x24..0x2c].copy_from_slice(&code_dma.to_le_bytes());
-    desc[0x2c..0x30].copy_from_slice(&packed.non_sec_code_off.to_le_bytes());
-    desc[0x30..0x34].copy_from_slice(&packed.non_sec_code_size.to_le_bytes());
-    desc[0x34..0x38].copy_from_slice(&packed.sec_code_off.to_le_bytes());
-    desc[0x38..0x3c].copy_from_slice(&packed.sec_code_size.to_le_bytes());
-    desc[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes());
-    desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
-    desc[0x48..0x4c].copy_from_slice(&packed.data_buf_size.to_le_bytes());
-    desc
+    super::falcon_bl_dmem::Descriptor {
+        reserved: [0; 4],
+        signature: [0; 4],
+        context_dma: 4,
+        code_dma_base: code_dma,
+        layout: super::falcon_bl_dmem::ImageLayout {
+            non_secure_code_offset: packed.non_sec_code_off,
+            non_secure_code_size: packed.non_sec_code_size,
+            secure_code_offset: packed.sec_code_off,
+            secure_code_size: packed.sec_code_size,
+            code_entry_point: 0,
+            data_size: packed.data_buf_size,
+        },
+        data_dma_base: data_dma,
+        argc: 0,
+        argv: 0,
+    }
+    .serialize()
 }
 
 // ---------------------------------------------------------------------------
