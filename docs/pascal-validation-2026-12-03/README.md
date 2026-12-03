@@ -1372,3 +1372,40 @@ The module static check, 77/77 UVM bridge CRC comparisons, and
 six existing Rust telemetry tests passed. These checks cover
 compilation, ABI, and telemetry decoding. This update was not
 loaded on either physical GPU.
+
+### Physical P100 and P104 normal runtime on upstream b3d0011
+
+The integrated `3a192f26` source includes upstream `b3d0011`
+(PR #432), the typed GP100 descriptor fixture, and the EDU
+build corrections. The module was built with Rust 1.100.0.
+The compiled source passed 1,453 workspace tests with 156 ignored,
+including the four new descriptor tests and the upstream GP102
+copy-class tests. Static module checks and all 77 UVM bridge CRC
+comparisons passed. QEMU EDU passed with and without strict IOMMU.
+For each configuration MSI and INTx each completed 458 RMAPI assertions,
+including the new ZBC assertion. The validator's two negative tests
+passed after synchronizing its mutation with the exact assertion count.
+
+Each physical GPU was tested separately in a Q35 VFIO guest,
+using NVIDIA 580.178.04 userspace and the normal nvdriver runtime.
+A first pair of runs stopped at the harness checksum because a
+different CUDA smoke script was staged. The repeat used the
+script with the expected hash. The observations below are from
+the repeat.
+
+| Physical GPU | Last successful CUDA call | First CUDA failure | RM observation | Transfer / inference |
+| --- | --- | --- | --- | --- |
+| Tesla P100 PCIe 16 GB | `cuDeviceGet` | `cuDevicePrimaryCtxRetain = 801` | `RM_ALLOC 0xc06f = 0x56` | Neither reached |
+| P104-100 8 GB | `cuDeviceGet` | `cuDevicePrimaryCtxRetain = 801` | `RM_ALLOC 0xc06f = 0x56` | Neither reached |
+
+The later copy-engine class handling in #432 was not exercised
+by these runs. Each test returned both GPUs to NVIDIA 580.178.04.
+GDM, NVIDIA persistence and Nextcloud were active afterward,
+and the host boot ID did not change.
+
+Module SHA-256:
+`2f66db21f27d539d821653574732d902f12b09fc0cc135e50544f2aed78e46b4`.
+P100 serial SHA-256:
+`33bd6f5f1e3bd0be17815a8e6182c7398063fcf38faca6d5bd1682b7b52f516f`.
+P104 serial SHA-256:
+`6fd2bd817c51c806b07e591b6eba76a43442c4786ec87a68748471652f850a8d`.
