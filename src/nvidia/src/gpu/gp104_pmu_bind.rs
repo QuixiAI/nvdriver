@@ -3,7 +3,8 @@
 //! all mapped VRAM before entering. No Falcon start or detach is performed.
 
 use super::{
-    gp104_pmu, gp104_sec2_bound as sec2, pmu_bar2, pmu_ls_start as pmu, registers::RegisterIo,
+    gp104_pmu, gp104_sec2_bound as sec2, nvdec_hs_run as flcn, pmu_bar2, pmu_ls_start as pmu,
+    registers::RegisterIo,
 };
 use crate::{
     mmu::{bar2_setup::directory_pointer, ramin, vram::Range},
@@ -19,6 +20,8 @@ const FBQ_MAPPED: u64 = FBQ_BYTES.div_ceil(PAGE) * PAGE;
 const PMU_CTX_REQUEST: u32 = pmu::PMU_BASE + 0x54;
 const PMU_IRQ_STATUS: u32 = pmu::PMU_BASE + 0x08;
 const POLLS: usize = 1000;
+const CPUCTL_RESET_STATE: u32 = 0x20;
+const CPUCTL_HALTED_ALIAS: u32 = flcn::CPUCTL_HALTED | flcn::CPUCTL_ALIAS_EN;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Placement {
@@ -189,41 +192,64 @@ fn require(condition: bool) -> Result<(), NvStatus> {
     }
 }
 
-fn unbound(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+fn unbound(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     require(
         read(io, pmu::REG_10A050)? == 0
             && read(io, PMU_CTX_REQUEST)? == 0
-            && read(io, pmu::INSTANCE)? == 0
-            && read(io, PMU_IRQ_STATUS)? & pmu::IRQ_CONTEXT_SWITCH == 0,
-    )
+            && read(io, pmu::INSTANCE)? == 0,
+    )?;
+    let irq = read(io, PMU_IRQ_STATUS)?;
+    require(irq & pmu::IRQ_CONTEXT_SWITCH == 0)?;
+    Ok(irq)
 }
 
-fn stopped(io: &mut impl RegisterIo, after_reset: bool) -> Result<(), NvStatus> {
+fn stopped(io: &mut impl RegisterIo, allow_reset_state: bool) -> Result<(), NvStatus> {
     let control = read(io, pmu::CPUCTL)?;
     require(
-        (control == 0x10 || (after_reset && control == 0x20))
+        (control == flcn::CPUCTL_HALTED || (allow_reset_state && control == CPUCTL_RESET_STATE))
             && read(io, pmu::IDLESTATE)? & 0xffff == 0
             && read(io, pmu::DMACTL)? & 6 == 0,
     )
 }
 
-/// Read-only entry gate. The observed 0x20 state requires a fresh reset
-/// before it can count as stopped.
-pub fn inspect(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
-    unbound(io)?;
-    let control = read(io, pmu::CPUCTL)?;
-    require(
-        (control == 0x10 || control == 0x20)
-            && read(io, pmu::IDLESTATE)? & 0xffff == 0
-            && (control == 0x20 || read(io, pmu::DMACTL)? & 6 == 0),
-    )
-}
-
-fn reset(io: &mut impl RegisterIo, delay: &mut impl FnMut(u32)) -> Result<(), NvStatus> {
-    read(io, pmu::REG_1221FC)?;
+fn reset_ready(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     require(read(io, pmu::ENGINE_RESET_STATUS)? & 0x10 != 0)?;
     let saved = read(io, pmu::ENGINE_RESET)?;
     require(saved & 1 == 0)?;
+    Ok(saved)
+}
+
+fn admission(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    let irq = unbound(io)?;
+    let control = read(io, pmu::CPUCTL)?;
+    require(
+        matches!(control, flcn::CPUCTL_HALTED | CPUCTL_RESET_STATE | CPUCTL_HALTED_ALIAS)
+            && read(io, pmu::IDLESTATE)? & 0xffff == 0
+            && (control == CPUCTL_RESET_STATE || read(io, pmu::DMACTL)? & 6 == 0),
+    )?;
+    if control == CPUCTL_HALTED_ALIAS {
+        // The GP104 stock prestart read returned HALTED | ALIAS_EN.
+        // Our private bind requires an empty IRQ state and a fresh reset
+        // before it can use this entry state. Check readiness before staging.
+        require(irq == 0)?;
+        reset_ready(io)?;
+    }
+    Ok(control)
+}
+
+/// Read-only entry gate under the caller's private owner/POST/WPR proof.
+/// Admission of 0x20 or 0x50 still requires reset in bind().
+pub fn inspect(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    admission(io).map(|_| ())
+}
+
+fn reset(
+    io: &mut impl RegisterIo,
+    delay: &mut impl FnMut(u32),
+    allow_reset_state: bool,
+) -> Result<(), NvStatus> {
+    read(io, pmu::REG_1221FC)?;
+    let saved = reset_ready(io)?;
     io.write32(pmu::ENGINE_RESET, saved | 1)?;
     require(read(io, pmu::ENGINE_RESET)? == saved | 1)?;
     delay(10);
@@ -231,7 +257,10 @@ fn reset(io: &mut impl RegisterIo, delay: &mut impl FnMut(u32)) -> Result<(), Nv
     require(read(io, pmu::ENGINE_RESET)? == saved)?;
     for _ in 0..POLLS {
         if read(io, pmu::DMACTL)? & 6 == 0 {
-            return stopped(io, true);
+            require(read(io, pmu::ENGINE_RESET)? == saved)?;
+            // Archived GP104 reset produced plain HALTED. For the new alias
+            // case require that state and do not accept lingering ALIAS_EN.
+            return stopped(io, allow_reset_state);
         }
         delay(10);
     }
@@ -279,18 +308,19 @@ pub fn bind(
 ) -> Result<u32, Failure> {
     let mut stage = Stage::Admission;
     let result = (|| {
-        inspect(io)?;
-        let needs_reset = read(io, pmu::CPUCTL)? == 0x20;
-        if needs_reset {
+        let control = admission(io)?;
+        let allow_reset_state = control == CPUCTL_RESET_STATE;
+        if control != flcn::CPUCTL_HALTED {
             stage = Stage::Reset;
-            reset(io, &mut delay)?;
+            reset(io, &mut delay, allow_reset_state)?;
+        } else {
+            stopped(io, false)?;
         }
-        stopped(io, needs_reset)?;
         unbound(io)?;
         stage = Stage::Flush;
         sec2::flush(io, placement.root(), &mut || delay(1))?;
         unbound(io)?;
-        stopped(io, needs_reset)?;
+        stopped(io, allow_reset_state)?;
         stage = Stage::Bind;
         let word = placement.instance();
         bind_idle(io, word, &mut delay)?;
@@ -303,7 +333,7 @@ pub fn bind(
                 && read(io, pmu::ITFEN)? & 1 != 0
                 && read(io, pmu::DEBUG1)? & 0x1_0000 != 0,
         )?;
-        stopped(io, needs_reset)?;
+        stopped(io, allow_reset_state)?;
         Ok(word)
     })();
     result.map_err(|status| Failure { stage, status })

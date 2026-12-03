@@ -100,6 +100,8 @@ struct Device {
     writes: Vec<(u32, u32)>,
     no_ack: bool,
     fail_write: Option<u32>,
+    reset_release: Option<(u32, u32)>,
+    ignored_reset_write: Option<bool>,
 }
 
 impl Device {
@@ -114,7 +116,16 @@ impl Device {
             writes: Vec::new(),
             no_ack: false,
             fail_write: None,
+            reset_release: None,
+            ignored_reset_write: None,
         }
+    }
+
+    fn halted_alias() -> Self {
+        let mut io = Self::new();
+        io.regs.insert(pmu::CPUCTL, CPUCTL_HALTED_ALIAS);
+        io.regs.insert(pmu::DMACTL, 1);
+        io
     }
 }
 
@@ -127,6 +138,18 @@ impl RegisterIo for Device {
         self.writes.push((offset, value));
         if offset == 0x70000 {
             return Ok(());
+        }
+        if offset == pmu::ENGINE_RESET {
+            let asserted = value & 1 != 0;
+            if self.ignored_reset_write == Some(asserted) {
+                return Ok(());
+            }
+            if !asserted {
+                if let Some((control, dma)) = self.reset_release {
+                    self.regs.insert(pmu::CPUCTL, control);
+                    self.regs.insert(pmu::DMACTL, dma);
+                }
+            }
         }
         self.regs.insert(offset, value);
         if offset == pmu::INSTANCE && !self.no_ack {
@@ -203,4 +226,75 @@ fn foreign_stale_and_partial_bind_never_produce_a_receipt() {
         bind(&mut io, place, |_| {}).unwrap_err().stage,
         Stage::Admission
     );
+}
+
+
+#[test]
+fn halted_alias_requires_a_fresh_reset_before_flush_or_bind() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    let mut io = Device::halted_alias();
+    io.reset_release = Some((flcn::CPUCTL_HALTED, 1));
+    io.regs.insert(pmu::ENGINE_RESET, 0x100);
+    assert_eq!(inspect(&mut io), Ok(()));
+    assert!(io.writes.is_empty());
+    assert_eq!(bind(&mut io, place, |_| {}), Ok(place.instance()));
+    assert_eq!(
+        &io.writes[..2],
+        &[(pmu::ENGINE_RESET, 0x101), (pmu::ENGINE_RESET, 0x100)]
+    );
+    assert_eq!(io.regs[&pmu::CPUCTL], flcn::CPUCTL_HALTED);
+    assert!(!io
+        .writes
+        .iter()
+        .any(|&(reg, _)| [pmu::CPUCTL, pmu::CPUCTL_ALIAS, pmu::BOOTVEC, pmu::DMEMC, pmu::DMEMD]
+            .contains(&reg)));
+}
+
+#[test]
+fn halted_alias_rejects_unproven_admission_without_writes() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    for (reg, value) in [
+        (pmu::CPUCTL, CPUCTL_HALTED_ALIAS | flcn::CPUCTL_STARTCPU),
+        (pmu::CPUCTL, 0xffff_ffff),
+        (pmu::REG_10A050, place.instance()),
+        (PMU_CTX_REQUEST, place.instance()),
+        (pmu::INSTANCE, place.instance()),
+        (PMU_IRQ_STATUS, pmu::IRQ_CONTEXT_SWITCH),
+        (PMU_IRQ_STATUS, 0x10),
+        (pmu::IDLESTATE, 1),
+        (pmu::DMACTL, 3),
+        (pmu::DMACTL, 5),
+        (pmu::DMACTL, 0xbadf_1301),
+        (pmu::ENGINE_RESET_STATUS, 0),
+        (pmu::ENGINE_RESET, 1),
+    ] {
+        let mut io = Device::halted_alias();
+        io.regs.insert(reg, value);
+        assert!(inspect(&mut io).is_err());
+        assert_eq!(bind(&mut io, place, |_| {}).unwrap_err().stage, Stage::Admission);
+        assert!(io.writes.is_empty(), "unexpected write for {reg:#x}={value:#x}");
+    }
+}
+
+#[test]
+fn halted_alias_requires_reset_readbacks_scrub_completion_and_plain_halt() {
+    let place = Placement::from_reservation(RESERVATION).unwrap();
+    for (release, ignored_reset_write, status) in [
+        (None, Some(true), pmu::INVALID_STATE),
+        (None, Some(false), pmu::INVALID_STATE),
+        (Some((CPUCTL_HALTED_ALIAS, 1)), None, pmu::INVALID_STATE),
+        (Some((CPUCTL_RESET_STATE, 1)), None, pmu::INVALID_STATE),
+        (Some((flcn::CPUCTL_HALTED, 7)), None, pmu::TIMEOUT),
+    ] {
+        let mut io = Device::halted_alias();
+        io.reset_release = release;
+        io.ignored_reset_write = ignored_reset_write;
+        let mut waited = 0;
+        assert_eq!(
+            bind(&mut io, place, |us| waited += us),
+            Err(Failure { stage: Stage::Reset, status })
+        );
+        assert!(waited <= 10 * (POLLS as u32 + 1));
+        assert!(io.writes.iter().all(|&(reg, _)| reg == pmu::ENGINE_RESET));
+    }
 }
