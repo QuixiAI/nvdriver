@@ -1409,3 +1409,29 @@ P100 serial SHA-256:
 `33bd6f5f1e3bd0be17815a8e6182c7398063fcf38faca6d5bd1682b7b52f516f`.
 P104 serial SHA-256:
 `6fd2bd817c51c806b07e591b6eba76a43442c4786ec87a68748471652f850a8d`.
+
+### Sync d2c0116 and repeat the physical Pascal tests
+
+Merge `7ec91bb5` includes the upstream Xavier GV11B changes
+from #437 and #443. The pinned Rust build passed 1,458 workspace
+tests, with 156 ignored. Static module checks and all 77 UVM
+bridge CRCs passed.
+
+The exact module was then tested on the physical P100 and P104,
+one GPU per Q35 VFIO guest, with 580.178.04 userspace. Both
+passed enumeration. Both returned 801 from
+`cuDevicePrimaryCtxRetain` and logged `RM_ALLOC 0xc06f = 0x56`.
+The late CSTATUS sample was zero (`4c47007c=0`). The capacity
+receipt recorded a readable register with no accepted VRAM
+size (`4c470077=2`, `4c470078=0`). The USERD lookup receipt
+(`4c470079=1`) records the absent BAR1 USERD binding immediately
+before the allocation refusal. The data transfer and model stages
+were not reached. Both cards returned to the NVIDIA driver
+without a host reboot.
+
+Module SHA-256:
+`92732727f9bd96b7ba846ed3ba872020aad7a326e3f95fb06183539a64b20181`.
+P100 serial SHA-256:
+`6a5258c4bf728bb26418256590ac330afa3a655a03758752f61cd107e0636f2f`.
+P104 serial SHA-256:
+`2ab5be32e76490ffa331f19bec2f88c905631653cd5c350cf0c86a102927d924`.
