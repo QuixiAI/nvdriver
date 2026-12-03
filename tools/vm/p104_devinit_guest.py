@@ -14,12 +14,13 @@ BDF = "0000:03:00.0"
 PCI_IDS = ("0x10de", "0x1b87", "0x10de", "0x1237")
 DRIVER = "nvidia_rs_gp104_cold"
 MODES = ("inspect", "run-once", "stage-only")
-STAGE_RESULT = "P104_SAME_OWNER_RESULT stage-only POST-only"
+STAGE_RESULT = "P104_SAME_OWNER_RESULT stage-only private-owner"
 STAGE_TERMINAL = re.compile(
     rf"nvidia_rs {re.escape(BDF)}: same-owner DEVINIT "
     r"stage=5 rc=-95 owner=3 phase=17 consumed=1 core_error=0 io=0 "
     r"last_write=([0-9a-f]{6}) fb=00000208 sample=1 pci_quiet=1 "
-    r"post=00000002 cstatus=00000208 mailbox=([0-9a-f]{8}) runtime=blocked"
+    r"post=00000002 cstatus=00000208 mailbox=([0-9a-f]{8}) "
+    r"private_generation=([1-9][0-9]{0,19}) acr=scratch-unregistered runtime=blocked"
 )
 
 PREFIX = f"{DRIVER} {BDF}: cold DEVINIT "
@@ -127,8 +128,10 @@ def validate_stage_log(log, token):
         raise AttemptUnconfirmed("stage-only: stale, missing, or duplicate marker/terminal record")
     match = STAGE_TERMINAL.fullmatch(records[0][1])
     if not match:
-        raise AttemptUnconfirmed("stage-only: terminal record did not confirm the POST-only stop")
-    write, mailbox = match.groups()
+        raise AttemptUnconfirmed("stage-only: terminal record did not confirm private ownership after POST")
+    write, mailbox, generation = match.groups()
+    if int(generation) > (1 << 64) - 1:
+        raise AttemptUnconfirmed("stage-only: private generation exceeds u64")
     if write == "000000" or mailbox == "ffffffff" or mailbox.startswith("bad") or not int(mailbox, 16) & 0x2000:
         raise AttemptUnconfirmed("stage-only: missing write or invalid mailbox completion")
     print(f"P104_SAME_OWNER_LOG {records[0][1]}", flush=True)

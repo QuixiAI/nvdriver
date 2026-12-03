@@ -145,7 +145,8 @@ class StageOnlyTests(unittest.TestCase):
     terminal = (
         "nvidia_rs 0000:03:00.0: same-owner DEVINIT stage=5 rc=-95 owner=3 phase=17 "
         "consumed=1 core_error=0 io=0 last_write=10a100 fb=00000208 sample=1 "
-        "pci_quiet=1 post=00000002 cstatus=00000208 mailbox=00002000 runtime=blocked"
+        "pci_quiet=1 post=00000002 cstatus=00000208 mailbox=00002000 "
+        "private_generation=4 acr=scratch-unregistered runtime=blocked"
     )
 
     def setUp(self):
@@ -187,11 +188,11 @@ class StageOnlyTests(unittest.TestCase):
             lambda: "\n".join(self.logs), expected_sha256=self.digest, root=self.root,
         )
 
-    def test_post_only(self):
+    def test_private_owner_after_post(self):
         self.stage()
         self.assertEqual(self.loads, 1)
 
-    def test_guest_cli_uses_only_same_owner_opt_in_and_post_only_verdict(self):
+    def test_guest_cli_uses_only_same_owner_opt_in_and_private_owner_verdict(self):
         def run(mode, dev, module, cmdline, load, *_args, **kwargs):
             self.assertEqual(mode, "stage-only")
             self.assertEqual(kwargs["expected_sha256"], self.digest)
@@ -245,9 +246,16 @@ class StageOnlyTests(unittest.TestCase):
     def test_terminal_rejects_wrong_fields_and_order(self):
         token = "stage-marker"
         for field in ("stage=5", "rc=-95", "post=00000002", "cstatus=00000208",
-                      "sample=1", "pci_quiet=1", "runtime=blocked"):
+                      "sample=1", "pci_quiet=1", "acr=scratch-unregistered", "runtime=blocked"):
             with self.subTest(field=field), self.assertRaises(guest.AttemptUnconfirmed):
                 guest.validate_stage_log(token + "\n" + self.terminal.replace(field, field + "0"), token)
+        for generation in ("0", "04", str(1 << 64)):
+            with self.subTest(generation=generation), self.assertRaises(guest.AttemptUnconfirmed):
+                record = self.terminal.replace("private_generation=4", f"private_generation={generation}")
+                guest.validate_stage_log(token + "\n" + record, token)
+        with self.assertRaises(guest.AttemptUnconfirmed):
+            record = self.terminal.replace("private_generation=4 acr=scratch-unregistered ", "")
+            guest.validate_stage_log(token + "\n" + record, token)
         for mailbox in ("00000000", "ffffffff", "bad02000"):
             with self.subTest(mailbox=mailbox), self.assertRaises(guest.AttemptUnconfirmed):
                 guest.validate_stage_log(token + "\n" + self.terminal.replace("00002000", mailbox), token)
@@ -257,7 +265,7 @@ class StageOnlyTests(unittest.TestCase):
             with self.subTest(messages=messages), self.assertRaises(guest.AttemptUnconfirmed):
                 guest.validate_stage_log("\n".join(messages), token)
 
-    def test_launcher_accepts_only_the_separate_post_only_verdict(self):
+    def test_launcher_accepts_only_the_separate_private_owner_verdict(self):
         for message, expected in ((guest.STAGE_RESULT, 0),
                                   ("P104_DEVINIT_RESULT stage-only ok", 2),
                                   (guest.STAGE_RESULT + "\n" + guest.STAGE_RESULT, 2)):
