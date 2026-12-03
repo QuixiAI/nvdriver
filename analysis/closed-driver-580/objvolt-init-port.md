@@ -900,3 +900,18 @@ needed: next post groups 1-7 as the VFE/PMGR prerequisite and skip 8-9
 (new `v100_pmu_groups=7` limit), then the three VOLT groups. If VOLT is
 accepted, the remaining PWR_DEVICE generator bug is a #136 power issue,
 not a voltage blocker.
+
+## Window 7: groups 1-7 accepted, VOLT still exits; the 0x02 type byte
+
+With `v100_pmu_groups=7` the seven VFE/PMGR prerequisite groups all
+returned status 0 (CPUCTL `0x60`), then the first VOLT DEVICE post still
+exited at the same `0x560`/`0x25d86` check (EXCI `0x11`). So the VFE/PMGR
+groups are necessary but not sufficient: the byte the VOLT handler tests
+against `2` is part of the VOLT object itself.
+
+The VBIOS P[27] entry used by the device writer begins `02 00 80 00 ...`
+(`VbiosVoltConfig::gv100_v100_pcie` comment), and `_nv018078rm` copies
+the entry's super.type from the VBIOS object, not a `0x03` constant.
+`write_volt_device_pwm_entry` hardcodes `buf[0] = 0x03`. The firmware
+check at 0x25d80 is `byte == 2 -> continue, else exit`; changing the
+device super.type to `0x02` is the next one-byte test.
