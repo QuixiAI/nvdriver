@@ -216,45 +216,53 @@ pub fn write_volt_device_grp_hdr(buf: &mut [u8; VOLT_DEVICE_HDR_BYTES], obj_mask
 }
 
 /// The active V/F entry (`BIT 'P'` P[27], `2b1w5d`) that fills the VBIOS
-/// object fields `+0x872..+0x91c` (`_nv000275rm`, PROM `0x588b` on
+/// object fields `+0x874..+0x91c` (`_nv000275rm`, PROM `0x588b` on
 /// 88.00.48.00.02). `_nv060673rm`/`_nv016574rm` copy those fields into the
 /// PWM device entry.
+///
+/// Stock layout (580.178.04, `_nv016574rm` assembly at `0x6b4291b`):
+/// `entry[0x08]=vb+0x874`, `[0x0c]=vb+0x878`, `[0x10]=vb+0x87c`,
+/// `[0x14]=vb+0x900`, `[0x18]=vb+0x904`, `[0x1c]=vb+0x908`,
+/// `[0x20]=vb+0x90c`, `[0x24]=vb+0x910`, `[0x28]=vb+0x914`,
+/// `[0x2c]=vb+0x918`, `[0x30]=vb+0x91c`; `+0` is the board-object
+/// `super.type` (mapped to 3). Issue #136 read-back of a stock surface
+/// gives the same map: `03 .. 80, 300000, 1300000, 6250, 0, 160,
+/// 300000, 1000000, 4, ff, ffffffff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltConfig {
     pub min_uv: u32,
     pub max_uv: u32,
-    pub delay: u32,
+    pub base_uv: u32,
+    pub range_uv: u32,
+    pub pwm_period: u32,
+    pub pwm_raw: u8,
     pub source: u8,
-    pub step_uv: u32,
-    pub offset_low: u8,
-    pub span_uv: u32,
-    pub sign: u8,
-    pub ramp0: u32,
-    pub ramp1: u32,
-    pub tail: u8,
+    pub device_type: u32,
 }
 
 impl VbiosVoltConfig {
     /// The single active entry of the V100-PCIE-32GB 88.00.48.00.02 V/F table
-    /// (PROM `0x588b`: `02 00 80 00 b8 4c 0a ff e0 93 04 00 20 d6 13 00`).
+    /// (PROM `0x588b`: `02 00 80 00 b8 4c 0a ff e0 93 04 00 20 d6 13 00
+    /// e0 93 04 01 40 42 0f 00`).
     pub const fn gv100_v100_pcie() -> Self {
         Self {
             min_uv: 300_000,
             max_uv: 1_300_000,
-            delay: 128,
-            source: 184,
-            step_uv: 10_000,
-            offset_low: 0xe0,
-            span_uv: 1_000_000,
-            sign: 1,
-            ramp0: 0x0403_0201,
-            ramp1: 0x0007_0605,
-            tail: 0,
+            base_uv: 300_000,
+            range_uv: 1_000_000,
+            pwm_period: 160,
+            pwm_raw: 0x80,
+            source: 0xff,
+            device_type: 4,
         }
     }
 
     /// Parse the first active entry of a P[27] table (header
     /// `tag/header_size/entry_size/count`, 24-byte `2b1w5d` entries).
+    ///
+    /// `d1`/`d2` are the V/F minimum/maximum, `d3` the PWM base, `d4` the
+    /// span (all 24-bit). `d0 >> 24` is the source byte the stock entry
+    /// carries at `+0x2c`; entry byte 2 is the raw PWM field at `+0x08`.
     pub fn parse_vbios(table: &[u8]) -> Option<Self> {
         if table.len() < 4 {
             return None;
@@ -276,22 +284,20 @@ impl VbiosVoltConfig {
             let d2 = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
             let d3 = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
             let d4 = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]);
-            let base = pack24(d3);
-            let span = pack24(d4);
             return Some(Self {
                 min_uv: d1 & 0x00ff_ffff,
                 max_uv: d2 & 0x00ff_ffff,
-                delay: u32::from(u16::from_le_bytes([entry[2], entry[3]])),
-                source: (d0 & 0xff) as u8,
-                step_uv: 10_000,
-                offset_low: (base & 0xff) as u8,
-                span_uv: span,
-                // `pack24` never sets bit 31, so the OEM's sign is 1 for any
-                // non-zero span and 0 for zero.
-                sign: if span == 0 { 0 } else { 1 },
-                ramp0: 0x0403_0201,
-                ramp1: 0x0007_0605,
-                tail: 0,
+                base_uv: d3 & 0x00ff_ffff,
+                range_uv: d4 & 0x00ff_ffff,
+                // The VID DAC has 160 steps per volt; the stock entry's
+                // `+0x1c` is 0xa0 and its `+0x14` is range/160.
+                pwm_period: 160,
+                pwm_raw: entry[2],
+                source: entry[7],
+                // Stock maps the VBIOS device to the PWM board-object type 4
+                // (`_nv000275rm` stores it at object +0x914; the PMU handler
+                // accepts 2/4/5 and exits on <2).
+                device_type: 4,
             });
         }
         None
@@ -299,13 +305,14 @@ impl VbiosVoltConfig {
 }
 
 /// `_nv000275rm`'s 23-bit field: `(((x << 10) as i32 >> 31) << 22) | (x & 0xffffff)`.
+#[allow(dead_code)]
 const fn pack24(value: u32) -> u32 {
     let sign = ((value << 10) as i32 >> 31) as u32;
     (sign << 22) | (value & 0x00ff_ffff)
 }
 
-/// Serializes GV100 `RM_PMU_VOLT_VOLT_DEVICE_PWM_BOARDOBJ_SET` (`0x40` bytes,
-/// `_nv060673rm` + `_nv016574rm`; the offsets are their dword/byte copies).
+/// Serializes the GV100 stock `VOLT_DEVICE` PWM entry (`0x40` bytes) exactly
+/// as `_nv060673rm` + `_nv016574rm` do for this board's P[27] V/F entry.
 pub fn write_volt_device_pwm_entry(
     buf: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
     config: &VbiosVoltConfig,
@@ -314,34 +321,31 @@ pub fn write_volt_device_pwm_entry(
     for b in buf.iter_mut() {
         *b = core::hint::black_box(zero);
     }
-    // The VBIOS P[27] entry this writer serializes begins `02 00 80 00 ...`
-    // and `_nv018078rm` copies the object's super.type from the VBIOS, not a
-    // 0x03 constant. The PMU handler at 0x25d80 continues only when this byte
-    // is 2 (it executes `exit` otherwise).
-    buf[0x00] = 0x02; // super.type = VOLT_DEVICE_TYPE_PWM (VBIOS byte)
-    buf[0x01] = 0x01; // VBIOS[0x00]
-    buf[0x02] = 0x01; // VBIOS[0x58]
-    buf[0x03] = 0xff; // VBIOS[0x59] = d0 >> 24
-    buf[0x04] = 0x01; // VBIOS[0x872]
-    let fields = [
-        (0x08usize, config.min_uv),
-        (0x0c, config.max_uv),
-        (0x10, config.delay),
-        (0x14, u32::from(config.source)),
-        (0x18, config.step_uv),
-        (0x20, config.span_uv),
-        (0x28, config.ramp0),
-        (0x2c, config.ramp1),
-    ];
-    for (offset, value) in fields {
+    // `_nv018078rm` copies the board object's super.type (3), not the VBIOS
+    // entry's type (2).
+    buf[0x00] = 0x03;
+    buf[0x08] = core::hint::black_box(config.pwm_raw); // vb+0x874
+    let mut put = |offset: usize, value: u32| {
         let bytes = value.to_le_bytes();
         for j in 0..4 {
             buf[offset + j] = core::hint::black_box(bytes[j]);
         }
-    }
-    buf[0x1c] = config.offset_low; // VBIOS[0x908] byte
-    buf[0x24] = config.sign; // VBIOS[0x910]
-    buf[0x30] = config.tail; // VBIOS[0x91c]
+    };
+    put(0x0c, config.min_uv); // vb+0x878
+    put(0x10, config.max_uv); // vb+0x87c
+    let step = if config.pwm_period == 0 {
+        0
+    } else {
+        config.range_uv / config.pwm_period
+    };
+    put(0x14, step); // vb+0x900
+    put(0x18, 0); // vb+0x904
+    put(0x1c, config.pwm_period); // vb+0x908
+    put(0x20, config.base_uv); // vb+0x90c
+    put(0x24, config.range_uv); // vb+0x910
+    put(0x28, config.device_type); // vb+0x914: PMU dispatch byte
+    put(0x2c, u32::from(config.source)); // vb+0x918
+    put(0x30, 0xffff_ffff); // vb+0x91c
 }
 
 /// Serializes the GV100 `VOLT_RAIL` BOARDOBJGRP header (`0x20` bytes, `_nv060777rm` `0x6b3c750`).
@@ -363,34 +367,37 @@ pub fn write_volt_rail_grp_hdr(
     }
 }
 
-/// Serializes GV100 `RM_PMU_VOLT_VOLT_RAIL_BOARDOBJ_SET` (`0x50` bytes,
-/// `_nv060766rm` + `_nv060764rm`) for rail 0 (`LOGIC`).
-pub fn write_volt_rail_logic_entry(buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES], boot_uv: u32) {
+/// Serializes the GV100 stock `VOLT_RAIL` LOGIC entry (`0x50` bytes).
+///
+/// Stock surface (issue #136 read-back, SXM2-16GB 88.00.4F.00.09): entry
+/// type 2 at `+0`, then `ff ff 02 00` at `+0x08`, `03 00` at `+0x0c`,
+/// `ff ff` at `+0x0e`, `ff 01` at `+0x12`, `01` at `+0x18`, `bf` at
+/// `+0x1c`, `01` at `+0x3d`, `ff ff ff ff` at `+0x46`; the boot-voltage
+/// slots our old writer filled (`+0x04`, `+0x28`) are zero in stock before
+/// `VOLT_LOAD`.
+pub fn write_volt_rail_logic_entry(buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES], _boot_uv: u32) {
     let zero = core::hint::black_box(0u8);
     for b in buf.iter_mut() {
         *b = core::hint::black_box(zero);
     }
-    buf[0x00] = 0x01; // super.type = VOLT_RAIL_3X
-    let boot_b = boot_uv.to_le_bytes();
-    let mask_b = 1u32.to_le_bytes();
-    for j in 0..4 {
-        buf[0x04 + j] = core::hint::black_box(boot_b[j]);
-        buf[0x1c + j] = core::hint::black_box(mask_b[j]);
-        buf[0x28 + j] = core::hint::black_box(boot_b[j]);
+    // The PMU's per-entry dispatch accepts type 2 (the `== 2` path).
+    buf[0x00] = 0x02;
+    // Equation indices: 0xffff (INVALID) at +0x08, then the two perf-equation
+    // slots (+0x0a = 2, +0x0c = 3) and the VFE/domain bytes.
+    buf[0x08] = 0xff;
+    buf[0x09] = 0xff;
+    buf[0x0a] = 0x02;
+    buf[0x0c] = 0x03;
+    buf[0x0e] = 0xff;
+    buf[0x0f] = 0xff;
+    buf[0x12] = 0xff;
+    buf[0x13] = 0x01;
+    buf[0x18] = 0x01;
+    buf[0x1c] = 0xbf;
+    buf[0x3d] = 0x01;
+    for b in &mut buf[0x46..0x4a] {
+        *b = core::hint::black_box(0xffu8);
     }
-    // Unused VFE / PWR equation indices = 0xffff / 0xff (INVALID).
-    for off in [0x08usize, 0x0a, 0x0c, 0x12, 0x14, 0x18, 0x40] {
-        buf[off] = 0xff;
-        buf[off + 1] = 0xff;
-    }
-    buf[0x0e] = 0x00; // voltDevIdxDefault = 0
-    buf[0x0f] = 0xff; // voltDevIdxIpcVmin = INVALID
-    buf[0x10] = 0x00; // voltDevIdxBoot = 0
-    buf[0x16] = 0xff; // pwrEquIdx = INVALID
-    buf[0x1a] = 0xff; // leakagePwrEquIdx = INVALID
-    buf[0x32] = 0x01; // voltDomain = LOGIC
-    buf[0x33] = 0x00; // voltDevIdx = 0
-    buf[0x42] = 0xff; // unused
 }
 
 /// Serializes the GV100 `VOLT_POLICY` BOARDOBJGRP header (`0x10` bytes, `_nv016606rm`).
@@ -408,16 +415,21 @@ pub fn write_volt_policy_grp_hdr(
     buf[0x0c] = perf_core_vf_seq_policy_idx;
 }
 
-/// Serializes GV100 `RM_PMU_VOLT_VOLT_POLICY_SINGLE_RAIL_BOARDOBJ_SET` (`0x20` bytes,
-/// `_nv060720rm` + `_nv060718rm`).
-pub fn write_volt_policy_single_rail_entry(buf: &mut [u8; VOLT_POLICY_ENTRY_BYTES], rail_idx: u8) {
+/// Serializes the GV100 stock `VOLT_POLICY` SINGLE_RAIL entry (`0x20` bytes).
+///
+/// Stock surface (issue #136 read-back): super.type 4 at `+0`, `0xc8` at
+/// `+0x08` and 50000 at `+0x10`; the single rail index is 0. Type 4 is
+/// the value the PMU's per-entry dispatch accepts.
+pub fn write_volt_policy_single_rail_entry(buf: &mut [u8; VOLT_POLICY_ENTRY_BYTES], _rail_idx: u8) {
     let zero = core::hint::black_box(0u8);
     for b in buf.iter_mut() {
         *b = core::hint::black_box(zero);
     }
-    buf[0x00] = 0x01; // super.type = VOLT_POLICY_TYPE_SINGLE_RAIL
-    buf[0x01] = 0x01; // type = VOLT_POLICY_TYPE_SINGLE_RAIL
-    buf[0x04] = rail_idx;
+    buf[0x00] = 0x04;
+    buf[0x08] = 0xc8;
+    let value = 50_000u16.to_le_bytes();
+    buf[0x10] = value[0];
+    buf[0x11] = value[1];
 }
 
 /// Builds a `RM_PMU_UNIT_VOLT` `BOARDOBJ_GRP_CMD` RPC (`_nv012207rm`, `0x14` bytes).
@@ -710,51 +722,59 @@ mod tests {
         assert_eq!(config, VbiosVoltConfig::gv100_v100_pcie());
         assert_eq!(config.min_uv, 300_000);
         assert_eq!(config.max_uv, 1_300_000);
-        assert_eq!(config.source, 184);
-        assert_eq!(config.span_uv, 1_000_000);
-        assert_eq!(config.offset_low, 0xe0);
+        assert_eq!(config.base_uv, 300_000);
+        assert_eq!(config.range_uv, 1_000_000);
+        assert_eq!(config.pwm_raw, 0x80);
+        assert_eq!(config.source, 0xff);
+        assert_eq!(config.pwm_period, 160);
+        assert_eq!(config.device_type, 4);
     }
 
     #[test]
-    fn volt_device_entry_matches_the_board_vf_table() {
+    fn volt_device_entry_matches_the_stock_surface() {
+        // Issue #136 stock read-back (SXM2-16GB, same P[27] entry shape):
+        // 03 .. 80, 300000, 1300000, 6250, 0, 160, 300000, 1000000, 4, ff,
+        // ffffffff. This is the exact entry the PMU parses; its +0x28 byte
+        // (4) is the device type the ucode dispatches on.
         let mut entry = [0u8; VOLT_DEVICE_ENTRY_BYTES];
         write_volt_device_pwm_entry(&mut entry, &VbiosVoltConfig::gv100_v100_pcie());
-        assert_eq!(entry[0..5], [0x02, 0x01, 0x01, 0xff, 0x01]);
+        assert_eq!(entry[0], 0x03);
+        assert_eq!(entry[0x01..0x08], [0u8; 7]);
+        assert_eq!(entry[0x08], 0x80);
         assert_eq!(
-            u32::from_le_bytes(entry[0x08..0x0c].try_into().unwrap()),
+            u32::from_le_bytes(entry[0x0c..0x10].try_into().unwrap()),
             300_000
         );
         assert_eq!(
-            u32::from_le_bytes(entry[0x0c..0x10].try_into().unwrap()),
+            u32::from_le_bytes(entry[0x10..0x14].try_into().unwrap()),
             1_300_000
         );
         assert_eq!(
-            u32::from_le_bytes(entry[0x10..0x14].try_into().unwrap()),
-            128
-        );
-        assert_eq!(
             u32::from_le_bytes(entry[0x14..0x18].try_into().unwrap()),
-            184
+            6_250
         );
+        assert_eq!(u32::from_le_bytes(entry[0x18..0x1c].try_into().unwrap()), 0);
         assert_eq!(
-            u32::from_le_bytes(entry[0x18..0x1c].try_into().unwrap()),
-            10_000
+            u32::from_le_bytes(entry[0x1c..0x20].try_into().unwrap()),
+            160
         );
-        assert_eq!(entry[0x1c], 0xe0);
         assert_eq!(
             u32::from_le_bytes(entry[0x20..0x24].try_into().unwrap()),
+            300_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(entry[0x24..0x28].try_into().unwrap()),
             1_000_000
         );
-        assert_eq!(entry[0x24], 1);
-        assert_eq!(
-            u32::from_le_bytes(entry[0x28..0x2c].try_into().unwrap()),
-            0x0403_0201
-        );
+        assert_eq!(u32::from_le_bytes(entry[0x28..0x2c].try_into().unwrap()), 4);
         assert_eq!(
             u32::from_le_bytes(entry[0x2c..0x30].try_into().unwrap()),
-            0x0007_0605
+            0xff
         );
-        assert_eq!(entry[0x30], 0);
+        assert_eq!(
+            u32::from_le_bytes(entry[0x30..0x34].try_into().unwrap()),
+            0xffff_ffff
+        );
     }
 
     #[test]
