@@ -1969,7 +1969,11 @@ impl LiveEngine {
         self.flush_bus();
         // Invalidate BAR1 MMU TLB (VID_MEM PDB aperture = 0, INVALIDATE_ENTRIES = 0x8000_00c5).
         for _ in 0..10_000 {
-            if self.rd32(0x10_0c80) & 0x00ff_0000 != 0 {
+            let v = self.rd32(0x10_0c80);
+            if v == u32::MAX {
+                return;
+            }
+            if v & 0x00ff_0000 != 0 {
                 break;
             }
         }
@@ -1977,7 +1981,11 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_UPPER_REG, ((pde3 >> 40) & 0xf_ffff) as u32);
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
         for _ in 0..10_000 {
-            if self.rd32(0x10_0c80) & 0x8000 != 0 {
+            let v = self.rd32(0x10_0c80);
+            if v == u32::MAX {
+                return;
+            }
+            if v & 0x8000 != 0 {
                 break;
             }
         }
@@ -2797,7 +2805,11 @@ impl LiveEngine {
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
         for _ in 0..10_000 {
-            if self.rd32(0x10_0c80) & 0x00ff_0000 != 0 {
+            let v = self.rd32(0x10_0c80);
+            if v == u32::MAX {
+                return;
+            }
+            if v & 0x00ff_0000 != 0 {
                 break;
             }
         }
@@ -2807,7 +2819,11 @@ impl LiveEngine {
         self.wr32(0x10_0cec, hi);
         self.wr32(0x10_0cbc, 0x8000_00c3);
         for _ in 0..10_000 {
-            if self.rd32(0x10_0c80) & 0x8000 != 0 {
+            let v = self.rd32(0x10_0c80);
+            if v == u32::MAX {
+                return;
+            }
+            if v & 0x8000 != 0 {
                 break;
             }
         }
@@ -2829,7 +2845,7 @@ impl LiveEngine {
                 let mut v = 0u32;
                 for _ in 0..10_000 {
                     v = self.rd32(u64::from(reg));
-                    if (v & mask) == expect {
+                    if v == u32::MAX || (v & mask) == expect {
                         break;
                     }
                 }

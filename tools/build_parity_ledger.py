@@ -310,6 +310,7 @@ def audit_rm_controls_userspace(
     # Controls verified absent from stock 580 kernel RM exported tables (userspace-RMAPI-lib-only
     # or unexported/removed; stock kernel RM returns NV_ERR_NOT_SUPPORTED, matching our server.rs).
     non_kernel_rm_controls = {
+        0x00000131: "Windows ETW tracing control (absent from Linux 580 kernel RM)",
         0x00000149: "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
         0x00000150: "SoC-only Tegra perf limits (absent from x86_64 580 kernel RM)",
         0x0000027A: "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
@@ -524,6 +525,46 @@ def audit_procfs_and_caps() -> list[dict]:
     return entries
 
 
+def audit_mmio_bus_loss_guards() -> list[dict]:
+    """Audit MMIO polling loops in src/nvidia/kernel/ for 0xffff_ffff bus-loss guards."""
+    entries = []
+    poll_hints = (
+        "0..10_000",
+        "0..100_000",
+        "0..1_000_000",
+        "nv_rs_os_busy_us",
+        "udelay",
+    )
+    guard_hints = ("ffff_ffff", "FFFFFFFF", "u32::MAX", "bus_lost", "device_lost")
+    for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
+        lines = p.read_text().splitlines()
+        for i, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith(("//", "impl ")):
+                continue
+            if not re.search(r"\bfor\s+_\s+in\s+0\.\.", stripped):
+                continue
+            block = "\n".join(lines[i - 1 : min(len(lines), i + 15)])
+            if not any(r in block for r in ("read32(", "rd32(", "bar0_read(")):
+                continue
+            if not any(h in block for h in poll_hints):
+                continue
+            guarded = any(g in block for g in guard_hints)
+            entries.append(
+                {
+                    "id": f"{p.name}:L{i}",
+                    "domain": "mmio_bus_loss_guards",
+                    "status": "PORTED" if guarded else "MISSING",
+                    "note": (
+                        "Has 0xffff_ffff / u32::MAX PCIe bus-loss guard"
+                        if guarded
+                        else "MMIO poll loop missing 0xffff_ffff / u32::MAX bus-loss guard"
+                    ),
+                }
+            )
+    return entries
+
+
 def write_markdown(report: dict) -> None:
     lines = [
         "# Stock 580.178.04 Closed-World Parity Ledger",
@@ -625,6 +666,7 @@ def main() -> int:
         + audit_drm(args.stock_dir)
         + audit_nvkms(args.open_gpu_root)
         + audit_procfs_and_caps()
+        + audit_mmio_bus_loss_guards()
     )
     by_domain: dict[str, dict[str, int]] = {}
     for e in all_entries:
