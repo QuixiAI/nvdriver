@@ -1069,3 +1069,27 @@ The serial log SHA-256 was
 `81b043b629db56b40c1282731a22d1bad4146587e6596a2106a96636edc4aecf`.
 The module static check passed. The signed-only guest harness passed
 19 P100 tests and the common staging path passed 37 P104 tests.
+
+### Physical GP104 stopped PMU bind without reset
+
+The isolated P104 VFIO run on `07db5ac` used `pmu-preserve-acr`.
+It passed the same-owner signed SEC2 and private WPR prerequisites.
+The `Admitted` and `NoLocalReset` samples both had validity mask
+`0x3f`. CPUCTL `0x50`, SCTL `0x7021`, BOOTVEC `0x5e00`, DMACTL
+`0x1`, reset control zero and instance zero all matched at these
+two points.
+
+The next low-level operation stopped inside the bind handshake,
+reported as `4c4703b3=4` (Bind), `4c4703b4=0x40` and terminal
+`stage=19 rc=-5`. The stage-20 success and final bound sample
+were absent. These observations locate the failure within bind.
+They do not identify which handshake assertion returned status
+`0x40`. The guest did not start or acknowledge PMU INIT. Both GPUs
+reattached to NVIDIA 580.178.04 without a host reboot.
+
+The tested module SHA-256 was
+`1a91f06168b4610a50cba0c58e789c3cc2805783cd42245e0610c1ab96d9ab34`.
+The serial log SHA-256 was
+`437b7c721b90c1ac73679d498905350a388e87bd29e3064bf11c857bf6c7077c`.
+The integrated module static check and all 77 stock UVM CRC
+matches passed. The two guest suites passed 38 P104 and 19 P100 tests.
