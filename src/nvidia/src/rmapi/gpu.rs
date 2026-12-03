@@ -6977,6 +6977,35 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params[16] = 0x75;
                 status::OK
             }
+            0x80_1c01 => {
+                // `_nv012973rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS`, 24 B): requires
+                // `capsTblSize == NV0080_CTRL_NVDEC_CAPS_TBL_SIZE (8)` and non-null `capsTbl`,
+                // then forwards to `0x80_1c02` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`).
+                if params.len() < 24 || get(params, 0) != 8 || quad(params, 8) == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                clear(self.nested);
+                if self.nested.len() >= 8 {
+                    self.nested[0] = 0x01;
+                    self.nested[4] = 0x16;
+                }
+                status::OK
+            }
+            0x2080_2002 => {
+                // `_nv012984rm` (`NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO`, 24 B): deprecated v1
+                // wrapper around `0x2080_200b` (`NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO_V2`).
+                // Rejects `perfGetClkInfoListSize > 32` or non-zero size with null pointer,
+                // then delegates to `0x2080_200b` (NOT_SUPPORTED on GV100).
+                if params.len() < 24 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let list_ptr = quad(params, 8);
+                let list_size = get(params, 16);
+                if list_size > 32 || (list_size != 0 && list_ptr == 0) {
+                    return status::INVALID_ARGUMENT;
+                }
+                status::NOT_SUPPORTED
+            }
             0x80_1c02 => {
                 clear(params);
                 if params.len() >= 8 {
