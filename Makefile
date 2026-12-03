@@ -64,6 +64,8 @@ check:
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
+	cd $(ROOT) && python3 -m unittest discover -s tests/ioctl-capture
+	cd $(ROOT) && python3 -m unittest discover -s tests/vm
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
 		$(MAKE) check-maintainer; \
 	else \
