@@ -93,6 +93,7 @@ pub mod gp100_vfio_devinit;
 pub mod gp100_runtime_handoff;
 pub mod gp100_pre_acr;
 pub mod gp100_acr_checkpoint;
+pub mod gp100_signature_selector;
 pub mod gr_fecs_start;
 pub mod gr_golden;
 pub mod gr_images;

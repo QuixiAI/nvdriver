@@ -23,6 +23,9 @@ struct nv_rs_gp100_acr_checkpoint {
     u32 wpr_lo_after, wpr_hi_after;
     u32 records, image_decoded_bytes, metadata_bytes, signature_mask;
 };
+struct nv_rs_gp100_signature_proof {
+    u32 pmc_enable, cpuctl, dmactl, selector, debug_signature;
+};
 struct nv_rs_gpu_key { u32 index,reserved; u64 generation; };
 /* Internal prepared-instance key; neither a CUDA GPU_ID nor readiness. Driver
  * base remains owned until retire has unpublished it before final release. */
@@ -74,6 +77,8 @@ int nv_rs_gpu_private_gp100_pre_acr_check(void *,struct nv_rs_pci *,
         struct nv_rs_gp100_pre_acr_sample *);
 int nv_rs_gpu_private_gp100_signed_acr_checkpoint(void *,struct nv_rs_pci *,
         struct nv_rs_gp100_acr_checkpoint *);
+int nv_rs_gpu_private_gp100_signature_proof(void *,struct nv_rs_pci *,
+        struct nv_rs_gp100_signature_proof *);
 int nv_rs_gpu_close(void *storage);
 /* Exclusive successful probe only, before registry publication/lease exposure.
  * flags bit0 is Linux is_virtfn; other bits and truncated PCI fields rejected. */

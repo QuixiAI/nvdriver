@@ -1074,6 +1074,14 @@ int nv_rs_gpu_owner_signed_acr_gp100(struct nv_rs_gpu_owner *owner, struct nv_rs
     return nv_rs_gpu_private_gp100_signed_acr_checkpoint(owner->gpu, pci, checkpoint);
 }
 
+int nv_rs_gpu_owner_signature_proof_gp100(struct nv_rs_gpu_owner *owner,
+        struct nv_rs_pci *pci, struct nv_rs_gp100_signature_proof *proof)
+{
+    if (!owner || !owner->private_owner || owner->pci != pci || !proof)
+        return -EINVAL;
+    return nv_rs_gpu_private_gp100_signature_proof(owner->gpu, pci, proof);
+}
+
 int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *owner, struct nv_rs_pci *pci,
         u32 posted_cstatus)
 {

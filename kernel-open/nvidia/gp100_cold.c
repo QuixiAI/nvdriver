@@ -82,6 +82,10 @@ static bool gp100_vfio_signed_acr;
 module_param(gp100_vfio_signed_acr, bool, 0400);
 MODULE_PARM_DESC(gp100_vfio_signed_acr,
                  "Run signed GP100 PMU ACR checkpoint after strict private handoff");
+static bool gp100_vfio_signature_probe;
+module_param(gp100_vfio_signature_probe, bool, 0400);
+MODULE_PARM_DESC(gp100_vfio_signature_probe,
+                 "Read-only GP100 PMU signature selector proof after strict private handoff");
 
 struct gp100_cold_device {
     struct pci_dev *pdev;
@@ -561,6 +565,31 @@ static int run_private_signed_acr(struct gp100_cold_device *cold)
     return 0;
 }
 
+static int run_private_signature_proof(struct gp100_cold_device *cold)
+{
+    struct nv_rs_gp100_signature_proof proof = {};
+    int error;
+
+    if (!cold || !cold->qualified || !cold->resources_held ||
+        !cold->private_gpu || !cold->pci)
+        return -EINVAL;
+    error = pci_snapshot(cold->pdev);
+    if (error)
+        return error;
+    error = nv_rs_gpu_owner_signature_proof_gp100(cold->private_gpu, cold->pci,
+                                                   &proof);
+    if (error)
+        return error;
+    error = pci_snapshot(cold->pdev);
+    if (error)
+        return error;
+    dev_info(&cold->pdev->dev,
+             "cold DEVINIT signature selector proof: selector=%08x debug=%u pmc=%08x cpuctl=%08x dmactl=%08x samples=2 stable=1 firmware_writes=0 runtime=blocked\n",
+             proof.selector, proof.debug_signature, proof.pmc_enable,
+             proof.cpuctl, proof.dmactl);
+    return 0;
+}
+
 static ssize_t gp100_cold_devinit_store(struct device *dev,
                                       struct device_attribute *attr,
                                       const char *buf, size_t count)
@@ -656,9 +685,15 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
         if (!result) {
             dev_info(dev, "cold DEVINIT handoff: bytes=%llu runtime=blocked\n",
                      bytes);
-            if (gp100_vfio_signed_acr)
+            if (gp100_vfio_signature_probe)
+                result = run_private_signature_proof(cold);
+            else if (gp100_vfio_signed_acr)
                 result = run_private_signed_acr(cold);
-            if (result)
+            if (result && gp100_vfio_signature_probe)
+                dev_err(dev,
+                        "cold DEVINIT signature selector proof: errno=%zd firmware_writes=0 runtime=blocked\n",
+                        result);
+            else if (result)
                 dev_err(dev,
                         "cold DEVINIT signed ACR: errno=%zd runtime=blocked (see 4c470390..398 stage/readback notes)\n",
                         result);
@@ -808,7 +843,9 @@ bool nv_rs_gp100_cold_enabled(void)
 bool nv_rs_gp100_cold_options_valid(void)
 {
     return (!gp100_vfio_prepare_private || nv_rs_gp100_cold_enabled()) &&
-           (!gp100_vfio_signed_acr || gp100_vfio_prepare_private);
+           (!gp100_vfio_signed_acr || gp100_vfio_prepare_private) &&
+           (!gp100_vfio_signature_probe || gp100_vfio_prepare_private) &&
+           !(gp100_vfio_signed_acr && gp100_vfio_signature_probe);
 }
 
 int nv_rs_gp100_cold_register(void)

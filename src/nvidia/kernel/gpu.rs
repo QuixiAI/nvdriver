@@ -1380,6 +1380,46 @@ pub unsafe extern "C" fn nv_rs_gpu_private_gp100_signed_acr_checkpoint(
     }
 }
 
+#[unsafe(no_mangle)]
+#[cfg(not(test))]
+pub unsafe extern "C" fn nv_rs_gpu_private_gp100_signature_proof(
+    storage: *mut KernelGpu,
+    pci: *mut c_void,
+    output: *mut nv_rs_core::gpu::gp100_signature_selector::Sample,
+) -> i32 {
+    unsafe {
+        if !valid(storage) || pci.is_null() || output.is_null() {
+            return -22;
+        }
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+            || gpu.gp100_handoff_vram.load(Ordering::Acquire) != 16u64 << 30
+        {
+            return -18;
+        }
+        let lease = match GpuLease::acquire_pinned(storage) {
+            Ok(lease) => lease,
+            Err(error) => return error,
+        };
+        let mut registers = match lease.lock_register_io() {
+            Ok(registers) => registers,
+            Err(error) => return error,
+        };
+        match nv_rs_core::gpu::gp100_signature_selector::capture_pair(&mut registers) {
+            Ok(proof) => {
+                ptr::write(output, proof);
+                0
+            }
+            Err(nv_rs_core::gpu::gp100_signature_selector::Error::Changed) => -11,
+            Err(_) => -5,
+        }
+    }
+}
+
 /// # Safety
 /// Storage is live through a base reference or lease; caller serializes legacy
 /// base close with first lookup. Managed owner storage always returns Busy and
