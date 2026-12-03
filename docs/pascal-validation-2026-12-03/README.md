@@ -1361,3 +1361,14 @@ staged and an unused UVM-map stub removed. With those corrections,
 its build reached modpost but failed because the guest does not
 link the hardware-only private-owner functions referenced by its
 copied C adapters. The new EDU assertion has not run on this tree.
+
+### Sync 0fe8fd1 and hwmon checks
+
+Upstream `0fe8fd1` merges PR #444. It adds device-generic hwmon
+registration and duplicate registration rejection while retaining
+the PCI wrappers used on Pascal. It does not change PMU or CUDA
+initialization. Merge `9c5d9d50` built with the pinned Rust compiler.
+The module static check, 77/77 UVM bridge CRC comparisons, and
+six existing Rust telemetry tests passed. These checks cover
+compilation, ABI, and telemetry decoding. This update was not
+loaded on either physical GPU.
