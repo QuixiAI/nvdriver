@@ -578,6 +578,58 @@ fn private_pascal_bdf_gate_is_exact_per_chip() {
 }
 
 #[test]
+fn private_terminal_retirement_reconciles_stale_generation_without_touching_replacement() {
+    let _lock = TEST_LOCK.lock().unwrap();
+
+    let mut private = Prepared::new_private_gp100(1);
+    assert_eq!(private.reserve_private(), 0);
+    let stale = private
+        .key
+        .with_generation_for_test(private.key.generation().checked_add(7).unwrap());
+    assert_eq!(
+        unsafe {
+            registry::nv_rs_gpu_registry_retire_private_terminal(private.raw, private.pci, &stale)
+        },
+        1
+    );
+    private.key = registry::Key::invalid();
+    private.remove();
+    assert_eq!(private.destroyed.load(Ordering::SeqCst), 1);
+
+    let mut retired = Prepared::new_private_gp100(1);
+    assert_eq!(retired.reserve_private(), 0);
+    let retired_key = retired.key;
+    let retained = unsafe { registry::acquire_private(retired_key, retired.pci) }.unwrap();
+    assert_eq!(
+        unsafe { registry::nv_rs_gpu_registry_retire(retired.raw, &retired_key) },
+        0
+    );
+    retired.key = registry::Key::invalid();
+    retired.remove();
+    assert_eq!(retired.destroyed.load(Ordering::SeqCst), 0);
+
+    let mut replacement = Prepared::new_private_gp100(1);
+    assert_eq!(replacement.reserve_private(), 0);
+    assert_eq!(replacement.key.index(), retired_key.index());
+    assert_ne!(replacement.key.generation(), retired_key.generation());
+    assert_eq!(
+        unsafe {
+            registry::nv_rs_gpu_registry_retire_private_terminal(
+                retired.raw,
+                retired.pci,
+                &retired_key,
+            )
+        },
+        2
+    );
+    assert!(unsafe { registry::acquire_private(replacement.key, replacement.pci) }.is_ok());
+    replacement.remove();
+    drop(retained);
+    assert_eq!(retired.destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(unsafe { fixture_module_pins() }, 0);
+}
+
+#[test]
 fn private_retirement_rejects_new_leases_and_drains_an_in_flight_lease() {
     let _lock = TEST_LOCK.lock().unwrap();
     let mut private = Prepared::new_kind(true);

@@ -28,6 +28,10 @@ int nv_rs_gp104_bootstrap_private(struct nv_rs_pci *, const struct nv_rs_gpu_key
         const u8 *, size_t, const u8 *, size_t, void **);
 int nv_rs_gp104_probe_private_fecs(struct nv_rs_pci *, const struct nv_rs_gpu_key *, void *, unsigned int);
 int nv_rs_gpu_registry_retire(void *storage,const struct nv_rs_gpu_key *);
+/* Private terminal teardown only: reconciles a stale key solely from the
+ * retained GPU+PCI identity. Non-negative outcomes have blocked new leases. */
+int nv_rs_gpu_registry_retire_private_terminal(void *storage,struct nv_rs_pci *,
+        const struct nv_rs_gpu_key *);
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *);
 bool nv_rs_hardware_inventory(void);
 u32 nv_rs_bringup_level(void);

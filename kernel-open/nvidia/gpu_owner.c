@@ -19,12 +19,15 @@
 #include <linux/firmware.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "terminal_owner_retry.h"
 struct nv_rs_gpu_owner {
     bool private_owner;
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
     bool removal_retry;
+    bool quarantined;
+    unsigned int terminal_failures;
     struct mutex operation;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
@@ -879,10 +882,13 @@ static void destroy_owner(void *opaque)
     /* Probe failures do not consume the caller's PCI lease. The DMA context
      * has its own retained PCI reference through any delayed cleanup. */
     if (owner->owns_pci) nv_rs_pci_put(owner->pci);
-    if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
+    if (!owner->quarantined && atomic_dec_and_test(&pending_owners))
+        wake_up_all(&owner_wait);
     kfree(owner);
 }
 static int remove_owner(struct nv_rs_gpu_owner *owner);
+static int remove_owner_terminal(struct nv_rs_gpu_owner *owner);
+static void retain_terminal_failure(struct nv_rs_gpu_owner *owner, int error);
 static void queue_owner_retry(struct nv_rs_gpu_owner *owner, bool removal)
 {
     WRITE_ONCE(owner->removal_retry, removal);
@@ -902,15 +908,35 @@ static void retry_worker(struct work_struct *work)
         int error;
 
         WRITE_ONCE(owner->removal_retry, false);
-        error = remove_owner(owner);
-        if (error) {
-            pr_warn_ratelimited("nvidia_rs: retrying retained GPU retirement (%d)\n", error);
-            queue_owner_retry(owner, true);
-        }
+        error = remove_owner_terminal(owner);
+        if (error)
+            retain_terminal_failure(owner, error);
         return;
     }
     /* This call may destroy owner and work; no access after handoff. */
     nv_rs_gpu_retry_cleanup(owner->gpu);
+}
+
+static void retain_terminal_failure(struct nv_rs_gpu_owner *owner, int error)
+{
+    if (nv_rs_terminal_retire_retry(&owner->terminal_failures)) {
+        pr_warn_ratelimited("nvidia_rs: retrying retained GPU retirement (%d, attempt %u/%u)\n",
+                error, owner->terminal_failures,
+                NV_RS_TERMINAL_RETIRE_MAX_FAILURES);
+        queue_owner_retry(owner, true);
+        return;
+    }
+
+    /* A foreign slot or duplicate owner identity violates the registry's
+     * single-owner invariant. The first failure already marked GPU and PCI
+     * removed and drained the operation lock, so no token can reach BAR0.
+     * Never free or put the disputed GPU/PCI references. Stop queue ownership
+     * instead, allowing module teardown to finish after external leases drop. */
+    owner->quarantined = true;
+    pr_err("nvidia_rs: quarantining private GPU after %u terminal retirement failures (%d); references retained\n",
+            owner->terminal_failures, error);
+    if (atomic_dec_and_test(&pending_owners))
+        wake_up_all(&owner_wait);
 }
 int nv_rs_gpu_owner_queue_init(void)
 {
@@ -1180,6 +1206,42 @@ static int remove_owner(struct nv_rs_gpu_owner *owner)
     return 0;
 }
 
+static int remove_owner_terminal(struct nv_rs_gpu_owner *owner)
+{
+    int outcome;
+
+    if (!owner || !owner->private_owner)
+        return -EINVAL;
+    if (owner->open_registered) {
+        misc_deregister(&owner->open_device);
+        owner->open_registered = false;
+    }
+    if (owner->registered) {
+        outcome = nv_rs_gpu_registry_retire_private_terminal(owner->gpu,
+                owner->pci, &owner->key);
+        if (outcome < 0) {
+            /* Even an unreconciled registry conflict must not leave a token
+             * able to touch BAR0 after the cold PCI driver drops its mapping. */
+            nv_rs_gpu_mark_removed(owner->gpu);
+            wait_operation(owner);
+            nv_rs_pci_mark_removed(owner->pci);
+            unlock_operation(owner);
+            return outcome;
+        }
+        owner->registered = false;
+        if (outcome > 0)
+            pr_warn("nvidia_rs: reconciled private terminal retirement outcome %d\n",
+                    outcome);
+    } else {
+        nv_rs_gpu_mark_removed(owner->gpu);
+    }
+    wait_operation(owner);
+    nv_rs_pci_mark_removed(owner->pci);
+    unlock_operation(owner);
+    nv_rs_gpu_release_driver(owner->gpu);
+    return 0;
+}
+
 int nv_rs_gpu_owner_remove_retained(struct nv_rs_gpu_owner **retained)
 {
     struct nv_rs_gpu_owner *owner;
@@ -1200,10 +1262,10 @@ void nv_rs_gpu_owner_remove_terminal(struct nv_rs_gpu_owner *owner)
 
     if (!owner)
         return;
-    error = remove_owner(owner);
+    error = remove_owner_terminal(owner);
     if (error) {
         pr_err("nvidia_rs: terminal remove retained GPU after error %d\n", error);
-        queue_owner_retry(owner, true);
+        retain_terminal_failure(owner, error);
     }
 }
 

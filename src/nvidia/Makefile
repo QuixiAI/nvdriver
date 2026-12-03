@@ -1,6 +1,7 @@
 ROOT := $(abspath ../..)
 include $(ROOT)/utils.mk
 NM ?= nm
+LD := $(LD) -u nv_rs_gpu_registry_retire_private_terminal
 RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
 ABI_SRC := $(ROOT)/src/common/abi/src/lib.rs

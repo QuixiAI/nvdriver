@@ -1416,6 +1416,18 @@ pub unsafe extern "C" fn nv_rs_gpu_mark_removed(storage: *mut KernelGpu) {
         (&*ptr::addr_of!((*storage).lifetime)).fetch_or(REMOVED, Ordering::AcqRel);
     }
 }
+
+/// Validate the retained private driver's base without taking a new lease.
+/// The caller owns that base and the PCI token for the whole call. This is
+/// intentionally usable after REMOVED was set by a failed terminal teardown.
+pub(crate) unsafe fn private_owner_matches(storage: *mut KernelGpu, pci: *mut c_void) -> bool {
+    unsafe {
+        valid(storage)
+            && !pci.is_null()
+            && (*storage).private_owner
+            && (*storage).pci.as_ptr() == pci
+    }
+}
 /// # Safety
 /// PCI/IRQ access has been quiesced/marked removed. Consume the driver base
 /// reference exactly once, as the caller's LAST access to its cleanup context.

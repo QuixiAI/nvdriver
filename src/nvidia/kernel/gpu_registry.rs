@@ -36,6 +36,11 @@ impl Key {
     fn valid(self) -> bool {
         self.index < MAX_GPUS as u32 && self.reserved == 0 && self.generation != 0
     }
+
+    #[cfg(test)]
+    pub fn with_generation_for_test(self, generation: u64) -> Self {
+        Self { generation, ..self }
+    }
 }
 #[derive(Clone, Copy)]
 struct Slot {
@@ -389,6 +394,71 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *co
             );
         }
         0
+    }
+}
+
+/// Terminal retirement for a retained private owner. A stale credential may
+/// be reconciled only from the registry's own pointer identity: either the
+/// exact private `gpu + pci` slot is removed, or both identities are absent.
+/// A slot belonging to another GPU or PCI owner is never modified.
+///
+/// Returns 0 for the exact key, 1 for a same-owner generation repair, and 2
+/// when that owner was already absent. Negative values leave the registry
+/// untouched. Every non-negative result blocks new GPU leases before return.
+///
+/// # Safety
+/// `gpu` is a live driver-owned private base and `pci` is its retained token.
+/// Both outlive this call, including calls made after REMOVED was set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_registry_retire_private_terminal(
+    gpu: *mut KernelGpu,
+    pci: *mut c_void,
+    key: *const Key,
+) -> i32 {
+    unsafe {
+        if gpu.is_null()
+            || pci.is_null()
+            || key.is_null()
+            || !(key as usize).is_multiple_of(core::mem::align_of::<Key>())
+            || !gpu::private_owner_matches(gpu, pci)
+        {
+            return -22;
+        }
+        let key = ptr::read(key);
+        let mut lock = Locked::acquire();
+        let state = lock.state();
+        let exact = key.valid().then_some(key.index as usize).filter(|&index| {
+            let slot = &state.slots[index];
+            slot.gpu == gpu
+                && slot.pci == pci
+                && !slot.published
+                && slot.generation == key.generation
+        });
+        let mut owned = None;
+        let mut conflict = false;
+        for (index, slot) in state.slots.iter().enumerate() {
+            if slot.gpu == gpu && slot.pci == pci && !slot.published {
+                if owned.replace(index).is_some() {
+                    conflict = true;
+                }
+            } else if slot.gpu == gpu || (!slot.gpu.is_null() && slot.pci == pci) {
+                conflict = true;
+            }
+        }
+        if conflict {
+            return -16;
+        }
+        let outcome = if let Some(index) = exact {
+            state.slots[index] = Slot::EMPTY;
+            0
+        } else if let Some(index) = owned {
+            state.slots[index] = Slot::EMPTY;
+            1
+        } else {
+            2
+        };
+        gpu::nv_rs_gpu_mark_removed(gpu);
+        outcome
     }
 }
 const _: () = assert!(core::mem::size_of::<Key>() == 16);
