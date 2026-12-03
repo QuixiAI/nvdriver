@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_COLD_OWNER_LIFECYCLE_H
 #define NV_RS_COLD_OWNER_LIFECYCLE_H
+#include <linux/errno.h>
 
 struct nv_rs_cold_owner_lifecycle_ops {
     int (*queue_init)(void);

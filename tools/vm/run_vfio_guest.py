@@ -522,8 +522,18 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     if not kernel_image.exists():
         kernel_image.parent.mkdir(parents=True, exist_ok=True)
-        with kernel_image.open("xb") as stream:
-            subprocess.run(["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=stream, check=True)
+        with tempfile.NamedTemporaryFile(
+            dir=kernel_image.parent, prefix=f".{kernel_image.name}.", delete=False
+        ) as stream:
+            staged_kernel = Path(stream.name)
+            try:
+                subprocess.run(
+                    ["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=stream, check=True
+                )
+                stream.close()
+                staged_kernel.replace(kernel_image)
+            finally:
+                staged_kernel.unlink(missing_ok=True)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 

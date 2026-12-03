@@ -54,7 +54,7 @@ mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
-#[allow(dead_code)] // GP104 diagnostic caller has not been wired yet.
+#[allow(dead_code)] // Private SEC2 diagnostic helpers.
 mod gp104_scratch_io;
 mod gp100_cold;
 mod gp104_cold;

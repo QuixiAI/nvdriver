@@ -151,8 +151,9 @@ class ColdStockGuestTest(unittest.TestCase):
         argv = stage.negative_plan(Path("/fake/qemu"), self.root)
         self.assertIn("q35,accel=tcg", argv)
         self.assertIn("edu,bus=rp2", argv)
-        self.assertTrue(all("vfio-pci" not in arg and "readonly=on" in arg
-                            for arg in argv if arg.startswith("local,")))
+        self.assertFalse(any("vfio-pci" in arg for arg in argv))
+        shared_paths = [arg for arg in argv if arg.startswith("local,")]
+        self.assertTrue(all("readonly=on" in arg for arg in shared_paths))
 
 
 if __name__ == "__main__":

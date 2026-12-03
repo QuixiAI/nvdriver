@@ -1,6 +1,7 @@
 //! P104-100 cold POST experiment. PIO and bounds adapted from Andy-Mask's
 //! GP102 implementation. Nouveau nv134 selects gm200_devinit and gp102_pmu.
-//! This entry has no live kernel caller.
+//! The private P104 cold probe calls the inspect and run entry points through
+//! `kernel/gp104_cold.rs`.
 
 use super::{
     falcon_imem,
