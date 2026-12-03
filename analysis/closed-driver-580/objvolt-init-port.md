@@ -268,3 +268,27 @@ Window plan: `dmesg -w` from before the first open, `init_groups=1` (with
 the order is accepted/skipped; 0x1f or a timeout means the PMU still does
 not service the queue at command 1. Add `volt_groups=1` only after the
 first result. Module `cc45c65287e991ddb38969fc58e3f8204728526df0e5eb48288ff0f6032e2778`.
+
+## 2026-12-03b window: ordered Perf/Pmgr list alone does not get the PMU
+
+Module `cc45c652...`, GPU1 only, `init_groups=1 volt_groups=0
+v100_p0_volt_uv=768750`. The first open did reach the INIT hook: command 1
+(Perf, unit `0x13`, class `0x1c`, surface `0x1d1130`) was written and posted
+on the LPQ, and the PMU did not reply before the transport deadline:
+
+```
+[4022.609575] PMU CMDSTEP gpu=0x00000300 unit=0x13 func=0x0 step=16 status=0x65
+[4022.609581] PMU CMDSTEP gpu=0x00000300 unit=0x13 func=0x0 step=0  status=0x65
+```
+
+`step=16` is the wait result: `0x65` = `TIMEOUT`, i.e. the command was in the
+queue and the PMU never serviced it. The transport then self-failed, so
+commands 2-9 were not attempted. This is the timeout branch of the window
+plan: the class/surface/queue/order are not the remaining difference; the
+PMU's INIT command-list scheduler (`_nv053004rm(..., 0x2d)` and the client
+notifications of `_nv051847rm`/`_nv051824rm`) is.
+
+Teardown logged `414300ff dead0007`; module removed, GPU1 left unbound,
+stock not rebound, no warm reboot. Cold power off required.
+
+Evidence: `/home/master/.cache/driver-qa/volt-window-20261203b/`.
