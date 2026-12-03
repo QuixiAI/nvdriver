@@ -580,3 +580,18 @@ GP104, including the Subdevice request and the existing owner and revocation
 checks. All 1366 Rust tests passed. The kernel module static checks and
 UVM bridge passed with 77/77 stock CRCs. Module SHA-256 3068d99b4f958f7d47c98271edd32cf22b5d53a277e97f3ae960e1682e80043c.
 A new hardware run is required to evaluate channel creation and CUDA.
+
+## Pascal runlist completion readback
+
+Pascal runlist submit, wait and reuse now use checked MMIO reads.
+An unreadable register, all ones, or a PRI sentinel cannot clear the
+pending state. The pending buffer remains held when submit cannot verify
+completion. The existing timeout and non-Pascal read path are preserved.
+
+Seven modeled status cases covered read faults, sentinel classes, valid
+idle, pending timeout and the non-Pascal path. The rebuilt module
+passed the static gate and UVM bridge checks, including 77/77 stock
+CRCs. Module SHA-256 72903a76ac3a3739730b9d0f02fe70a76c46a47944b700be8eef97aed4330b3d.
+The earlier P100 CE2 allocation fix from 51270e6 and Pascal runlist
+entries from 0ecd155 are already in this branch. This change has no
+new physical GPU or CUDA result.
