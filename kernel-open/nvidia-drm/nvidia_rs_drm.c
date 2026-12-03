@@ -125,14 +125,17 @@ struct nv_rs_drm_gem_object {
 };
 
 #define NV_RS_SEMSURF_DEFAULT_TIMEOUT_MS 5000u
+#define NV_RS_SEMSURF_MAX_PENDING_WAITS  64u
 
 struct nv_rs_semsurf_fence {
     struct dma_fence base;
     spinlock_t fence_lock;
     struct list_head link;
+    struct list_head done_link;
     struct delayed_work timeout_work;
     struct nv_rs_drm_gem_object *ctx;
     u64 wait_value;
+    bool on_ctx_list;
 };
 
 struct nv_rs_semsurf_wait {
@@ -185,7 +188,9 @@ static void nv_rs_semsurf_collect_signaled_locked(struct nv_rs_drm_gem_object *c
 
     list_for_each_entry_safe(sf, tmp, &ctx->sem_fences, link) {
         if (sf->wait_value <= ctx->sem_value) {
-            list_move_tail(&sf->link, done_fences);
+            list_del_init(&sf->link);
+            sf->on_ctx_list = false;
+            list_add_tail(&sf->done_link, done_fences);
             dma_fence_signal(&sf->base);
         }
     }
@@ -195,8 +200,8 @@ static void nv_rs_semsurf_finish_fences(struct list_head *done_fences)
 {
     struct nv_rs_semsurf_fence *sf, *tmp;
 
-    list_for_each_entry_safe(sf, tmp, done_fences, link) {
-        list_del_init(&sf->link);
+    list_for_each_entry_safe(sf, tmp, done_fences, done_link) {
+        list_del_init(&sf->done_link);
         if (cancel_delayed_work(&sf->timeout_work)) {
             drm_gem_object_put(&sf->ctx->base);
             dma_fence_put(&sf->base);
@@ -253,8 +258,9 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
     bool owned_list_ref = false;
 
     spin_lock_irqsave(&ctx->sem_lock, flags);
-    if (!list_empty(&sf->link)) {
+    if (sf->on_ctx_list) {
         list_del_init(&sf->link);
+        sf->on_ctx_list = false;
         owned_list_ref = true;
         dma_fence_set_error(&sf->base, -ETIMEDOUT);
         dma_fence_signal(&sf->base);
@@ -303,9 +309,11 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
         return ERR_PTR(-ENOMEM);
     spin_lock_init(&sf->fence_lock);
     INIT_LIST_HEAD(&sf->link);
+    INIT_LIST_HEAD(&sf->done_link);
     INIT_DELAYED_WORK(&sf->timeout_work, nv_rs_semsurf_timeout_work);
     sf->ctx = ctx;
     sf->wait_value = wait_value;
+    sf->on_ctx_list = false;
     dma_fence_init(&sf->base, &nv_rs_semsurf_fence_ops, &sf->fence_lock,
                    ctx->sem_context, wait_value);
 
@@ -316,6 +324,7 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
     } else {
         /* List-owned ref + timer-owned refs (ctx + fence). */
         dma_fence_get(&sf->base);
+        sf->on_ctx_list = true;
         list_add_tail(&sf->link, &ctx->sem_fences);
         dma_fence_get(&sf->base);
         drm_gem_object_get(&ctx->base);
@@ -333,8 +342,9 @@ static void nv_rs_semsurf_cancel_unpublished(struct nv_rs_drm_gem_object *ctx,
     bool removed = false;
 
     spin_lock_irqsave(&ctx->sem_lock, flags);
-    if (!list_empty(&sf->link)) {
+    if (sf->on_ctx_list) {
         list_del_init(&sf->link);
+        sf->on_ctx_list = false;
         removed = true;
     }
     spin_unlock_irqrestore(&ctx->sem_lock, flags);
@@ -401,7 +411,9 @@ static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
 
         spin_lock_irqsave(&nv_gem->sem_lock, flags);
         list_for_each_entry_safe(sf, tmp, &nv_gem->sem_fences, link) {
-            list_move_tail(&sf->link, &cancel_fences);
+            list_del_init(&sf->link);
+            sf->on_ctx_list = false;
+            list_add_tail(&sf->done_link, &cancel_fences);
             dma_fence_set_error(&sf->base, -ECANCELED);
             dma_fence_signal(&sf->base);
         }
@@ -562,8 +574,41 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
     return -EOPNOTSUPP;
 }
 
+static void nv_rs_drm_gem_close_object(struct drm_gem_object *obj, struct drm_file *file_priv)
+{
+    struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
+    LIST_HEAD(aborted_waits);
+    struct nv_rs_semsurf_wait *w, *tmp;
+    unsigned long flags, gflags;
+
+    (void)file_priv;
+    if (nv_gem->kind != NV_RS_GEM_KIND_SEMSURF)
+        return;
+
+    /* Detach any armed or unsatisfiable waits when the client closes its context handle. */
+    spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+    spin_lock_irqsave(&nv_gem->sem_lock, flags);
+    list_for_each_entry_safe(w, tmp, &nv_gem->sem_waits, link) {
+        if (!w->cb_armed || dma_fence_remove_callback(w->in_fence, &w->cb)) {
+            w->cb_armed = false;
+            list_del_init(&w->link);
+            list_move_tail(&w->global_link, &aborted_waits);
+        }
+    }
+    spin_unlock_irqrestore(&nv_gem->sem_lock, flags);
+    spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+
+    list_for_each_entry_safe(w, tmp, &aborted_waits, global_link) {
+        list_del_init(&w->global_link);
+        drm_gem_object_put(&w->ctx->base);
+        dma_fence_put(w->in_fence);
+        kfree(w);
+    }
+}
+
 static const struct drm_gem_object_funcs nv_rs_drm_gem_funcs = {
     .free = nv_rs_drm_gem_free_object,
+    .close = nv_rs_drm_gem_close_object,
     .get_sg_table = nv_rs_drm_gem_get_sg_table,
     .mmap = nv_rs_drm_gem_mmap,
     .vm_ops = &nv_rs_drm_gem_vm_ops,
@@ -1277,14 +1322,28 @@ static int nv_rs_drm_semsurf_fence_wait(struct drm_device *dev, void *data,
     w->input_signaled = false;
     w->cb_armed = true;
 
-    /* Enqueue before arming callback so drain_waits and unload cleanup always see w. */
+    /* Cap pending waits per context and enqueue before arming callback. */
     spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
-    list_add_tail(&w->global_link, &nv_rs_drm_all_waits);
-    spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
-
     spin_lock_irqsave(&ctx->sem_lock, flags);
-    list_add_tail(&w->link, &ctx->sem_waits);
+    {
+        unsigned int pending = 0;
+        struct nv_rs_semsurf_wait *iter;
+
+        list_for_each_entry(iter, &ctx->sem_waits, link)
+            pending++;
+        if (pending >= NV_RS_SEMSURF_MAX_PENDING_WAITS) {
+            spin_unlock_irqrestore(&ctx->sem_lock, flags);
+            spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+            kfree(w);
+            dma_fence_put(in_fence);
+            drm_gem_object_put(ctx_obj);
+            return -ENOSPC;
+        }
+        list_add_tail(&w->link, &ctx->sem_waits);
+        list_add_tail(&w->global_link, &nv_rs_drm_all_waits);
+    }
     spin_unlock_irqrestore(&ctx->sem_lock, flags);
+    spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
 
     ret = dma_fence_add_callback(in_fence, &w->cb, nv_rs_semsurf_wait_cb);
     if (ret == -ENOENT) {
@@ -1581,27 +1640,36 @@ static void __exit nv_rs_drm_exit(void)
         struct nv_rs_semsurf_wait *w, *tmp;
         unsigned long gflags;
 
+        /* Step 1: Under nv_rs_drm_waits_lock, remove armed callbacks so no worker can run for them. */
         spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
-        list_splice_init(&nv_rs_drm_all_waits, &aborted_waits);
-        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
-
-        list_for_each_entry_safe(w, tmp, &aborted_waits, global_link) {
-            unsigned long flags;
-
+        list_for_each_entry_safe(w, tmp, &nv_rs_drm_all_waits, global_link) {
             if (dma_fence_remove_callback(w->in_fence, &w->cb)) {
+                unsigned long flags;
+
                 spin_lock_irqsave(&w->ctx->sem_lock, flags);
                 w->cb_armed = false;
                 list_del_init(&w->link);
                 spin_unlock_irqrestore(&w->ctx->sem_lock, flags);
-                list_del_init(&w->global_link);
-                drm_gem_object_put(&w->ctx->base);
-                dma_fence_put(w->in_fence);
-                kfree(w);
+                list_move_tail(&w->global_link, &aborted_waits);
             }
         }
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+
+        list_for_each_entry_safe(w, tmp, &aborted_waits, global_link) {
+            list_del_init(&w->global_link);
+            drm_gem_object_put(&w->ctx->base);
+            dma_fence_put(w->in_fence);
+            kfree(w);
+        }
+
+        /* Step 2: Flush all in-flight wait workers before draining remaining blocked waits. */
         if (nv_rs_drm_wq)
             flush_workqueue(nv_rs_drm_wq);
-        /* Free any remaining waits that were signaled but still blocked on pre_wait_value. */
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        list_splice_init(&nv_rs_drm_all_waits, &aborted_waits);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+
         list_for_each_entry_safe(w, tmp, &aborted_waits, global_link) {
             unsigned long flags;
 
