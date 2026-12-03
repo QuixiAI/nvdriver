@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import shlex
 
 EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 KERNEL_FLAGS = (
@@ -157,37 +158,68 @@ def rust_fallback_available():
         return False
 
 
-def rust_override_available():
-    """Check a configured compiler executable without invoking or reporting it."""
+def rust_override_state():
+    """Inspect command presence only; never evaluate shell or Make expressions."""
     override = os.environ.get("RUSTC")
-    if not override:
-        return False
+    if override is None:
+        return "unset"
+    if not override.strip():
+        return "invalid"
+    # Conservatively defer shell syntax and Make expansions, including quoted
+    # metacharacters: this advisory probe cannot reproduce Make's evaluation.
+    if re.search(r"[$`;&|<>*?~(){}\[\]\n\r]", override):
+        return "unverified"
     try:
-        return shutil.which(override) is not None
+        words = shlex.split(override)
+        if not words or not words[0]:
+            return "invalid"
+        if "=" in words[0] or words[0] in ("exec", "command", "eval", "export", "set"):
+            return "unverified"
+        return "present" if shutil.which(words[0]) else "invalid"
     except (OSError, ValueError):
-        return False
+        return "unverified"
+
+
+def select_kernel_output(release, explicit=None, environ=None):
+    """Mirror utils.mk: ?= preserves empty values; if/or skip empty values."""
+    env = os.environ if environ is None else environ
+    if explicit is not None:
+        selected = explicit
+    elif "KERNEL_OUTPUT" in env:
+        selected = env["KERNEL_OUTPUT"]
+    elif env.get("SYSOUT"):
+        selected = env["SYSOUT"]
+    elif "KERNEL_SOURCES" in env:
+        selected = env["KERNEL_SOURCES"]
+    else:
+        selected = env.get("KDIR") or env.get("SYSSRC") or f"/lib/modules/{release}/build"
+    return Path(selected) if selected else None
 
 
 def collect(release, output, sys_root=Path("/sys"),
             firmware_root=Path("/lib/firmware"), which=shutil.which):
-    files = {name: file_state(output / name) for name in (
+    files = {name: (file_state(output / name) if output is not None else "unverified") for name in (
         "Makefile", ".config", "include/config/auto.conf",
         "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
     )}
-    config, config_source = kernel_config(output)
-    configured_release = read_text(output / "include/config/kernel.release")
+    config, config_source = kernel_config(output) if output is not None else ({}, None)
+    configured_release = read_text(output / "include/config/kernel.release") if output is not None else None
     tools = {name: bool(which(name)) for name in TOOLS}
     # Match the project's build/inspection fallbacks without executing tools.
     fallback_tools = {
         "rustc": rust_fallback_available(),
         "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")),
     }
-    overrides = {"rustc": rust_override_available()}
+    rust_state = rust_override_state()
+    overrides = {"rustc": rust_state == "present"}
     missing = []
     warnings = []
-    for name in ("Makefile", "include/config/auto.conf", "include/generated/autoconf.h"):
-        if files[name] != "readable":
-            missing.append(f"Kernel build file {name}: {files[name]}")
+    if output is None:
+        missing.append("Selected kernel output is explicitly empty")
+    else:
+        for name in ("Makefile", "include/config/auto.conf", "include/generated/autoconf.h"):
+            if files[name] != "readable":
+                missing.append(f"Kernel build file {name}: {files[name]}")
     if configured_release is not None and configured_release != release:
         missing.append("Prepared kernel release differs from requested release")
     if config.get("CONFIG_MODULES") == "n":
@@ -204,8 +236,10 @@ def collect(release, output, sys_root=Path("/sys"),
     # GNU make's RUSTC ?= preserves an explicitly defined value, even
     # an empty one. A usable default cannot repair an invalid override.
     if "RUSTC" in os.environ:
-        if not overrides["rustc"]:
+        if rust_state == "invalid":
             missing.append("Configured RUSTC override is not an executable command")
+        elif rust_state == "unverified":
+            warnings.append("Configured RUSTC override requires manual command validation")
     elif not (tools["rustc"] or fallback_tools["rustc"]):
         missing.append("Required build/inspection command not found: rustc")
     if config.get("CONFIG_CC_IS_CLANG") == "y" and not tools["clang"]:
@@ -235,6 +269,7 @@ def collect(release, output, sys_root=Path("/sys"),
         "commands_on_path": tools, "command_fallbacks": fallback_tools,
         "command_overrides": overrides,
         "rustc_override_configured": "RUSTC" in os.environ,
+        "rustc_override_state": rust_state,
         "secure_boot": sb,
         "runtime_lockdown": read_text(sys_root / "kernel/security/lockdown"),
         "runtime_signature_enforcement": read_text(sys_root / "module/module/parameters/sig_enforce"),
@@ -247,15 +282,10 @@ def collect(release, output, sys_root=Path("/sys"),
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel-release", default=os.environ.get("KERNEL_UNAME") or platform.release())
-    parser.add_argument("--kernel-output", type=Path,
+    parser.add_argument("--kernel-output",
                         help="Prepared kernel build tree; defaults to Makefile-style environment or /lib/modules/<release>/build")
     args = parser.parse_args(argv)
-    output = args.kernel_output
-    if output is None:
-        override = next((os.environ[key] for key in
-                         ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC")
-                         if os.environ.get(key)), None)
-        output = Path(override) if override else Path("/lib/modules") / args.kernel_release / "build"
+    output = select_kernel_output(args.kernel_release, args.kernel_output)
     print(json.dumps(collect(args.kernel_release, output), indent=2))
 
 

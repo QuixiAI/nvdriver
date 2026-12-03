@@ -216,6 +216,45 @@ class PreflightTest(unittest.TestCase):
             self.assertFalse(result["rustc_override_configured"])
             self.assertEqual(result["observed_build_blockers"], [])
 
+    def test_rust_command_arguments_and_complex_expressions(self):
+        self.prepared()
+        compiler = self.put(self.root, "custom compiler")
+        compiler.chmod(0o700)
+        for value in (f'"{compiler}" --flag', f'"{compiler}"'):
+            with mock.patch.dict(preflight.os.environ, {"RUSTC": value}):
+                result = self.report()
+                self.assertEqual(result["rustc_override_state"], "present")
+                self.assertEqual(result["observed_build_blockers"], [])
+        for value in ("rustup run nightly rustc",):
+            with mock.patch.dict(preflight.os.environ, {"RUSTC": value}), \
+                    mock.patch.object(preflight.shutil, "which", return_value="/fake/rustup") as probe:
+                result = self.report()
+                self.assertEqual(result["rustc_override_state"], "present")
+                probe.assert_any_call("rustup")
+        for value in ("$(shell rustc)", "rustc; other", "A=1 rustc", "'unterminated"):
+            with mock.patch.dict(preflight.os.environ, {"RUSTC": value}):
+                result = self.report()
+                self.assertEqual(result["rustc_override_state"], "unverified")
+                self.assertEqual(result["observed_build_blockers"], [])
+                self.assertTrue(any("manual command validation" in x for x in result["warnings"]))
+
+    def test_kernel_output_selection_matches_make(self):
+        select = preflight.select_kernel_output
+        for env, expected in [
+            ({"KERNEL_OUTPUT": "", "SYSOUT": "/prepared"}, None),
+            ({"KERNEL_SOURCES": "", "KDIR": "/prepared"}, None),
+            ({"SYSOUT": "", "KERNEL_SOURCES": "/source"}, Path("/source")),
+            ({"KERNEL_OUTPUT": "/output", "SYSOUT": "/other"}, Path("/output")),
+            ({"KDIR": "", "SYSSRC": "/source"}, Path("/source")),
+            ({}, Path("/lib/modules/test/build")),
+        ]:
+            self.assertEqual(select("test", environ=env), expected)
+        self.assertEqual(select("test", "/explicit", {"KERNEL_OUTPUT": ""}), Path("/explicit"))
+        self.assertIsNone(select("test", "", {"SYSOUT": "/prepared"}))
+        result = preflight.collect("test", None, self.sys, self.fw, lambda _: "/fake/tool")
+        self.assertIn("Selected kernel output is explicitly empty", result["observed_build_blockers"])
+        self.assertTrue(all(v == "unverified" for v in result["kernel_build"]["files"].values()))
+
     def test_missing_make_is_reported(self):
         result = self.report(which=lambda name: None if name == "make" else "/fake/tool")
         self.assertTrue(any("not found: make" in x for x in result["observed_build_blockers"]))
