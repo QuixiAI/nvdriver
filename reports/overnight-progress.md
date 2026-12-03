@@ -29,7 +29,22 @@ Done today:
 3. Keep the gate green; refresh the backup at 05:30.
 4. Morning #136 update.
 
+## 21:25 UTC — backup verified
+
+- `/v/backups/voyager-stack-20261203-2109`: **26 files, 1,668,320,394
+  bytes, 0 SHA256 mismatches** on the full tree.
+- `manifest/repos.txt`: `nvdriver-voyager|voyager/safe|452295d4|0`.
+- Bundle heads present: `master`, `pr-395`, `pr-405`,
+  `upstream/pmu-fixes` (and the rest of the refs).
+- External `/v` access works under the redteam agent.
+
+## Next
+
+1. Finish the `?` class-map entries (copy-out registrations whose class
+   byte is outside the 0x140 window).
+2. Keep the gate green; refresh the backup at 05:30.
+3. Morning #136 update.
+
 ## Blockers
 
-- None for project-local work. External `/v` checks wait for the yolo
-  agent's next model call.
+- None.
