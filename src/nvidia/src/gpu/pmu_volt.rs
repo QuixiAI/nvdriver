@@ -53,6 +53,8 @@ pub const RPC_SIZE_BOARDOBJGRP_CMD: usize = 0x14;
 pub const RPC_SIZE_VOLT_LOAD: usize = 0x10;
 pub const RPC_SIZE_VOLT_RAIL_GET_VOLTAGE: usize = 0x18;
 pub const RPC_SIZE_VOLT_SET_VOLTAGE: usize = 0xd8;
+/// `_nv060973rm` builds func 5 with the same 0xdc stack frame/0xd8 length.
+pub const RPC_SIZE_VOLT_SANITY_CHECK: usize = 0xd8;
 
 /// Strict silicon voltage safety limits (microvolts) for Tesla V100 (GV100).
 ///
@@ -462,8 +464,16 @@ pub fn parse_volt_rail_get_voltage_reply(rpc: &[u8; RPC_SIZE_VOLT_RAIL_GET_VOLTA
     u32::from_le_bytes([rpc[0x10], rpc[0x11], rpc[0x12], rpc[0x13]])
 }
 
-/// Initializes a `RM_PMU_RPC_ID_VOLT_VOLT_SET_VOLTAGE` RPC (`_nv060974rm` `0x6b35730`, `0xd8` bytes)
-/// targeting a single rail (`rail_idx = 0` for `LOGIC`) with strict safety clamping.
+/// Initializes a `RM_PMU_RPC_ID_VOLT_VOLT_SET_VOLTAGE` RPC (`_nv060974rm`
+/// `0x9c5f20`, `0xd8` bytes).
+///
+/// Recovered layout: `rpc[0x10]` is the client (`1` = PERF_CORE_VF_SEQ),
+/// `rpc[0x14]` is the caller's `input[0]` (1), and `rpc[0x18..0xd8]` is a
+/// verbatim 0xC0-byte caller struct. For client 1 that struct is zero except
+/// its second dword at `rpc[0x1c]`, the target microvolts. A VFIO trace of
+/// stock 580.178.04 (issue #136, #259) shows exactly those non-zero fields;
+/// the old extra copy at `rpc[0x20]` was a decode error. `rail_idx` is the
+/// struct's first dword and is 0 for the single LOGIC rail.
 pub fn init_volt_set_voltage_rpc(
     rpc: &mut [u8; RPC_SIZE_VOLT_SET_VOLTAGE],
     client_id: u8,
@@ -483,7 +493,33 @@ pub fn init_volt_set_voltage_rpc(
     rpc[0x18] = rail_idx;
     for j in 0..4 {
         rpc[0x1c + j] = core::hint::black_box(uv[j]);
-        rpc[0x20 + j] = core::hint::black_box(uv[j]);
+    }
+}
+
+/// Initializes the `RM_PMU_RPC_ID_VOLT_VOLT_SANITY_CHECK` RPC
+/// (`_nv060973rm` `0x9c6060`, func 5, `0xd8` bytes).
+///
+/// The builder is a byte-for-byte sibling of the SET builder: same client at
+/// `+0x10`, same `input[0]` at `+0x14`, same 0xC0-byte struct at `+0x18`, and
+/// the same target microvolts at `+0x1c`. Stock sends it as #257, immediately
+/// before the CLK func `0x0b` (#258) and the first SET (#259).
+pub fn init_volt_sanity_rpc(
+    rpc: &mut [u8; RPC_SIZE_VOLT_SANITY_CHECK],
+    client_id: u8,
+    target_uv: u32,
+) {
+    let zero = core::hint::black_box(0u8);
+    for b in rpc.iter_mut() {
+        *b = core::hint::black_box(zero);
+    }
+    let clamped_uv = clamp_safe_volt_uv(target_uv);
+    let uv = clamped_uv.to_le_bytes();
+    rpc[1] = UNIT_VOLT;
+    rpc[2] = FUNC_VOLT_SANITY_CHECK;
+    rpc[0x10] = client_id;
+    rpc[0x14] = 1;
+    for j in 0..4 {
+        rpc[0x1c + j] = core::hint::black_box(uv[j]);
     }
 }
 
@@ -776,21 +812,51 @@ mod tests {
     fn volt_set_voltage_rpc_matches_580_178_04_layout() {
         let mut rpc = [0u8; RPC_SIZE_VOLT_SET_VOLTAGE];
         init_volt_set_voltage_rpc(&mut rpc, VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, 793_750);
+        assert_eq!(rpc[0], 0);
         assert_eq!(rpc[1], UNIT_VOLT);
         assert_eq!(rpc[2], FUNC_VOLT_SET_VOLTAGE);
         assert_eq!(rpc[0x10], VOLT_CLIENT_PERF_CORE_VF_SEQ);
         assert_eq!(u32::from_le_bytes(rpc[0x14..0x18].try_into().unwrap()), 1);
-        assert_eq!(rpc[0x18], 0);
+        assert_eq!(u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()), 0);
         assert_eq!(
             u32::from_le_bytes(rpc[0x1c..0x20].try_into().unwrap()),
             793_750
         );
+        // Stock's #259 has no second voltage copy at +0x20: the rest of the
+        // 0xC0 caller struct is zero for client 1.
+        for (i, &b) in rpc.iter().enumerate() {
+            if !matches!(i, 1 | 2 | 0x10 | 0x14 | 0x1c..=0x1f) {
+                assert_eq!(b, 0, "unexpected byte at {i:#x}");
+            }
+        }
         // Verify overvolt request is hard-clamped to 1.05 V.
         init_volt_set_voltage_rpc(&mut rpc, VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, 1_400_000);
         assert_eq!(
             u32::from_le_bytes(rpc[0x1c..0x20].try_into().unwrap()),
             MAX_SAFE_VOLT_UV
         );
+        assert_eq!(rpc[0x20], 0);
+    }
+
+    #[test]
+    fn volt_sanity_rpc_is_the_func5_sibling() {
+        let mut rpc = [0u8; RPC_SIZE_VOLT_SANITY_CHECK];
+        init_volt_sanity_rpc(&mut rpc, VOLT_CLIENT_PERF_CORE_VF_SEQ, 737_500);
+        assert_eq!(rpc[0], 0);
+        assert_eq!(rpc[1], UNIT_VOLT);
+        assert_eq!(rpc[2], FUNC_VOLT_SANITY_CHECK);
+        assert_eq!(rpc[0x10], VOLT_CLIENT_PERF_CORE_VF_SEQ);
+        assert_eq!(u32::from_le_bytes(rpc[0x14..0x18].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x1c..0x20].try_into().unwrap()),
+            737_500
+        );
+        for (i, &b) in rpc.iter().enumerate() {
+            if !matches!(i, 1 | 2 | 0x10 | 0x14 | 0x1c..=0x1f) {
+                assert_eq!(b, 0, "unexpected byte at {i:#x}");
+            }
+        }
     }
 
     #[test]
