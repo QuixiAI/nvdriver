@@ -17,10 +17,13 @@ import platform
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = "src/nvidia/src/rmapi/cache.rs"
+RUSTC_FLAGS = ["--edition", "2024", "-C", "opt-level=2",
+               "-C", "overflow-checks=yes", "-C", "codegen-units=1"]
 
 HARNESS = r'''
 #![allow(dead_code)]
@@ -113,8 +116,7 @@ def main():
         (work / "bench.rs").write_text(HARNESS)
         # Invoke rustc from the repository so rustup uses its pinned toolchain.
         subprocess.run([
-            "rustc", "--edition", "2024", "-C", "opt-level=2",
-            "-C", "overflow-checks=yes", "-C", "codegen-units=1",
+            "rustc", *RUSTC_FLAGS,
             str(work / "bench.rs"), "-o", str(work / "bench")
         ], cwd=ROOT, check=True)
         def pin():
@@ -141,6 +143,11 @@ def main():
     print(json.dumps({
         "baseline": base,
         "candidate_cache_sha256": hashlib.sha256(candidate).hexdigest(),
+        "control_table_sha256": hashlib.sha256(candidate_table).hexdigest(),
+        "harness_sha256": hashlib.sha256(HARNESS.encode("utf-8")).hexdigest(),
+        "benchmark_script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "invocation": ["python3", "tools/bench_rmapi_cache.py", *sys.argv[1:]],
+        "rustc_flags": RUSTC_FLAGS,
         "architecture": platform.machine(),
         "cpu_model": cpu_model(),
         "cpu_affinity": args.cpu,
