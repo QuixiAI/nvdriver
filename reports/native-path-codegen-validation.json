@@ -91,7 +91,7 @@
       216
     ]
   ],
-  "object_sha256": "b38d0014c92a9e147b74892fcb94267d4f453592098987339719c52b363cff57",
+  "object_sha256": "86115c9cdddfd49b4415823677347255bc3fef516dc88746dcdab058666e0c32",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -333,7 +333,9 @@
     "                 U nv_rs_volt_groups",
     "                 U nv_rs_volt_init",
     "                 U nv_rs_volt_probe",
+    "                 U nv_rs_volt_sanity",
     "                 U nv_rs_volt_scale_log",
+    "                 U nv_rs_volt_set_late",
     "                 U nv_rs_volt_skip_log",
     "                 U nv_rs_volt_wait_us",
     "                 U nv_rs_voyager_stock_turbo",
