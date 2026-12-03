@@ -103,6 +103,36 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(len(result["firmware"]["files"]), 2)
         self.assertTrue(any("Stock NVIDIA owns" in x for x in result["warnings"]))
 
+    def test_unidentified_pci_vendor_is_reported(self):
+        self.put(self.sys, "bus/pci/devices/0000:01:00.0/device", "0x2702")
+        result = self.report()
+        self.assertEqual(result["pci"]["unidentified_functions"], ["0000:01:00.0"])
+        self.assertFalse(result["pci"]["identification_complete"])
+        self.assertTrue(any("GPU ownership unverified" in x for x in result["warnings"]))
+
+    def test_inaccessible_firmware_version_preserved(self):
+        inaccessible = self.fw / "nvidia/580.178.04"
+        inaccessible.mkdir(parents=True)
+        self.put(self.fw, "nvidia/620.70.06/gsp_ga10x.bin")
+        original = preflight.directory_entries
+        def entries(path):
+            return ([], "inaccessible") if path == inaccessible else original(path)
+        with mock.patch.object(preflight, "directory_entries", side_effect=entries):
+            result = self.report()
+        self.assertEqual(result["firmware"]["visibility"]["nvidia/580.178.04"], "inaccessible")
+        self.assertEqual(len(result["firmware"]["files"]), 1)
+        self.assertTrue(any("Firmware inventory incomplete" in x for x in result["warnings"]))
+
+    def test_rust_fallback_probe_failure_is_advisory(self):
+        with mock.patch.object(Path, "home", side_effect=RuntimeError):
+            self.assertFalse(self.report()["command_fallbacks"]["rustc"])
+        with mock.patch.object(Path, "is_file", side_effect=PermissionError):
+            self.assertFalse(self.report()["command_fallbacks"]["rustc"])
+        with mock.patch.object(Path, "is_file", return_value=True), mock.patch.object(
+            preflight.os, "access", return_value=True
+        ):
+            self.assertTrue(self.report()["command_fallbacks"]["rustc"])
+
     def test_missing_make_is_reported(self):
         result = self.report(which=lambda name: None if name == "make" else "/fake/tool")
         self.assertTrue(any("not found: make" in x for x in result["observed_build_blockers"]))

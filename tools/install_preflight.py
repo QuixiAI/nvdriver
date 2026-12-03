@@ -83,10 +83,15 @@ def secure_boot(sys_root):
 def pci_devices(sys_root):
     entries, visibility = directory_entries(sys_root / "bus/pci/devices")
     devices = []
+    unidentified = []
     for entry in entries:
         if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", entry.name):
             continue
-        if read_text(entry / "vendor") != "0x10de":
+        vendor = read_text(entry / "vendor")
+        if vendor is None:
+            unidentified.append(entry.name)
+            continue
+        if vendor != "0x10de":
             continue
         try:
             driver = (entry / "driver").readlink().name
@@ -102,7 +107,9 @@ def pci_devices(sys_root):
                                        if pci_class is not None else None),
             "boot_vga": read_text(entry / "boot_vga"),
         })
-    return {"visibility": visibility, "nvidia_functions": devices}
+    return {"visibility": visibility, "nvidia_functions": devices,
+            "unidentified_functions": unidentified,
+            "identification_complete": visibility == "visible" and not unidentified}
 
 
 def firmware_inventory(firmware_root):
@@ -112,7 +119,8 @@ def firmware_inventory(firmware_root):
         versions, state = directory_entries(firmware_root / family)
         visibility[family] = state
         for version in versions:
-            entries, _ = directory_entries(version)
+            entries, state = directory_entries(version)
+            visibility[f"{family}/{version.name}"] = state
             for entry in entries:
                 if not entry.name.startswith(prefix):
                     continue
@@ -126,6 +134,14 @@ def firmware_inventory(firmware_root):
             "note": "Inventory only; firmware ABI and per-GPU compatibility are not verified."}
 
 
+def rust_fallback_available():
+    try:
+        fallback = Path.home() / ".cargo/bin/rustc"
+        return fallback.is_file() and os.access(fallback, os.X_OK)
+    except (OSError, RuntimeError):
+        return False
+
+
 def collect(release, output, sys_root=Path("/sys"),
             firmware_root=Path("/lib/firmware"), which=shutil.which):
     files = {name: file_state(output / name) for name in (
@@ -136,9 +152,8 @@ def collect(release, output, sys_root=Path("/sys"),
     configured_release = read_text(output / "include/config/kernel.release")
     tools = {name: bool(which(name)) for name in TOOLS}
     # Match the project's build/inspection fallbacks without executing tools.
-    rust_fallback = Path.home() / ".cargo/bin/rustc"
     fallback_tools = {
-        "rustc": rust_fallback.is_file() and os.access(rust_fallback, os.X_OK),
+        "rustc": rust_fallback_available(),
         "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")),
     }
     missing = []
@@ -171,9 +186,12 @@ def collect(release, output, sys_root=Path("/sys"),
     pci = pci_devices(sys_root)
     if any(d["driver"] == "nvidia" for d in pci["nvidia_functions"]):
         warnings.append("Stock NVIDIA owns PCI functions; assess active desktop/workloads before replacement")
-    if pci["visibility"] != "visible":
-        warnings.append("PCI enumeration unavailable; GPU ownership unverified")
+    if not pci["identification_complete"]:
+        warnings.append("PCI enumeration incomplete; GPU ownership unverified")
     firmware = firmware_inventory(firmware_root)
+    if any(state in ("inaccessible", "unavailable")
+           for state in firmware["visibility"].values()):
+        warnings.append("Firmware inventory incomplete; some directories could not be read")
     return {
         "schema": 1, "running_kernel": platform.release(), "target_kernel": release,
         "host_architecture": platform.machine(),
