@@ -1352,29 +1352,10 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     /// PMU at PC 0x560. `transport` is the one whose `receive_init` called
     /// back, so the post uses it directly instead of re-entering the field.
     fn init_done(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let target = unsafe { nv_rs_v100_p0_volt_uv() };
-            let groups = unsafe { nv_rs_volt_groups() };
-            let init_groups_on = unsafe { nv_rs_init_groups() };
-            if target != 0
-                && unsafe { nv_rs_runtime_engines() }
-                && (groups || init_groups_on)
-            {
-                let mut failed = 0;
-                if init_groups_on {
-                    failed = runtime_pmu_init_groups(self, transport);
-                }
-                if failed == 0 && groups {
-                    let target = pmu_volt::clamp_safe_volt_uv(target);
-                    let (raised, live) =
-                        runtime_pmu_volt_init_and_scale(self, transport, target);
-                    *field!(self, volt_raised) = raised;
-                    *field!(self, live_volt_uv) = live;
-                    *field!(self, volt_attempted) = true;
-                }
-            }
-        }
+        // _nv016598rm posts the client groups after the PMU is initialized,
+        // not inside the bootstrap message. The post-init path below does
+        // that; a synchronous LPQ post here timed out at the first Perf
+        // group and left the PMU halted.
         let _ = transport;
         Ok(())
     }
@@ -1488,8 +1469,10 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             let before = self.registers.read32(0x0010_a100).unwrap_or(0);
             let _ = self.registers.write32(0x0010_a100, 0);
             let after = self.registers.read32(0x0010_a100).unwrap_or(0);
-            self.parts.notes.note(NOTE_DUMP + 4, before);
-            self.parts.notes.note(NOTE_DUMP + 5, after);
+            // 0x69/0x6a: 0x67/0x68 are the public diagnostic CPUCTL/IRQSTAT
+            // notes (issue #353), so keep the clear values distinct.
+            self.parts.notes.note(NOTE_DUMP + 6, before);
+            self.parts.notes.note(NOTE_DUMP + 7, after);
         }
         self.unavailable(SERVICE_HALT)
     }
@@ -2675,8 +2658,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
             if io.budget_left(STEP_INIT) && wait_init(&mut io) {
                 self.steps |= STEP_INIT;
                 self.ran = true;
-                // `init_done` posted the OBJVOLT groups inside the INIT
-                // message; carry its result into the boost/restore decisions.
+                // Carry any VOLT result into the boost/restore decisions.
                 // The guest build has no VOLT path and no such fields.
                 #[cfg(not(nv_rs_edu_guest))]
                 {
@@ -2684,13 +2666,23 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                     live_volt_uv = *field!(io, live_volt_uv);
                     volt_attempted = *field!(io, volt_attempted);
                 }
+                // _nv016598rm: the client groups are posted after the PMU
+                // is initialized. A failure keeps the VOLT ramp closed.
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut init_groups_failed = false;
+                #[cfg(not(nv_rs_edu_guest))]
+                if unsafe { nv_rs_init_groups() } {
+                    let transport = field!(io, transport);
+                    init_groups_failed =
+                        runtime_pmu_init_groups(&mut io, transport) != 0;
+                }
                 // OEM timing: the three VOLT groups are INIT-client
-                // commands, posted before SEC2/FECS. `init_done` now posts
-                // them inside the bootstrap message; this fallback remains
-                // only for a build that did not run that hook.
+                // commands, posted before SEC2/FECS. This early fallback
+                // remains for volt_early only.
                 #[cfg(not(nv_rs_edu_guest))]
                 if override_uv != 0
                     && !volt_attempted
+                    && !init_groups_failed
                     && unsafe { nv_rs_runtime_engines() }
                     && unsafe { nv_rs_volt_groups() }
                     && unsafe { nv_rs_volt_early() }
@@ -2718,6 +2710,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                             #[cfg(not(nv_rs_edu_guest))]
                             if override_uv != 0
                                 && !volt_attempted
+                                && !init_groups_failed
                                 && unsafe { nv_rs_runtime_engines() }
                             {
                                 let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
