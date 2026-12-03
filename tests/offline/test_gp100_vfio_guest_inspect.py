@@ -66,7 +66,11 @@ class GuestInspectTests(unittest.TestCase):
             self.assertEqual(report["evidence"], "fixture_only")
             self.assertFalse(report["live_prom_proven"])
             self.assertFalse(report["launch_ready"])
-            self.assertEqual(report["prom"]["sha256"], mod.PROM_SHA256)
+            self.assertEqual(report["prom"]["provenance_token"], mod.PROVENANCE_TOKEN)
+            self.assertEqual(report["prom"]["pcir_chain_sha256"], mod.PCIR_CHAIN_SHA256)
+            self.assertEqual(report["prom"]["authenticated_sha256"], mod.AUTHENTICATED_SHA256)
+            self.assertEqual(report["prom"]["authenticated_bytes"], mod.AUTHENTICATED_BYTES)
+            self.assertLessEqual(report["prom"]["parser_source_end"], mod.AUTHENTICATED_BYTES)
 
     def test_non_sys_root_without_fixture_flag_is_refused(self):
         with tempfile.TemporaryDirectory() as td:

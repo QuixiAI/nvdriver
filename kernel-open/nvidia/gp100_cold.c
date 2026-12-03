@@ -28,6 +28,9 @@
 #define GP100_BOOT0 0x130000a1
 #define GP100_PROM 0x300000
 #define GP100_ROM_SIZE 0x40000
+#define GP100_PCIR_CHAIN_SIZE 0x1fc00
+#define GP100_AUTHENTICATED_SIZE 0x2d46c
+#define GP100_PROVENANCE_TOKEN "gp100-vfio-devinit-once-auth48023752"
 #define GP100_POST 0x2240c
 #define GP100_PFB 0x100ce0
 #define GP100_MAILBOX 0x10a040
@@ -36,11 +39,17 @@ static char *gp100_vfio_target = "";
 module_param(gp100_vfio_target, charp, 0400);
 MODULE_PARM_DESC(gp100_vfio_target, "P100 VFIO DEVINIT diagnostic (guest 0000:01:00.0 only)");
 
-static const u8 board_digest[SHA256_DIGEST_SIZE] = {
-    0xde, 0x19, 0x5f, 0xa0, 0xd5, 0x33, 0xa6, 0xdd,
-    0x11, 0x56, 0x13, 0x1e, 0xc7, 0x85, 0x11, 0x7d,
-    0x22, 0xe3, 0x0b, 0xc0, 0x72, 0xe7, 0x8a, 0x88,
-    0x69, 0x27, 0xcb, 0x6f, 0x77, 0x91, 0x86, 0x98,
+static const u8 pcir_chain_digest[SHA256_DIGEST_SIZE] = {
+    0x6d, 0xd2, 0xb4, 0xb1, 0x5e, 0x0c, 0x4c, 0xd9,
+    0x62, 0xa2, 0x3e, 0xc3, 0xed, 0xb8, 0xd8, 0xbc,
+    0x56, 0x3c, 0x83, 0x9e, 0x57, 0x9c, 0x35, 0xbf,
+    0x00, 0x07, 0x47, 0x57, 0x83, 0x6d, 0x69, 0x0d,
+};
+static const u8 authenticated_digest[SHA256_DIGEST_SIZE] = {
+    0x48, 0x02, 0x37, 0x52, 0xe1, 0xc9, 0x62, 0xf9,
+    0xc2, 0x37, 0x59, 0x8e, 0x80, 0xe8, 0x89, 0x2a,
+    0xa4, 0x1f, 0x8a, 0x1c, 0xfe, 0xd4, 0xce, 0xf3,
+    0x91, 0x22, 0x03, 0xe7, 0x32, 0xf8, 0x8f, 0xc6,
 };
 
 /* A consumed attempt owns a permanent module reference in the guest. */
@@ -60,7 +69,8 @@ struct gp100_cold {
     bool run;
     bool consumed;
     const u8 *rom;
-    u8 rom_digest[SHA256_DIGEST_SIZE];
+    u8 pcir_chain_digest[SHA256_DIGEST_SIZE];
+    u8 authenticated_digest[SHA256_DIGEST_SIZE];
 };
 
 
@@ -88,6 +98,12 @@ struct gp100_cold_outcome {
 
 struct gp100_identity { u16 vendor, device, subsystem_vendor, subsystem_device; };
 struct gp100_physical { u32 boot0, post_status, cstatus; };
+struct gp100_prom_provenance {
+    u32 pcir_chain_bytes;
+    u32 authenticated_bytes;
+    u8 pcir_chain_sha256[SHA256_DIGEST_SIZE];
+    u8 authenticated_sha256[SHA256_DIGEST_SIZE];
+};
 
 extern void nv_rs_gp100_cold_execute(struct gp100_cold *ctx, const u8 *rom,
                                     u8 *scratch, size_t len, bool run,
@@ -102,7 +118,8 @@ int nv_rs_gp100_cold_delay(struct gp100_cold *ctx, u32 us);
 int nv_rs_gp100_cold_identity(struct gp100_cold *, struct gp100_identity *);
 bool nv_rs_gp100_cold_owner_live(struct gp100_cold *);
 bool nv_rs_gp100_cold_dma_active(struct gp100_cold *);
-int nv_rs_gp100_cold_sha256(struct gp100_cold *, const u8 *, u8 *);
+int nv_rs_gp100_cold_provenance(struct gp100_cold *, const u8 *,
+                                struct gp100_prom_provenance *);
 int nv_rs_gp100_cold_physical(struct gp100_cold *, struct gp100_physical *);
 
 static bool target_matches(struct pci_dev *pdev)
@@ -320,15 +337,24 @@ bool nv_rs_gp100_cold_dma_active(struct gp100_cold *ctx)
     return command & PCI_COMMAND_MASTER;
 }
 
-int nv_rs_gp100_cold_sha256(struct gp100_cold *ctx, const u8 *saved, u8 *out)
+int nv_rs_gp100_cold_provenance(struct gp100_cold *ctx, const u8 *saved,
+                                struct gp100_prom_provenance *out)
 {
-    u8 digest[SHA256_DIGEST_SIZE];
-    if (!ctx->rom_verified || memcmp(saved, ctx->rom, GP100_ROM_SIZE))
+    u8 chain[SHA256_DIGEST_SIZE], authenticated[SHA256_DIGEST_SIZE];
+
+    if (!out || !ctx->rom_verified || memcmp(saved, ctx->rom, GP100_ROM_SIZE))
         return note_transport(ctx, -EPERM);
-    sha256(saved, GP100_ROM_SIZE, digest);
-    if (memcmp(digest, board_digest, sizeof(digest)))
+    sha256(saved, GP100_PCIR_CHAIN_SIZE, chain);
+    sha256(saved, GP100_AUTHENTICATED_SIZE, authenticated);
+    if (memcmp(chain, ctx->pcir_chain_digest, sizeof(chain)) ||
+        memcmp(authenticated, ctx->authenticated_digest, sizeof(authenticated)) ||
+        memcmp(chain, pcir_chain_digest, sizeof(chain)) ||
+        memcmp(authenticated, authenticated_digest, sizeof(authenticated)))
         return note_transport(ctx, -EKEYREJECTED);
-    memcpy(out, digest, sizeof(digest));
+    out->pcir_chain_bytes = GP100_PCIR_CHAIN_SIZE;
+    out->authenticated_bytes = GP100_AUTHENTICATED_SIZE;
+    memcpy(out->pcir_chain_sha256, chain, sizeof(chain));
+    memcpy(out->authenticated_sha256, authenticated, sizeof(authenticated));
     return 0;
 }
 
@@ -348,7 +374,6 @@ int nv_rs_gp100_cold_physical(struct gp100_cold *ctx, struct gp100_physical *out
 
 static int read_board_rom(struct gp100_cold *ctx, u8 *rom, u8 *second)
 {
-    u8 second_digest[SHA256_DIGEST_SIZE];
     unsigned int offset;
 
     if (readl(ctx->bar0) != GP100_BOOT0)
@@ -367,16 +392,26 @@ static int read_board_rom(struct gp100_cold *ctx, u8 *rom, u8 *second)
     if (memcmp(rom, second, GP100_ROM_SIZE))
         return -EAGAIN;
 
-    sha256(rom, GP100_ROM_SIZE, ctx->rom_digest);
-    sha256(second, GP100_ROM_SIZE, second_digest);
-    if (memcmp(ctx->rom_digest, second_digest, sizeof(second_digest)) ||
-        memcmp(ctx->rom_digest, board_digest, sizeof(ctx->rom_digest))) {
-        dev_err(&ctx->pdev->dev, "cold DEVINIT: live PROM digest mismatch: %*phN\n",
-                SHA256_DIGEST_SIZE, ctx->rom_digest);
+    sha256(rom, GP100_PCIR_CHAIN_SIZE, ctx->pcir_chain_digest);
+    sha256(rom, GP100_AUTHENTICATED_SIZE, ctx->authenticated_digest);
+    if (memcmp(ctx->pcir_chain_digest, pcir_chain_digest,
+               sizeof(ctx->pcir_chain_digest)) ||
+        memcmp(ctx->authenticated_digest, authenticated_digest,
+               sizeof(ctx->authenticated_digest))) {
+        dev_err(&ctx->pdev->dev,
+                "cold DEVINIT: authenticated PROM mismatch chain=%*phN source=%*phN\n",
+                SHA256_DIGEST_SIZE, ctx->pcir_chain_digest,
+                SHA256_DIGEST_SIZE, ctx->authenticated_digest);
         return -EKEYREJECTED;
     }
     ctx->rom = rom;
     ctx->rom_verified = true;
+    dev_info(&ctx->pdev->dev,
+             "cold DEVINIT provenance: token=%s chain_bytes=%u chain=%*phN authenticated_bytes=%u authenticated=%*phN raw_snapshots=2 identical=1\n",
+             GP100_PROVENANCE_TOKEN, GP100_PCIR_CHAIN_SIZE,
+             SHA256_DIGEST_SIZE, ctx->pcir_chain_digest,
+             GP100_AUTHENTICATED_SIZE, SHA256_DIGEST_SIZE,
+             ctx->authenticated_digest);
     return 0;
 }
 

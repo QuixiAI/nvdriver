@@ -1,6 +1,9 @@
 //! Data-only GP100 BIT `p`/`I` parser matching Nouveau v6.8 `nvbios_pmuRm`.
 //! It borrows bytes from a complete PROM and creates no MMIO, DMA or Falcon work.
 
+pub const GP100_PCIR_CHAIN_BYTES: usize = 0x1fc00;
+pub const GP100_AUTHENTICATED_BYTES: usize = 0x2d46c;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Truncated,
@@ -12,6 +15,7 @@ pub enum Error {
     MissingApplication,
     BadApplication,
     BadInitData,
+    WrongAuthenticatedSpan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,28 @@ pub struct LoadPlan<'a> {
     pub scripts: Region<'a>,
     /// DWORD-rounded ROM bytes consumed by Nouveau `pmu_data` for `scripts`.
     pub scripts_upload: Region<'a>,
+}
+
+impl LoadPlan<'_> {
+    pub fn source_end(&self) -> usize {
+        [
+            self.pmu_table,
+            self.pre_os.descriptor,
+            self.pre_os.boot,
+            self.pre_os.code,
+            self.pre_os.data,
+            self.devinit.descriptor,
+            self.devinit.boot,
+            self.devinit.code,
+            self.devinit.data,
+            self.tables_upload,
+            self.scripts_upload,
+        ]
+        .into_iter()
+        .map(|region| region.physical + region.bytes.len())
+        .max()
+        .unwrap_or(0)
+    }
 }
 
 fn slice(bytes: &[u8], at: usize, len: usize) -> Result<&[u8], Error> {
@@ -361,6 +387,22 @@ pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
     let mut out = empty_plan(rom);
     parse_into(rom, &mut out)?;
     Ok(out)
+}
+
+pub fn parse_authenticated_into<'a>(
+    rom: &'a [u8],
+    out: &mut LoadPlan<'a>,
+) -> Result<(), Error> {
+    if rom.len() != GP100_AUTHENTICATED_BYTES {
+        return Err(Error::WrongAuthenticatedSpan);
+    }
+    parse_into(rom, out)?;
+    if out.declared_end != GP100_PCIR_CHAIN_BYTES
+        || out.source_end() > GP100_AUTHENTICATED_BYTES
+    {
+        return Err(Error::WrongAuthenticatedSpan);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

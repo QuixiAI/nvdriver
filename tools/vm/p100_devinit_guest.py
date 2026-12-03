@@ -21,6 +21,9 @@ RESULT = "P100_DEVINIT_RESULT"
 MODES = ("inspect", "run-once", "handoff-only")
 HANDOFF_RESULT = "P100_DEVINIT_RESULT handoff-only private-prepared"
 HANDOFF_BYTES = 16 << 30
+PROVENANCE_TOKEN = "gp100-vfio-devinit-once-auth48023752"
+PCIR_CHAIN_BYTES = 0x1FC00
+AUTHENTICATED_BYTES = 0x2D46C
 PREFIX = f"{DRIVER} {BDF}: cold DEVINIT "
 FIELDS = (
     r"(?P<action>inspect|run): error=(?P<error>\d+) state=(?P<state>\d+) "
@@ -35,6 +38,13 @@ FIRMWARE = r"firmware checkpoint: records=(10) image=(12288) metadata=(36) signa
 REFUSAL = r"refusal: action=(inspect|run) stage=([a-z-]+) errno=(-[1-9][0-9]*) consumed=0"
 PROBE_REFUSAL = re.compile(
     rf"(?:{DRIVER}|pci) {re.escape(BDF)}: cold DEVINIT probe refusal: stage=([a-z0-9-]+) errno=(-[1-9][0-9]*)"
+)
+PROVENANCE = re.compile(
+    rf"provenance: token={PROVENANCE_TOKEN} chain_bytes={PCIR_CHAIN_BYTES} "
+    r"chain=6dd2b4b15e0c4cd962a23ec3edb8d8bc563c839e579c35bf00074757836d690d "
+    rf"authenticated_bytes={AUTHENTICATED_BYTES} "
+    r"authenticated=48023752e1c962f9c237598e80e8892aa41f8a1cfed4cef3912203e732f88fc6 "
+    r"raw_snapshots=2 identical=1"
 )
 
 
@@ -64,6 +74,7 @@ def evidence(log, marker, action, write_error, *, handoff=False):
 
     terminal = [(i, match.groupdict()) for i, line in enumerate(records)
                 if (match := re.fullmatch(FIELDS, line))]
+    provenance = [i for i, line in enumerate(records) if PROVENANCE.fullmatch(line)]
     refusals = [match.groups() for line in records if (match := re.fullmatch(REFUSAL, line))]
     if refusals:
         if (not terminal and len(refusals) == 1 and refusals[0][0] == action
@@ -74,6 +85,8 @@ def evidence(log, marker, action, write_error, *, handoff=False):
     if len(terminal) != 1 or terminal[0][1]["action"] != action:
         raise Unconfirmed(f"{action}: expected exactly one matching terminal, syscall={write_error}")
     index, result = terminal[0]
+    if len(provenance) != 1 or provenance[0] >= index:
+        raise Refused(f"{action}: missing, duplicate or late authenticated PROM provenance")
     inactive = result["consumed"] == "0" and result["last_write"] == "000000"
     success = write_error is None and (result["error"], result["io"]) == ("0", "0")
     post = int(result["post"], 16)

@@ -20,6 +20,13 @@ PRE_ACR = ("pre-ACR checkpoint: boot0=130000a1 post=00000002 "
            "cstatus=00000209 dma=absent runtime=blocked")
 FIRMWARE = ("firmware checkpoint: records=10 image=12288 metadata=36 "
             "signatures=3 runtime=blocked")
+PROVENANCE = (
+    f"provenance: token={guest.PROVENANCE_TOKEN} chain_bytes={guest.PCIR_CHAIN_BYTES} "
+    "chain=6dd2b4b15e0c4cd962a23ec3edb8d8bc563c839e579c35bf00074757836d690d "
+    f"authenticated_bytes={guest.AUTHENTICATED_BYTES} "
+    "authenticated=48023752e1c962f9c237598e80e8892aa41f8a1cfed4cef3912203e732f88fc6 "
+    "raw_snapshots=2 identical=1"
+)
 
 
 class GuestTests(unittest.TestCase):
@@ -53,6 +60,7 @@ class GuestTests(unittest.TestCase):
     def write(self, attr, action):
         self.assertEqual(attr.name, "gp100_cold_devinit")
         self.actions.append(("write", action))
+        self.logs.append("[    0.111110] " + guest.PREFIX + PROVENANCE)
         self.logs.extend("[    0.111111] " + guest.PREFIX + line for line in self.results[action])
 
     def invoke(self, mode="run-once"):
@@ -68,6 +76,18 @@ class GuestTests(unittest.TestCase):
 
     def test_inspect_only_has_no_run(self):
         self.invoke("inspect")
+        self.assertEqual(self.actions, [("load", self.module), ("write", "inspect")])
+
+    def test_missing_or_changed_provenance_refuses_action(self):
+        original = self.write
+
+        def missing(attr, action):
+            original(attr, action)
+            self.logs = [line for line in self.logs if PROVENANCE not in line]
+
+        self.write = missing
+        with self.assertRaisesRegex(guest.Refused, "authenticated PROM provenance"):
+            self.invoke("inspect")
         self.assertEqual(self.actions, [("load", self.module), ("write", "inspect")])
 
     def test_wrong_environment_digest_and_bme_prevent_load(self):
@@ -100,7 +120,8 @@ class GuestTests(unittest.TestCase):
             (RUN, AFTER.replace("00002000", "badf5040")),
         ):
             with self.subTest(records=records), contextlib.redirect_stdout(io.StringIO()):
-                log = "\n".join((marker, *(guest.PREFIX + line for line in records)))
+                log = "\n".join((marker, guest.PREFIX + PROVENANCE,
+                                  *(guest.PREFIX + line for line in records)))
                 with self.assertRaises(guest.Unconfirmed):
                     guest.evidence(log, marker, "run", None)
 
@@ -170,9 +191,11 @@ class GuestTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             for records in invalid:
                 with self.subTest(records=records), self.assertRaises(guest.Unconfirmed):
-                    log = "\n".join((marker, *(guest.PREFIX + line for line in records)))
+                    log = "\n".join((marker, guest.PREFIX + PROVENANCE,
+                                      *(guest.PREFIX + line for line in records)))
                     guest.evidence(log, marker, "run", None, handoff=True)
-            log = "\n".join((marker, *(guest.PREFIX + line for line in
+            log = "\n".join((marker, guest.PREFIX + PROVENANCE,
+                               *(guest.PREFIX + line for line in
                                            (RUN, AFTER, PRE_ACR, FIRMWARE, handoff))))
             with self.assertRaises(guest.Unconfirmed):
                 guest.evidence(log, marker, "run", None)
@@ -180,7 +203,7 @@ class GuestTests(unittest.TestCase):
     def test_handoff_pre_acr_must_be_fresh_after_marker(self):
         marker = "fresh-pre-acr-marker"
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
-        stale = "\n".join((guest.PREFIX + PRE_ACR, marker,
+        stale = "\n".join((guest.PREFIX + PRE_ACR, marker, guest.PREFIX + PROVENANCE,
                             *(guest.PREFIX + line for line in (RUN, AFTER, FIRMWARE, handoff))))
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(guest.Unconfirmed):
             guest.evidence(stale, marker, "run", None, handoff=True)
@@ -188,7 +211,8 @@ class GuestTests(unittest.TestCase):
     def test_handoff_emits_verified_pre_acr_from_fresh_block(self):
         marker = "fresh-positive-pre-acr-marker"
         handoff = f"handoff: bytes={guest.HANDOFF_BYTES} runtime=blocked"
-        log = "\n".join((marker, *(guest.PREFIX + line for line in
+        log = "\n".join((marker, guest.PREFIX + PROVENANCE,
+                           *(guest.PREFIX + line for line in
                                        (RUN, AFTER, PRE_ACR, FIRMWARE, handoff))))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

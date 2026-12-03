@@ -6,7 +6,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
-from gp100_vbios_devinit import ParseError, parse  # noqa: E402
+from gp100_vbios_devinit import (  # noqa: E402
+    AUTHENTICATED_BYTES,
+    PCIR_CHAIN_BYTES,
+    ParseError,
+    parse,
+    parse_authenticated,
+)
+
+OLD_PROM = Path("/var/tmp/nvdriver-eval.fWGmQp/gp100-prom-stock.umQqLr/gp100-board-prom.bin")
+NEW_PROM = Path("/var/tmp/nvdriver-eval.fWGmQp/gp100-prom-stock-check.kE8R4w/gp100-board-prom.bin")
 
 
 def put16(blob, at, value):
@@ -109,6 +118,22 @@ class Gp100VbiosDevinitTests(unittest.TestCase):
         blob[0x600 + 10] = 2
         with self.assertRaisesRegex(ParseError, "lacks"):
             parse(bytes(blob))
+
+    def test_authenticated_entry_rejects_wrong_length(self):
+        with self.assertRaisesRegex(ParseError, "authenticated source"):
+            parse_authenticated(bytes(fixture()))
+
+    def test_real_captures_have_identical_authenticated_plan(self):
+        if not OLD_PROM.is_file() or not NEW_PROM.is_file():
+            self.skipTest("both read-only PROM captures unavailable")
+        old, new = OLD_PROM.read_bytes(), NEW_PROM.read_bytes()
+        self.assertNotEqual(old, new)
+        self.assertEqual(old[:AUTHENTICATED_BYTES], new[:AUTHENTICATED_BYTES])
+        first = parse_authenticated(old[:AUTHENTICATED_BYTES])
+        second = parse_authenticated(new[:AUTHENTICATED_BYTES])
+        self.assertEqual(first, second)
+        self.assertEqual(first["declared_pcir_end"], PCIR_CHAIN_BYTES)
+        self.assertEqual(first["authenticated_source_end"], AUTHENTICATED_BYTES)
 
 
 if __name__ == "__main__":

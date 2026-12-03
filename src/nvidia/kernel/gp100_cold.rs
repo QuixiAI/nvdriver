@@ -6,7 +6,8 @@ use nv_rs_core::gpu::{
     gp100_cold_devinit::{Phase, Transport},
     gp100_cold_devinit_pio::{Backend, Error as PioError, RegisterIo},
     gp100_vfio_devinit::{
-        Attempt, Identity, OwnedBar0Transport, PhysicalState, State, OPT_IN_TOKEN, PROM_BYTES,
+        Attempt, Identity, OwnedBar0Transport, PhysicalState, PromProvenance, State, OPT_IN_TOKEN,
+        PROM_BYTES,
     },
 };
 
@@ -18,7 +19,11 @@ unsafe extern "C" {
     fn nv_rs_gp100_cold_identity(ctx: *mut c_void, out: *mut Identity) -> i32;
     fn nv_rs_gp100_cold_owner_live(ctx: *mut c_void) -> bool;
     fn nv_rs_gp100_cold_dma_active(ctx: *mut c_void) -> bool;
-    fn nv_rs_gp100_cold_sha256(ctx: *mut c_void, saved: *const u8, out: *mut u8) -> i32;
+    fn nv_rs_gp100_cold_provenance(
+        ctx: *mut c_void,
+        saved: *const u8,
+        out: *mut PromProvenance,
+    ) -> i32;
     fn nv_rs_gp100_cold_physical(ctx: *mut c_void, out: *mut PhysicalState) -> i32;
     fn nv_rs_gp100_cold_consume(ctx: *mut c_void) -> i32;
 }
@@ -126,10 +131,18 @@ impl OwnedBar0Transport for Live<'_> {
         }
         Ok(())
     }
-    fn prom_sha256(&mut self, s: &[u8; PROM_BYTES]) -> Result<[u8; 32], Self::Error> {
-        let mut out = [0; 32];
+    fn prom_provenance(
+        &mut self,
+        s: &[u8; PROM_BYTES],
+    ) -> Result<PromProvenance, Self::Error> {
+        let mut out = PromProvenance {
+            pcir_chain_bytes: 0,
+            authenticated_bytes: 0,
+            pcir_chain_sha256: [0; 32],
+            authenticated_sha256: [0; 32],
+        };
         status(0xffff0002, unsafe {
-            nv_rs_gp100_cold_sha256(self.ctx, s.as_ptr(), out.as_mut_ptr())
+            nv_rs_gp100_cold_provenance(self.ctx, s.as_ptr(), &mut out)
         })?;
         Ok(out)
     }

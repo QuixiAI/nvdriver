@@ -19,7 +19,12 @@ import re
 import struct
 import sys
 
-from gp100_vbios_devinit import ParseError, parse as parse_prom
+from gp100_vbios_devinit import (
+    AUTHENTICATED_BYTES,
+    PCIR_CHAIN_BYTES,
+    ParseError,
+    parse_authenticated as parse_prom,
+)
 
 GUEST_BDF = "0000:01:00.0"
 IDENTITY = {
@@ -32,7 +37,9 @@ IDENTITY = {
 BOOT0 = 0x130000A1
 PROM_OFFSET = 0x300000
 PROM_SIZE = 0x40000
-PROM_SHA256 = "de195fa0d533a6dd1156131ec785117d22e30bc072e78a886927cb6f77918698"
+PCIR_CHAIN_SHA256 = "6dd2b4b15e0c4cd962a23ec3edb8d8bc563c839e579c35bf00074757836d690d"
+AUTHENTICATED_SHA256 = "48023752e1c962f9c237598e80e8892aa41f8a1cfed4cef3912203e732f88fc6"
+PROVENANCE_TOKEN = "gp100-vfio-devinit-once-auth48023752"
 MAP_SIZE = PROM_OFFSET + PROM_SIZE
 REGISTERS = {
     "boot0": 0x000000,
@@ -148,14 +155,22 @@ def inspect(*, sys_root: Path, test_fixture: bool) -> dict:
         raise InspectError(f"guest BAR0 status snapshots differ: {', '.join(changed)}")
     if first_prom != second_prom:
         raise InspectError("guest BAR0 PROM snapshots differ")
-    digest = hashlib.sha256(first_prom).hexdigest()
-    if digest != PROM_SHA256:
-        raise InspectError(f"guest BAR0 PROM SHA-256 {digest}, expected {PROM_SHA256}")
+    raw_digest = hashlib.sha256(first_prom).hexdigest()
+    chain_digest = hashlib.sha256(first_prom[:PCIR_CHAIN_BYTES]).hexdigest()
+    authenticated_digest = hashlib.sha256(first_prom[:AUTHENTICATED_BYTES]).hexdigest()
+    if chain_digest != PCIR_CHAIN_SHA256 or authenticated_digest != AUTHENTICATED_SHA256:
+        raise InspectError(
+            "guest BAR0 authenticated PROM mismatch: "
+            f"chain={chain_digest} source={authenticated_digest}"
+        )
     try:
-        parsed = parse_prom(first_prom)
+        parsed = parse_prom(first_prom[:AUTHENTICATED_BYTES])
     except ParseError as error:
         raise InspectError(f"guest BAR0 PROM parser rejection: {error}") from error
-    if parsed.get("blob_size") != PROM_SIZE or parsed.get("blob_sha256") != digest:
+    if (parsed.get("blob_size") != AUTHENTICATED_BYTES
+            or parsed.get("blob_sha256") != authenticated_digest
+            or parsed.get("declared_pcir_end") != PCIR_CHAIN_BYTES
+            or parsed.get("authenticated_source_end") > AUTHENTICATED_BYTES):
         raise InspectError("guest BAR0 PROM parser/report mismatch")
     if first_state["boot0"] != BOOT0:
         raise InspectError(f"BOOT0 {first_state['boot0']:#010x}, expected {BOOT0:#010x}")
@@ -178,8 +193,15 @@ def inspect(*, sys_root: Path, test_fixture: bool) -> dict:
         "power_state": power_state,
         "bar0": {"path": str(resource), "open_mode": "O_RDONLY|O_SYNC", "single_descriptor": True},
         "prom": {
-            "bar0_offset": f"0x{PROM_OFFSET:x}", "size": PROM_SIZE, "sha256": digest,
+            "bar0_offset": f"0x{PROM_OFFSET:x}", "size": PROM_SIZE,
+            "raw_sha256_observed": raw_digest,
             "snapshots": 2, "identical": True, "parser_status": parsed["status"],
+            "provenance_token": PROVENANCE_TOKEN,
+            "pcir_chain_bytes": PCIR_CHAIN_BYTES,
+            "pcir_chain_sha256": chain_digest,
+            "authenticated_bytes": AUTHENTICATED_BYTES,
+            "authenticated_sha256": authenticated_digest,
+            "parser_source_end": parsed["authenticated_source_end"],
         },
         "cold_state": {
             "post": 0, "cstatus": "0x00000000",

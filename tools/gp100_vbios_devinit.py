@@ -3,9 +3,9 @@
 
 This is a data-only implementation of Linux v6.8 Nouveau's nvbios_pmuRm()
 and gm200_devinit_post() inputs.  It never prepares DMA/Falcon descriptors and
-never accesses hardware.  Logical NVIDIA offsets at or above the legacy image
-skip declared EFI images but may address the preserved physical tail after the
-final PCIR image; the full input blob is therefore never truncated at PCIR.
+never accesses hardware. Logical NVIDIA offsets at or above the legacy image
+skip declared EFI images. The production entry point receives exactly the
+pinned parser-source span, so it cannot read the unauthenticated PROM tail.
 """
 
 from __future__ import annotations
@@ -20,6 +20,10 @@ from typing import Any
 
 class ParseError(ValueError):
     pass
+
+
+PCIR_CHAIN_BYTES = 0x1FC00
+AUTHENTICATED_BYTES = 0x2D46C
 
 
 def u16(blob: bytes, at: int) -> int:
@@ -250,6 +254,37 @@ def parse(blob: bytes) -> dict[str, Any]:
         "tables": region(mapping, tables_logical, tables_size),
         "scripts": region(mapping, scripts_logical, scripts_size),
     }
+    return result
+
+
+def parse_authenticated(blob: bytes) -> dict[str, Any]:
+    if len(blob) != AUTHENTICATED_BYTES:
+        raise ParseError(
+            f"authenticated source is {len(blob):#x}, expected {AUTHENTICATED_BYTES:#x}"
+        )
+    result = parse(blob)
+    if result["declared_pcir_end"] != PCIR_CHAIN_BYTES:
+        raise ParseError(
+            f"PCIR chain ends at {result['declared_pcir_end']:#x}, expected {PCIR_CHAIN_BYTES:#x}"
+        )
+
+    def physical_ends(value: Any):
+        if isinstance(value, dict):
+            if "physical_end" in value:
+                yield int(value["physical_end"])
+            for child in value.values():
+                yield from physical_ends(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from physical_ends(child)
+
+    source_end = max(physical_ends(result), default=0)
+    if source_end > AUTHENTICATED_BYTES:
+        raise ParseError(
+            f"parser source ends at {source_end:#x}, beyond authenticated {AUTHENTICATED_BYTES:#x}"
+        )
+    result["authenticated_source_end"] = source_end
+    result["authenticated_bytes"] = AUTHENTICATED_BYTES
     return result
 
 

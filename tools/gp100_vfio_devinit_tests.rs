@@ -9,7 +9,7 @@ use gp100_vfio_devinit::*;
 
 struct Fake {
     prom: Box<[u8; PROM_BYTES]>,
-    digest: [u8; 32],
+    provenance: PromProvenance,
     id: Identity,
     owner: bool,
     dma: bool,
@@ -23,7 +23,12 @@ impl Fake {
     fn new(prom: Box<[u8; PROM_BYTES]>) -> Self {
         Self {
             prom,
-            digest: EXPECTED_PROM_SHA256,
+            provenance: PromProvenance {
+                pcir_chain_bytes: gp100_vbios_devinit::GP100_PCIR_CHAIN_BYTES as u32,
+                authenticated_bytes: AUTHENTICATED_BYTES as u32,
+                pcir_chain_sha256: EXPECTED_PCIR_CHAIN_SHA256,
+                authenticated_sha256: EXPECTED_AUTHENTICATED_SHA256,
+            },
             id: Identity {
                 vendor: 0x10de,
                 device: 0x15f8,
@@ -104,11 +109,14 @@ impl OwnedBar0Transport for Fake {
         d.copy_from_slice(self.prom.as_ref());
         Ok(())
     }
-    fn prom_sha256(&mut self, saved: &[u8; PROM_BYTES]) -> Result<[u8; 32], u32> {
+    fn prom_provenance(
+        &mut self,
+        saved: &[u8; PROM_BYTES],
+    ) -> Result<PromProvenance, u32> {
         if saved != self.prom.as_ref() {
             return Err(89);
         }
-        Ok(self.digest)
+        Ok(self.provenance)
     }
     fn physical_state(&mut self) -> Result<PhysicalState, u32> {
         if self.samples.is_empty() {
@@ -135,7 +143,10 @@ fn rom() -> Box<[u8; PROM_BYTES]> {
 fn inspect_is_read_only() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut a = Attempt::new(Fake::new(rom()));
-    assert_eq!(a.inspect(&mut s).unwrap().prom_sha256, EXPECTED_PROM_SHA256);
+    assert_eq!(
+        a.inspect(&mut s).unwrap().provenance.authenticated_sha256,
+        EXPECTED_AUTHENTICATED_SHA256
+    );
     assert_eq!(a.transport().writes, 0);
     assert_eq!(a.state(), State::Inspected);
     assert!(a.into_clean_transport().is_ok())
@@ -255,8 +266,56 @@ fn wrong_prom_refused_without_write() {
     let mut s = Box::new([0; PROM_BYTES]);
     let mut f = Fake::new(rom());
     f.prom[0] ^= 1;
-    f.digest = [0; 32];
+    f.provenance.authenticated_sha256 = [0; 32];
     let mut a = Attempt::new(f);
     assert_eq!(a.run_once(OPT_IN_TOKEN, &mut s).unwrap_err().code(), 1007);
     assert_eq!(a.transport().writes, 0)
+}
+
+#[test]
+fn unauthenticated_raw_tail_is_not_a_parser_or_launch_input() {
+    let mut s = Box::new([0; PROM_BYTES]);
+    let mut f = Fake::new(rom());
+    f.prom[AUTHENTICATED_BYTES + 0x123] ^= 0x5a;
+    let mut a = Attempt::new(f);
+    let inspected = a.inspect(&mut s).unwrap();
+    assert_eq!(
+        inspected.provenance.authenticated_sha256,
+        EXPECTED_AUTHENTICATED_SHA256
+    );
+    assert_eq!(a.transport().writes, 0);
+}
+
+#[test]
+fn both_captured_roms_have_one_identical_authenticated_devinit_plan() {
+    let Some(other) = std::env::var_os("GP100_PROM_ALT") else {
+        return;
+    };
+    let first = rom();
+    let second: Box<[u8; PROM_BYTES]> = std::fs::read(other)
+        .unwrap()
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .unwrap();
+    assert_ne!(&first[..], &second[..]);
+    assert_eq!(
+        &first[..AUTHENTICATED_BYTES],
+        &second[..AUTHENTICATED_BYTES]
+    );
+    let mut a = gp100_vbios_devinit::empty_plan(&first[..AUTHENTICATED_BYTES]);
+    let mut b = gp100_vbios_devinit::empty_plan(&second[..AUTHENTICATED_BYTES]);
+    gp100_vbios_devinit::parse_authenticated_into(
+        &first[..AUTHENTICATED_BYTES],
+        &mut a,
+    )
+    .unwrap();
+    gp100_vbios_devinit::parse_authenticated_into(
+        &second[..AUTHENTICATED_BYTES],
+        &mut b,
+    )
+    .unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.declared_end, gp100_vbios_devinit::GP100_PCIR_CHAIN_BYTES);
+    assert_eq!(a.source_end(), AUTHENTICATED_BYTES);
 }
