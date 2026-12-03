@@ -13,12 +13,14 @@ import uuid
 BDF = "0000:03:00.0"
 PCI_IDS = ("0x10de", "0x1b87", "0x10de", "0x1237")
 DRIVER = "nvidia_rs_gp104_cold"
-MODES = ("inspect", "run-once", "stage-only", "reserve-only", "signed-only")
-OWNER_MODES = ("stage-only", "reserve-only", "signed-only")
-RESERVATION_MODES = ("reserve-only", "signed-only")
+SIGNED_MODES = ("signed-only", "fecs-only")
+RESERVATION_MODES = ("reserve-only", *SIGNED_MODES)
+OWNER_MODES = ("stage-only", *RESERVATION_MODES)
+MODES = ("inspect", "run-once", *OWNER_MODES)
 STAGE_RESULT = "P104_SAME_OWNER_RESULT stage-only private-owner"
 RESERVE_RESULT = "P104_SAME_OWNER_RESULT reserve-only private-scratch"
 SIGNED_RESULT = "P104_SAME_OWNER_RESULT signed-only wpr-held"
+FECS_RESULT = "P104_SAME_OWNER_RESULT fecs-only context-size"
 FIRMWARE_ROOT = "/gp104-firmware"
 SIGNED_INPUTS = (
     ("gp10x.fw", 135832, "41fcdb551194ee3dfd65232737da81176fc77aa3962a4509d52b6e9b80806739"),
@@ -27,7 +29,7 @@ SIGNED_INPUTS = (
 SIGNED_WPR = (0x1fcd00000, 0x1fcde0000)
 STAGE_TERMINAL = re.compile(
     rf"nvidia_rs {re.escape(BDF)}: same-owner DEVINIT "
-    r"stage=(5|9|11) rc=-95 owner=3 phase=17 consumed=1 core_error=0 io=0 "
+    r"stage=(5|9|11|13) rc=-95 owner=3 phase=17 consumed=1 core_error=0 io=0 "
     r"last_write=([0-9a-f]{6}) fb=00000208 sample=1 pci_quiet=1 "
     r"post=00000002 cstatus=00000208 mailbox=([0-9a-f]{8}) "
     r"private_generation=([1-9][0-9]{0,19}) acr=(scratch-unregistered|scratch-private|wpr-held) runtime=blocked"
@@ -129,20 +131,25 @@ def require_stage_isolation(dev, root):
         raise Refused("stock NVIDIA or UVM module is present")
 
 
-def validate_stage_log(log, token, *, expected_range=None, signed=False):
+def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=False):
     # BusyBox dmesg prepends a monotonic timestamp; match the whole message.
     messages = [re.sub(r"^\[\s*\d+\.\d+\]\s+", "", line) for line in log.splitlines()]
     markers = [i for i, line in enumerate(messages) if line == token]
     records = [(i, line) for i, line in enumerate(messages) if "same-owner DEVINIT stage=" in line]
     if len(markers) != 1 or len(records) != 1 or records[0][0] <= markers[0]:
         raise AttemptUnconfirmed("stage-only: stale, missing, or duplicate marker/terminal record")
+    print(f"P104_SAME_OWNER_LOG {records[0][1]}", flush=True)
     match = STAGE_TERMINAL.fullmatch(records[0][1])
     if not match:
-        raise AttemptUnconfirmed("stage-only: terminal record did not confirm private ownership after POST")
+        if fecs:
+            emit_fecs_notes(messages, markers[0], records[0][0])
+        raise AttemptUnconfirmed("terminal record did not confirm the requested checkpoint")
     stage, write, mailbox, generation, scratch = match.groups()
     expected = ("11", "wpr-held") if signed else (
         ("9", "scratch-private") if expected_range else ("5", "scratch-unregistered")
     )
+    if fecs:
+        expected = ("13", "wpr-held")
     if (stage, scratch) != expected:
         raise AttemptUnconfirmed("unexpected private scratch checkpoint")
     if int(generation) > (1 << 64) - 1:
@@ -151,21 +158,25 @@ def validate_stage_log(log, token, *, expected_range=None, signed=False):
         raise AttemptUnconfirmed("stage-only: missing write or invalid mailbox completion")
     if expected_range:
         validate_reservation_range(messages, markers[0], records[0][0], expected_range)
-    if signed:
+    if signed or fecs:
         start, end = SIGNED_WPR
-        validate_bounds(messages, markers[0], records[0][0], ("4c470394", "4c470395"),
-                        (start >> 12, end >> 12), "WPR")
+        wpr_seen = validate_bounds(messages, markers[0], records[0][0], ("4c470394", "4c470395"),
+                                   (start >> 12, end >> 12), "WPR")
         print(f"P104_SAME_OWNER_WPR start={start:#x} end_exclusive={end:#x}", flush=True)
-    print(f"P104_SAME_OWNER_LOG {records[0][1]}", flush=True)
+        if fecs:
+            validate_fecs_size(messages, markers[0], wpr_seen, records[0][0])
 
 
 def validate_bounds(messages, marker, terminal, codes, bounds, name):
+    last = marker
     for code, bound in zip(codes, bounds, strict=True):
         prefix = f"nvidia_rs {BDF}: bringup note {code} "
         notes = [(i, line.removeprefix(prefix)) for i, line in enumerate(messages)
                  if i > marker and line.startswith(prefix)]
         if len(notes) != 1 or notes[0][0] >= terminal or notes[0][1] != f"{bound:08x}":
             raise AttemptUnconfirmed(f"missing, duplicate or wrong {name} bound {code}")
+        last = max(last, notes[0][0])
+    return last
 
 
 def validate_reservation_range(messages, marker, terminal, expected_range):
@@ -174,7 +185,29 @@ def validate_reservation_range(messages, marker, terminal, expected_range):
     print(f"P104_SAME_OWNER_SCRATCH start_mib={start} end_mib_exclusive={end}", flush=True)
 
 
-def run_stage_only(dev, module, load, mark, read_log, root, *, expected_range=None, signed=False):
+def emit_fecs_notes(messages, marker, terminal):
+    pattern = re.compile(rf"nvidia_rs {re.escape(BDF)}: bringup note (4c47039[6-9a]) ([0-9a-f]{{8}})")
+    for message in messages[marker + 1:terminal]:
+        if pattern.fullmatch(message):
+            print(f"P104_SAME_OWNER_FECS_LOG {message}", flush=True)
+
+
+def validate_fecs_size(messages, marker, wpr_seen, terminal):
+    pattern = re.compile(rf"nvidia_rs {re.escape(BDF)}: bringup note 4c470397 ([0-9a-f]{{8}})")
+    receipts = [(i, int(match[1], 16)) for i, message in enumerate(messages)
+                if i > marker and (match := pattern.fullmatch(message))]
+    if len(receipts) != 1 or not wpr_seen < receipts[0][0] < terminal:
+        raise AttemptUnconfirmed("missing, duplicate or late FECS reply")
+    size = receipts[0][1]
+    if not 0x1000 <= size <= 0x180000 or size & 3:
+        raise AttemptUnconfirmed("invalid FECS context size")
+    prefix = f"nvidia_rs {BDF}: bringup note 4c470396 "
+    if any(message.startswith(prefix) for message in messages[marker + 1:terminal]):
+        raise AttemptUnconfirmed("FECS reply conflicts with a recorded failure")
+    print(f"P104_SAME_OWNER_FECS context_bytes={size}", flush=True)
+
+
+def run_stage_only(dev, module, load, mark, read_log, root, *, expected_range=None, signed=False, fecs=False):
     require_stage_isolation(dev, root)
     token = "p104-same-owner-" + uuid.uuid4().hex
     mark(token)
@@ -186,7 +219,7 @@ def run_stage_only(dev, module, load, mark, read_log, root, *, expected_range=No
         if not driver.is_symlink() or driver.resolve(strict=True).name != "nvidia_rs":
             raise Refused("same-owner PCI binding was not retained")
         require_stage_isolation(dev, root)
-        validate_stage_log(read_log(), token, expected_range=expected_range, signed=signed)
+        validate_stage_log(read_log(), token, expected_range=expected_range, signed=signed, fecs=fecs)
     except (Refused, OSError, subprocess.SubprocessError) as error:
         raise AttemptUnconfirmed(f"stage-only: {error}") from error
 
@@ -204,11 +237,12 @@ def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expect
             raise Refused("wrong nvidia_rs.ko SHA256")
     if (mode in RESERVATION_MODES) != (expected_range is not None):
         raise Refused("reservation requires an expected scratch range")
-    if mode == "signed-only":
+    if mode in SIGNED_MODES:
         verify_signed_inputs(root)
     if mode in OWNER_MODES:
         return run_stage_only(dev, module, load, mark, read_log, root,
-                              expected_range=expected_range, signed=mode == "signed-only")
+                              expected_range=expected_range, signed=mode in SIGNED_MODES,
+                              fecs=mode == "fecs-only")
     load(module)
     round_trip("inspect", require_binding(dev), mark, write, read_log)
     if mode == "run-once":
@@ -236,7 +270,8 @@ def verify_signed_inputs(root):
 
 
 def owner_result(mode):
-    return {"reserve-only": RESERVE_RESULT, "signed-only": SIGNED_RESULT}.get(mode, STAGE_RESULT)
+    return {"reserve-only": RESERVE_RESULT, "signed-only": SIGNED_RESULT,
+            "fecs-only": FECS_RESULT}.get(mode, STAGE_RESULT)
 
 
 def write_word(path, word):
@@ -266,16 +301,16 @@ def reservation_parameters(parser, args):
     values = (args.scratch_mb, args.confirmed_fb_mb, args.vram_limit_mb)
     if args.mode not in RESERVATION_MODES:
         if any(value is not None for value in values):
-            parser.error("scratch parameters require reserve-only or signed-only")
+            parser.error("scratch parameters require a reservation diagnostic mode")
         return []
     scratch, fb, limit = values
     if None in values or not (0 < scratch < fb <= 0xffffffff and fb >= 512
                               and 256 <= limit <= expected_reservation(args)[0]):
         parser.error("reservation requires an explicit scratch, confirmed VRAM and a bounded allocator limit")
-    if args.mode == "signed-only":
+    if args.mode in SIGNED_MODES:
         start, end = expected_reservation(args)
         if fb != 8192 or not (start << 20 <= SIGNED_WPR[0] < SIGNED_WPR[1] <= end << 20):
-            parser.error("signed-only requires the captured 8 GiB GP104 layout within scratch")
+            parser.error("signed ACR requires the captured 8 GiB GP104 layout within scratch")
     names = ("gp104_scratch_preflight_mb", "gp104_scratch_confirmed_fb_mb", "vram_limit_mb")
     return [f"{name}={value}" for name, value in zip(names, values, strict=True)]
 
@@ -288,8 +323,10 @@ def main():
     args = parser.parse_args()
     params = reservation_parameters(parser, args)
     stage_only = args.mode in OWNER_MODES
-    if args.mode == "signed-only":
+    if args.mode in SIGNED_MODES:
         params.append("gp104_same_owner_signed_acr=1")
+    if args.mode == "fecs-only":
+        params.append("gp104_same_owner_fecs_probe=1")
     result = "P104_SAME_OWNER_RESULT" if stage_only else "P104_DEVINIT_RESULT"
     target = "gp104_same_owner_target" if stage_only else "gp104_vfio_target"
     try:

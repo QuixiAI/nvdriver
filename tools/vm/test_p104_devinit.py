@@ -330,6 +330,28 @@ class StageOnlyTests(unittest.TestCase):
         with self.assertRaises(guest.AttemptUnconfirmed):
             guest.validate_stage_log("\n".join(records), token, expected_range=(8136, 8144))
 
+    def test_fecs_requires_a_fresh_reply_after_accepted_wpr(self):
+        token = "fresh-fecs-probe"
+        prefix = "nvidia_rs 0000:03:00.0: bringup note "
+        scratch = (prefix + "4c470360 00001fc8", prefix + "4c470361 00001fd0")
+        wpr = (prefix + "4c470394 001fcd00", prefix + "4c470395 001fcde0")
+        reply = prefix + "4c470397 00178000"
+        fail = prefix + "4c470396 00000002"
+        final = self.terminal.replace("stage=5", "stage=13").replace("acr=scratch-unregistered", "acr=wpr-held")
+        base = (token, *scratch, *wpr)
+        guest.validate_stage_log("\n".join((*base, reply, final)), token,
+                                 expected_range=(8136, 8144), signed=True, fecs=True)
+        variants = (
+            (*base, final), (*base, reply, reply, final), (*base, final, reply),
+            (token, *scratch, reply, *wpr, final), (*base, reply, fail, final),
+            (*base, reply.replace("00178000", "00000000"), final),
+            (*base, reply.replace("00178000", "00180004"), final),
+            (*base, fail, final.replace("stage=13", "stage=12").replace("acr=wpr-held", "acr=retained")),
+        )
+        for notes in variants:
+            with self.subTest(notes=notes), self.assertRaises(guest.AttemptUnconfirmed):
+                guest.validate_stage_log("\n".join(notes), token, expected_range=(8136, 8144), signed=True, fecs=True)
+
     def test_signed_firmware_inputs_are_checked_in_guest_before_load(self):
         firmware = self.root / guest.FIRMWARE_ROOT.lstrip("/") / "nvidia-rs/gp104-signed"
         firmware.mkdir(parents=True)

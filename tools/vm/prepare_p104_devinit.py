@@ -12,7 +12,7 @@ import tempfile
 
 from p100_devinit_guest import PCI as P100_PCI, RESULT as P100_RESULT
 from p104_devinit_guest import (
-    BDF, FIRMWARE_ROOT, MODES, OWNER_MODES, PCI_IDS, RESERVATION_MODES, SIGNED_INPUTS,
+    BDF, FIRMWARE_ROOT, MODES, OWNER_MODES, PCI_IDS, RESERVATION_MODES, SIGNED_INPUTS, SIGNED_MODES,
     add_reservation_options, owner_result, parse_sha256, reservation_parameters, signed_input_valid,
 )
 from run_vfio_guest import ROOT, build_initramfs, build_qemu_cmd, build_vfio_device_arg
@@ -82,9 +82,9 @@ def guarded_launcher(args, out, mode, *, card="p104", pci_path=None):
 def prepare(mode, out, qemu, module, expected_sha256, *, card="p104", reservation=(), signed_inputs=()):
     if card == "p100" and mode not in ("inspect", "run-once"):
         raise SystemExit("refused: P100 supports inspect and run-once")
-    signed = mode == "signed-only"
+    signed = mode in SIGNED_MODES
     if (signed and len(signed_inputs) != len(SIGNED_INPUTS)) or (not signed and signed_inputs):
-        raise SystemExit("refused: both firmware inputs are required only for signed-only")
+        raise SystemExit("refused: both firmware inputs are required for signed ACR modes only")
     if not qemu.is_file() or not os.access(qemu, os.X_OK):
         raise SystemExit("refused: QEMU path is not executable")
 
@@ -147,10 +147,10 @@ def main():
     parser.add_argument("--wpr-image", type=Path)
     args = parser.parse_args()
     supplied = (args.firmware_pack, args.wpr_image)
-    if args.mode == "signed-only" and None in supplied:
-        parser.error("signed-only requires --firmware-pack and --wpr-image")
-    if args.mode != "signed-only" and any(supplied):
-        parser.error("firmware inputs require signed-only")
+    if args.mode in SIGNED_MODES and None in supplied:
+        parser.error("signed ACR requires --firmware-pack and --wpr-image")
+    if args.mode not in SIGNED_MODES and any(supplied):
+        parser.error("firmware inputs require a signed ACR mode")
     reservation_parameters(parser, args)
     reservation = ()
     if args.mode in RESERVATION_MODES:
@@ -159,7 +159,7 @@ def main():
             "--vram-limit-mb", str(args.vram_limit_mb),
         )
     prepare(args.mode, args.out.resolve(), args.qemu.absolute(), args.module, args.expected_sha256,
-            card=args.card, reservation=reservation, signed_inputs=supplied if args.mode == "signed-only" else ())
+            card=args.card, reservation=reservation, signed_inputs=supplied if args.mode in SIGNED_MODES else ())
 
 
 if __name__ == "__main__":
