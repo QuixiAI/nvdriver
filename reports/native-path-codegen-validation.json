@@ -91,7 +91,7 @@
       216
     ]
   ],
-  "object_sha256": "f0f007b2c7964951f99e61038be28a0274a7624835143cf31490821ed8e5b1f6",
+  "object_sha256": "da210dbdf48028dff7d1d9e234351c51ed7509c24fcc1dc71b369bc6bed29319",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -232,6 +232,7 @@
     "                 U nv_rs_pci_write32",
     "                 U nv_rs_pci_write32_irq",
     "                 U nv_rs_pmgr_power_log",
+    "                 U nv_rs_pmu_halt_clear",
     "                 U nv_rs_pmu_rx_fail_log",
     "                 U nv_rs_registry_close",
     "                 U nv_rs_registry_msi_options",
