@@ -357,6 +357,16 @@ impl SysmemPageTree {
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
 
+/// Caller holds the RM node mutex followed by the UVM node mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_scratch_vm_clean(gpu: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(PAGE_TREES))
+            .iter()
+            .all(|tree| !tree.active || tree.gpu_id != gpu)
+    }
+}
+
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     trees.iter_mut().find(|t| t.active && t.token == token)

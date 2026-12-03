@@ -116,6 +116,20 @@ pub fn key_for(lease: &GpuLease) -> Result<Key, i32> {
         })
         .ok_or(-19)
 }
+/// Resolve only the retained owner metadata; no GPU or PCI access.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn live_gp104_reservation(
+    owner: nv_rs_core::uvm::interface_dispatch::PmaOwner,
+) -> Option<nv_rs_core::uvm::interface_dispatch::PmaScratchReservation> {
+    let mut lock = Locked::acquire();
+    let slot = lock.state().slots.get(owner.slot as usize)?;
+    if slot.generation != owner.generation {
+        return None;
+    }
+    let range = unsafe { slot.gpu.as_ref()? }.live_gp104_reservation()?;
+    Some(nv_rs_core::uvm::interface_dispatch::PmaScratchReservation { owner, range })
+}
+
 /// # Safety
 /// Caller executes in an active module context and obeys GpuLease's final-Drop
 /// context contract. In IRQ context a separately retained registration owner
@@ -222,6 +236,17 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *co
         }
         gpu::nv_rs_gpu_mark_removed(gpu);
         *slot = Slot::EMPTY;
+        drop(lock);
+        // Never nest the registry spinlock inside a blocking UVM retirement.
+        #[cfg(not(nv_rs_edu_guest))]
+        if (*gpu).has_gp104_preflight() {
+            crate::uvm_interface_ffi::retire_gp104_scratch(
+                nv_rs_core::uvm::interface_dispatch::PmaOwner {
+                    slot: key.index,
+                    generation: key.generation,
+                },
+            );
+        }
         0
     }
 }

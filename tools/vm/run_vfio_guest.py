@@ -366,7 +366,10 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
     dst = fs / "bin/busybox"
     shutil.copy2(src, dst)
     try:
-        ldd = subprocess.run(["ldd", str(src)], capture_output=True, text=True, timeout=30)
+        ldd = subprocess.run(
+            ["ldd", str(src)], capture_output=True, text=True, timeout=30,
+            env={**os.environ, "LC_ALL": "C"},
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"failed to inspect busybox dependencies with ldd for {src}: {exc}") from exc
     out = ldd.stdout or ""
@@ -473,7 +476,7 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, *, guest_files: dict[str, Path] | None = None, kernel_image: Path = VMLINUZ) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -483,6 +486,11 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         (fs / link_name).symlink_to(target)
 
     stage_busybox(fs)
+    for destination, source in (guest_files or {}).items():
+        relative = Path(destination)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"invalid initramfs path: {destination}")
+        shutil.copy2(source, fs / relative)
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
     kver = os.uname().release
@@ -511,13 +519,19 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    if not VMLINUZ.exists():
-        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+    if not kernel_image.exists():
+        kernel_image.parent.mkdir(parents=True, exist_ok=True)
+        with kernel_image.open("xb") as stream:
+            subprocess.run(["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=stream, check=True)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
-    if driver == "stock":
+    repo_mount = "mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo"
+    if driver == "gp104-devinit":
+        load_block = ""
+        unload_block = ""
+        repo_mount = ""
+    elif driver == "stock":
         load_block = f"""
 STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 [ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
@@ -606,7 +620,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+{repo_mount}
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 

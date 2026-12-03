@@ -75,6 +75,8 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    #[cfg(not(nv_rs_edu_guest))]
+    gp104_scratch_preflight: AtomicU64,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -411,6 +413,12 @@ impl GpuLease {
         }
         unsafe { (*self.raw.as_ptr()).pci_identity.ok_or(-95) }
     }
+    /// State of the diagnostic reservation in this retained owner generation.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn gp104_scratch_preflight(&self) -> &AtomicU64 {
+        unsafe { &(*self.raw.as_ptr()).gp104_scratch_preflight }
+    }
+
     pub fn boot(&self) -> Result<BootRegisters, i32> {
         if self.removed() {
             return Err(-19);
@@ -801,6 +809,21 @@ unsafe fn finish_removed(storage: *mut KernelGpu) {
     }
 }
 impl KernelGpu {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn has_gp104_preflight(&self) -> bool {
+        self.gp104_scratch_preflight.load(Ordering::Acquire) != 0
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn live_gp104_reservation(&self) -> Option<nv_rs_core::mmu::vram::Range> {
+        if self.lifetime.load(Ordering::Acquire) & (REMOVED | CLOSED) != 0 {
+            return None;
+        }
+        crate::gp104_preflight::registered_range(
+            self.gp104_scratch_preflight.load(Ordering::Acquire),
+        )
+    }
+
     /// # Safety
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
@@ -852,6 +875,8 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                #[cfg(not(nv_rs_edu_guest))]
+                gp104_scratch_preflight: AtomicU64::new(0),
             })
         }
     }

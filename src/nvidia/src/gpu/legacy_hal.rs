@@ -1743,6 +1743,80 @@ pub mod fifo {
         ])
     }
 
+    /// Encode a channel from the CHID, runqueue, and byte address of an owned
+    /// VRAM instance. This is the form used by the GP104 GR scratch probe.
+    pub const fn encode_gp107_runlist_channel(
+        chid: u32,
+        runqueue: u32,
+        instance: u64,
+    ) -> Option<[u32; 2]> {
+        // Match the scratch address contract in 6cecf84a before packing it
+        // into the existing Pascal RM runlist encoder's input.
+        if chid > 0xfff
+            || runqueue > 1
+            || instance == 0
+            || instance & 0xfff != 0
+            || instance >> 40 != 0
+        {
+            return None;
+        }
+        encode_pascal_runlist_channel([
+            runqueue << 1,
+            0,
+            instance as u32 | chid,
+            (instance >> 32) as u32,
+        ])
+    }
+
+    /// Encode the header of an owned, nonempty GP104 scratch group.
+    pub const fn encode_gp107_runlist_group(
+        group: u32,
+        channels: u32,
+        scale: u32,
+        timeout: u32,
+    ) -> Option<[u32; 2]> {
+        if channels == 0 || channels > 63 || scale > 15 || timeout > 255 {
+            return None;
+        }
+        encode_pascal_runlist_tsg(group, channels as u8, scale as u8, timeout as u8)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn gp104_scratch_runlist_matches_358_words_without_changing_rm_encoding() {
+        assert_eq!(
+            encode_gp107_runlist_group(2, 1, 3, 128),
+            Some([0x0600_e002, 0])
+        );
+        assert_eq!(
+            encode_gp107_runlist_group(7, 8, 4, 128),
+            encode_pascal_runlist_tsg(7, 8, 4, 128)
+        );
+        assert_eq!(
+            encode_gp107_runlist_channel(2, 0, 0xff07_c000),
+            Some([2, 0xff07c])
+        );
+        assert_eq!(
+            encode_gp107_runlist_channel(9, 1, 0xff00_9000),
+            Some([0x4009, 0xff009])
+        );
+        assert_eq!(
+            encode_gp107_runlist_channel(0xfff, 1, 0x00ff_ffff_f000),
+            Some([0x4fff, 0x0fff_ffff])
+        );
+        assert_eq!(encode_gp107_runlist_group(7, 0, 4, 0x80), None);
+        assert!(encode_pascal_runlist_tsg(7, 0, 4, 0x80).is_some());
+        assert_eq!(encode_gp107_runlist_group(7, 64, 4, 0x80), None);
+        assert_eq!(encode_gp107_runlist_group(4096, 1, 4, 0x80), None);
+        assert_eq!(encode_gp107_runlist_group(7, 1, 16, 0x80), None);
+        assert_eq!(encode_gp107_runlist_group(7, 1, 4, 256), None);
+        assert_eq!(encode_gp107_runlist_channel(4096, 0, 0xff07_c000), None);
+        assert_eq!(encode_gp107_runlist_channel(2, 2, 0xff07_c000), None);
+        assert_eq!(encode_gp107_runlist_channel(2, 0, 0), None);
+        assert_eq!(encode_gp107_runlist_channel(2, 0, 0xff07_c001), None);
+        assert_eq!(encode_gp107_runlist_channel(2, 0, 1 << 40), None);
+    }
+
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
     pub const fn encode_runlist_submit_mmio(
         base_page: u32,

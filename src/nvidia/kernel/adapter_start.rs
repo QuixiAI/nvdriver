@@ -1907,6 +1907,12 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gp104 {
+        if let Some(result) = crate::gp104_preflight::maybe_run(lease) {
+            return result;
+        }
+    }
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
@@ -2243,6 +2249,67 @@ impl PascalFlushPage {
     }
 }
 
+/// Record a successful raw value separately from a register-access error.
+pub(crate) fn report_pascal_register(
+    guard: &mut crate::gpu::LockedGpuRegisters,
+    register: u32,
+    value_note: u32,
+    error_note: u32,
+) {
+    let (note, value) = match guard.read(register) {
+        Ok(value) => (value_note, value),
+        Err(errno) => (error_note, errno as u32),
+    };
+    // SAFETY: this live register guard retains the PCI owner.
+    unsafe { nv_rs_bringup_note(guard.pci_token(), note, value) };
+}
+
+// Keep diagnostic snapshot storage out of the legacy bring-up stack frame.
+#[inline(never)]
+fn report_gp100_fbpa_topology(
+    pci: *mut core::ffi::c_void,
+    guard: &mut crate::gpu::LockedGpuRegisters,
+) {
+    use nv_rs_core::mmu::vram::{
+        GP100_FBPA_SNAPSHOT_MAX_RECORDS, Gp100FbpaSnapshot, capture_gp100_fbpa_snapshot,
+    };
+
+    let mut storage = crate::kernel_vec::KernelVec::new();
+    for _ in 0..2 * GP100_FBPA_SNAPSHOT_MAX_RECORDS {
+        if storage.push((0, 0)).is_none() {
+            storage.clear_and_free();
+            // SAFETY: the live GPU lease and this register guard pin pci.
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0083, 12) };
+            return;
+        }
+    }
+    let (first_records, second_records) = storage
+        .as_mut_slice()
+        .split_at_mut(GP100_FBPA_SNAPSHOT_MAX_RECORDS);
+    let mut first = Gp100FbpaSnapshot::new(first_records);
+    let mut second = Gp100FbpaSnapshot::new(second_records);
+    capture_gp100_fbpa_snapshot(&mut first, |reg| guard.read(reg).ok());
+    capture_gp100_fbpa_snapshot(&mut second, |reg| guard.read(reg).ok());
+    // SAFETY: the live GPU lease and this register guard pin pci. These notes
+    // report observations only and do not influence admission.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0080, first.status());
+        nv_rs_bringup_note(pci, 0x4c47_0081, second.status());
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0082,
+            u32::from(first.complete() && second.complete() && first.records() == second.records()),
+        );
+        for &(register, value) in first.records() {
+            nv_rs_bringup_note(pci, 0x4d00_0000 | register, value);
+        }
+        for &(register, value) in second.records() {
+            nv_rs_bringup_note(pci, 0x4e00_0000 | register, value);
+        }
+    }
+    storage.clear_and_free();
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2289,11 +2356,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let probed_vram_bytes =
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok());
-    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
-    let vram_bytes =
-        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        report_pascal_register(
+            &mut guard,
+            nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
+            0x4c47_0380,
+            0x4c47_0381,
+        );
+    }
+    let mut cstatus = None;
+    let probed_vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
+        let value = guard.read(reg).ok();
+        if reg == 0x0010_0ce0 {
+            cstatus = value;
+        }
+        value
+    });
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -2445,6 +2523,35 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
+    // A cold GP100 can report zero before ACR/FECS. Try the same capacity HAL
+    // once more after initialization, with the same register owner. A zero,
+    // sentinel or failed read still cannot admit a BAR1 USERD span.
+    let probed_vram_bytes = if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+        && probed_vram_bytes.is_none()
+    {
+        let late = guard.read(0x0010_0ce0);
+        // SAFETY: the live GPU lease and this register guard pin `pci`.
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_007a, late.unwrap_or(u32::MAX)) };
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |_| late.ok())
+    } else {
+        probed_vram_bytes
+    };
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        report_pascal_register(
+            &mut guard,
+            nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
+            0x4c47_0382,
+            0x4c47_0383,
+        );
+        // Capture the raw observation before the FBPA validator rejects
+        // unavailable reads and sentinel values as the same snapshot error.
+        report_pascal_register(&mut guard, 0x0090_020c, 0x4c47_0384, 0x4c47_0385);
+        report_gp100_fbpa_topology(pci, &mut guard);
+    }
+    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
+    let vram_bytes =
+        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2460,12 +2567,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
+            let vram_probed = probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024;
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 && !vram_probed {
+                let reason = match (cstatus, probed_vram_bytes) {
+                    (None, _) => 1,
+                    (Some(_), None) => 2,
+                    (Some(_), Some(_)) => 3,
+                };
+                nv_rs_bringup_note(pci, 0x4c47_0077, reason);
+                if let Some(raw) = cstatus {
+                    nv_rs_bringup_note(pci, 0x4c47_0078, raw);
+                }
+            }
             crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                vram_probed,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);

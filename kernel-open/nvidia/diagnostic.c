@@ -15,6 +15,7 @@
 #endif
 #include "ioctl_policy.h"
 #include "pci_driver.h"
+#include "gp104_cold.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -208,6 +209,9 @@ static void drain_software_manager(void)
 static int __init nvidia_rs_init(void)
 {
     int status;
+
+    if (nv_rs_gp104_cold_enabled())
+        return nv_rs_gp104_cold_register();
     protocol_version = nv_rs_protocol_version();
     if (nv_rs_gpu_capabilities() != 0 || nv_rs_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_device_size() > 1048576 || nv_rs_file_size() > 65536)
@@ -253,6 +257,10 @@ fail_queue:
 }
 static void __exit nvidia_rs_exit(void)
 {
+    if (nv_rs_gp104_cold_enabled()) {
+        nv_rs_gp104_cold_unregister();
+        return;
+    }
     misc_deregister(&nv_rs_control);
     nv_rs_pci_driver_unregister();
     nv_rs_uvm_node_exit();

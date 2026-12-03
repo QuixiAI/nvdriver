@@ -349,6 +349,15 @@ static unsigned int idle_pstate_gpc_khz = 0;
 module_param(idle_pstate_gpc_khz, uint, 0644);
 MODULE_PARM_DESC(idle_pstate_gpc_khz, "Explicit idle GPC clock floor in kHz for idle_pstate=1 (0=safe 555 MHz arch default, #169)");
 u32 nv_rs_idle_pstate_gpc_khz(void) { return READ_ONCE(idle_pstate_gpc_khz); }
+static unsigned int gp104_scratch_preflight_mb;
+module_param(gp104_scratch_preflight_mb, uint, 0444);
+MODULE_PARM_DESC(gp104_scratch_preflight_mb, "Opt-in GP104 diagnostic preflight scratch size in MiB (0=off, never starts engines)");
+u32 nv_rs_gp104_scratch_preflight_mb(void) { return gp104_scratch_preflight_mb; }
+static unsigned int gp104_scratch_confirmed_fb_mb;
+module_param(gp104_scratch_confirmed_fb_mb, uint, 0444);
+MODULE_PARM_DESC(gp104_scratch_confirmed_fb_mb, "Independently confirmed usable GP104 VRAM in MiB for scratch preflight");
+u32 nv_rs_gp104_scratch_confirmed_fb_mb(void) { return gp104_scratch_confirmed_fb_mb; }
+
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");

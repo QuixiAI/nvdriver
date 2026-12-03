@@ -482,6 +482,8 @@ pub struct LiveEngine {
     pub attrib_cb_phys: u64,
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
+    pascal_tlb_before_submit: Option<(u32, u32)>,
+    first_pascal_submit_recorded: bool,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
@@ -558,6 +560,8 @@ impl LiveEngine {
             pagepool_phys: 0,
             attrib_cb_phys: 0,
             used_runlists: 0,
+            pascal_tlb_before_submit: None,
+            first_pascal_submit_recorded: false,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
@@ -1784,6 +1788,8 @@ impl LiveEngine {
         self.vram_floor = vram_floor;
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
+        self.pascal_tlb_before_submit = None;
+        self.first_pascal_submit_recorded = false;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
@@ -2710,6 +2716,8 @@ impl LiveEngine {
             }
         }
         self.used_runlists = 0;
+        self.pascal_tlb_before_submit = None;
+        self.first_pascal_submit_recorded = false;
         self.clear_and_free();
         self.clear_pfifo_pbdma_intrs();
         if let Err(error) = self.restore_pascal_userd_bar1() {
@@ -2789,7 +2797,21 @@ impl LiveEngine {
                         cache_level: 0,
                     });
                 for op in ops {
-                    self.exec_legacy_mmio(op);
+                    if !self.first_pascal_submit_recorded
+                        && let MmioOp::Poll32 { reg, mask, expect } = op
+                    {
+                        let (value, readable) = self.poll_legacy_mmio(reg, mask, expect);
+                        let note = if !readable || value == u32::MAX || value >> 20 == 0xbad {
+                            0x4c47_7903 // Unusable final MMU_CTRL read.
+                        } else if (value & mask) == expect {
+                            0x4c47_7901 // Poll matched.
+                        } else {
+                            0x4c47_7902 // Poll exhausted.
+                        };
+                        self.pascal_tlb_before_submit = Some((note, value));
+                    } else {
+                        self.exec_legacy_mmio(op);
+                    }
                 }
                 self.flush_bus();
                 return;
@@ -2825,17 +2847,24 @@ impl LiveEngine {
                 0
             }
             MmioOp::Read32 { reg } => self.rd32(u64::from(reg)),
-            MmioOp::Poll32 { reg, mask, expect } => {
-                let mut v = 0u32;
-                for _ in 0..10_000 {
-                    v = self.rd32(u64::from(reg));
-                    if (v & mask) == expect {
-                        break;
-                    }
-                }
-                v
+            MmioOp::Poll32 { reg, mask, expect } => self.poll_legacy_mmio(reg, mask, expect).0,
+        }
+    }
+
+    fn poll_legacy_mmio(&self, reg: u32, mask: u32, expect: u32) -> (u32, bool) {
+        let mut value = 0;
+        let mut readable = false;
+        for _ in 0..10_000 {
+            // Keep the legacy read value and break condition, including on
+            // PCI error. The status is only used for the diagnostic.
+            value = 0;
+            readable = !self.pci.is_null()
+                && unsafe { nv_rs_pci_read32(self.pci, u64::from(reg), &mut value) } == 0;
+            if (value & mask) == expect {
+                break;
             }
         }
+        (value, readable)
     }
 
     /// Byte-wise volatile reset of MIG and PMU loop state (avoids LLVM `memset`/`memcpy` GOT relocs).
@@ -3295,6 +3324,8 @@ impl LiveEngine {
         }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
+        self.pascal_tlb_before_submit = None;
+        self.first_pascal_submit_recorded = false;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -4039,7 +4070,17 @@ impl Engine for LiveEngine {
         if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
             return Ok(None);
         }
-        let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
+        let Some(binding) = self.live_pascal_userd() else {
+            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) {
+                let reason = match self.pascal_userd_bar1 {
+                    None => 1,
+                    Some(binding) if !binding.ready || !self.active => 2,
+                    Some(_) => 3,
+                };
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0079, reason) };
+            }
+            return Err(status::NOT_SUPPORTED);
+        };
         let offset = u64::from(channel) * nv_rs_core::fifo::USERD_BYTES as u64;
         if channel >= self.num_channels || offset >= binding.bytes {
             return Err(status::INVALID_ADDRESS);
@@ -4353,6 +4394,14 @@ impl Engine for LiveEngine {
             self.runlist_pending[rl][idx] = true;
         }
         self.runlist_flip[rl] ^= 1;
+        if self.arch_mode.is_pascal()
+            && self.runlist_entries != 0
+            && !self.first_pascal_submit_recorded
+        {
+            self.first_pascal_submit_recorded = true;
+            let (note, value) = self.pascal_tlb_before_submit.take().unwrap_or((0x4c47_7900, 0));
+            unsafe { nv_rs_bringup_note(self.pci, note, value) };
+        }
         if cleared {
             status::OK
         } else {
@@ -4633,6 +4682,12 @@ impl LiveEnginePool {
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
         self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id)
+    }
+
+    pub(crate) fn owns_legacy_resources(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && (e.active || e.has_pascal_userd_bar1()))
     }
 
     pub fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveEngine> {

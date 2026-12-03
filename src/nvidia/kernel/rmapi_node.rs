@@ -1964,6 +1964,33 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
+/// Return the immutable PCI ID of the registered RM owner under its node mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_preflight_pci_id(gpu: u32) -> Result<u32, i32> {
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_ref().ok_or(-19)?;
+        Ok(node.gpus.facts(gpu).ok_or(-19)?.pci_device_id)
+    }
+}
+
+/// Called under the RM node mutex. No GPU engine (including a failed
+/// BAR1 retirement) and no previously issued RM video backing may exist.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_scratch_rm_clean(gpu: u32) -> Result<(), i32> {
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_ref().ok_or(-19)?;
+        let facts = node.gpus.facts(gpu).ok_or(-19)?;
+        if facts.video.is_some()
+            || node.classes.has_bound_objects(gpu)
+            || node.classes.memory.video_extent(gpu, 0).is_some()
+            || (&*ptr::addr_of!(LIVE_ENGINES)).owns_legacy_resources(gpu)
+        {
+            return Err(-16);
+        }
+        Ok(())
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]
