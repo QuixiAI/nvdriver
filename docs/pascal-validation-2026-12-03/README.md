@@ -607,3 +607,10 @@ Two TCG control boots without GPU passthrough each emitted one failure
 verdict at PCI identity verification and did not report CUDA or model
 success. These are negative controls. The hardware launches are staged
 and have not been run with this module.
+
+The runtime probe now records the last successful CUDA call and reports
+the failed or still-awaited call when the context, copy or cleanup fails.
+The success criteria are unchanged. Eleven offline runtime tests passed,
+including a simulated context timeout and replay of the saved stock
+completion logs for both cards. Both staged hardware images contain the
+updated probe and the same c6fc594b module as above.
