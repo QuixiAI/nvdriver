@@ -277,3 +277,19 @@ VOLT placement is implemented:
 Module `c5a92ab4...` (stack 1016 B). Host gate: **1319 unit tests / 0
 failed, 33 PASS + 2 SKIP + 0 FAIL, `live` PASS**. Pre-merge rollback:
 `f829715`.
+
+### PR #405 merge: VBIOS-built PMU groups (`a8b7cec`)
+
+Merges `gv100-pmu-power-136` (cdb9cd0 + review d1a1849): `gv100_pmu_tables`
+builds the nine stock PERF/PMGR board-object groups from the card's own
+VBIOS and the kernel captures the VBIOS before PMU start. Conflicts with
+the Voyager VOLT work kept both: `volt_init`/`volt_wait_us`/the timeout
+probe stay, and `init_done` posts the nine groups **before** the three
+VOLT groups when `v100_pmu_power=1` (OEM commands 1-9 then 17-19). The
+later post-FECS power call finds `pmu_vbios` taken and is a no-op.
+
+Module `4db116e6...` (stack 1016 B). Host gate: **1328 unit tests / 0
+failed, 32 PASS + 2 SKIP**, `live` FAIL was environmental (the halted
+0xff-header module was still loaded from the previous window; the probe
+refuses to replace a loaded module). Everything else green, including
+both guests and `result_gate`.

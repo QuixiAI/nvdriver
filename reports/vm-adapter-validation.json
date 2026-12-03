@@ -40,7 +40,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 23,
+      "dma_poll_reads": 22,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -97,8 +97,8 @@
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
     "target/vm/vmlinuz": "b5d0842130ead8e8ab4078effda0a75dafc5c1f320d9d7c4dad5b756b8495974",
-    "target/vm/initramfs.cpio.gz": "976b307ec562585373cd87f9ef8a3731bd59bd9499b27482c1c86e05b894c55d",
-    "target/vm-module/nv_rs_edu_test.ko": "e306949802773bfb4b7daea66140abd5a410d07920288b2913d060205fe04c73"
+    "target/vm/initramfs.cpio.gz": "ec9a6c6d20c64f297b4c6a62c942393f0c36f3753d3022f7d422f323b6f87b4e",
+    "target/vm-module/nv_rs_edu_test.ko": "2afa1f4fea3a22a0650b775999f3a261c028a0bab902c60ea18cf4f923affad9"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

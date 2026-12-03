@@ -845,3 +845,31 @@ source. The actionable difference is the **nine Perf/PMGR groups stock
 posts before VOLT** (PR #405's VBIOS-built tables): our windows posted
 VOLT without them, and the PMU's VOLT handler may need that state. Next:
 port the PR #405 generator, post the nine groups in OEM order, then VOLT.
+
+## PR #405 merged: nine VBIOS groups before VOLT (2026-12-03)
+
+`a8b7cec` merges `gv100-pmu-power-136` (cdb9cd0 + d1a1849): a new
+`gv100_pmu_tables.rs` builds the nine stock PERF/PMGR groups from the
+card's own VBIOS (verified against a captured stock super-surface in the
+PR's tests), and the kernel captures the VBIOS before PMU start.
+
+Conflict resolution kept both features:
+- `volt_init` / `volt_wait_us` / the timeout probe and `init_done` path
+  stay as before.
+- When `v100_pmu_power=1`, `init_done` now calls
+  `runtime_pmu_power_bringup(self)` **after** the build-magic check and
+  **before** `runtime_pmu_volt_init_and_scale`. That is the OEM order:
+  INIT commands 1-9 (Perf VFE vars/equations, vpstates, pstates;
+  PMGR I2C/equation/sensor/device/policy) then 17-19 (VOLT).
+- The PR's later post-FECS call takes `pmu_vbios` (already taken in
+  `init_done`) and returns, so nothing is posted twice.
+
+`pmu_built_sequence` logs each command at stage 4 (number, status,
+CPUCTL) and, on a halt, the ICD 0x15/0x14/0xe values, so one window names
+the rejected group and its PC.
+
+Next window: `v100_p0_volt_uv=768750 volt_groups=1 volt_init=1
+volt_wait_us=2000000 v100_pmu_power=1 runtime_engines=1`. Success is
+stage-4 statuses 0 for commands 1-9 followed by the DEVICE/RAIL/POLICY
+posts returning 0 and a duty change; a halt names the first rejected
+group. Then cold power off if `414300ff dead0007`.
