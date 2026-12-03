@@ -79,27 +79,40 @@ driver writes.
 Do **not** repeat the SET on live silicon until the payload layout is
 known (stock bytes, ucode func-2 handler, or a decoded caller struct).
 
-## The whole SET chain is dead code in the Linux driver
+## SET is reachable: the `+0x460` callback
 
-Relocation counts in `nv-kernel.o_binary` (580.178.04), the linker's only
-way to reference a function from a call or a table:
+The earlier "dead code" conclusion in this file was **wrong**. It counted
+only relocations that name the symbol; the reference that matters is
+section-relative and unnamed. At file offset `0x8ac84f`, `_nv050320rm`
+(nm `0x8ac810`) stores `_nv014814rm` (nm `0x8ac780`) into `obj+0x460`:
 
-| symbol | relocations |
-|---|---|
-| `_nv060974rm` (func 2) | 2 — both from the two wrappers below |
-| `_nv060973rm` (func 5) | 1 |
-| `_nv050311rm` (dispatcher) | 1 — from `_nv014814rm` |
-| `_nv014814rm` | **0** |
-| `_nv014808rm` | **0** |
+```
+00000000008ac84f  R_X86_64_32S  .text + 8ac780
+```
 
-Nothing in the Linux module references `_nv014814rm`/`_nv014808rm`, so
-`VOLT_SET_VOLTAGE` is unreachable at run time. Stock Linux never sets the
-rail through this RPC; its V/F comes from the PMU task stack driven by the
-INIT client loop (commands 1-38: Perf 1-4, Pmgr 6-9, VOLT 17-19, Therm
-24-27, Clock 30-34). The experimental SET was therefore not a stock path
-at all — the AER on window15 is the PMU receiving a payload shape its
-handler does not expect from a live driver.
+So `_nv014814rm` is installed as a callback at `+0x460` of a 0x470-byte
+object created by `_nv050320rm` (call site `0x856a4a` in `_nv050321rm`).
+The handler path is `_nv014814rm` -> `_nv050311rm` case 9 (`0x85aea8`,
+`edx=1`, `rcx=&r8+0x1c`) -> `_nv060974rm`; the second caller
+`_nv014808rm` (`0x8949c6`) passes `obj+0x154c` (u32 + 0xC0).
 
-Next work is the client-loop port (`_nv053004rm` / `_nv052999rm` /
-`_nv051824rm`, vtable +0x68, five OBJVOLT constructors), per
-`volt-init-rea.md`, not another SET shape.
+Cool3reeze's VFIO trace of stock 580.178.04 confirms the path runs during
+board initialisation (issue #136, comment 7390853459): unit `0x0e` func
+`0x02` is sent three times, first at command #259, heap `0xec`
+(`0x14 + 0xd8`), with `+0x10=1`, `+0x14=1`, `+0x1c=737500` (uV). It
+follows #257 (unit `0x0e` func 5, same size/leading fields) and #258
+(unit `0x0d` func `0x0b`).
+
+The three SETs are consistent with a voltage ramp: this driver's
+`next_volt_step_uv` also emits three SETs for 718750 -> 768750 uV in
+25 mV steps. The open item is therefore the 0xC0 caller struct and the
+ordering, not reachability.
+
+## Consequence for window15
+
+Window15 sent SET immediately after VOLT LOAD/GET, before the THERM
+(unit `0x14`, commands 22-29), CLK (unit `0x0d`, commands 30-37) and
+PERF (unit `0x13`, command 38) prefix, and long before stock's #259.
+The AER is more likely the PMU's func-2 handler running without those
+objects than a malformed RPC. Next work: recover the caller struct and
+the Therm/Clock prefix; do not repeat SET on silicon until both are in.
