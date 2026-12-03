@@ -47,6 +47,11 @@ REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
 # part of the stock 580 symbol set, but the bridge has to reach them: stock
 # UVM allocates one access-bits buffer per parent GPU and aborts the whole GPU
 # registration when the allocation fails (uvm_gpu.c:3034-3038).
+R620_ACCESS_BITS_SYMBOLS = frozenset({
+    "nvUvmInterfaceAccessBitsBufAlloc",
+    "nvUvmInterfaceAccessBitsBufFree",
+    "nvUvmInterfaceAccessBitsDump",
+})
 R620_ACCESS_BITS_HANDLERS = (
     "nv_rs_uvm_iface_access_bits_buf_alloc",
     "nv_rs_uvm_iface_access_bits_buf_free",
@@ -286,7 +291,12 @@ def evaluate_conformance(
     missing_access_bits_handlers = [
         s for s in R620_ACCESS_BITS_HANDLERS if s not in bridge_nv_rs_imports
     ]
-    check_access_bits = expected_symbol_count >= 79 or len(missing_access_bits_handlers) < 3
+    # The host's stock UVM may need these even when exact stock CRC checks are skipped.
+    check_access_bits = (
+        bool(R620_ACCESS_BITS_SYMBOLS.intersection(required_uvm_iface_syms))
+        or expected_symbol_count >= 79
+        or len(missing_access_bits_handlers) < len(R620_ACCESS_BITS_HANDLERS)
+    )
     expected_backing_count = 76 + (len(R620_ACCESS_BITS_HANDLERS) if check_access_bits else 0)
     allowed_crc_mismatches = []
     unexpected_crc_mismatches = []

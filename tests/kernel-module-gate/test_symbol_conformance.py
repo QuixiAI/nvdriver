@@ -80,6 +80,22 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertFalse(result["checks"]["r620_access_bits_handlers_wired"])
         self.assertEqual(set(result["missing_access_bits_handlers"]), set(uvm_check.R620_ACCESS_BITS_HANDLERS))
 
+    def test_stock_imports_require_access_bits_even_when_exact_checks_are_skipped(self) -> None:
+        inputs = self._uvm_base_inputs(modversions=False)
+        inputs["stock_uvm_und"].update(uvm_check.R620_ACCESS_BITS_SYMBOLS)
+        inputs["stock_nv_def"].update(uvm_check.R620_ACCESS_BITS_SYMBOLS)
+        inputs["skipped_exact_gate"] = True
+        report = uvm_check.evaluate_conformance(**inputs)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["checks"]["r620_access_bits_handlers_wired"])
+        handlers = set(uvm_check.R620_ACCESS_BITS_HANDLERS)
+        inputs["bridge_und"].update(handlers)
+        inputs["rust_def"].update(handlers)
+        inputs["nv_rs_symvers"].update(dict.fromkeys(handlers, "0x00000000"))
+        report = uvm_check.evaluate_conformance(**inputs)
+        self.assertTrue(report["passed"])
+        self.assertTrue(report["checks"]["r620_access_bits_handlers_wired"])
+
     def test_uvm_fails_without_modversions_when_export_missing(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)
         inputs["bridge_def"].remove("nvUvmInterfaceSym00")

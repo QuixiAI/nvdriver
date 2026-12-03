@@ -17,7 +17,7 @@ def string(value):
     return struct.pack("<Q", len(encoded)) + encoded
 
 
-def write_gguf(path, *, size=4096, split=None, active=8):
+def write_gguf(path, *, size=4096, split=None, active=8, tensors=1):
     values = [
         ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 2) + string("a") + string("b")),
         ("general.architecture", 8, string("step5")),
@@ -30,11 +30,12 @@ def write_gguf(path, *, size=4096, split=None, active=8):
         values.extend((key, 2, struct.pack("<H", value))
                       for key, value in zip(("split.no", "split.count"), split))
     with path.open("wb") as stream:
-        stream.write(struct.pack("<4sIQQ", b"GGUF", 3, 1, len(values)))
+        stream.write(struct.pack("<4sIQQ", b"GGUF", 3, tensors, len(values)))
         for key, kind, value in values:
             stream.write(string(key) + struct.pack("<I", kind) + value)
-        stream.write(string("fixture.weight") + struct.pack("<IQIQ", 1, 1, 0, 0))
-        stream.write(b"\0" * (-stream.tell() % 32) + struct.pack("<f", 1.0))
+        if tensors:
+            stream.write(string("fixture.weight") + struct.pack("<IQIQ", 1, 1, 0, 0))
+            stream.write(b"\0" * (-stream.tell() % 32) + struct.pack("<f", 1.0))
         stream.truncate(size)
 
 
@@ -70,6 +71,7 @@ if '--file' in sys.argv:
     print('llama_perf_context_print:        eval time = 10 ms / 2 runs (5 ms per token, 200.00 tokens per second)', file=sys.stderr)
 else:
     assert sys.argv[sys.argv.index('-n') + 1] == '0'
+    assert sys.argv[sys.argv.index('-p') + 1].strip()
 if '--prompt-cache' in sys.argv:
     path = Path(sys.argv[sys.argv.index('--prompt-cache') + 1])
     if '--prompt-cache-ro' in sys.argv:
@@ -91,6 +93,19 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertEqual(plan["cpu_experts"], "0")
         self.assertEqual((plan["expert_count"], plan["active_experts"]), (352, 8))
         self.assertIn("6,10", plan["command"])
+
+    def test_metadata_only_first_shard_requires_a_weight_shard(self):
+        first = self.root / "model-00001-of-00002.gguf"
+        second = self.root / "model-00002-of-00002.gguf"
+        write_gguf(first, split=(0, 2), tensors=0)
+        write_gguf(second, split=(1, 2))
+        planned = self.invoke(model=second)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertEqual(json.loads(planned.stdout)["model"], str(first))
+        write_gguf(second, split=(1, 2), tensors=0)
+        self.assertNotEqual(self.invoke(model=first).returncode, 0)
+        write_gguf(self.model, tensors=0)
+        self.assertNotEqual(self.invoke().returncode, 0)
 
     def test_dense_models_are_supported_without_cpu_expert_flags(self):
         write_gguf(self.model, size=18 * MIB, active=None)

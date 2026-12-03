@@ -94,7 +94,7 @@ class Metadata:
         return None
 
 
-def read_header(path):
+def read_header(path, *, allow_empty_tensors=False):
     try:
         if not stat.S_ISREG(path.stat().st_mode):
             raise ValueError("expected a regular GGUF file")
@@ -108,7 +108,7 @@ def read_header(path):
             if reader.read(4) != b"GGUF" or reader.number(U32) != 3:
                 raise ValueError("expected a little-endian GGUF v3 file")
             tensors, count = reader.number(U64), reader.number(U64)
-            if not tensors or count > reader.remaining() // 12:
+            if (not tensors and not allow_empty_tensors) or count > reader.remaining() // 12:
                 raise ValueError("invalid GGUF header counts")
             values = {}
             for _ in range(count):
@@ -147,7 +147,8 @@ def inspect_model(path):
         shards = [model.with_name(f"{stem}-{part:05d}-of-{total:05d}.gguf") for part in range(1, total + 1)]
     else:
         shards = [model]
-    first, primary = read_header(shards[0])
+    # llama.cpp can put only metadata in the first file of a multipart model.
+    first, primary = read_header(shards[0], allow_empty_tensors=len(shards) > 1)
     weight_bytes = first.st_size
     identities = [file_identity(first)]
     architecture = primary.get("general.architecture")
@@ -221,6 +222,9 @@ def plan(args, model):
     switches = ["--no-warmup", "--perf"]
     if args.prompt_file:
         cmd += ["--file", str(args.prompt_file.absolute()), "--no-display-prompt", "--temp", "0"]
+    else:
+        # Some tokenizers do not supply BOS for an empty prompt.
+        cmd += ["-p", ".", "--no-display-prompt"]
     if args.prompt_cache_dir:
         switches.extend(("--prompt-cache", "--prompt-cache-ro"))
     for flag, value in (("--threads", args.threads), ("--threads-batch", args.threads_batch),
