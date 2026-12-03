@@ -56,19 +56,25 @@ Measured back-to-back on the same 4x 80 GiB GA100 quad at **PCIe Gen4 x16 (`LnkS
 - **FlashInfer PCIe IPC AllReduce (`cudaIpc`, 4-GPU TP4, PCIe Gen2 x16):** **`22.31 us`** (B=2) / **`21.95 us`** (B=4) vs **`24.74 us`** / **`25.85 us`** stock (`-9.8%` / `-15.1%` latency).
 - **>64 GiB Late-IPC Placement & 16-Context Stress:** Verified filling 74 GiB (>64 GiB BAR1) before allocating a 4 MiB FlashInfer PCIe IPC workspace (lands below 64 GiB with zero warnings and bit-exact reductions) and 16 simultaneous CUDA + Managed contexts (`UVM_SET_RANGE_GROUP`) across 4 GPUs with zero leaks, warnings, or Xids.
 
-### Zero-CUDA Direct RMAPI Inference (`llm.asm`, GA100 `A100 80GB PCIe` & `CMP 170HX`)
+### Zero-CUDA Direct RMAPI Single-GPU & Multi-GPU Inference ([`llm-asm-ga100`](https://github.com/darkmaniac7/llm-asm-ga100))
 
-`nvidia_rs.ko` also drives bare-metal RMAPI/UVM ioctl engines with zero `libcuda.so`, zero `cuBLAS`, and zero `libc`. Paired with the GA100 (`sm_80`, `QMDV02_04`) port of [`llm.asm`](https://github.com/alesha-pro/llm.asm/pull/109) (`472 KiB` static x86-64 ELF with unified R615/R580 channel-alloc fallback, zero-I2F pure-ALU conversion, and 160 fused decode QMDs/tok) running `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`):
+`nvidia_rs.ko` also drives bare-metal RMAPI/UVM ioctl engines with zero `libcuda.so`, zero `cuBLAS`, zero `NCCL`, and zero `libc`. Paired with the GA100 (`sm_80`, `QMDV02_04`) single-GPU and multi-GPU TP2/TP4/TP8 port ([`darkmaniac7/llm-asm-ga100`](https://github.com/darkmaniac7/llm-asm-ga100), upstream [PR #109](https://github.com/alesha-pro/llm.asm/pull/109), `508 KiB` static x86-64 ELF with unified R615/R580 channel-alloc fallback, zero-I2F pure-ALU conversion, fused decode, and 32-CTA prefill / fused AllReduce+RMSNorm+Q8_1 multi-GPU kernels) running `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`):
 
-| GPU & Stack | `pp512` Prefill | `tg64` / `tg128` Decode | vs CUDA `llama.cpp` |
+| GPU & Configuration | `pp512` Prefill | `tg64` / `tg128` Decode | vs CUDA `llama-bench` |
 |---|---:|---:|---|
-| **CMP 170HX 48GB** (`1140 / 1215 MHz`), Stock `615.71.09` + `llama-bench` | `4,144.74 tok/s` | `152.43 tok/s` (`tg128`) | baseline |
-| **CMP 170HX 48GB** (`1140 / 1215 MHz`), `nvidia_rs.ko` (`gsp_abi=615`) + `llama-bench` | `4,055.93 tok/s` | `148.36 tok/s` (`tg128`) | `-2.1%` / `-2.7%` |
-| **CMP 170HX 48GB** (`1140 / 1215 MHz`), **`nvidia_rs.ko` (`gsp_abi=580`) + `llm.asm`** | **`5,251.32 tok/s`** | **`285.53 tok/s`** (`tg128`) | **`+26.7%` / `+87.3%`** |
-| **NVIDIA A100 80GB PCIe** (`128 SMs`, `1410 / 1512 MHz`, `300 W`), **`llm.asm` vs `llama-bench`** | **`7,275.20`** vs `5,739.82 tok/s` | **`302.32` / `297.92`** vs `154.18` / `155.33 tok/s` | **`+26.7%` / `1.96x`** |
-| **CMP 170HX 80GB** (`126 SMs`, `1695 / 1728 MHz`, `290 W`), **`llm.asm` vs `llama-bench`** | **`7,153.80`** vs `5,782.23 tok/s` | **`335.90` / `331.12`** vs `165.39` / `167.51 tok/s` | **`+23.7%` / `2.03x`** |
+| **CMP 170HX 48GB** (`1140 / 1215 MHz`), **`nvidia_rs.ko` (`gsp_abi=580`) + `llm.asm`** | **`5,251.3 tok/s`** | **`285.5 tok/s`** (`tg128`) | **`+26.7%` / `1.87x`** (`152.4` stock) |
+| **TP1 NVIDIA A100 80GB PCIe** (`128 SMs`, stock `1410 / 1512 MHz`), `llm.asm` | **`7,316.6 tok/s`** | **`302.8` / `298.1 tok/s`** | **`+27.1%` / `1.96x`** (`154.1` `llama-bench`) |
+| **TP1 CMP 170HX 80GB** (`126 SMs`, `+250` GPC VF OC), `llm.asm` | **`7,905.5 tok/s`** | **`356.4` / `353.0 tok/s`** | **`+38.4%` / `2.22x`** (`160.9` `llama-bench`) |
+| **TP2 A100 80GB PCIe** (NUMA0, `--ar-bf16`), `llm.asm` | `3,698.7 tok/s` | **`349.6` / `342.3 tok/s`** | **`2.29x`** (`152.7` `-sm layer`) |
+| **TP2 CMP 170HX PHB** (NUMA1, `--ar-bf16`, `+250` OC), `llm.asm` | `5,118.5 tok/s` | **`402.2` / `395.4 tok/s`** | **`2.63x`** |
+| **TP4 CMP 170HX** (NUMA1, `--ar-bf16`), `llm.asm` | `2,648.7 tok/s` | **`381.7` / `374.7 tok/s`** | **`2.98x`** (`128.3` `-sm layer`) |
+| **TP4 Mixed 2x A100 + 2x CMP** (Socket 0, `--ar-bf16`), `llm.asm` | `2,731.4 tok/s` | **`368.1` / `360.2 tok/s`** | coherent sysmem |
+| **TP8 ALL 8 GA100 (`640 GiB`, `984 SMs`, `--ar-bf16`)**, `llm.asm` | `713.8 tok/s` | **`303.1` / `297.7 tok/s`** | **`2.32x`** (`130.5` `-sm layer`) |
 
-- **Hygiene & parity:** `max_abs_diff = 0.000000e+00` (`exact_bytes = True`) across all `248,320` logits for decode and prefill, `256/256` exact SM80 `I2F` smoke verification (`QMDV02_04 RELEASE0`), full `00-engine` suite (`qwen35-moe`, `dense`, `multi-arch`, and `49 KiB` `asm-llm-server` OpenAI HTTP/SSE) verified on silicon with `0` Xids and `0` kernel warnings on module unload.
+- **8-Card GA100 (`640 GiB`, `984 SMs`) P2P, NCCL & Flashed A100 80GB PCIe Hardware ECC Findings:**
+  - **Flashed A100 80GB PCIe (128 / 124 SMs):** BAR0 registers confirm native `OPT_ECC_EN=1`, `OPT_SS_DP=0`, and `FBPA_BCAST ECC_CTRL=0x41` across all `12/12` FBPAs, `79.28 GiB` CUDA usable VRAM, `128 GiB` BAR1, and 8-slice MIG; simultaneous 6-pattern stress verified **`1,824 GiB` (`1.78 TiB`)** across both A100s at `1,446 GB/s/card` with **`0` mismatches and `0/0` volatile & aggregate ECC errors**. Stock A100 (`1410 MHz`, `324.69 TF` BF16, `467.50 TOPS` INT8, `22.82 TF` FP64-TC) beats `+300 MHz` OC CMP 170HX (`294.81 TF` BF16, `391.71 TOPS` INT8, EDPp-clamped at `~185 W`) by `+10%` to `+21%` on Tensor Core GEMMs, while CMP wins HBM2e bandwidth (`2,007.1 GB/s` vs `1,691.3 GB/s`).
+  - **8x8 P2P & NCCL Matrix (PCIe Gen4 x16):** `CMP <-> CMP` PHB reaches **`47.71 GB/s`** bidirectional P2P (`10.99 GB/s` NCCL P2P AllReduce at TP2, `10.97 GB/s` at TP4 and TP6 cross-NUMA `480 GiB`, `2.43x` vs SHM); `A100 <-> A100` reaches **`39.10 GB/s`** bidirectional. Mixed `CMP (64 GiB BAR1) -> A100 (128 GiB BAR1)` peer copies drop 40x to `0.68 GB/s` and sustained SM push triggers GSP timeout (`Xid 119`), so mixed A100+CMP groups should use `NCCL_P2P_DISABLE=1` / coherent sysmem (`5.88 us` TP2, `9.72 us` TP4, `16.14 us` TP8 wire AllReduce latency).
+- **Hygiene & parity:** Single-GPU `max_abs_diff = 0.000000e+00` (`exact_bytes = True`) across all `248,320` logits; multi-GPU `TP2 == TP4` character-for-character identical across 48 greedy tokens and exact top-1 `argmax` across TP2/TP4/TP8 (`0` Xids, `0` kernel warnings on module unload).
 
 ### Quick Start for GA100 / CMP 170HX
 
