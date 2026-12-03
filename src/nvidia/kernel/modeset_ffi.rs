@@ -737,6 +737,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
     width: u32,
     height: u32,
     layout: u32,
+    format: u32,
     out_surface_handle: *mut u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
@@ -752,6 +753,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
         width,
         height,
         layout,
+        format,
     ) {
         Ok(h) => {
             if !out_surface_handle.is_null() {
@@ -769,9 +771,10 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_unregister(
     file_id: u64,
     device_handle: u32,
     surface_handle: u32,
+    skip_sync: u8,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
-    match reg.unregister(file_id, device_handle, surface_handle) {
+    match reg.unregister(file_id, device_handle, surface_handle, skip_sync != 0) {
         Ok(()) => 0,
         Err(e) => e,
     }

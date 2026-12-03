@@ -38,8 +38,10 @@ extern void nv_rs_nvkms_ownership_release_file(u64 file_id);
 extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_device_id,
                                         u8 use_fd, s32 plane0_fd, u64 plane0_offset,
                                         u32 plane0_pitch, u64 plane0_size, u32 width,
-                                        u32 height, u32 layout, u32 *out_surface_handle);
-extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle);
+                                        u32 height, u32 layout, u32 format,
+                                        u32 *out_surface_handle);
+extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
+                                          u8 skip_sync);
 extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
                                      u64 grant_file_id);
 extern int nv_rs_nvkms_surface_grant_rm_device(u64 grant_file_id, u32 *out_rm_device_id);
@@ -392,6 +394,7 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
     u32 width;
     u32 height;
     u32 layout;
+    u32 format;
     u32 rm_device_id = 0;
     u32 surface_handle = 0;
     struct nv_rs_kms_device_slot *dev;
@@ -419,6 +422,7 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
     memcpy(&width, buf + 112, sizeof(width));
     memcpy(&height, buf + 116, sizeof(height));
     memcpy(&layout, buf + 120, sizeof(layout));
+    memcpy(&format, buf + 124, sizeof(format));
     kfree(buf);
 
     if (!use_fd || plane0_fd < 0)
@@ -439,7 +443,8 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
     rm_device_id = dev->rm_device_id;
     rc = nv_rs_nvkms_surface_register((u64)(uintptr_t)f, device_handle, rm_device_id,
                                       use_fd, plane0_fd, plane0_offset, plane0_pitch,
-                                      plane0_size, width, height, layout, &surface_handle);
+                                      plane0_size, width, height, layout, format,
+                                      &surface_handle);
     mutex_unlock(&f->lock);
     mutex_unlock(&nv_rs_modeset_owner_lock);
     if (rc)
@@ -449,7 +454,7 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
                          NV_RS_KMS_REGISTER_SURFACE_REPLY_OFFSET,
                      &surface_handle, sizeof(surface_handle))) {
         mutex_lock(&nv_rs_modeset_owner_lock);
-        nv_rs_nvkms_surface_unregister((u64)(uintptr_t)f, device_handle, surface_handle);
+        nv_rs_nvkms_surface_unregister((u64)(uintptr_t)f, device_handle, surface_handle, 0);
         mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EFAULT;
     }
@@ -459,23 +464,28 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
 static long nv_rs_modeset_unregister_surface(struct nv_rs_modeset_file *f,
                                              const struct nv_rs_kms_ioctl_params *p)
 {
-    u32 req[2] = { 0, 0 }; /* deviceHandle, surfaceHandle */
+    struct {
+        u32 device_handle;
+        u32 surface_handle;
+        u8 skip_sync;
+    } req;
     u32 zero = 0;
     int rc;
 
     if (!p->address || p->size != NV_RS_KMS_UNREGISTER_SURFACE_SIZE)
         return -EINVAL;
-    if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
+    if (copy_from_user(&req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
         return -EFAULT;
 
     mutex_lock(&nv_rs_modeset_owner_lock);
     mutex_lock(&f->lock);
-    if (!nv_rs_modeset_find_device_locked(f, req[0])) {
+    if (!nv_rs_modeset_find_device_locked(f, req.device_handle)) {
         mutex_unlock(&f->lock);
         mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EINVAL;
     }
-    rc = nv_rs_nvkms_surface_unregister((u64)(uintptr_t)f, req[0], req[1]);
+    rc = nv_rs_nvkms_surface_unregister((u64)(uintptr_t)f, req.device_handle,
+                                        req.surface_handle, req.skip_sync);
     mutex_unlock(&f->lock);
     mutex_unlock(&nv_rs_modeset_owner_lock);
     if (rc)

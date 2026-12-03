@@ -266,6 +266,8 @@ pub const MAX_SURFACE_GRANTS: usize = 64;
 pub const MAX_SURFACE_ACQUIRES: usize = 128;
 /// Maximum NVKMS surface width/height in pixels.
 pub const MAX_SURFACE_DIM_PX: u32 = 32768;
+/// Stock 580.178.04 `NvKmsSurfaceMemoryFormatMax` (`NvKmsSurfaceMemoryFormatRF16GF16BF16XF16 = 35`).
+pub const MAX_SURFACE_FORMAT: u32 = 35;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SurfaceEntry {
@@ -346,24 +348,53 @@ impl SurfaceRegistry {
         }
     }
 
-    fn alloc_id(&mut self) -> u32 {
-        let mut id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        if id == 0 {
-            id = 1;
-            self.next_id = 2;
+    fn id_in_use(&self, id: u32) -> bool {
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            if self.surfaces[i].in_use && self.surfaces[i].surface_id == id {
+                return true;
+            }
+            i += 1;
         }
-        id
+        false
+    }
+
+    fn handle_in_use(&self, h: u32) -> bool {
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            if self.surfaces[i].in_use && self.surfaces[i].owner_surface_handle == h {
+                return true;
+            }
+            i += 1;
+        }
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            if self.acquires[a].in_use && self.acquires[a].acquirer_surface_handle == h {
+                return true;
+            }
+            a += 1;
+        }
+        false
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            if id != 0 && !self.id_in_use(id) {
+                return id;
+            }
+        }
     }
 
     fn alloc_handle(&mut self) -> u32 {
-        let mut h = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1);
-        if h == 0 {
-            h = 1;
-            self.next_handle = 2;
+        loop {
+            let h = self.next_handle;
+            self.next_handle = self.next_handle.wrapping_add(1);
+            if h != 0 && !self.handle_in_use(h) {
+                return h;
+            }
         }
-        h
     }
 
     fn reap_if_unused(&mut self, idx: usize) {
@@ -390,6 +421,7 @@ impl SurfaceRegistry {
         width: u32,
         height: u32,
         layout: u32,
+        format: u32,
     ) -> Result<u32, i32> {
         if file_id == 0 || device_handle == 0 || rm_device_id >= MAX_RM_DEVICES {
             return Err(EINVAL);
@@ -400,13 +432,33 @@ impl SurfaceRegistry {
         if width == 0 || width > MAX_SURFACE_DIM_PX || height == 0 || height > MAX_SURFACE_DIM_PX {
             return Err(EINVAL);
         }
-        if layout > 1 {
+        if layout > 1 || format > MAX_SURFACE_FORMAT {
             return Err(EINVAL);
         }
         if plane0_size == 0 || (plane0_offset & 1023) != 0 || plane0_offset >= plane0_size {
             return Err(EINVAL);
         }
         if plane0_pitch == 0 || (layout == 1 && (plane0_pitch & 255) != 0) {
+            return Err(EINVAL);
+        }
+        // Validate complete plane extent against plane0_size (checked, layout-aware).
+        let row_bytes = if layout == 1 {
+            u64::from(plane0_pitch)
+        } else {
+            match u64::from(plane0_pitch).checked_mul(64) {
+                Some(v) => v,
+                None => return Err(EINVAL),
+            }
+        };
+        let plane_bytes = match row_bytes.checked_mul(u64::from(height)) {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        let plane_end = match plane0_offset.checked_add(plane_bytes) {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        if plane_end > plane0_size {
             return Err(EINVAL);
         }
         let mut free_idx = None;
@@ -439,16 +491,22 @@ impl SurfaceRegistry {
     }
 
     /// Unregisters a surface owned by `(file_id, device_handle, surface_handle)`.
-    /// If acquiring clients or grant fds still reference it, marks it orphaned
-    /// until all references are released (matching `nvkms-api.h:2680-2708`).
+    /// Rejects userspace `skip_sync == true` with `EINVAL`. For a valid device,
+    /// unregistering an absent surface handle is a successful no-op matching stock
+    /// `nvkms.c`. If acquiring clients or grant fds still reference the surface,
+    /// marks it orphaned until all references are released (`nvkms-api.h:2680-2708`).
     pub fn unregister(
         &mut self,
         file_id: u64,
         device_handle: u32,
         surface_handle: u32,
+        skip_sync: bool,
     ) -> Result<(), i32> {
-        if file_id == 0 || device_handle == 0 || surface_handle == 0 {
+        if file_id == 0 || device_handle == 0 || skip_sync {
             return Err(EINVAL);
+        }
+        if surface_handle == 0 {
+            return Ok(());
         }
         let mut i = 0;
         while i < MAX_SURFACES {
@@ -468,7 +526,7 @@ impl SurfaceRegistry {
             }
             i += 1;
         }
-        Err(EINVAL)
+        Ok(())
     }
 
     /// Associates a fresh `/dev/nvidia-modeset` fd (`grant_file_id`) with an
@@ -627,14 +685,19 @@ impl SurfaceRegistry {
     }
 
     /// Releases an acquired surface handle (`NVKMS_IOCTL_RELEASE_SURFACE`).
+    /// For a valid device, releasing an absent acquired handle is a successful
+    /// no-op matching stock `nvkms.c`.
     pub fn release(
         &mut self,
         acquirer_file_id: u64,
         device_handle: u32,
         surface_handle: u32,
     ) -> Result<(), i32> {
-        if acquirer_file_id == 0 || device_handle == 0 || surface_handle == 0 {
+        if acquirer_file_id == 0 || device_handle == 0 {
             return Err(EINVAL);
+        }
+        if surface_handle == 0 {
+            return Ok(());
         }
         let mut a = 0;
         while a < MAX_SURFACE_ACQUIRES {
@@ -659,7 +722,7 @@ impl SurfaceRegistry {
             }
             a += 1;
         }
-        Err(EINVAL)
+        Ok(())
     }
 
     /// Cleans up all surfaces owned by or acquired under `(file_id, device_handle)`.
@@ -893,25 +956,34 @@ mod tests {
     #[test]
     fn test_register_surface() {
         let mut reg = SurfaceRegistry::new();
-        // Reject use_fd == false, bad alignment, bad pitch, zero dims
+        // Reject use_fd == false, bad alignment, bad pitch, bad format, undersized extent
         assert_eq!(
-            reg.register(1, 10, 0, false, 3, 0, 256, 4096, 64, 64, 1),
+            reg.register(1, 10, 0, false, 3, 0, 256, 16384, 64, 64, 1, 4),
             Err(EINVAL)
         );
         assert_eq!(
-            reg.register(1, 10, 0, true, 3, 512, 256, 4096, 64, 64, 1),
+            reg.register(1, 10, 0, true, 3, 512, 256, 16384, 64, 64, 1, 4),
             Err(EINVAL)
         );
         assert_eq!(
-            reg.register(1, 10, 0, true, 3, 0, 128, 4096, 64, 64, 1),
+            reg.register(1, 10, 0, true, 3, 0, 128, 16384, 64, 64, 1, 4),
             Err(EINVAL)
         );
-        // Valid pitch and block-linear registrations
+        assert_eq!(
+            reg.register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 0xffff_ffff),
+            Err(EINVAL)
+        );
+        // Pitch=256 * height=64 = 16384 > 4096 -> must fail
+        assert_eq!(
+            reg.register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1, 4),
+            Err(EINVAL)
+        );
+        // Valid pitch (16384 B) and block-linear (4*64*256 = 65536 B + 1024 offset) registrations
         let h1 = reg
-            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4)
             .expect("valid pitch surface");
         let h2 = reg
-            .register(1, 10, 0, true, 4, 1024, 4, 8192, 256, 256, 0)
+            .register(1, 10, 0, true, 4, 1024, 4, 66560, 256, 256, 0, 4)
             .expect("valid block-linear surface");
         assert_ne!(h1, 0);
         assert_ne!(h2, h1);
@@ -921,18 +993,24 @@ mod tests {
     fn test_unregister_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4)
             .unwrap();
-        assert_eq!(reg.unregister(2, 10, h), Err(EINVAL));
-        assert_eq!(reg.unregister(1, 10, h), Ok(()));
-        assert_eq!(reg.unregister(1, 10, h), Err(EINVAL));
+        // Userspace skipSync=1 is rejected
+        assert_eq!(reg.unregister(1, 10, h, true), Err(EINVAL));
+        // Wrong file does not unregister owner's surface (no-op success)
+        assert_eq!(reg.unregister(2, 10, h, false), Ok(()));
+        // Owner can still grant and unregister it
+        assert_eq!(reg.grant(1, 10, h, 99), Ok(()));
+        assert_eq!(reg.unregister(1, 10, h, false), Ok(()));
+        // Repeat unregister on valid device is an idempotent no-op
+        assert_eq!(reg.unregister(1, 10, h, false), Ok(()));
     }
 
     #[test]
     fn test_grant_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4)
             .unwrap();
         // Cannot grant to self or twice on same fd
         assert_eq!(reg.grant(1, 10, h, 1), Err(EINVAL));
@@ -945,7 +1023,7 @@ mod tests {
     fn test_acquire_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register(1, 10, 2, true, 3, 0, 256, 4096, 64, 64, 1)
+            .register(1, 10, 2, true, 3, 0, 256, 16384, 64, 64, 1, 4)
             .unwrap();
         reg.grant(1, 10, h, 99).unwrap();
         // Wrong rm_device_id fails
@@ -954,7 +1032,7 @@ mod tests {
         let ah = reg.acquire(2, 20, 2, 99).expect("valid acquire");
         assert_ne!(ah, 0);
         // After owner unregisters, new acquires fail on the orphaned surface
-        reg.unregister(1, 10, h).unwrap();
+        reg.unregister(1, 10, h, false).unwrap();
         assert_eq!(reg.acquire(3, 30, 2, 99), Err(EINVAL));
     }
 
@@ -962,15 +1040,17 @@ mod tests {
     fn test_release_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register(1, 10, 0, true, 3, 0, 256, 4096, 64, 64, 1)
+            .register(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4)
             .unwrap();
         reg.grant(1, 10, h, 99).unwrap();
         let ah = reg.acquire(2, 20, 0, 99).unwrap();
         // Owner unregisters -> orphaned while acquirer holds reference
-        reg.unregister(1, 10, h).unwrap();
-        assert_eq!(reg.release(3, 20, ah), Err(EINVAL));
+        reg.unregister(1, 10, h, false).unwrap();
+        // Wrong file release is a no-op and does not release file 2's handle
+        assert_eq!(reg.release(3, 20, ah), Ok(()));
         assert_eq!(reg.release(2, 20, ah), Ok(()));
-        assert_eq!(reg.release(2, 20, ah), Err(EINVAL));
+        // Repeat release on valid device is an idempotent no-op
+        assert_eq!(reg.release(2, 20, ah), Ok(()));
         reg.release_file(99);
     }
 }
