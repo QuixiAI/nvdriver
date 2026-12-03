@@ -40,6 +40,7 @@ struct nv_rs_hwmon_slot {
     atomic_t mem_mhz;
     atomic_t gpu_util_pct;
     atomic_t mem_util_pct;
+    atomic_t fan_pwm;
 };
 
 static void nv_rs_hwmon_maybe_poll(struct nv_rs_hwmon_slot *slot)
@@ -87,6 +88,10 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         return 0;
     case hwmon_in:
         if (attr == hwmon_in_input)
+            return 0444;
+        return 0;
+    case hwmon_pwm:
+        if (attr == hwmon_pwm_input)
             return 0444;
         return 0;
     default:
@@ -138,6 +143,15 @@ static int nv_rs_hwmon_read(struct device *dev,
             return 0;
         }
         return -EOPNOTSUPP;
+    case hwmon_pwm:
+        if (attr == hwmon_pwm_input) {
+            int pwm = atomic_read(&slot->fan_pwm);
+            if (pwm < 0)
+                return -ENODATA;
+            *val = pwm;
+            return 0;
+        }
+        return -EOPNOTSUPP;
     default:
         return -EOPNOTSUPP;
     }
@@ -147,6 +161,7 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
     HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT),
     HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
     HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
+    HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT),
     NULL,
 };
 
@@ -249,6 +264,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     atomic_set(&slot->mem_mhz, 877);
     atomic_set(&slot->gpu_util_pct, 0);
     atomic_set(&slot->mem_util_pct, 0);
+    atomic_set(&slot->fan_pwm, -1);
 
     hwmon = hwmon_device_register_with_info(&pdev->dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
@@ -312,6 +328,19 @@ void nv_rs_hwmon_update(u32 gpu_id,
             atomic_set(&slot->mem_mhz, (int)mem_mhz);
             atomic_set(&slot->gpu_util_pct, (int)gpu_util_pct);
             atomic_set(&slot->mem_util_pct, (int)mem_util_pct);
+            return;
+        }
+    }
+}
+
+void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
+{
+    int i;
+    int clamped = pwm < 0 ? -1 : (pwm > 255 ? 255 : pwm);
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            atomic_set(&slot->fan_pwm, clamped);
             return;
         }
     }
