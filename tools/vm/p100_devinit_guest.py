@@ -96,11 +96,14 @@ def evidence(log, marker, action, write_error, *, handoff=False, signed_acr=Fals
     if len(terminal) != 1 or terminal[0][1]["action"] != action:
         raise Unconfirmed(f"{action}: expected exactly one matching terminal, syscall={write_error}")
     index, result = terminal[0]
-    if len(provenance) != 1 or provenance[0] >= index:
-        raise Refused(f"{action}: missing, duplicate or late authenticated PROM provenance")
     inactive = result["consumed"] == "0" and result["last_write"] == "000000"
     core_success = (result["error"], result["io"]) == ("0", "0")
     success = write_error is None and core_success
+    if len(provenance) != 1 or provenance[0] >= index:
+        message = f"{action}: missing, duplicate or late authenticated PROM provenance"
+        if inactive and (action == "inspect" or not success):
+            raise Refused(message)
+        raise Unconfirmed(message)
     post = int(result["post"], 16)
     post_sane = result["post"] != "ffffffff" and not result["post"].startswith("bad")
     physical = (result["cstatus"], result["memory_ready"])

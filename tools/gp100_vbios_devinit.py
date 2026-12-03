@@ -81,6 +81,7 @@ class RomMap:
             size = u16(self.blob, pcir + 0x10) * 512
             if header_size < 0x16 or size == 0 or pcir + header_size > at + size:
                 raise ParseError(f"invalid PCIR geometry at {pcir:#x}")
+            span(self.blob, at, size)
             image = Image(
                 physical=at,
                 size=size,
@@ -91,7 +92,6 @@ class RomMap:
             )
             if image.vendor != 0x10DE:
                 raise ParseError(f"non-NVIDIA PCIR vendor {image.vendor:#x}")
-            span(self.blob, at, size)
             images.append(image)
             at += size
             if image.final:
@@ -145,6 +145,11 @@ def parse_app(mapping: RomMap, app_type: int, target: int, logical: int) -> dict
         raise ParseError(f"PMU app {app_type:#x} code overlaps data")
     if boot_size + code_size > stored_size or data_offset + data_size > stored_size:
         raise ParseError(f"PMU app {app_type:#x} segment exceeds stored payload")
+    imem_base = int.from_bytes(header[16:20], "little")
+    boot_destination = imem_base + boot_offset
+    code_destination = imem_base + boot_end
+    if boot_destination > 0xFFFF_FFFF or code_destination > 0xFFFF_FFFF:
+        raise ParseError(f"PMU app {app_type:#x} IMEM destination exceeds u32")
     payload = logical + 0x30
     return {
         "type": app_type,
@@ -155,8 +160,8 @@ def parse_app(mapping: RomMap, app_type: int, target: int, logical: int) -> dict
         "stored_size": stored_size,
         "entry": int.from_bytes(header[8:12], "little"),
         "args": int.from_bytes(header[12:16], "little"),
-        "boot_destination": int.from_bytes(header[16:20], "little") + boot_offset,
-        "code_destination": int.from_bytes(header[16:20], "little") + boot_end,
+        "boot_destination": boot_destination,
+        "code_destination": code_destination,
         "data_destination": int.from_bytes(header[40:44], "little"),
         "boot": region(mapping, payload, boot_size),
         "code": region(mapping, payload + boot_size, code_size),
@@ -171,18 +176,21 @@ def parse(blob: bytes) -> dict[str, Any]:
     if len(matches) != 1:
         raise ParseError(f"expected one BIT header in legacy image, found {len(matches)}")
     bit = matches[0]
-    header_size, token_size, token_count = legacy[bit + 8 : bit + 11]
+    header_size, token_size, token_count = span(legacy, bit + 8, 3)
     if header_size < 12 or token_size < 6 or token_count == 0:
         raise ParseError("invalid BIT header geometry")
     span(legacy, bit, header_size + token_size * token_count)
+    token_min_sizes = {ord("p"): 4, ord("I"): 0x1C}
     tokens: dict[int, tuple[int, int]] = {}
     for index in range(token_count):
         at = bit + header_size + index * token_size
         token, version = legacy[at], legacy[at + 1]
         size, pointer = u16(legacy, at + 2), u16(legacy, at + 4)
-        if token in (ord("p"), ord("I")):
+        if token in token_min_sizes:
             if token in tokens:
                 raise ParseError(f"duplicate BIT token {chr(token)}")
+            if size < token_min_sizes[token]:
+                raise ParseError(f"BIT token {chr(token)} is too short")
             tokens[token] = (version, pointer)
             mapping.logical_span(pointer, size)
     try:
@@ -221,6 +229,9 @@ def parse(blob: bytes) -> dict[str, Any]:
     scripts_size = int.from_bytes(init[0x1A:0x1C], "little")
     if not tables_size or not scripts_size:
         raise ParseError("BIT I has empty tables or scripts")
+    # Validate complete upload words, while reporting the declared data bytes.
+    mapping.logical_span(tables_logical, (tables_size + 3) & ~3)
+    mapping.logical_span(scripts_logical, (scripts_size + 3) & ~3)
     result = {
         "status": "verified_data_only",
         "blob_size": len(blob),

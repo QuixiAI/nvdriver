@@ -79,7 +79,7 @@ class GuestTests(unittest.TestCase):
         self.invoke("inspect")
         self.assertEqual(self.actions, [("load", self.module), ("write", "inspect")])
 
-    def test_missing_or_changed_provenance_refuses_action(self):
+    def test_missing_inspect_provenance_refuses_action(self):
         original = self.write
 
         def missing(attr, action):
@@ -90,6 +90,17 @@ class GuestTests(unittest.TestCase):
         with self.assertRaisesRegex(guest.Refused, "authenticated PROM provenance"):
             self.invoke("inspect")
         self.assertEqual(self.actions, [("load", self.module), ("write", "inspect")])
+
+    def test_invalid_run_provenance_after_consumption_or_write_is_unconfirmed(self):
+        marker = "fresh-run-marker"
+        for terminal in (RUN, RUN.replace("consumed=1", "consumed=0"),
+                         RUN.replace("last_write=10a100", "last_write=000000")):
+            for records in ((terminal,), (terminal, PROVENANCE),
+                            (PROVENANCE, PROVENANCE, terminal)):
+                with self.subTest(records=records), contextlib.redirect_stdout(io.StringIO()):
+                    log = "\n".join((marker, *(guest.PREFIX + line for line in records)))
+                    with self.assertRaisesRegex(guest.Unconfirmed, "authenticated PROM provenance"):
+                        guest.evidence(log, marker, "run", None)
 
     def test_wrong_environment_digest_and_bme_prevent_load(self):
         self.cmdline = ""

@@ -1,5 +1,6 @@
 """Offline tests for the GP100 BIT p/I PROM parser."""
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -13,10 +14,6 @@ from gp100_vbios_devinit import (  # noqa: E402
     parse,
     parse_authenticated,
 )
-
-OLD_PROM = Path("/var/tmp/nvdriver-eval.fWGmQp/gp100-prom-stock.umQqLr/gp100-board-prom.bin")
-NEW_PROM = Path("/var/tmp/nvdriver-eval.fWGmQp/gp100-prom-stock-check.kE8R4w/gp100-board-prom.bin")
-
 
 def put16(blob, at, value):
     blob[at : at + 2] = value.to_bytes(2, "little")
@@ -119,14 +116,53 @@ class Gp100VbiosDevinitTests(unittest.TestCase):
         with self.assertRaisesRegex(ParseError, "lacks"):
             parse(bytes(blob))
 
+    def test_rejects_truncated_pcir_image_and_bit_header(self):
+        with self.assertRaises(ParseError):
+            parse(bytes(fixture()[:0x52]))
+        blob = fixture()
+        blob[0x100:0x106] = bytes(6)
+        blob[0x3FA:0x400] = b"\xff\xb8BIT\x00"
+        with self.assertRaises(ParseError):
+            parse(bytes(blob))
+
+    def test_rejects_short_declared_token_payloads(self):
+        for token_size_at, size in ((0x10E, 3), (0x114, 0x1B)):
+            with self.subTest(token_size_at=token_size_at):
+                blob = fixture()
+                put16(blob, token_size_at, size)
+                with self.assertRaisesRegex(ParseError, "BIT token .* is too short"):
+                    parse(bytes(blob))
+
+    def test_imem_destinations_must_fit_u32(self):
+        blob = fixture()
+        put32(blob, 0x780 + 0x10, 0xFFFF_FFFF - 0x20)
+        self.assertEqual(parse(bytes(blob))["devinit"]["code_destination"], 0xFFFF_FFFF)
+        put32(blob, 0x780 + 0x10, 0xFFFF_FFF0)
+        with self.assertRaisesRegex(ParseError, "IMEM destination exceeds u32"):
+            parse(bytes(blob))
+
+    def test_upload_word_extent_must_fit_without_changing_reported_size(self):
+        for region_name, offset_at in (("tables", 0x1B4), ("scripts", 0x1B8)):
+            with self.subTest(region=region_name):
+                blob = fixture()
+                put16(blob, offset_at + 2, 1)
+                put16(blob, offset_at, 0x3FC)
+                region = parse(bytes(blob))[region_name]
+                self.assertEqual((region["size"], region["physical_end"]), (1, 0x3FD))
+                put16(blob, offset_at, 0x3FF)
+                with self.assertRaisesRegex(ParseError, "crosses legacy/EFI"):
+                    parse(bytes(blob))
+
     def test_authenticated_entry_rejects_wrong_length(self):
         with self.assertRaisesRegex(ParseError, "authenticated source"):
             parse_authenticated(bytes(fixture()))
 
     def test_real_captures_have_identical_authenticated_plan(self):
-        if not OLD_PROM.is_file() or not NEW_PROM.is_file():
-            self.skipTest("both read-only PROM captures unavailable")
-        old, new = OLD_PROM.read_bytes(), NEW_PROM.read_bytes()
+        old_path = os.environ.get("GP100_OLD_PROM")
+        new_path = os.environ.get("GP100_NEW_PROM")
+        if not old_path or not new_path:
+            self.skipTest("set GP100_OLD_PROM and GP100_NEW_PROM to compare captures")
+        old, new = Path(old_path).read_bytes(), Path(new_path).read_bytes()
         self.assertNotEqual(old, new)
         self.assertEqual(old[:AUTHENTICATED_BYTES], new[:AUTHENTICATED_BYTES])
         first = parse_authenticated(old[:AUTHENTICATED_BYTES])

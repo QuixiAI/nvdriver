@@ -9,7 +9,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/gp100_vfio_guest_inspect.py"
-PROM = Path("/var/tmp/nvdriver-eval.fWGmQp/gp100-prom-stock.umQqLr/gp100-board-prom.bin")
 
 spec = importlib.util.spec_from_file_location("guest_inspect", TOOL)
 mod = importlib.util.module_from_spec(spec)
@@ -18,10 +17,10 @@ spec.loader.exec_module(mod)
 
 
 class GuestInspectTests(unittest.TestCase):
-    def tree(self, root: Path, *, include=True):
+    def tree(self, root: Path, *, prom: Path | None = None):
         devices = root / "bus/pci/devices"
         devices.mkdir(parents=True)
-        if not include:
+        if prom is None:
             return
         dev = devices / mod.GUEST_BDF
         dev.mkdir()
@@ -35,7 +34,7 @@ class GuestInspectTests(unittest.TestCase):
             stream.seek(0)
             stream.write(mod.BOOT0.to_bytes(4, "little"))
             stream.seek(mod.PROM_OFFSET)
-            stream.write(PROM.read_bytes())
+            stream.write(prom.read_bytes())
 
     def run_tool(self, root: Path):
         proc = subprocess.run(
@@ -48,18 +47,19 @@ class GuestInspectTests(unittest.TestCase):
     def test_no_device_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self.tree(root, include=False)
+            self.tree(root)
             proc, report = self.run_tool(root)
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(report["status"], "refused")
             self.assertFalse(report["live_prom_proven"])
 
     def test_exact_fixture_is_never_live_evidence(self):
-        if not PROM.is_file():
-            self.skipTest("exact PROM fixture unavailable")
+        prom = os.environ.get("GP100_PROM_FIXTURE")
+        if not prom:
+            self.skipTest("set GP100_PROM_FIXTURE to test the exact PROM")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self.tree(root)
+            self.tree(root, prom=Path(prom))
             proc, report = self.run_tool(root)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(report["status"], "verified_fixture_only")
@@ -75,7 +75,6 @@ class GuestInspectTests(unittest.TestCase):
     def test_non_sys_root_without_fixture_flag_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self.tree(root)
             with self.assertRaisesRegex(mod.InspectError, "requires --test-fixture"):
                 mod.inspect(sys_root=root, test_fixture=False)
 

@@ -20,6 +20,7 @@ from gp100_fbpa_snapshot import (  # noqa: E402
     compare_and_validate,
     integer,
     load_serial,
+    load_snapshot,
     validate,
 )
 
@@ -148,6 +149,30 @@ class Gp100FbpaSnapshotTests(unittest.TestCase):
         path.write_text("\n".join(lines[1:]), encoding="utf-8")
         with self.assertRaisesRegex(SnapshotError, "orphaned"):
             load_serial(path)
+
+    def test_serial_rejects_orphaned_records_and_ignores_unrelated_notes(self):
+        path = self.serial(mutate=lambda notes: notes.append((0x4C000000, 0)))
+        self.assertEqual(load_serial(path)[1], balanced())
+        for record in (0x4D90020C, 0x4E90020C):
+            with self.subTest(record=record):
+                path = self.serial(mutate=lambda notes: notes.append((record, 0)))
+                with self.assertRaisesRegex(SnapshotError, "orphaned serial snapshot record"):
+                    load_serial(path)
+
+    def test_json_rejects_duplicate_keys_and_invalid_utf8(self):
+        cases = (
+            (b'{"registers": {}, "registers": {}}', "duplicate JSON key"),
+            (b'{"registers": {"0x022438": 1, "0x022438": 2}}', "duplicate JSON key"),
+            (b'{"registers": {"0x022438": 1, "0x22438": 2}}', "duplicate normalized register"),
+            (b'{"registers": {}, "note": "\xff"}', "cannot read"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            for data, error in cases:
+                with self.subTest(data=data):
+                    path.write_bytes(data)
+                    with self.assertRaisesRegex(SnapshotError, error):
+                        load_snapshot(path)
 
     def test_integer_rejects_float_instead_of_truncating(self):
         for value in (1.0, 1.9):

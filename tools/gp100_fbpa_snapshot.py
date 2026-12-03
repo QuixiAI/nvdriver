@@ -65,10 +65,19 @@ def integer(value: Any, label: str) -> int:
     return parsed
 
 
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise SnapshotError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
 def load_snapshot(path: Path) -> dict[int, int]:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise SnapshotError(f"cannot read {path}: {error}") from error
     if not isinstance(document, dict) or not isinstance(document.get("registers"), dict):
         raise SnapshotError(f"{path}: expected an object containing a registers object")
@@ -109,6 +118,8 @@ def load_serial(path: Path) -> tuple[str, dict[int, int], dict[int, int]]:
         if code != SERIAL_STATUS_FIRST:
             if code in (SERIAL_STATUS_SECOND, SERIAL_STATUS_MATCH):
                 raise SnapshotError("orphaned serial snapshot status")
+            if code & SERIAL_PREFIX_MASK in (SERIAL_FIRST_PREFIX, SERIAL_SECOND_PREFIX):
+                raise SnapshotError("orphaned serial snapshot record")
             index += 1
             continue
         start = index
