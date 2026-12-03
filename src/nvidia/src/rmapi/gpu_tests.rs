@@ -8466,7 +8466,7 @@ fn coderabbit_r2_security_va_sem_mapper_and_dma_fixes() {
         Err(status::INVALID_ARGUMENT)
     );
 
-    // 2. CLASS_LOCAL_PRIVILEGED (0x3f) rejects non-admin alloc & map while allowing admin.
+    // 2. CLASS_LOCAL_PRIVILEGED (0x3f) allows non-admin alloc while rejecting non-admin CPU map (and allowing admin).
     {
         let mut node: ControlNode<8, 64> = ControlNode::new();
         let mut gpu = v100(0);
@@ -8845,7 +8845,7 @@ fn coderabbit_r2_security_va_sem_mapper_and_dma_fixes() {
     }
 
     // 5. Semaphore surface: backwards signal rejected, split max_submitted_value preserved via max,
-    //    BIND/UNBIND return NOT_SUPPORTED, deferred waiter triggers auto-update + event, and
+    //    BIND/UNBIND with unknown channel return INVALID_OBJECT_HANDLE, deferred waiter triggers auto-update + event, and
     //    mapper page size + backing retention + queue capacity work.
     {
         struct SemOs {
@@ -11480,14 +11480,10 @@ fn coderabbit_r5_topology_rusd_ctxdma_nvos02_cross_gpu_and_pending_va_fixes() {
         bar2_size: 32 << 20,
     };
 
-    // 1. GA102/GA103/GA104/GA107 defaults, board-supplied GA106 (192-bit & 128-bit), and
-    //    unknown-GA10x / unprobed-GA106 NOT_SUPPORTED.
-    for (boot0, exp_bus, exp_fbp, exp_ltc_cnt, exp_ltc_mask, exp_l2) in [
-        (0x1720_00a1u32, 384u32, 6u32, 12u32, 0xfffu32, 0x60_0000u32),
-        (0x1730_00a1, 320, 5, 10, 0x3ff, 0x50_0000),
-        (0x1740_00a1, 256, 4, 8, 0xff, 0x40_0000),
-        (0x1770_00a1, 128, 2, 4, 0x0f, 0x20_0000),
-    ] {
+    // 1. GA102/GA103/GA104/GA106/GA107 without board topology (`gpu.fb_topology`) return
+    //    `NOT_SUPPORTED` on topology queries (while non-topology queries still succeed), and
+    //    board-supplied GA106 (192-bit & 128-bit) and unknown-GA10x behave as expected.
+    for boot0 in [0x1720_00a1u32, 0x1730_00a1, 0x1740_00a1, 0x1770_00a1] {
         let f = GpuFacts::new(boot0, 0x2504_10de, 0x397d_1462, 0xa1);
         let mut fb = [0u8; 44];
         let q = [0x0bu32, 0x04, 0x22, 0x2b, 0x1b];
@@ -11497,12 +11493,14 @@ fn coderabbit_r5_topology_rusd_ctxdma_nvos02_cross_gpu_and_pending_va_fixes() {
         }
         assert_eq!(
             fb_info_v2_for_gpu_with_heap(&f, &bars, 12u64 << 30, 0, None, &mut fb),
-            status::OK
+            status::NOT_SUPPORTED
         );
-        let rd = |i: usize| u32::from_le_bytes(fb[8 + 8 * i..12 + 8 * i].try_into().unwrap());
+        let mut fb_ram = [0u8; 12];
+        fb_ram[0..4].copy_from_slice(&1u32.to_le_bytes());
+        fb_ram[4..8].copy_from_slice(&0x07u32.to_le_bytes());
         assert_eq!(
-            (rd(0), rd(1), rd(2), rd(3), rd(4)),
-            (exp_bus, exp_fbp, exp_ltc_cnt, exp_ltc_mask, exp_l2)
+            fb_info_v2_for_gpu_with_heap(&f, &bars, 12u64 << 30, 0, None, &mut fb_ram),
+            status::OK
         );
     }
     // GA106 without board topology fails closed instead of guessing 192-bit; with GSP-supplied
@@ -15680,6 +15678,34 @@ fn pr363_final_review_regression_fixes() {
             .reserve_dma_map(cl, 0x7001, 0x3e01, gpu_id, 0x20_0000, 0x2000_0000, 0x1000),
         Err(status::INVALID_ARGUMENT)
     );
+    // Different memory handle at the occupied VA (same space_pdb) must be rejected in both
+    // `reserve_dma_map` and `record_dma_map`, while remapping the same memory handle succeeds.
+    assert_eq!(
+        node.classes
+            .reserve_dma_map(cl, 0x7001, 0x3e02, gpu_id, 0x10_0000, 0x2000_0000, 0x1000),
+        Err(status::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        node.classes.record_dma_map(DmaMapRecord {
+            client: cl,
+            dma: 0x7001,
+            memory: 0x3e02,
+            resolved_mem: 0x3e02,
+            gpu: gpu_id,
+            space_pdb: 0x10_0000,
+            va: 0x2000_0000,
+            size: 0x1000,
+            phys_gpu: gpu_id,
+            phys_size: 0x2000,
+            phys_backing: None,
+            pending_cleanup: false,
+        }),
+        Err(status::INVALID_ARGUMENT)
+    );
+    assert!(node
+        .classes
+        .reserve_dma_map(cl, 0x7001, 0x3e01, gpu_id, 0x10_0000, 0x2000_0000, 0x1000)
+        .is_ok());
 
     // 6. Fixed-VA DMA mapping rejecting SplitVAS and kernel-ctx reserved ranges on GSP-RM.
     let mut dma_t = [0u8; 0x30];
@@ -16150,4 +16176,64 @@ fn pr363_final_review_regression_fixes() {
         .maps
         .iter()
         .any(|&(_, va, sz)| va == virt_base && sz == 0x1_0000));
+
+    // 11. Contiguous MAP unconfirmed failure over a live mapper range restores the overlapped
+    //     live prefix and records pending cleanup only for the non-overlapping gap.
+    let mut mm_t4 = [0u8; 0x30];
+    mm_t4[0..4].copy_from_slice(&c2.to_le_bytes());
+    mm_t4[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    mm_t4[8..12].copy_from_slice(&0xfe04u32.to_le_bytes());
+    mm_t4[12..16].copy_from_slice(&0xfeu32.to_le_bytes());
+    mm_t4[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut mm_p4 = [0u8; 24];
+    mm_p4[0..4].copy_from_slice(&0xda02u32.to_le_bytes());
+    mm_p4[4..8].copy_from_slice(&64u32.to_le_bytes());
+    mm_p4[8..12].copy_from_slice(&0x3e03u32.to_le_bytes());
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_ALLOC,
+            &mut mm_t4,
+            &mut mm_p4
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_vid(&mut node, &mut os, &mut eng, who, c2, 0x4016, 0x2_0000, 2),
+        0
+    );
+    eng.fail_map_va = Some(virt_base);
+    eng.fail_vram_unconfirmed = true;
+    eng.fail_unmap = true;
+    eng.maps.clear();
+    eng.unmaps.clear();
+    mm_ops[32..36].copy_from_slice(&0x4016u32.to_le_bytes());
+    mm_ops[48..56].copy_from_slice(&0x2_0000u64.to_le_bytes());
+    let mut mm_ctrl4 = mm_ctrl2;
+    mm_ctrl4[4..8].copy_from_slice(&0xfe04u32.to_le_bytes());
+    assert_ne!(
+        exec(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut mm_ctrl4,
+            &mut mm_ops
+        ),
+        0
+    );
+    assert!(node.has_pending_memory_mappers());
+    eng.fail_map_va = None;
+    eng.fail_unmap = false;
+    eng.unmaps.clear();
+    assert!(!node.drain_memory_mappers(&mut os, &mut eng));
+    assert_eq!(
+        eng.unmaps,
+        std::vec![(0x30_0000, virt_base + 0x1_0000, 0x1_0000)]
+    );
+    assert_eq!(node.classes.mapper_live_range_count(), 1);
 }

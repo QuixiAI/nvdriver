@@ -3432,7 +3432,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let Some(mut mem) = fallback else {
                 return status::OBJECT_NOT_FOUND;
             };
-            let Some(desc) = resources::lookup(memory::CLASS_SYSTEM) else {
+            let class = match mem.backing {
+                memory::Backing::Video { .. } => memory::CLASS_VIDEO,
+                memory::Backing::System { .. } | memory::Backing::UserPages { .. } => {
+                    memory::CLASS_SYSTEM
+                }
+                _ => return status::OBJECT_NOT_FOUND,
+            };
+            let Some(desc) = resources::lookup(class) else {
                 return status::OBJECT_NOT_FOUND;
             };
             let obj = match self.server.import_resource(
@@ -3440,7 +3447,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 dst_client,
                 dst_parent,
                 dst_handle,
-                memory::CLASS_SYSTEM,
+                class,
                 desc.internal_class,
                 desc.free_priority != 0,
             ) {
@@ -5246,5 +5253,151 @@ mod version_negotiation_tests {
 
         assert_eq!(node.close(owner), 1);
         assert!(node.classes.find(client, dev).is_none());
+    }
+
+    #[test]
+    fn dup_sem_mem_into_fallback_imports_class_from_backing() {
+        let mut node = ControlNode::<0, 0>::new();
+        let owner = 0x2000u64;
+        let client = 0xc1d0_0002u32;
+        let mut dev = 0x0080_0001u32;
+        let gpu_id = 0x0000_0100u32;
+        let caller = Caller {
+            owner,
+            pid: 2000,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        alloc_root(&mut node, owner, client);
+        let desc = resources::lookup(0x0080).unwrap();
+        let dev_obj = node
+            .server
+            .import_resource(
+                &caller,
+                client,
+                client,
+                &mut dev,
+                0x0080,
+                desc.internal_class,
+                desc.free_priority != 0,
+            )
+            .unwrap();
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client: dev_obj.client,
+                handle: dev_obj.handle,
+                parent: dev_obj.parent,
+                kind: crate::rmapi::gpu::Kind::Device,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+                va_mode: 0,
+                va_plain: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+            })
+            .unwrap();
+
+        let vid_fb = memory::Object {
+            client,
+            handle: 0x4001,
+            gpu: gpu_id,
+            size: 0x1000,
+            backing: Backing::Video {
+                offset: 0x20_0000,
+                bytes: 0x1000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: true,
+        };
+        let mut dst_vid = 0x4002u32;
+        assert_eq!(
+            node.dup_sem_mem_into(
+                &caller,
+                client,
+                dev,
+                &mut dst_vid,
+                client,
+                0x4001,
+                Some(vid_fb)
+            ),
+            status::OK
+        );
+        assert_eq!(
+            node.server.object(client, dst_vid).map(|o| o.class),
+            Some(memory::CLASS_VIDEO)
+        );
+
+        let sys_fb = memory::Object {
+            client,
+            handle: 0x3e01,
+            gpu: gpu_id,
+            size: 0x1000,
+            backing: Backing::System {
+                pages: 99,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: true,
+        };
+        let mut dst_sys = 0x3e02u32;
+        assert_eq!(
+            node.dup_sem_mem_into(
+                &caller,
+                client,
+                dev,
+                &mut dst_sys,
+                client,
+                0x3e01,
+                Some(sys_fb)
+            ),
+            status::OK
+        );
+        assert_eq!(
+            node.server.object(client, dst_sys).map(|o| o.class),
+            Some(memory::CLASS_SYSTEM)
+        );
+
+        let user_fb = memory::Object {
+            client,
+            handle: 0x7101,
+            gpu: gpu_id,
+            size: 0x1000,
+            backing: Backing::UserPages {
+                lock: 0x1000,
+                pages: 100,
+                writable: true,
+            },
+            p2p: 0,
+            duped: true,
+        };
+        let mut dst_user = 0x7102u32;
+        assert_eq!(
+            node.dup_sem_mem_into(
+                &caller,
+                client,
+                dev,
+                &mut dst_user,
+                client,
+                0x7101,
+                Some(user_fb)
+            ),
+            status::OK
+        );
+        assert_eq!(
+            node.server.object(client, dst_user).map(|o| o.class),
+            Some(memory::CLASS_SYSTEM)
+        );
     }
 }

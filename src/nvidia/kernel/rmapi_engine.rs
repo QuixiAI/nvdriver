@@ -6673,7 +6673,10 @@ impl Engine for LiveEnginePool {
     fn unmap_default_vram_checked(&mut self, gpu: u32, va: u64, size: u64) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.unmap_default_vram_checked(gpu, va, size),
-            None => status::OK,
+            None if crate::gsp_bringup::has_active_session(gpu) => {
+                crate::gsp_bringup::unmap_in_pdb(gpu, 0, va, size)
+            }
+            None => status::NOT_SUPPORTED,
         }
     }
 

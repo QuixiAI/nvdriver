@@ -407,8 +407,12 @@ def main() -> int:
 
     env_620 = os.environ.get("NV_RS_620_SRC")
     env_rm_obj = os.environ.get("NV_RS_ORIGINAL_BINARY")
-    src_620 = args.src_620 or (Path(env_620) if env_620 else None)
-    rm_object = args.rm_object or (Path(env_rm_obj) if env_rm_obj else None)
+    if args.src_620 is not None or args.rm_object is not None:
+        src_620 = args.src_620
+        rm_object = args.rm_object
+    else:
+        src_620 = Path(env_620) if env_620 else None
+        rm_object = Path(env_rm_obj) if env_rm_obj else None
 
     if src_620 is not None:
         pack, src_sha = build_pack_from_620_src(src_620, args.chip)

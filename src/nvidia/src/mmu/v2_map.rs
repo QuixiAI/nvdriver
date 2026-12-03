@@ -906,6 +906,13 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
     while off < total_bytes {
         let cur_va = va_base + off;
         let rem = total_bytes - off;
+        // Skip the SplitVAS server-reserved PDE0 slot (`0x1_0000_0000..0x1_2000_0000`),
+        // whose leaf entries and descendant tables are owned by GSP-RM.
+        if (cur_va >> 29) == 8 {
+            let skip = ((1u64 << 29) - (cur_va & ((1u64 << 29) - 1))).min(rem);
+            off += skip;
+            continue;
+        }
         let i0 = (cur_va >> 21) & 0xff;
         let pde0 = match walk_pde0_existing(host, pde3, cur_va) {
             Ok(Some(p)) => p,
@@ -1005,6 +1012,11 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
     while off < total_bytes {
         let cur_va = va_base + off;
         let rem = total_bytes - off;
+        if (cur_va >> 29) == 8 {
+            let skip = ((1u64 << 29) - (cur_va & ((1u64 << 29) - 1))).min(rem);
+            off += skip;
+            continue;
+        }
         let i0 = (cur_va >> 21) & 0xff;
         let pde0 = match walk_pde0_existing(host, pde3, cur_va) {
             Ok(Some(p)) => p,
@@ -2029,6 +2041,128 @@ mod tests {
             !host.freed.iter().any(|&(addr, _)| addr == gsp_owned_pt),
             "GSP-owned SplitVAS table must not be freed"
         );
+    }
+
+    #[test]
+    fn v2_unmap_skips_splitvas_reserved_range_and_preserves_gsp_tables() {
+        let mut host = MockV2Host::new();
+        let pde3 = host.alloc_pdb();
+
+        // Populate GSP-owned 2M, 64K, and 4K translations inside the SplitVAS reserved PDE0
+        // (`0x1_0000_0000..0x1_2000_0000`, i.e. i3=0, i2=0, i1=8).
+        let pde2 = host.alloc_pdb();
+        let pde1 = host.alloc_pdb();
+        let pde0_res = host.alloc_vram(0x2000, PAGE_4K).unwrap();
+        host.zero(pde0_res, 0x2000);
+        write64_raw(&mut host, pde3, ((pde2 >> 12) << 8) | 2);
+        write64_raw(&mut host, pde2, ((pde1 >> 12) << 8) | 2);
+        write64_raw(&mut host, pde1 + 8 * 8, ((pde0_res >> 12) << 8) | 2);
+
+        let gsp_pt_big = host.alloc_pdb();
+        let gsp_pt_4k = host.alloc_pdb();
+        let pte_2m = encode_v2_pte(
+            0x0100_0000,
+            APERTURE_VIDMEM,
+            KIND_GENERIC_MEMORY,
+            false,
+            false,
+        );
+        let pte_64k = encode_v2_pte(
+            0x0200_0000,
+            APERTURE_VIDMEM,
+            KIND_GENERIC_MEMORY,
+            false,
+            false,
+        );
+        let pte_4k = encode_v2_pte(
+            0x0300_0000,
+            APERTURE_VIDMEM,
+            KIND_GENERIC_MEMORY,
+            false,
+            false,
+        );
+        // Slot 0 (0x1_0000_0000): 2M leaf PTE
+        write64_raw(&mut host, pde0_res, pte_2m);
+        // Slot 1 (0x1_0020_0000): PT_BIG table with 64K leaf PTE
+        write64_raw(&mut host, pde0_res + 16, ((gsp_pt_big >> 12) << 8) | 2);
+        write64_raw(&mut host, gsp_pt_big, pte_64k);
+        // Slot 2 (0x1_0040_0000): PTE4K table with 4K leaf PTE
+        write64_raw(
+            &mut host,
+            pde0_res + 2 * 16 + 8,
+            ((gsp_pt_4k >> 12) << 8) | 2,
+        );
+        write64_raw(&mut host, gsp_pt_4k, pte_4k);
+
+        // Install normal client mappings immediately below and above the reserved slot.
+        assert_eq!(
+            map_vram_range(
+                &mut host,
+                pde3,
+                0x0_fffe_0000,
+                0x0400_0000,
+                PAGE_64K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            map_vram_range(
+                &mut host,
+                pde3,
+                0x1_2000_0000,
+                0x0500_0000,
+                PAGE_4K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        host.freed.clear();
+        host.pending_frees.clear();
+
+        // Unmap a span starting below 0x1_0000_0000 and ending above 0x1_2000_0000.
+        let unmap_start = 0x0_fffe_0000u64;
+        let unmap_len = 0x1_2001_0000u64 - unmap_start;
+        assert_eq!(
+            unmap_range(&mut host, pde3, unmap_start, unmap_len),
+            NvStatus::OK
+        );
+
+        // Client mappings outside the reserved range are unmapped and their tables freed.
+        assert!(host.translate(pde3, 0x0_fffe_0000).is_none());
+        assert!(host.translate(pde3, 0x1_2000_0000).is_none());
+        assert!(!host.freed.is_empty());
+
+        // Also test an unmap wholly inside the reserved range (attempting partial 64K/2M split).
+        assert_eq!(
+            unmap_range(&mut host, pde3, 0x1_0000_0000, 0x40_1000),
+            NvStatus::OK
+        );
+
+        // All GSP-owned reserved translations and tables must remain completely untouched.
+        assert_eq!(host.translate(pde3, 0x1_0000_0000), Some((pte_2m, PAGE_2M)));
+        assert_eq!(
+            host.translate(pde3, 0x1_0020_0000),
+            Some((pte_64k, PAGE_64K))
+        );
+        assert_eq!(host.translate(pde3, 0x1_0040_0000), Some((pte_4k, PAGE_4K)));
+        for protected in [pde0_res, gsp_pt_big, gsp_pt_4k] {
+            assert!(
+                !host.freed.iter().any(|&(addr, _)| addr == protected),
+                "protected SplitVAS table {protected:#x} must never be freed"
+            );
+            assert!(
+                !host
+                    .pending_frees
+                    .iter()
+                    .any(|&(_, addr, _)| addr == protected),
+                "protected SplitVAS table {protected:#x} must never be queued for free"
+            );
+        }
     }
 
     fn write64_raw(host: &mut MockV2Host, addr: u64, val: u64) {

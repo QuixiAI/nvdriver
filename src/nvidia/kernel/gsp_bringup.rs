@@ -709,6 +709,17 @@ impl SharedQueueOwned {
         }
     }
 
+    #[cfg(test)]
+    fn from_test_slice(buf: &mut [u8]) -> Self {
+        Self {
+            handle: ptr::null_mut(),
+            pt_dma: 0,
+            vmap: buf.as_mut_ptr(),
+            total_bytes: buf.len(),
+            pt_entries: 0,
+        }
+    }
+
     fn allocate(pci: *mut c_void, abi: GspAbiVersion) -> Result<Self, i32> {
         let (statq_bytes, min_total) = match abi {
             GspAbiVersion::R620 => (GSP_STATQ_BYTES_620 as u32, GSP_SHARED_QUEUE_BYTES_620),
@@ -2008,8 +2019,7 @@ fn sysmem_rpc_call_tracked<H: GspCallHost>(
                             }
                             continue;
                         }
-                        let behind = start_seq.wrapping_sub(rpc.sequence);
-                        if behind != 0 && behind < 0x8000_0000 {
+                        if !asm.received_primary() && queue.consume_stale_reply(&rpc, start_seq) {
                             host.log_gsp(89, 0x25ee_0000 | (rpc.function & 0xffff), rpc.sequence);
                             continue;
                         }
@@ -2048,8 +2058,7 @@ fn sysmem_rpc_call_tracked<H: GspCallHost>(
                         if rpc.function >= event::FIRST_EVENT {
                             continue;
                         }
-                        let behind = start_seq.wrapping_sub(rpc.sequence);
-                        if behind != 0 && behind < 0x8000_0000 {
+                        if !asm.received_primary() && queue.consume_stale_reply(&rpc, start_seq) {
                             host.log_gsp(89, 0x25ee_0000 | (rpc.function & 0xffff), rpc.sequence);
                             continue;
                         }
@@ -2069,6 +2078,7 @@ fn sysmem_rpc_call_tracked<H: GspCallHost>(
             }
         }
     }
+    queue.record_stale_request(function, start_seq, asm.expected_seq(), asm.received_primary());
     host.log_gsp(89, 0x6500_0000 | function, start_seq);
     Err((NvStatus(0x65), true))
 }
@@ -4056,6 +4066,73 @@ pub(crate) fn bar1_identity_len(gpu_id: u32) -> u64 {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn bar1_read_or_alloc_with<C, R, Z, W>(
+    session: &mut LiveGspSession,
+    ctx: &mut C,
+    entry_addr: u64,
+    bytes: u64,
+    pending_rollback_page: &mut Option<(u64, u64)>,
+    mut read64: R,
+    mut zero_page: Z,
+    mut write64: W,
+) -> Option<u64>
+where
+    R: FnMut(&mut C, u64) -> Result<u64, NvStatus>,
+    Z: FnMut(&mut C, u64, u64) -> Result<(), NvStatus>,
+    W: FnMut(&mut C, u64, u64) -> Result<(), NvStatus>,
+{
+    let existing = read64(ctx, entry_addr).ok()?;
+    if (existing & 0x6) == 2 {
+        Some(((existing >> 8) & 0x0fff_ffff) << 12)
+    } else {
+        let page = session.alloc_vram(bytes, 0x1000)?;
+        if zero_page(ctx, page, bytes).is_err() {
+            session.free_vram(page, bytes);
+            return None;
+        }
+        if write64(ctx, entry_addr, ((page >> 12) << 8) | 2).is_err() {
+            if write64(ctx, entry_addr, existing).is_ok() {
+                *pending_rollback_page = Some((page, bytes));
+            }
+            return None;
+        }
+        Some(page)
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_bar1_identity_setup(
+    session: &mut LiveGspSession,
+    pde3: u64,
+    id_base: u64,
+    id_end: u64,
+    scratch_va: u64,
+    scratch_pde0_entry: u64,
+    complete: bool,
+    bus_ok: bool,
+    tlb_ok: bool,
+    pending_rollback_page: Option<(u64, u64)>,
+) {
+    if bus_ok && tlb_ok {
+        session.drain_pending_table_frees(pde3);
+        if let Some((page, bytes)) = pending_rollback_page {
+            session.free_vram(page, bytes);
+        }
+        if complete {
+            session.bar1_identity_base = id_base;
+            session.bar1_identity_end = id_end;
+            session.bar1_pde3 = pde3;
+            session.bar1_scratch_va = scratch_va;
+            session.bar1_scratch_pde0_entry = scratch_pde0_entry;
+        }
+    } else if let Some((page, bytes)) = pending_rollback_page {
+        let _ = session.pending_table_frees.push((pde3, page, bytes));
+    }
+}
+
+#[inline(never)]
 fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
     if session.pci.is_null() || video_end < 0x20_0000 {
         return;
@@ -4106,26 +4183,27 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
         (end_va, 0)
     };
 
+    let mut pending_rollback_page: Option<(u64, u64)> = None;
     let bar1_read_or_alloc = |session: &mut LiveGspSession,
                               host: &mut GspPciHost,
                               entry_addr: u64,
-                              bytes: u64|
+                              bytes: u64,
+                              pending_rollback: &mut Option<(u64, u64)>|
      -> Option<u64> {
-        let lo = try_host_pramin_read32(host, entry_addr).ok()?;
-        let hi = try_host_pramin_read32(host, entry_addr + 4).ok()?;
-        let existing = u64::from(lo) | (u64::from(hi) << 32);
-        if (existing & 0x6) == 2 {
-            Some(((existing >> 8) & 0x0fff_ffff) << 12)
-        } else {
-            let page = session.alloc_vram(bytes, 0x1000)?;
-            if try_host_pramin_zero(host, page, bytes).is_err()
-                || try_host_pramin_write64(host, entry_addr, ((page >> 12) << 8) | 2).is_err()
-            {
-                session.free_vram(page, bytes);
-                return None;
-            }
-            Some(page)
-        }
+        bar1_read_or_alloc_with(
+            session,
+            host,
+            entry_addr,
+            bytes,
+            pending_rollback,
+            |h, addr| {
+                let lo = try_host_pramin_read32(h, addr)?;
+                let hi = try_host_pramin_read32(h, addr + 4)?;
+                Ok(u64::from(lo) | (u64::from(hi) << 32))
+            },
+            |h, page, sz| try_host_pramin_zero(h, page, sz),
+            |h, addr, val| try_host_pramin_write64(h, addr, val),
+        )
     };
 
     let bar1_kind = if session.family.uses_gsp_rm() {
@@ -4143,17 +4221,35 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
     let mut dir_va = id_base & !((1u64 << 29) - 1);
     while dir_va < map_end {
         let i3 = (dir_va >> 47) & 0x3;
-        let Some(pde2) = bar1_read_or_alloc(session, &mut host, pde3 + i3 * 8, 0x1000) else {
+        let Some(pde2) = bar1_read_or_alloc(
+            session,
+            &mut host,
+            pde3 + i3 * 8,
+            0x1000,
+            &mut pending_rollback_page,
+        ) else {
             complete = false;
             break;
         };
         let i2 = (dir_va >> 38) & 0x1ff;
-        let Some(pde1) = bar1_read_or_alloc(session, &mut host, pde2 + i2 * 8, 0x1000) else {
+        let Some(pde1) = bar1_read_or_alloc(
+            session,
+            &mut host,
+            pde2 + i2 * 8,
+            0x1000,
+            &mut pending_rollback_page,
+        ) else {
             complete = false;
             break;
         };
         let i1 = (dir_va >> 29) & 0x1ff;
-        let Some(pde0) = bar1_read_or_alloc(session, &mut host, pde1 + i1 * 8, 0x2000) else {
+        let Some(pde0) = bar1_read_or_alloc(
+            session,
+            &mut host,
+            pde1 + i1 * 8,
+            0x2000,
+            &mut pending_rollback_page,
+        ) else {
             complete = false;
             break;
         };
@@ -4187,13 +4283,18 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
     }
     let bus_ok = try_host_flush_bus(&mut host).is_ok();
     let tlb_ok = host_flush_tlb_ga102(&mut host, pde3) == NvStatus::OK;
-    if complete && bus_ok && tlb_ok {
-        session.bar1_identity_base = id_base;
-        session.bar1_identity_end = id_end;
-        session.bar1_pde3 = pde3;
-        session.bar1_scratch_va = scratch_va;
-        session.bar1_scratch_pde0_entry = scratch_pde0_entry;
-    }
+    finish_bar1_identity_setup(
+        session,
+        pde3,
+        id_base,
+        id_end,
+        scratch_va,
+        scratch_pde0_entry,
+        complete,
+        bus_ok,
+        tlb_ok,
+        pending_rollback_page,
+    );
     unsafe {
         nv_rs_gsp_log(
             session.pci,
@@ -4859,8 +4960,10 @@ pub fn gpu_has_client_or_dma_retained(gpu_id: u32, client: u32) -> bool {
 #[inline(never)]
 pub(crate) unsafe fn teardown_gsp_rm_locked(gpu_id: u32) {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    if let Some(session) = pool.by_gpu_mut(gpu_id) {
-        session.teardown();
+    for session in pool.sessions.iter_mut() {
+        if (session.active || session.dma_retained) && session.gpu_id == gpu_id {
+            session.teardown();
+        }
     }
 }
 
@@ -11589,6 +11692,277 @@ mod tests {
         s.teardown();
         assert!(!s.dma_retained);
         assert!(!s.has_client(CLIENT_A));
+
+        test_clear_sessions();
+    }
+
+    impl GspCallHost for MockGspHost {}
+
+    fn init_sysmem_statq_620(
+        shared: &mut [u8],
+        queue: &mut nv_rs_core::gpu::gsp_msgq::SysmemGspQueue,
+        host: &mut MockGspHost,
+    ) {
+        use nv_rs_core::gpu::gsp_msgq::{GSP_STATQ_BYTES_620, GSP_STATQ_OFFSET, MSGQ_ENTRY_OFF};
+        queue.init_cmdq_620(shared, host).unwrap();
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, 0);
+        // Set up statq header v2.0 with 127 entries at MSGQ_ENTRY_OFF.
+        shared[GSP_STATQ_OFFSET..GSP_STATQ_OFFSET + 2].copy_from_slice(&2u16.to_le_bytes());
+        shared[GSP_STATQ_OFFSET + 2..GSP_STATQ_OFFSET + 4].copy_from_slice(&0u16.to_le_bytes());
+        wr_u32_le(shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES_620 as u32);
+        wr_u32_le(shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(shared, GSP_STATQ_OFFSET + 12, 127);
+        wr_u32_le(shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert!(queue.try_link_statq_620(shared, host).unwrap());
+    }
+
+    fn push_sysmem_statq_packet_620(
+        shared: &mut [u8],
+        host: &mut MockGspHost,
+        statq_head: &mut u32,
+        hdr: &nv_rs_core::gpu::gsp_rpc::RpcHeader,
+        payload: &[u8],
+    ) {
+        use nv_rs_core::gpu::gsp_msgq::{GSP_STATQ_OFFSET, MSGQ_ENTRY_OFF};
+        let mut frame = [0u8; MSG_PAGE_BYTES];
+        let (len, _) =
+            pack_message_620(&mut frame, NVDM_TYPE_RM_RPC, hdr, payload, false, None).unwrap();
+        let slot = (*statq_head % 127) as usize;
+        let dst = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + slot * MSG_PAGE_BYTES;
+        shared[dst..dst + len].copy_from_slice(&frame[..len]);
+        *statq_head = statq_head.wrapping_add(1);
+        host.set_reg(nv_rs_core::gpu::gsp_rpc::NV_PGSP_MSGQ_HEAD_0, *statq_head);
+    }
+
+    #[test]
+    fn sysmem_rpc_call_tracked_discards_late_multipart_reply_and_rejects_malformed_cont() {
+        use nv_rs_core::gpu::gsp_msgq::{SysmemGspQueue, GSP_SHARED_QUEUE_BYTES_620};
+        use nv_rs_core::gpu::gsp_rpc::{GspAbiVersion, RpcHeader};
+
+        let mut shared_buf = std::vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = std::vec![0u8; GSP_SCRATCH_BYTES];
+        let mut nvdm_buf = std::vec![0u8; GSP_SCRATCH_BYTES];
+        let mut rx_out = std::vec![0u8; 4096];
+        let mut host = MockGspHost::new();
+        let mut queue = SysmemGspQueue::new();
+        init_sysmem_statq_620(&mut shared_buf, &mut queue, &mut host);
+        let mut statq_head = 0u32;
+
+        // Advance tx_seq to 2, then time out an RPC at start_seq = 2.
+        queue.tx_seq = 2;
+        let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+        let timeout_res = sysmem_rpc_call_tracked(
+            GspAbiVersion::R620,
+            &mut queue,
+            &mut shared,
+            &mut host,
+            &mut scratch,
+            &mut nvdm_buf,
+            func::GSP_RM_CONTROL,
+            &[0u8; 16],
+            &mut rx_out,
+            64,
+            1,
+        );
+        assert_eq!(timeout_res, Err((NvStatus(0x65), true)));
+        assert_eq!(queue.tx_seq, 3);
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, queue.tx_write_ptr);
+
+        // Enqueue late primary seq 2 + late continuation seq 3 for the timed-out RPC,
+        // followed by current reply primary seq 3 + current continuation seq 4.
+        let mut late_p = RpcHeader::request(func::GSP_RM_CONTROL, 32, 2, 0);
+        late_p.rpc_result = 0;
+        let mut late_c = RpcHeader::request(func::CONTINUATION_RECORD, 32, 3, 0);
+        late_c.rpc_result = 0;
+        let mut cur_p = RpcHeader::request(func::FREE, 16, 3, 0);
+        cur_p.rpc_result = 0;
+        let mut cur_c = RpcHeader::request(func::CONTINUATION_RECORD, 16, 4, 0);
+        cur_c.rpc_result = 0;
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &late_p, &[0xaa; 32]);
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &late_c, &[0xbb; 32]);
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &cur_p, &[0x11; 16]);
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &cur_c, &[0x22; 16]);
+
+        let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+        let ok_res = sysmem_rpc_call_tracked(
+            GspAbiVersion::R620,
+            &mut queue,
+            &mut shared,
+            &mut host,
+            &mut scratch,
+            &mut nvdm_buf,
+            func::FREE,
+            &[0u8; 16],
+            &mut rx_out,
+            32,
+            16,
+        );
+        assert_eq!(ok_res, Ok((NvStatus::OK, 32)));
+        assert_eq!(&rx_out[..16], &[0x11; 16]);
+        assert_eq!(&rx_out[16..32], &[0x22; 16]);
+
+        // Malformed continuation for the current reply (after primary at seq 4, bad continuation seq 6)
+        // must still return Err((NvStatus(0x25), true)).
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, queue.tx_write_ptr);
+        let mut cur_p2 = RpcHeader::request(func::FREE, 16, 4, 0);
+        cur_p2.rpc_result = 0;
+        let mut bad_c = RpcHeader::request(func::CONTINUATION_RECORD, 16, 6, 0);
+        bad_c.rpc_result = 0;
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &cur_p2, &[0x33; 16]);
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &bad_c, &[0x44; 16]);
+
+        let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+        let bad_res = sysmem_rpc_call_tracked(
+            GspAbiVersion::R620,
+            &mut queue,
+            &mut shared,
+            &mut host,
+            &mut scratch,
+            &mut nvdm_buf,
+            func::FREE,
+            &[0u8; 16],
+            &mut rx_out,
+            32,
+            16,
+        );
+        assert_eq!(bad_res, Err((NvStatus(0x25), true)));
+
+        // Stray continuation before primary with no preceding late primary must also fail with 0x25.
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, queue.tx_write_ptr);
+        let mut stray_c = RpcHeader::request(func::CONTINUATION_RECORD, 16, 5, 0);
+        stray_c.rpc_result = 0;
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &stray_c, &[0x55; 16]);
+        let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+        let stray_res = sysmem_rpc_call_tracked(
+            GspAbiVersion::R620,
+            &mut queue,
+            &mut shared,
+            &mut host,
+            &mut scratch,
+            &mut nvdm_buf,
+            func::FREE,
+            &[0u8; 16],
+            &mut rx_out,
+            32,
+            16,
+        );
+        assert_eq!(stray_res, Err((NvStatus(0x25), true)));
+    }
+
+    #[test]
+    fn bar1_table_page_failure_frees_only_before_pde_write_or_after_rollback_and_flush() {
+        // 1. Zeroing fails before PDE write begins -> freed immediately.
+        let mut s = LiveGspSession::empty();
+        s.vram_floor = 0x10_1000;
+        s.vram_cursor = 0x10_2000;
+        let mut pending = None;
+        let mut dummy_ctx = ();
+        let res = super::bar1_read_or_alloc_with(
+            &mut s,
+            &mut dummy_ctx,
+            0x20_0000,
+            0x1000,
+            &mut pending,
+            |_, _| Ok(0),
+            |_, _, _| Err(NvStatus(0x65)),
+            |_, _, _| panic!("write64 must not run when zero fails"),
+        );
+        assert_eq!(res, None);
+        assert!(pending.is_none());
+        assert_eq!(s.alloc_vram(0x1000, 0x1000), Some(0x10_1000));
+
+        // 2. PDE write fails, rollback succeeds, bus+TLB flush fail -> deferred in pending_table_frees
+        //    (retained even though bar1_identity_base is not published) until a valid flush drains it.
+        let mut s2 = LiveGspSession::empty();
+        s2.vram_floor = 0x10_1000;
+        s2.vram_cursor = 0x10_2000;
+        let mut pending2 = None;
+        let mut write_calls = 0usize;
+        let res2 = super::bar1_read_or_alloc_with(
+            &mut s2,
+            &mut write_calls,
+            0x20_0000,
+            0x1000,
+            &mut pending2,
+            |_, _| Ok(0),
+            |_, _, _| Ok(()),
+            |calls, _, _| {
+                *calls += 1;
+                if *calls == 1 {
+                    Err(NvStatus(0x65))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(res2, None);
+        assert_eq!(pending2, Some((0x10_1000, 0x1000)));
+        super::finish_bar1_identity_setup(
+            &mut s2,
+            0x30_0000,
+            0x4000_0000,
+            0x5000_0000,
+            0,
+            0,
+            false,
+            false,
+            false,
+            pending2,
+        );
+        assert_eq!(s2.bar1_identity_base, 0);
+        assert_eq!(s2.alloc_vram(0x1000, 0x1000), None);
+        s2.drain_pending_table_frees(0x30_0000);
+        assert_eq!(s2.alloc_vram(0x1000, 0x1000), Some(0x10_1000));
+
+        // 3. PDE write fails and rollback fails -> retained permanently (never freed or deferred).
+        let mut s3 = LiveGspSession::empty();
+        s3.vram_floor = 0x10_1000;
+        s3.vram_cursor = 0x10_2000;
+        let mut pending3 = None;
+        let res3 = super::bar1_read_or_alloc_with(
+            &mut s3,
+            &mut dummy_ctx,
+            0x20_0000,
+            0x1000,
+            &mut pending3,
+            |_, _| Ok(0),
+            |_, _, _| Ok(()),
+            |_, _, _| Err(NvStatus(0x65)),
+        );
+        assert_eq!(res3, None);
+        assert!(pending3.is_none());
+        super::finish_bar1_identity_setup(
+            &mut s3,
+            0x30_0000,
+            0x4000_0000,
+            0x5000_0000,
+            0,
+            0,
+            false,
+            true,
+            true,
+            pending3,
+        );
+        assert_eq!(s3.bar1_identity_base, 0);
+        assert_eq!(s3.alloc_vram(0x1000, 0x1000), None);
+    }
+
+    #[test]
+    fn teardown_gsp_rm_retries_dma_retained_session_for_gpu_id() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0007_0000;
+        const CLIENT_A: u32 = 0xc1d0_00a1;
+
+        test_set_session(0, GPU_A, false, true, &[CLIENT_A]);
+        assert!(gpu_has_dma_retained(GPU_A));
+
+        // Per-GPU teardown retry finds the `dma_retained` session (even with `active == false`)
+        // and clears `dma_retained` + registered clients once quiescence succeeds (null pci/dma).
+        teardown_gsp_rm(GPU_A);
+        assert!(!gpu_has_dma_retained(GPU_A));
+        assert!(!any_dma_retained_session());
+        assert!(!gpu_has_client_or_dma_retained(GPU_A, CLIENT_A));
 
         test_clear_sessions();
     }

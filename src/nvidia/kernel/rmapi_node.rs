@@ -3771,6 +3771,41 @@ unsafe fn execute_gsp_compute_map(node: *mut Node, caller: &Caller, top: &mut [u
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn handle_gsp_free_root_both<const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    node: &ControlNode<C, R, A>,
+    caller: &Caller,
+    escape: u32,
+    top: &mut [u8],
+) -> Option<i32> {
+    let route = nv_rs_core::gpu::gsp_msgq::classify_gsp_escape(escape, top);
+    if route != nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::FreeRootBoth {
+        return None;
+    }
+    if node.gsp_forward_allowed(caller, escape, top) {
+        let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+        if let Err(gsp_st) = crate::gsp_bringup::free_client_on_all_sessions(client) {
+            let b = gsp_st.0.to_le_bytes();
+            top[12] = b[0];
+            top[13] = b[1];
+            top[14] = b[2];
+            top[15] = b[3];
+            return Some(0);
+        }
+    }
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn should_skip_gpu_release_client(gpu_id: Option<u32>, client: u32) -> bool {
+    gpu_id.is_some_and(|gid| {
+        crate::gsp_bringup::gpu_has_dma_retained(gid)
+            || crate::gsp_bringup::gpu_has_client_or_dma_retained(gid, client)
+    })
+}
+
 /// Runs the escape and returns the ioctl result. `writes` receives up to three buffers to
 /// copy to user memory and `write_count` their number.
 ///
@@ -3886,12 +3921,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // `MAP_MEMORY_DMA`/`UNMAP_MEMORY_DMA`/`IDLE_CHANNELS`), routed per-GPU so mixed
             // Pre-GSP (GV100) + GSP-RM hosts never misroute Pre-GSP escapes (#127).
             if crate::gsp_bringup::any_active_session() {
-                let target_gpu = (&*node).escape_target_gpu_id(escape, top, params_slice);
-                let target_is_gsp_bringup = match target_gpu {
-                    Some(gid) => crate::gsp_bringup::has_session_for(gid),
-                    None => !crate::ga10x::any_active(),
-                };
-                if target_is_gsp_bringup {
+                let route = nv_rs_core::gpu::gsp_msgq::classify_gsp_escape(escape, top);
+                if route == nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::FreeRootBoth {
+                    if let Some(rc) = handle_gsp_free_root_both(&*node, &caller, escape, top) {
+                        return rc;
+                    }
+                } else {
+                    let target_gpu = (&*node).escape_target_gpu_id(escape, top, params_slice);
+                    let target_is_gsp_bringup = match target_gpu {
+                        Some(gid) => crate::gsp_bringup::has_session_for(gid),
+                        None => !crate::ga10x::any_active(),
+                    };
+                    if target_is_gsp_bringup {
                     let is_local_class = |class: u32| {
                         matches!(
                             class,
@@ -3938,7 +3979,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     if !skip_gsp_for_local_obj && (&*node).gsp_forward_allowed(&caller, escape, top)
                     {
                         let route_gpu = target_gpu.unwrap_or(0);
-                        match nv_rs_core::gpu::gsp_msgq::classify_gsp_escape(escape, top) {
+                        match route {
                             nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::ForwardGsp => {
                                 if let Some((gsp_st, handled_gpu)) =
                                     crate::gsp_bringup::forward_escape_with_gpu(
@@ -4079,22 +4120,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     }
                                 }
                             }
-                            nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::FreeRootBoth => {
-                                let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                                if let Err(gsp_st) =
-                                    crate::gsp_bringup::free_client_on_all_sessions(client)
-                                {
-                                    let b = gsp_st.0.to_le_bytes();
-                                    top[12] = b[0];
-                                    top[13] = b[1];
-                                    top[14] = b[2];
-                                    top[15] = b[3];
-                                    return 0;
-                                }
-                            }
-                            nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::LocalOnly => {}
+                            nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::FreeRootBoth
+                            | nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::LocalOnly => {}
                         }
                     }
+                }
                 }
             }
             if escape == 0x29 && top.len() >= 0x10 {
@@ -5124,13 +5154,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 minor,
-                |client, owner| {
-                    gpu_id.is_some_and(|gid| {
-                        crate::gsp_bringup::gpu_has_dma_retained(gid)
-                            || (owner == Some(RETAINED_GSP_OWNER)
-                                && crate::gsp_bringup::gpu_has_client_or_dma_retained(gid, client))
-                    })
-                },
+                |client, _owner| should_skip_gpu_release_client(gpu_id, client),
             ) as i32
         };
         #[cfg(nv_rs_edu_guest)]
@@ -6395,6 +6419,91 @@ mod compute_map_rollback_tests {
             1
         );
         assert!(os.live_toks.is_empty());
+
+        crate::gsp_bringup::test_clear_sessions();
+    }
+
+    #[test]
+    fn coderabbit_6169559455_gpu_release_preserves_live_r620_owner_and_free_root_both_routes() {
+        let _serial = crate::gsp_bringup::TEST_SESSIONS_SERIAL.lock().unwrap();
+        crate::gsp_bringup::test_clear_sessions();
+
+        let (mut node, gpu_a, gpu_b) = setup_two_gpu_node();
+        let mut os = CloseOs::default();
+        let mut eng = nv_rs_core::rmapi::channel::NoEngine;
+
+        let c_r620 =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, 6001, 0, 0x1001, 0x3e01);
+        let c_other =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, 6002, 0, 0x1002, 0x3e02);
+        let _c_b =
+            alloc_client_with_device_and_sysmem(&mut node, &mut os, 6003, 1, 0x1003, 0x3e03);
+        assert_eq!(os.live_toks, std::vec![1, 2, 3]);
+
+        // GPU A has an active R620 session with `c_r620` registered under an ordinary owner.
+        // Closing GPU A's last device file preserves `c_r620`'s local mirror while detaching
+        // `c_other` (which is not registered on the R620 session).
+        crate::gsp_bringup::test_set_session(0, gpu_a, true, false, &[c_r620]);
+        let freed = node.gpu_release_full_except(&mut os, &mut eng, 0, |client, _owner| {
+            super::should_skip_gpu_release_client(Some(gpu_a), client)
+        });
+        assert_eq!(freed, 1);
+        assert!(node.classes.find(c_r620, 0x1001).is_some());
+        assert!(node.classes.find(c_other, 0x1002).is_none());
+        assert_eq!(os.live_toks, std::vec![1, 3]);
+
+        // GPU B has no active session, so closing GPU B detaches `_c_b` normally.
+        let freed_b = node.gpu_release_full_except(&mut os, &mut eng, 1, |client, _owner| {
+            super::should_skip_gpu_release_client(Some(gpu_b), client)
+        });
+        assert_eq!(freed_b, 1);
+        assert_eq!(os.live_toks, std::vec![1]);
+
+        // FreeRootBoth (`NV_ESC_RM_FREE` with parent == 0, object == client) routes through
+        // `handle_gsp_free_root_both` even when `escape_target_gpu_id` returns `None`:
+        // when the active session fails remote FREE (null pci/workspace -> INVALID_STATE),
+        // local client state is preserved and the GSP error status is written to top[12..16].
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&c_r620.to_le_bytes());
+        free_top[8..12].copy_from_slice(&c_r620.to_le_bytes());
+        assert_eq!(node.escape_target_gpu_id(0x29, &free_top, &[]), None);
+        let who_r620 = nv_rs_core::rmapi::server::Caller {
+            owner: 6001,
+            pid: 6001,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        assert_eq!(
+            super::handle_gsp_free_root_both(&node, &who_r620, 0x29, &mut free_top),
+            Some(0)
+        );
+        assert_eq!(
+            u32::from_le_bytes([free_top[12], free_top[13], free_top[14], free_top[15]]),
+            nv_rs_core::rmapi::status::INVALID_STATE.0
+        );
+        assert!(node.server.client_exists(c_r620));
+
+        // Unauthorized caller does not invoke remote root free.
+        let other_caller = nv_rs_core::rmapi::server::Caller {
+            owner: 9999,
+            pid: 9999,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        assert_eq!(
+            super::handle_gsp_free_root_both(&node, &other_caller, 0x29, &mut free_top),
+            None
+        );
+
+        // Once the active session no longer holds `c_r620` (remote retirement succeeds),
+        // `handle_gsp_free_root_both` returns `None` so local root free proceeds.
+        crate::gsp_bringup::test_set_session(0, gpu_a, true, false, &[]);
+        assert_eq!(
+            super::handle_gsp_free_root_both(&node, &who_r620, 0x29, &mut free_top),
+            None
+        );
 
         crate::gsp_bringup::test_clear_sessions();
     }

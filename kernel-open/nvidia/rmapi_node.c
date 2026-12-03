@@ -2409,6 +2409,7 @@ struct nv_rs_dma_sync_ctx {
     u64 end_pg;
     u32 gpu_id;
     bool filter_gpu;
+    enum dma_data_direction dir;
 };
 
 static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
@@ -2422,7 +2423,7 @@ static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
     if (dm->map_bytes) {
         if (dm->count && dm->encoded[0]) {
             dma_sync_single_for_cpu(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
-                                    (size_t)dm->map_bytes, DMA_BIDIRECTIONAL);
+                                    (size_t)dm->map_bytes, ctx->dir);
         }
         return;
     }
@@ -2431,7 +2432,7 @@ static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
     for (i = ctx->start_pg; i <= end; i++) {
         if (dm->encoded[i]) {
             dma_sync_single_for_cpu(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                                    PAGE_SIZE, DMA_BIDIRECTIONAL);
+                                    PAGE_SIZE, ctx->dir);
         }
     }
 }
@@ -2447,7 +2448,7 @@ static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
     if (dm->map_bytes) {
         if (dm->count && dm->encoded[0]) {
             dma_sync_single_for_device(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
-                                       (size_t)dm->map_bytes, DMA_BIDIRECTIONAL);
+                                       (size_t)dm->map_bytes, ctx->dir);
         }
         return;
     }
@@ -2456,7 +2457,7 @@ static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
     for (i = ctx->start_pg; i <= end; i++) {
         if (dm->encoded[i]) {
             dma_sync_single_for_device(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                                       PAGE_SIZE, DMA_BIDIRECTIONAL);
+                                       PAGE_SIZE, ctx->dir);
         }
     }
 }
@@ -2490,6 +2491,7 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
                     .end_pg = (offset + length - 1) >> PAGE_SHIFT,
                     .gpu_id = gpu_id,
                     .filter_gpu = true,
+                    .dir = DMA_BIDIRECTIONAL,
                 };
                 nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
                 memcpy((u8 *)alloc->kernel + offset, bytes, length);
@@ -2533,6 +2535,7 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
                     .end_pg = (offset + length - 1) >> PAGE_SHIFT,
                     .gpu_id = gpu_id,
                     .filter_gpu = true,
+                    .dir = DMA_FROM_DEVICE,
                 };
                 nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
                 memcpy(bytes, (const u8 *)alloc->kernel + offset, length);

@@ -192,6 +192,56 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
                 kind, off, size, _rsv = struct.unpack_from("<IIII", pack, 0x38 + i * 16)
                 self.assertEqual(pack[off : off + size], expected[kind])
 
+    def test_explicit_rm_object_overrides_nv_rs_620_src_and_env_only_fallback_works(self) -> None:
+        blob, expected = _make_bindata_pvt_elf64("ga102")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            obj = root / "nv-kernel.o_binary"
+            out = root / "ga102_boot.fw"
+            obj.write_bytes(blob)
+            bogus_620 = str(root / "nonexistent-620-src")
+
+            # Explicit --rm-object must win even when NV_RS_620_SRC is set to a bad path.
+            buf = io.StringIO()
+            with mock.patch.dict(
+                "os.environ",
+                {"NV_RS_620_SRC": bogus_620, "NV_RS_ORIGINAL_BINARY": str(root / "unused")},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["extract_gsp_boot_firmware.py", "--rm-object", str(obj), "--chip", "ga102", "-o", str(out)],
+                ):
+                    with redirect_stdout(buf):
+                        rc = extractor.main()
+            self.assertEqual(rc, 0)
+            pack = out.read_bytes()
+            self.assertEqual(pack[0x18:0x38], hashlib.sha256(blob).digest())
+
+            # Without explicit CLI flags, NV_RS_ORIGINAL_BINARY env-only mode still works.
+            out_env = root / "ga102_env_boot.fw"
+            buf2 = io.StringIO()
+            with mock.patch.dict(
+                "os.environ",
+                {"NV_RS_ORIGINAL_BINARY": str(obj)},
+                clear=False,
+            ):
+                with mock.patch.dict("os.environ", {}, clear=False) as env:
+                    env.pop("NV_RS_620_SRC", None)
+                    with mock.patch.object(
+                        sys,
+                        "argv",
+                        ["extract_gsp_boot_firmware.py", "--chip", "ga102", "-o", str(out_env)],
+                    ):
+                        with redirect_stdout(buf2):
+                            rc2 = extractor.main()
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out_env.read_bytes(), pack)
+            for i in range(len(expected)):
+                kind, off, size, _rsv = struct.unpack_from("<IIII", pack, 0x38 + i * 16)
+                self.assertEqual(pack[off : off + size], expected[kind])
+
 
 if __name__ == "__main__":
     unittest.main()

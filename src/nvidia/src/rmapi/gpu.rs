@@ -3367,54 +3367,10 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     let topology = if let Some(topo) = gpu.fb_topology {
         Some(topo)
     } else if gpu.is_ga10x() {
-        let [_, imp, _] = gpu.arch();
-        // Per-die Ampere GA10x defaults (`RAM_TYPE_GDDR6 = 0x11`, 64-bit / 2 LTC / 1 MiB L2 per FBP).
-        // GA106 (`imp=6`) ships in both 192-bit (3 FBPs) and 128-bit (2 FBPs) board configs, so
-        // without board-specific GPU/GSP topology (`gpu.fb_topology`) it is left unknown (`None`)
-        // rather than guessing 192-bit.
-        match imp {
-            2 => Some(FbTopology {
-                bus_width: 384,
-                ram_type: 0x11,
-                fbp_count: 6,
-                fbp_mask: 0x3f,
-                ltc_count: 12,
-                ltc_mask: 0xfff,
-                l2_size: 0x60_0000,
-                bank_swizzle_alignment: None,
-            }),
-            3 => Some(FbTopology {
-                bus_width: 320,
-                ram_type: 0x11,
-                fbp_count: 5,
-                fbp_mask: 0x1f,
-                ltc_count: 10,
-                ltc_mask: 0x3ff,
-                l2_size: 0x50_0000,
-                bank_swizzle_alignment: None,
-            }),
-            4 => Some(FbTopology {
-                bus_width: 256,
-                ram_type: 0x11,
-                fbp_count: 4,
-                fbp_mask: 0x0f,
-                ltc_count: 8,
-                ltc_mask: 0xff,
-                l2_size: 0x40_0000,
-                bank_swizzle_alignment: None,
-            }),
-            7 => Some(FbTopology {
-                bus_width: 128,
-                ram_type: 0x11,
-                fbp_count: 2,
-                fbp_mask: 0x03,
-                ltc_count: 4,
-                ltc_mask: 0x0f,
-                l2_size: 0x20_0000,
-                bank_swizzle_alignment: None,
-            }),
-            _ => None,
-        }
+        // Without board-specific GPU/GSP topology (`gpu.fb_topology`), return `None`
+        // (so topology queries return `NOT_SUPPORTED`) rather than guessing full-die defaults
+        // for cut-down GA102/GA103/GA104/GA106/GA107 boards.
+        None
     } else {
         Some(FbTopology {
             bus_width: 0x1000, // 4096-bit HBM2 bus width
@@ -5225,6 +5181,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if !slot.pending_cleanup
                     && slot.client == client
                     && slot.dma == dma
+                    && slot.memory == memory
                     && slot.va == va
                     && slot.gpu == gpu
                     && slot.space_pdb == space_pdb
@@ -5243,6 +5200,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if !slot.pending_cleanup
                     && slot.client == client
                     && slot.dma == dma
+                    && slot.memory == memory
                     && slot.va == va
                     && slot.size == size
                     && slot.gpu == gpu
@@ -5327,6 +5285,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     let exact = !existing.pending_cleanup
                         && existing.client == rec.client
                         && existing.dma == rec.dma
+                        && existing.memory == rec.memory
                         && existing.va == rec.va
                         && existing.size == rec.size
                         && existing.gpu == rec.gpu
@@ -5341,6 +5300,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if !existing.pending_cleanup
                         && existing.client == rec.client
                         && existing.dma == rec.dma
+                        && existing.memory == rec.memory
                         && existing.va == rec.va
                         && existing.gpu == rec.gpu
                         && existing.space_pdb == rec.space_pdb
@@ -8621,15 +8581,44 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if map_st != status::OK {
             if map_len_aligned != 0 {
                 if self.engine.take_last_map_unconfirmed(mapper.gpu_id) {
-                    let _ = self.record_pending_mapper_cleanup(
-                        mapper.gpu_id,
-                        space_pdb,
-                        va,
-                        map_len_aligned,
-                        phys_mem.gpu,
-                        phys_mem.size,
-                        phys_mem.backing,
-                    );
+                    let map_end = va.saturating_add(map_len_aligned);
+                    let has_live_overlap =
+                        self.classes.mapper_live_maps.iter().flatten().any(|r| {
+                            !r.pending_cleanup
+                                && r.gpu_id == mapper.gpu_id
+                                && r.space_pdb == space_pdb
+                                && r.size != 0
+                                && r.va < map_end
+                                && r.va.saturating_add(r.size) > va
+                        });
+                    if has_live_overlap {
+                        let retained_recovery = self.rollback_scatter_map_range(
+                            mapper.gpu_id,
+                            space_pdb,
+                            va,
+                            map_len_aligned,
+                            phys_mem.gpu,
+                            phys_mem.size,
+                            phys_mem.backing,
+                        );
+                        if !retained_recovery {
+                            self.unpin_and_release_backing(
+                                phys_mem.gpu,
+                                phys_mem.size,
+                                phys_mem.backing,
+                            );
+                        }
+                    } else {
+                        let _ = self.record_pending_mapper_cleanup(
+                            mapper.gpu_id,
+                            space_pdb,
+                            va,
+                            map_len_aligned,
+                            phys_mem.gpu,
+                            phys_mem.size,
+                            phys_mem.backing,
+                        );
+                    }
                 } else {
                     self.unpin_and_release_backing(phys_mem.gpu, phys_mem.size, phys_mem.backing);
                 }

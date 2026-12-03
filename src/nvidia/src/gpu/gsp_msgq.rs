@@ -17,9 +17,9 @@ use crate::gpu::gsp_hs_falcon::{
     flcn_off, reset_falcon_ga102, start_falcon_cpu_tu102, wait_falcon_halt, FalconRegs,
 };
 use crate::gpu::gsp_rpc::{
-    mctp_create_nvdm_header, mctp_create_transport_header, mctp_header_version, nvdm_header_type,
-    nvdm_header_vendor_id, pack_message, unpack_message, ContinuationSplitter, RpcHeader,
-    MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MAGIC_SEEN, MCTP_MSG_HEADER_VENDOR_ID_NV,
+    func, mctp_create_nvdm_header, mctp_create_transport_header, mctp_header_version,
+    nvdm_header_type, nvdm_header_vendor_id, pack_message, unpack_message, ContinuationSplitter,
+    RpcHeader, MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MAGIC_SEEN, MCTP_MSG_HEADER_VENDOR_ID_NV,
     MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI,
     NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_HEAD_0, NV_PGSP_MSGQ_TAIL_0,
     NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
@@ -304,6 +304,29 @@ fn zero_bytes_novec(dst: &mut [u8]) {
     }
 }
 
+const MAX_SYSMEM_STALE_REQUESTS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaleReplyRecord {
+    active: bool,
+    function: u32,
+    start_seq: u32,
+    next_cont_seq: u32,
+    awaiting_cont: bool,
+}
+
+impl StaleReplyRecord {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            function: 0,
+            start_seq: 0,
+            next_cont_seq: 0,
+            awaiting_cont: false,
+        }
+    }
+}
+
 /// Live sysmem-backed GSP-RM message queue supporting BOTH R620 (`msgq` v2.0 + MCTP+NVDM)
 /// and R580 (`SWAP_RX` = 1) protocols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +348,9 @@ pub struct SysmemGspQueue {
     pub gmc_seq: u64,
     pub tx_broken: bool,
     pub rx_broken: bool,
+    stale_requests: [StaleReplyRecord; MAX_SYSMEM_STALE_REQUESTS],
+    stale_next: usize,
+    evicted_cont_seq: Option<u32>,
 }
 
 impl SysmemGspQueue {
@@ -347,7 +373,78 @@ impl SysmemGspQueue {
             gmc_seq: 0,
             tx_broken: false,
             rx_broken: false,
+            stale_requests: [const { StaleReplyRecord::empty() }; MAX_SYSMEM_STALE_REQUESTS],
+            stale_next: 0,
+            evicted_cont_seq: None,
         }
+    }
+
+    pub fn reset_stale_replies(&mut self) {
+        self.stale_next = 0;
+        self.evicted_cont_seq = None;
+        let mut i = 0usize;
+        while i < MAX_SYSMEM_STALE_REQUESTS {
+            self.stale_requests[i] = StaleReplyRecord::empty();
+            i += 1;
+        }
+    }
+
+    pub fn record_stale_request(
+        &mut self,
+        function: u32,
+        start_seq: u32,
+        next_cont_seq: u32,
+        awaiting_cont: bool,
+    ) {
+        let idx = self.stale_next % MAX_SYSMEM_STALE_REQUESTS;
+        self.stale_requests[idx] = StaleReplyRecord {
+            active: true,
+            function,
+            start_seq,
+            next_cont_seq,
+            awaiting_cont,
+        };
+        self.stale_next = self.stale_next.wrapping_add(1);
+    }
+
+    pub fn consume_stale_reply(&mut self, rpc: &RpcHeader, current_start_seq: u32) -> bool {
+        if rpc.function == func::CONTINUATION_RECORD {
+            for s in self.stale_requests.iter_mut() {
+                if s.active && s.awaiting_cont && rpc.sequence == s.next_cont_seq {
+                    s.next_cont_seq = s.next_cont_seq.wrapping_add(1);
+                    return true;
+                }
+            }
+            if self.evicted_cont_seq == Some(rpc.sequence) {
+                self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+                return true;
+            }
+            return false;
+        }
+        for s in self.stale_requests.iter_mut() {
+            if s.active && s.awaiting_cont {
+                s.active = false;
+            }
+        }
+        for s in self.stale_requests.iter_mut() {
+            if s.active
+                && !s.awaiting_cont
+                && s.function == rpc.function
+                && s.start_seq == rpc.sequence
+            {
+                s.awaiting_cont = true;
+                s.next_cont_seq = s.start_seq.wrapping_add(1);
+                self.evicted_cont_seq = None;
+                return true;
+            }
+        }
+        let behind = current_start_seq.wrapping_sub(rpc.sequence);
+        if behind != 0 && behind < 0x8000_0000 {
+            self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+            return true;
+        }
+        self.evicted_cont_seq = None;
+        false
     }
 
     // ------------------------------------------------------------------------
@@ -390,6 +487,7 @@ impl SysmemGspQueue {
         self.statq_swap_rx = false;
         self.tx_broken = false;
         self.rx_broken = false;
+        self.reset_stale_replies();
         io.write32(NV_PGSP_QUEUE_HEAD_0, 0)?;
         Ok(())
     }
@@ -935,6 +1033,7 @@ impl SysmemGspQueue {
         self.statq_swap_rx = true;
         self.tx_broken = false;
         self.rx_broken = false;
+        self.reset_stale_replies();
         Ok(())
     }
 
