@@ -2,10 +2,12 @@ import contextlib
 import hashlib
 import io
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
 import p100_devinit_guest as guest
+import prepare_p104_devinit as prepare
 
 
 INSPECT = ("inspect: error=0 state=1 io=0 consumed=0 phase=0 last_read=100ce0:00000000 "
@@ -109,6 +111,36 @@ class GuestTests(unittest.TestCase):
         with self.assertRaises(guest.Unconfirmed):
             self.invoke()
         self.assertEqual(self.actions.count(("write", "run-once")), 1)
+
+
+    def test_p100_plan_attaches_only_host_p100_under_first_root_port(self):
+        args = prepare.qemu_plan(self.root, Path("/usr/bin/qemu"), card="p100")
+        targets = [arg for arg in args if arg.startswith("vfio-pci,")]
+        self.assertEqual(len(targets), 1)
+        self.assertIn("host=0000:02:00.0", targets[0])
+        self.assertIn("bus=rp0", targets[0])
+        self.assertIn("p100_devinit_guest=1", args[-1])
+        self.assertNotIn("p104_devinit_guest=1", args[-1])
+
+    def test_launcher_refuses_shared_group_and_accepts_one_exact_result(self):
+        (self.dev / "driver").symlink_to(self.root / "vfio-pci")
+        group = self.dev / "iommu_group/devices"
+        group.mkdir(parents=True)
+        (group / guest.BDF).symlink_to(self.dev)
+        sibling = group / "0000:01:00.1"
+        sibling.symlink_to(self.root / "sibling")
+        good = f"{guest.RESULT} run-once ok"
+        for name, result, code in (("shared", good, 1), ("good", good, 0), ("duplicated", good + "\n" + good, 2)):
+            out = self.root / name
+            out.mkdir()
+            launcher = prepare.guarded_launcher(
+                ["printf", "%s\n", result], out, "run-once", card="p100", pci_path=self.dev,
+            )
+            p = subprocess.run(["sh", "-c", launcher], capture_output=True)
+            self.assertEqual(p.returncode, code, p.stderr)
+            if name == "shared":
+                self.assertFalse((out / "started").exists())
+                sibling.unlink()
 
 
 if __name__ == "__main__":
