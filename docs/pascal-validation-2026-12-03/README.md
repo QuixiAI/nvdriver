@@ -1169,3 +1169,25 @@ The serial log SHA-256 was
 The module passed static verification. Staging and verdict tests
 passed 20 P100 and 39 P104 cases. Both cards returned to NVIDIA
 580.178.04 without reboot.
+
+### Physical GP104 pending-instance admission retry
+
+The `34f585a` module allowed the owned INSTANCE with bit 31 set
+only alongside the complete stock-shaped phase-5 tuple. The P104
+still returned substage 11/status `0x40` immediately after INSTANCE.
+The later failure snapshot read pending INSTANCE `0xc01fcaf1`,
+request `0x401fcaf1`, attached zero, IRQ `0x8`, BIND_DONE zero
+and BIND_STATE `0x008ed03d`. Protected PMU state stayed the same.
+
+This snapshot was acquired after the predicate failed. It cannot
+establish which values were visible during that predicate. The next
+test separates immediate instance ownership from a bounded wait for
+the request and phase-5 handshake before ACK. The current guest
+stopped before ACK, and both cards returned to NVIDIA 580.178.04
+without a host reboot.
+
+The isolated source passed 1,405 core library tests and module
+static checks. Module SHA-256:
+`bb6ce55a7c647cee8633c822cab75f1cae679ab4847dad72e254958ddac142e7`.
+Serial SHA-256:
+`e0179100567d7b376ba17c4c4d103d2dd2bd35ddfb82a5b9d93931701af1ea5d`.
