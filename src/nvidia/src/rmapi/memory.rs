@@ -87,9 +87,9 @@ pub const FLAG_WPR2: u32 = 0x8000_0000;
 const VIRTUAL_ONLY: u32 =
     FLAG_LAZY | FLAG_EXTERNALLY_MANAGED | FLAG_SPARSE | FLAG_PREFER_SYSMEM_PTES;
 
-const PAGE_4K: u64 = 0x1000;
-const PAGE_64K: u64 = 0x1_0000;
-const PAGE_2M: u64 = 0x20_0000;
+pub const PAGE_4K: u64 = 0x1000;
+pub const PAGE_64K: u64 = 0x1_0000;
+pub const PAGE_2M: u64 = 0x20_0000;
 const GIB4: u64 = 1 << 32;
 /// Frame size of the physical memory allocator.
 pub const FRAME: u64 = PAGE_64K;
@@ -1393,7 +1393,7 @@ fn virtual_request(
         if size == 0 || align == 0 {
             None
         } else {
-            free_blocks_sorted(heap.start, heap.limit, sorted, down, |low, high| {
+            let fit_interval = |low: u64, high: u64| -> Option<u64> {
                 if high < range.base || low > range.last {
                     return None;
                 }
@@ -1406,6 +1406,35 @@ fn virtual_request(
                 let end = start.checked_add(size - 1)?;
                 (start >= low && end <= high && start >= range.base && end <= range.last)
                     .then_some(start)
+            };
+            free_blocks_sorted(heap.start, heap.limit, sorted, down, |low, high| {
+                let Some(srv) = server_reserved else {
+                    return fit_interval(low, high);
+                };
+                if high < srv.base || low > srv.last {
+                    return fit_interval(low, high);
+                }
+                if down {
+                    if srv.last < high {
+                        if let Some(addr) = fit_interval(srv.last + 1, high) {
+                            return Some(addr);
+                        }
+                    }
+                    if low < srv.base {
+                        return fit_interval(low, srv.base - 1);
+                    }
+                    None
+                } else {
+                    if low < srv.base {
+                        if let Some(addr) = fit_interval(low, srv.base - 1) {
+                            return Some(addr);
+                        }
+                    }
+                    if srv.last < high {
+                        return fit_interval(srv.last + 1, high);
+                    }
+                    None
+                }
             })
         }
     } else if let Some(used_fn) = used {
@@ -1661,6 +1690,10 @@ pub trait OsMemory {
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// Signals an OS/RM notification handle associated with a deferred semaphore waiter.
+    fn signal_event(&mut self, _notif_handle: u64) {}
+    /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.
+    fn post_os_event_file(&mut self, _file: u64) {}
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.
@@ -1754,6 +1787,7 @@ pub enum Backing {
         space: u32,
         range: Option<Extent>,
         pte_kind: u8,
+        page_size: u64,
     },
     /// Pinned user pages.
     UserPages {
@@ -2045,6 +2079,11 @@ impl<A: RmAlloc> Table<A> {
         true
     }
 
+    /// Reserves capacity for at least `extra` additional export pins before mutating PTEs.
+    pub fn reserve_export_pins(&mut self, extra: usize) -> bool {
+        self.export_pins.reserve_extra(extra)
+    }
+
     /// Releases one export-slot pin for `(gpu, backing)`.
     pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
         if let Some(slot) = self
@@ -2143,9 +2182,13 @@ impl<A: RmAlloc> Table<A> {
         heap: &Heap,
         reserved: Option<Extent>,
     ) -> Result<Option<Extent>, NvStatus> {
-        self.virtual_alloc_with_reserved_for_arch(block, heap, reserved, false, |c, s| {
-            c == client && s == space
-        })
+        self.virtual_alloc_reserved_matching(
+            block,
+            heap,
+            reserved,
+            false,
+            |obj_client, _, owner| obj_client == client && owner == space,
+        )
     }
     /// Architecture- and SplitVAS-aware [`Self::virtual_alloc_reserved`].
     pub fn virtual_alloc_reserved_for_arch(
@@ -2157,30 +2200,26 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         turing_plus: bool,
     ) -> Result<Option<Extent>, NvStatus> {
-        self.virtual_alloc_with_reserved_for_arch(block, heap, reserved, turing_plus, |c, s| {
-            c == client && s == space
-        })
+        self.virtual_alloc_reserved_matching(
+            block,
+            heap,
+            reserved,
+            turing_plus,
+            |obj_client, _, owner| obj_client == client && owner == space,
+        )
     }
-    /// Allocates a virtual range against all existing extents whose `(client, space)`
-    /// satisfy `same_space`, allowing original and duplicated VA-space handles to share
-    /// a single non-overlapping extent set, while excluding an optional reserved range.
-    pub fn virtual_alloc_with_reserved(
-        &mut self,
-        block: &mut [u8],
-        heap: &Heap,
-        reserved: Option<Extent>,
-        same_space: impl FnMut(u32, u32) -> bool,
-    ) -> Result<Option<Extent>, NvStatus> {
-        self.virtual_alloc_with_reserved_for_arch(block, heap, reserved, false, same_space)
-    }
-    /// Architecture- and SplitVAS-aware [`Self::virtual_alloc_with_reserved`].
-    pub fn virtual_alloc_with_reserved_for_arch(
+
+    /// Variant of [`Self::virtual_alloc_reserved_for_arch`] that matches existing
+    /// virtual allocations using `same_space(obj_client, gpu_id, space_handle)` so
+    /// duplicated VA-space handles across clients and equivalent default-space handles
+    /// share a single reservation ledger.
+    pub fn virtual_alloc_reserved_matching(
         &mut self,
         block: &mut [u8],
         heap: &Heap,
         reserved: Option<Extent>,
         turing_plus: bool,
-        mut same_space: impl FnMut(u32, u32) -> bool,
+        same_space: impl Fn(u32, u32, u32) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
         if let Some(res) = reserved {
@@ -2195,7 +2234,7 @@ impl<A: RmAlloc> Table<A> {
                 ..
             } = object.backing
             {
-                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
+                if same_space(object.client, object.gpu, owner) && !self.scratch.try_push(ext) {
                     return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }
@@ -2402,25 +2441,26 @@ impl<A: RmAlloc> Table<A> {
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
     /// so duped or IPC-aliased handles are counted once.
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
-        self.video_heap_stats_with_base(gpu, region)
-            .map(|(used, largest_free, _)| (used, largest_free))
+        let (used, largest_free, _) = self.video_heap_stats_with_base(gpu, region)?;
+        Ok((used, largest_free))
     }
-    /// Returns `(allocated_bytes, largest_free_bytes, largest_free_base)` within `region`
-    /// on `gpu`. When the heap is empty, `largest_free_base == region.base`.
+
+    /// Returns `(allocated_bytes, largest_free_bytes, largest_free_base)` within `region` on
+    /// `gpu` in O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges.
     pub fn video_heap_stats_with_base(
         &mut self,
         gpu: u32,
         region: Extent,
     ) -> Result<(u64, u64, u64), NvStatus> {
         if region.base > region.last {
-            return Ok((0, 0, region.base));
+            return Ok((0, 0, 0));
         }
         self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;
-        let mut largest_free_base = region.base;
+        let mut largest_base = 0u64;
         let mut exhausted = false;
         for &ext in self.scratch.as_slice() {
             if ext.last < cursor {
@@ -2433,7 +2473,7 @@ impl<A: RmAlloc> Table<A> {
                 let gap = ext.base - cursor;
                 if gap > largest_free {
                     largest_free = gap;
-                    largest_free_base = cursor;
+                    largest_base = cursor;
                 }
                 cursor = ext.base;
             }
@@ -2449,10 +2489,10 @@ impl<A: RmAlloc> Table<A> {
             let gap = region.last.saturating_sub(cursor).saturating_add(1);
             if gap > largest_free {
                 largest_free = gap;
-                largest_free_base = cursor;
+                largest_base = cursor;
             }
         }
-        Ok((used, largest_free, largest_free_base))
+        Ok((used, largest_free, largest_base))
     }
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).
@@ -2666,7 +2706,7 @@ pub fn resolve_mapping_pte_attrs(
         if turing_plus && !matches!(kind_override, 0x00..=0x06 | 0x08..=0x0f) {
             return Err(status::INVALID_ARGUMENT);
         }
-        kind_override as u8
+        u8::try_from(kind_override).map_err(|_| status::INVALID_ARGUMENT)?
     } else if page_kind_virtual {
         if turing_plus && (virt_kind == 0 || virt_kind == 0xfe) {
             0x06
@@ -2700,11 +2740,17 @@ pub fn resolve_mapping_pte_attrs(
     } else {
         raw_kind
     };
-    let read_only = (dma_flags & 0x3) == 1;
+    let read_only = match dma_flags & 0x3 {
+        0 => false, // NVOS46_FLAGS_ACCESS_READ_WRITE
+        1 => true,  // NVOS46_FLAGS_ACCESS_READ_ONLY
+        // NVOS46_FLAGS_ACCESS_WRITE_ONLY (2) cannot be enforced by MMU v2 PTEs (no read-disable bit).
+        _ => return Err(status::INVALID_ARGUMENT),
+    };
     let volatile = match (dma_flags >> 17) & 3 {
+        0 => !default_gpu_cacheable,
         1 => false,
         2 => true,
-        _ => !default_gpu_cacheable,
+        _ => return Err(status::INVALID_ARGUMENT),
     };
     Ok((pte_kind, read_only, volatile))
 }
@@ -3451,6 +3497,7 @@ mod tests {
                     space: 9,
                     range: None,
                     pte_kind: 0,
+                    page_size: PAGE_4K,
                 },
                 false,
             ),
@@ -3478,5 +3525,34 @@ mod tests {
             .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
             .unwrap();
         assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
+    }
+
+    #[test]
+    fn nonfixed_virtual_memory_excludes_server_reserved_and_rejects_oversized_kind_override() {
+        let heap = Heap {
+            start: 0x1_0000_0000,
+            limit: 0x1_3fff_ffff,
+            externally_owned: false,
+        };
+        let srv = Extent {
+            base: 0x1_0000_0000,
+            last: 0x1_1fff_ffff,
+        };
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, FLAG_VIRTUAL);
+        put(&mut block, 24, 2 << 23);
+        put_quad(&mut block, 64, 0x0010_0000);
+        // Even with an empty `sorted_used`, nonfixed placement must skip `server_reserved`.
+        let ext = virtual_memory_sorted_for_arch(&mut block, &heap, &[], Some(srv), true)
+            .unwrap()
+            .unwrap();
+        assert!(ext.base > srv.last);
+
+        // Non-Turing path must reject `kind_override > 0xff` instead of truncating.
+        assert_eq!(
+            resolve_mapping_pte_attrs(false, 0x8_0000, 0x106, false, true, 0, 0),
+            Err(status::INVALID_ARGUMENT)
+        );
     }
 }

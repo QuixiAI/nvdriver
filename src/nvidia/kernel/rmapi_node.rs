@@ -13,7 +13,7 @@ mod memory_os;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
 use core::{mem, ptr, slice};
-use memory_os::KernelOs;
+pub(crate) use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
@@ -1460,16 +1460,17 @@ unsafe fn drain_gpu_nice_sync(node: *mut Node) {
     }
 }
 
-/// Resolves a `0x2` `ContextDma` or direct memory handle to `(is_ctxdma, is_video, gpu_id, token_or_vram, offset, size)`.
+/// Resolves a `0x2` `ContextDma` or direct memory handle to `(is_ctxdma, is_video, gpu_id, token_or_vram, offset, size, contiguous)`.
+/// Returns `Err(NOT_SUPPORTED)` for scattered video memory (`scatter_id != 0`), matching `channel.rs::notifier`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_context_dma_or_memory(
     client: u32,
     handle: u32,
-) -> Option<(bool, bool, u32, u64, u64, u64)> {
+) -> Result<Option<(bool, bool, u32, u64, u64, u64, bool)>, nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() || handle == 0 {
-            return None;
+            return Ok(None);
         }
         let node = &*ptr;
         let (is_ctxdma, mem_handle, dma_offset, dma_limit) =
@@ -1482,7 +1483,9 @@ pub(crate) unsafe fn lookup_context_dma_or_memory(
             } else {
                 (false, handle, 0u64, 0u64)
             };
-        let obj = node.classes.memory.find(client, mem_handle)?;
+        let Some(obj) = node.classes.memory.find(client, mem_handle) else {
+            return Ok(None);
+        };
         let avail = obj.size.saturating_sub(dma_offset);
         let len = if dma_limit != 0 {
             dma_limit.saturating_add(1).min(avail)
@@ -1490,19 +1493,129 @@ pub(crate) unsafe fn lookup_context_dma_or_memory(
             avail
         };
         match obj.backing {
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages, contiguous, ..
+            } => Ok(Some((
+                is_ctxdma, false, obj.gpu, pages, dma_offset, len, contiguous,
+            ))),
+            nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => Ok(Some((
+                is_ctxdma, false, obj.gpu, pages, dma_offset, len, false,
+            ))),
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset, scatter_id, ..
+            } => {
+                if scatter_id != 0 {
+                    return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+                }
+                Ok(Some((
+                    is_ctxdma,
+                    true,
+                    obj.gpu,
+                    offset.saturating_add(dma_offset),
+                    0,
+                    len,
+                    true,
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Resolves a channel USERD memory handle at byte `offset` to `(is_video, gpu_id, token_or_phys, mem_size)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_channel_userd(
+    client: u32,
+    handle: u32,
+    offset: u64,
+) -> Result<Option<(bool, u32, u64, u64)>, nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() || handle == 0 {
+            return Ok(None);
+        }
+        let node = &*ptr;
+        let Some(obj) = node.classes.memory.find(client, handle) else {
+            return Ok(None);
+        };
+        if (offset & 0x1ff) != 0 || offset.checked_add(512).is_none_or(|end| end > obj.size) {
+            return Err(nv_rs_core::rmapi::status::INVALID_ADDRESS);
+        }
+        match obj.backing {
             nv_rs_core::rmapi::memory::Backing::System { pages, .. }
             | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-                Some((is_ctxdma, false, obj.gpu, pages, dma_offset, len))
+                Ok(Some((false, obj.gpu, pages, obj.size)))
             }
-            nv_rs_core::rmapi::memory::Backing::Video { offset, .. } => Some((
-                is_ctxdma,
-                true,
-                obj.gpu,
-                offset.saturating_add(dma_offset),
-                0,
-                len,
-            )),
-            _ => None,
+            nv_rs_core::rmapi::memory::Backing::Video { .. } => {
+                let Some((phys, seg_avail)) = node.classes.memory.video_phys_at(&obj, offset)
+                else {
+                    return Err(nv_rs_core::rmapi::status::INVALID_ADDRESS);
+                };
+                if seg_avail < 512 {
+                    return Err(nv_rs_core::rmapi::status::INVALID_ADDRESS);
+                }
+                Ok(Some((true, obj.gpu, phys, obj.size)))
+            }
+            _ => Err(nv_rs_core::rmapi::status::INVALID_ADDRESS),
+        }
+    }
+}
+
+/// Resolves and pins a memory backing `(gpu, size, backing)` for GSP channel lifetime.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pin_channel_memory(
+    client: u32,
+    handle: u32,
+) -> Option<(u32, u64, nv_rs_core::rmapi::memory::Backing)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() || handle == 0 {
+            return None;
+        }
+        let node = &mut *ptr;
+        let mem_handle = if let Some(entry) = node.classes.find(client, handle) {
+            if entry.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma && entry.instance != 0 {
+                entry.instance
+            } else {
+                handle
+            }
+        } else {
+            handle
+        };
+        let obj = node.classes.memory.find(client, mem_handle)?;
+        if !node.classes.memory.pin_export(obj.gpu, obj.backing) {
+            return None;
+        }
+        Some((obj.gpu, obj.size, obj.backing))
+    }
+}
+
+/// Unpins a GSP channel memory backing and releases its OS/scatter resources when no ref remains.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn unpin_channel_memory(
+    gpu: u32,
+    size: u64,
+    backing: nv_rs_core::rmapi::memory::Backing,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let node = &mut *ptr;
+        node.classes.memory.unpin_export(gpu, backing);
+        if !node.classes.memory.has_backing_ref(gpu, backing) {
+            node.classes.memory.release_video_scatter(backing);
+            let tmp = nv_rs_core::rmapi::memory::Object {
+                client: 0,
+                handle: 0,
+                gpu,
+                size,
+                backing,
+                p2p: 0,
+                duped: false,
+            };
+            nv_rs_core::rmapi::memory::release(&tmp, &mut KernelOs);
         }
     }
 }
@@ -2188,6 +2301,18 @@ pub(crate) unsafe fn set_gpu_gsp_extended_info_by_id(
     }
 }
 
+/// Returns `true` if `client` already owns `handle` in the live `ControlNode` database.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn client_owns_handle(client: u32, handle: u32) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        (&*node_ptr).server.object(client, handle).is_some()
+    }
+}
+
 /// Returns free CPU-RM VRAM in KiB for `gpu_id`, used to fill `HEAP_FREE` (0x16) in `0x2080_1303`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gsp_video_free_kib(gpu_id: u32) -> Option<u32> {
@@ -2197,7 +2322,8 @@ pub(crate) unsafe fn gsp_video_free_kib(gpu_id: u32) -> Option<u32> {
             return None;
         }
         let node = &mut *node_ptr;
-        let total = node.gpus.facts_mut(gpu_id)?.video?.last.saturating_add(1);
+        let video = node.gpus.facts_mut(gpu_id)?.video?;
+        let total = video.last.saturating_sub(video.base).saturating_add(1);
         let used = node.classes.memory.video_allocated_bytes(gpu_id).ok()?;
         Some((total.saturating_sub(used) >> 10) as u32)
     }
@@ -3032,73 +3158,83 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             && nv_rs_core::gpu::gsp_msgq::classify_gsp_escape(escape, top_slice)
                 == nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::ForwardGsp
         {
-            let client = if top_slice.len() >= 4 {
-                u32::from_le_bytes([top_slice[0], top_slice[1], top_slice[2], top_slice[3]])
-            } else {
-                0
+            let target_gpu = (&*node).escape_target_gpu_id(escape, top_slice, &[]);
+            let use_gsp_prepare = match target_gpu {
+                Some(gid) => crate::gsp_bringup::has_session_for(gid),
+                None => !crate::ga10x::any_active(),
             };
-            if !(&*node).client_owned_by(client, owner) {
-                if let Some(off) = nv_rs_core::rmapi::node::status_offset(escape, top_slice.len()) {
-                    let st = nv_rs_core::rmapi::status::INVALID_CLIENT.0.to_le_bytes();
-                    top_slice[off..off + 4].copy_from_slice(&st);
-                }
-                ptr::write(result, 0);
-                return 1;
-            }
-            match nv_rs_core::gpu::gsp_msgq::gsp_prepare_params_range(
-                escape,
-                top_slice,
-                nv_rs_core::rmapi::node::MAX_PARAMS,
-            ) {
-                Ok(Some((user, len))) => {
-                    ptr::write(address, user);
-                    ptr::write(length, len);
-                    return 0;
-                }
-                Err(status) => {
+            if use_gsp_prepare {
+                let client = if top_slice.len() >= 4 {
+                    u32::from_le_bytes([top_slice[0], top_slice[1], top_slice[2], top_slice[3]])
+                } else {
+                    0
+                };
+                if !(&*node).client_owned_by(client, owner) {
                     if let Some(off) =
                         nv_rs_core::rmapi::node::status_offset(escape, top_slice.len())
                     {
-                        let st = status.0.to_le_bytes();
+                        let st = nv_rs_core::rmapi::status::INVALID_CLIENT.0.to_le_bytes();
                         top_slice[off..off + 4].copy_from_slice(&st);
                     }
                     ptr::write(result, 0);
                     return 1;
                 }
-                Ok(None) => {
-                    if escape == 0x2b
-                        && top_slice.len() >= 0x20
-                        && crate::gsp_bringup::gsp_abi()
-                            == nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
-                    {
-                        let class = u32::from_le_bytes([
-                            top_slice[12],
-                            top_slice[13],
-                            top_slice[14],
-                            top_slice[15],
-                        ]);
-                        let addr = u64::from_le_bytes([
-                            top_slice[16],
-                            top_slice[17],
-                            top_slice[18],
-                            top_slice[19],
-                            top_slice[20],
-                            top_slice[21],
-                            top_slice[22],
-                            top_slice[23],
-                        ]);
-                        if addr != 0 {
-                            let r620_sz = match class {
-                                0xa06c => Some(32usize),
-                                0x9067 => Some(16usize),
-                                0xc36f | 0xc46f | 0xc56f | 0xc76f | 0xc86f | 0xc96f | 0xca6f
-                                | 0xcb6f => Some(376usize),
-                                _ => None,
-                            };
-                            if let Some(sz) = r620_sz {
-                                ptr::write(address, addr);
-                                ptr::write(length, sz);
-                                return 0;
+                match nv_rs_core::gpu::gsp_msgq::gsp_prepare_params_range(
+                    escape,
+                    top_slice,
+                    nv_rs_core::rmapi::node::MAX_PARAMS,
+                ) {
+                    Ok(Some((user, len))) => {
+                        ptr::write(address, user);
+                        ptr::write(length, len);
+                        return 0;
+                    }
+                    Err(status) => {
+                        if let Some(off) =
+                            nv_rs_core::rmapi::node::status_offset(escape, top_slice.len())
+                        {
+                            let st = status.0.to_le_bytes();
+                            top_slice[off..off + 4].copy_from_slice(&st);
+                        }
+                        ptr::write(result, 0);
+                        return 1;
+                    }
+                    Ok(None) => {
+                        if escape == 0x2b && top_slice.len() >= 0x20 {
+                            let target_gpu = target_gpu.unwrap_or(0);
+                            if crate::gsp_bringup::session_abi_for(target_gpu)
+                                == Some(nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620)
+                            {
+                                let class = u32::from_le_bytes([
+                                    top_slice[12],
+                                    top_slice[13],
+                                    top_slice[14],
+                                    top_slice[15],
+                                ]);
+                                let addr = u64::from_le_bytes([
+                                    top_slice[16],
+                                    top_slice[17],
+                                    top_slice[18],
+                                    top_slice[19],
+                                    top_slice[20],
+                                    top_slice[21],
+                                    top_slice[22],
+                                    top_slice[23],
+                                ]);
+                                if addr != 0 {
+                                    let r620_sz = match class {
+                                        0xa06c => Some(32usize),
+                                        0x9067 => Some(16usize),
+                                        0xc36f | 0xc46f | 0xc56f | 0xc76f | 0xc86f | 0xc96f
+                                        | 0xca6f | 0xcb6f => Some(376usize),
+                                        _ => None,
+                                    };
+                                    if let Some(sz) = r620_sz {
+                                        ptr::write(address, addr);
+                                        ptr::write(length, sz);
+                                        return 0;
+                                    }
+                                }
                             }
                         }
                     }
@@ -3281,6 +3417,132 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn execute_gsp_compute_map(node: *mut Node, caller: &Caller, top: &mut [u8]) -> bool {
+    unsafe {
+        let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+        let dev_handle = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+        let dma = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+        let handle = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+        if !(&*node).server.client_owned_by(client, caller)
+            || (&*node).server.object(client, handle).is_some()
+        {
+            return false;
+        }
+        let Some((gpu_id, chid)) = crate::gsp_bringup::find_compute_object_chid(0, client, handle)
+        else {
+            return false;
+        };
+        let in_va = u64::from_le_bytes([
+            top[0x30], top[0x31], top[0x32], top[0x33], top[0x34], top[0x35], top[0x36], top[0x37],
+        ]);
+        let dma_mem = (&*node).classes.memory.find(client, dma);
+        let va_space_handle = match dma_mem.map(|m| m.backing) {
+            Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
+            _ => 0,
+        };
+        let space_dir =
+            (&*node)
+                .classes
+                .resolve_space_page_dir(client, va_space_handle, dev_handle, dma);
+        let mut st = nv_rs_abi::NvStatus::OK;
+        let mut va = 0u64;
+        let space_pdb = match space_dir {
+            Some(dir) if dir.sysmem => {
+                st = nv_rs_core::rmapi::status::NOT_SUPPORTED;
+                0
+            }
+            Some(dir) => dir.address,
+            None => 0,
+        };
+        if st == nv_rs_abi::NvStatus::OK {
+            if let Some(nv_rs_core::rmapi::memory::Backing::Virtual {
+                range: Some(range), ..
+            }) = dma_mem.map(|m| m.backing)
+            {
+                let raw_va = if in_va >= range.base && in_va <= range.last {
+                    in_va
+                } else if let Some(added) = range.base.checked_add(in_va) {
+                    added
+                } else {
+                    st = nv_rs_abi::NvStatus::INVALID_ARGUMENT;
+                    0
+                };
+                if st == nv_rs_abi::NvStatus::OK {
+                    va = raw_va & !0xfff;
+                    if va < range.base || va.checked_add(0xfff).is_none_or(|end| end > range.last) {
+                        st = nv_rs_abi::NvStatus::INVALID_ARGUMENT;
+                    }
+                }
+            } else if in_va != 0 {
+                va = in_va & !0xfff;
+            } else {
+                va = (&*node)
+                    .classes
+                    .alloc_dma_va(gpu_id, space_pdb, 0x1000, 0x1_0000)
+                    & !0xfff;
+            }
+        }
+        if st == nv_rs_abi::NvStatus::OK {
+            if space_pdb == 0 {
+                st = nv_rs_core::rmapi::status::OBJECT_NOT_FOUND;
+            } else if let Err(r_st) = (&mut *node)
+                .classes
+                .reserve_dma_map(client, dma, handle, gpu_id, space_pdb, va, 0x1000)
+            {
+                st = r_st;
+            } else {
+                st = crate::gsp_bringup::map_vram_in_pdb(
+                    gpu_id,
+                    space_pdb,
+                    va,
+                    u64::from(chid) * 0x1000,
+                    0x1000,
+                    0x0f, // NV_MMU_PTE_KIND_SMSKED_MESSAGE
+                );
+                if st == nv_rs_abi::NvStatus::OK {
+                    match (&mut *node).classes.record_dma_map(
+                        nv_rs_core::rmapi::gpu::DmaMapRecord {
+                            client,
+                            dma,
+                            memory: handle,
+                            resolved_mem: handle,
+                            gpu: gpu_id,
+                            space_pdb,
+                            va,
+                            size: 0x1000,
+                            phys_gpu: gpu_id,
+                            phys_size: 0x1000,
+                            phys_backing: None,
+                            pending_cleanup: false,
+                        },
+                    ) {
+                        Ok(_) => {
+                            let va_b = va.to_le_bytes();
+                            top[0x30..0x38].copy_from_slice(&va_b);
+                        }
+                        Err(rec_st) => {
+                            let undo =
+                                crate::gsp_bringup::unmap_in_pdb(gpu_id, space_pdb, va, 0x1000);
+                            st = if undo != nv_rs_abi::NvStatus::OK {
+                                undo
+                            } else {
+                                rec_st
+                            };
+                        }
+                    }
+                } else {
+                    (&mut *node).classes.cancel_dma_map(client, dma, va);
+                }
+            }
+        }
+        let st_b = st.0.to_le_bytes();
+        top[0x38..0x3c].copy_from_slice(&st_b);
+        true
+    }
+}
+
 /// Runs the escape and returns the ioctl result. `writes` receives up to three buffers to
 /// copy to user memory and `write_count` their number.
 ///
@@ -3349,6 +3611,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         let mut gsp_mirror_dup_status: Option<u32> = None;
         #[cfg(not(nv_rs_edu_guest))]
+        let mut gsp_alloc_handled_gpu: Option<u32> = None;
+        #[cfg(not(nv_rs_edu_guest))]
         {
             // Lazily sync current process Linux nice on RM ioctls so renice takes effect immediately
             // even before the periodic 250ms scanner runs.
@@ -3404,6 +3668,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         matches!(
                             class,
                             0x0000
+                                | 0x0002
                                 | 0x0041
                                 | 0xcb33
                                 | 0x00da
@@ -3447,14 +3712,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         let route_gpu = target_gpu.unwrap_or(0);
                         match nv_rs_core::gpu::gsp_msgq::classify_gsp_escape(escape, top) {
                             nv_rs_core::gpu::gsp_msgq::GspEscapeRoute::ForwardGsp => {
-                                if let Some(gsp_st) = crate::gsp_bringup::forward_escape(
-                                    route_gpu,
-                                    escape,
-                                    admin,
-                                    top,
-                                    params_slice,
-                                    nested_slice,
-                                ) {
+                                if let Some((gsp_st, handled_gpu)) =
+                                    crate::gsp_bringup::forward_escape_with_gpu(
+                                        route_gpu,
+                                        escape,
+                                        admin,
+                                        top,
+                                        params_slice,
+                                        nested_slice,
+                                    )
+                                {
                                     // Mirror core hierarchy and BAR0/shared-data objects into ControlNode
                                     // so CPU-RM queries (`0x0000_0d01`, `RM_MAP_MEMORY` / `mmap`) see them.
                                     let mirror_alloc = escape == 0x2b
@@ -3478,11 +3745,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     let mirror_dup = escape == 0x34
                                         && top.len() >= 0x1c
                                         && gsp_st == nv_rs_abi::NvStatus::OK;
-                                    if mirror_free {
+                                    if mirror_alloc {
+                                        gsp_alloc_handled_gpu = Some(handled_gpu);
+                                    } else if mirror_free {
+                                        if gsp_st != nv_rs_abi::NvStatus::OK {
+                                            // Keep CPU-RM object synchronized with GSP-RM: do not
+                                            // destroy the local mirror when GSP rejected FREE.
+                                            let b = gsp_st.0.to_le_bytes();
+                                            top[12] = b[0];
+                                            top[13] = b[1];
+                                            top[14] = b[2];
+                                            top[15] = b[3];
+                                            return 0;
+                                        }
                                         gsp_mirror_free_status = Some(gsp_st.0);
                                     } else if mirror_dup {
                                         gsp_mirror_dup_status = Some(gsp_st.0);
-                                    } else if !mirror_alloc {
+                                    } else {
                                         return 0;
                                     }
                                 }
@@ -3603,93 +3882,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         let value = if escape == 0x57
             && top.len() >= 0x40
             && crate::gsp_bringup::any_active_session()
+            && execute_gsp_compute_map(node, &caller, top)
         {
-            let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-            let dev_handle = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
-            let dma = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-            let handle = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-            let mut handled_compute_map = false;
-            if (&*node).server.object(client, handle).is_none() {
-                if let Some((gpu_id, chid)) =
-                    crate::gsp_bringup::find_compute_object_chid(0, client, handle)
-                {
-                    let in_va = u64::from_le_bytes([
-                        top[0x30], top[0x31], top[0x32], top[0x33], top[0x34], top[0x35],
-                        top[0x36], top[0x37],
-                    ]);
-                    let dma_mem = (&*node).classes.memory.find(client, dma);
-                    let va_space_handle = match dma_mem.map(|m| m.backing) {
-                        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
-                        _ => 0,
-                    };
-                    let space_pdb = (&*node).classes.resolve_space_pdb(
-                        client,
-                        va_space_handle,
-                        dev_handle,
-                        dma,
-                    );
-                    let va = if let Some(nv_rs_core::rmapi::memory::Backing::Virtual {
-                        range: Some(range),
-                        ..
-                    }) = dma_mem.map(|m| m.backing)
-                    {
-                        if in_va >= range.base && in_va <= range.last {
-                            in_va
-                        } else {
-                            range.base.wrapping_add(in_va)
-                        }
-                    } else if in_va != 0 {
-                        in_va
-                    } else {
-                        (&*node)
-                            .classes
-                            .alloc_dma_va(gpu_id, space_pdb, 0x1000, 0x1_0000)
-                    } & !0xfff;
-                    let st = if space_pdb != 0 {
-                        crate::gsp_bringup::map_vram_in_pdb(
-                            gpu_id,
-                            space_pdb,
-                            va,
-                            u64::from(chid) * 0x1000,
-                            0x1000,
-                            0x0f, // NV_MMU_PTE_KIND_SMSKED_MESSAGE
-                        )
-                    } else {
-                        nv_rs_core::rmapi::status::OBJECT_NOT_FOUND
-                    };
-                    if st == nv_rs_abi::NvStatus::OK {
-                        (&mut *node)
-                            .classes
-                            .record_dma_map(nv_rs_core::rmapi::gpu::DmaMapRecord {
-                                client,
-                                dma,
-                                gpu: gpu_id,
-                                space_pdb,
-                                va,
-                                size: 0x1000,
-                            });
-                        let va_b = va.to_le_bytes();
-                        top[0x30..0x38].copy_from_slice(&va_b);
-                    }
-                    let st_b = st.0.to_le_bytes();
-                    top[0x38..0x3c].copy_from_slice(&st_b);
-                    handled_compute_map = true;
-                }
-            }
-            if handled_compute_map {
-                0
-            } else {
-                (&mut *node).execute_full_with_file_owner(
-                    &mut KernelOs,
-                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                    &call,
-                    file_owner,
-                    top,
-                    block(params, params_length),
-                    block(nested, nested_length),
-                    &mut pending,
-                )
-            }
+            0
         } else {
             let v = (&mut *node).execute_full_with_file_owner(
                 &mut KernelOs,
@@ -3701,38 +3896,62 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 block(nested, nested_length),
                 &mut pending,
             );
-            if crate::gsp_bringup::any_active_session() && escape == 0x2b && top.len() >= 0x20 {
-                let class = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-                if class == 0x90f1 {
+            if let Some(handled_gpu) = gsp_alloc_handled_gpu {
+                if escape == 0x2b && top.len() >= 0x20 {
+                    let status_off = if top.len() >= 0x30 { 40 } else { 28 };
+                    let local_st = u32::from_le_bytes([
+                        top[status_off],
+                        top[status_off + 1],
+                        top[status_off + 2],
+                        top[status_off + 3],
+                    ]);
                     let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                    let parent = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
                     let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-                    if let Some(pde3) = crate::gsp_bringup::allocated_vaspace_pdb(0, client, object)
-                    {
-                        let _ = (&mut *node).classes.set_split_vas_directory(
+                    let class = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+                    if local_st != 0 {
+                        let mut free_top = [0u8; 16];
+                        free_top[0..4].copy_from_slice(&client.to_le_bytes());
+                        free_top[4..8].copy_from_slice(&parent.to_le_bytes());
+                        free_top[8..12].copy_from_slice(&object.to_le_bytes());
+                        let _ = crate::gsp_bringup::forward_escape_with_gpu(
+                            handled_gpu,
+                            0x29,
+                            admin,
+                            &mut free_top,
+                            &mut [],
+                            &mut [],
+                        );
+                    } else if class == 0x90f1 {
+                        if let Some(pde3) =
+                            crate::gsp_bringup::allocated_vaspace_pdb(handled_gpu, client, object)
+                        {
+                            let _ = (&mut *node).classes.set_split_vas_directory(
+                                client,
+                                object,
+                                Some(nv_rs_core::rmapi::channel::PageDir {
+                                    address: pde3,
+                                    entries: 512,
+                                    sysmem: false,
+                                }),
+                            );
+                        }
+                    } else if class == 0x80 {
+                        if let Some(pde3) = crate::gsp_bringup::allocated_device_default_pdb(
+                            handled_gpu,
                             client,
                             object,
-                            Some(nv_rs_core::rmapi::channel::PageDir {
-                                address: pde3,
-                                entries: 512,
-                                sysmem: false,
-                            }),
-                        );
-                    }
-                } else if class == 0x80 {
-                    let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                    let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-                    if let Some(pde3) =
-                        crate::gsp_bringup::allocated_device_default_pdb(0, client, object)
-                    {
-                        let _ = (&mut *node).classes.set_device_default_directory(
-                            client,
-                            object,
-                            Some(nv_rs_core::rmapi::channel::PageDir {
-                                address: pde3,
-                                entries: 512,
-                                sysmem: false,
-                            }),
-                        );
+                        ) {
+                            let _ = (&mut *node).classes.set_device_default_directory(
+                                client,
+                                object,
+                                Some(nv_rs_core::rmapi::channel::PageDir {
+                                    address: pde3,
+                                    entries: 512,
+                                    sysmem: false,
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -4099,11 +4318,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
             if crate::gsp_bringup::any_active_session() {
-                let mut owned = [0u32; 32];
-                let count = (&*node).clients_of_owner(owner, &mut owned);
-                for &client in &owned[..count] {
+                (&*node).for_each_client_of_owner(owner, |client| {
                     crate::gsp_bringup::free_client_on_all_sessions(client);
-                }
+                });
             }
             (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner)
                 as i32
@@ -4423,11 +4640,11 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
 pub unsafe extern "C" fn nv_rs_rmapi_set_gsp_boot_fw(ptr: *const u8, len: usize) {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
-        if ptr.is_null() || len == 0 {
+        if ptr.is_null() || len == 0 || len > 255 {
             crate::gsp_bringup::set_gsp_boot_fw_override(&[]);
             return;
         }
-        let bytes = slice::from_raw_parts(ptr, len.min(255));
+        let bytes = slice::from_raw_parts(ptr, len);
         crate::gsp_bringup::set_gsp_boot_fw_override(bytes);
     }
     #[cfg(nv_rs_edu_guest)]

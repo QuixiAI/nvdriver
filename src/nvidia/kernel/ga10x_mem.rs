@@ -48,7 +48,13 @@ const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
 /// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
 pub(crate) const fn internal_bytes(heap: u64) -> u64 {
     let b = heap / 32;
-    let b = if b < (128 << 20) { 128 << 20 } else if b > (512 << 20) { 512 << 20 } else { b };
+    let b = if b < (128 << 20) {
+        128 << 20
+    } else if b > (512 << 20) {
+        512 << 20
+    } else {
+        b
+    };
     b & !0x1f_ffff
 }
 
@@ -344,17 +350,31 @@ impl Ga10xMem {
         }
     }
 
-    fn pte(&self, pa: u64, sys: bool, kind: u8, priv_only: bool, read_only: bool) -> u64 {
+    fn pte_with_vol(
+        &self,
+        pa: u64,
+        sys: bool,
+        kind: u8,
+        priv_only: bool,
+        read_only: bool,
+        volatile: bool,
+    ) -> u64 {
         if self.v3 {
-            return mmu_v3::make_rm_pte(pa, sys, kind, priv_only, read_only);
+            let base = mmu_v3::make_rm_pte(pa, sys, kind, priv_only, read_only);
+            return (base & !(1 << 3)) | if volatile { 1 << 3 } else { 0 };
         }
-        // valid, aperture 0 video / 2 coherent system (+ VOL), PRIVILEGE (5), READ_ONLY (6), address 53:8, kind 63:56
+        // valid, aperture 0 video / 2 coherent system, VOL (3), PRIVILEGE (5), READ_ONLY (6), address 53:8, kind 63:56
         (pa >> 4)
             | 1
-            | if sys { (2 << 1) | (1 << 3) } else { 0 }
+            | if sys { 2 << 1 } else { 0 }
+            | if volatile { 1 << 3 } else { 0 }
             | if priv_only { 1 << 5 } else { 0 }
             | if read_only { 1 << 6 } else { 0 }
             | (u64::from(kind) << 56)
+    }
+
+    fn pte(&self, pa: u64, sys: bool, kind: u8, priv_only: bool, read_only: bool) -> u64 {
+        self.pte_with_vol(pa, sys, kind, priv_only, read_only, sys)
     }
 
     /// `va`'s entry in each directory from the root down, as byte offsets: the last one is the small-page half of its
@@ -583,12 +603,43 @@ impl Ga10xMem {
         priv_only: bool,
         read_only: bool,
     ) -> Result<(), i32> {
+        self.map4k_inner(root, va, pa, sys, kind, priv_only, read_only, sys)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_kind_ro(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        sys: bool,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
+        self.map4k_inner(root, va, pa, sys, kind, false, read_only, volatile)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map4k_inner(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        sys: bool,
+        kind: u8,
+        priv_only: bool,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
         let (dirs, n) = self.dirs(va);
         let mut pt = root;
         for &off in &dirs[..n] {
             pt = self.pde_child(pt, off).ok_or(ENOMEM)?;
         }
-        let pte = self.pte(pa, sys, kind, priv_only, read_only);
+        let pte = self.pte_with_vol(pa, sys, kind, priv_only, read_only, volatile);
         self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
         Ok(())
     }

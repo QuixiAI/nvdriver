@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
+    fn nv_rs_rmapi_file_post(owner: u64);
 }
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
@@ -360,6 +361,12 @@ impl OsMemory for KernelOs {
         match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
             0 => Ok(dma),
             error => Err(NvStatus(error)),
+        }
+    }
+    fn post_os_event_file(&mut self, file: u64) {
+        if file != 0 {
+            // SAFETY: caller holds `nv_rs_rmapi_lock` so `file` remains valid.
+            unsafe { nv_rs_rmapi_file_post(file) };
         }
     }
 }

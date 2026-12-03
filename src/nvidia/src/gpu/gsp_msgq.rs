@@ -14,9 +14,7 @@ use crate::gpu::gsp_boot::{
     LibosMemoryRegionLoc,
 };
 use crate::gpu::gsp_hs_falcon::{
-    flcn_off, is_riscv_active_ga102, reset_falcon_ga102, reset_into_riscv_ga102,
-    start_falcon_cpu_tu102, wait_falcon_halt, FalconRegs, NV_PGC6_BSI_SECURE_SCRATCH_14,
-    NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE,
+    flcn_off, reset_falcon_ga102, start_falcon_cpu_tu102, wait_falcon_halt, FalconRegs,
 };
 use crate::gpu::gsp_rpc::{
     mctp_create_nvdm_header, mctp_create_transport_header, mctp_header_version, nvdm_header_type,
@@ -406,6 +404,7 @@ impl SysmemGspQueue {
         if ver_maj != MSGQ_VERSION_MAJOR_620
             || msg_size as usize != MSG_PAGE_BYTES
             || (size as usize) > GSP_STATQ_BYTES_620
+            || (size as usize) < MSG_PAGE_BYTES
             || entry_off < 32
             || entry_off > (size as usize) - MSG_PAGE_BYTES
             || msg_count != ((size as usize - entry_off) / MSG_PAGE_BYTES) as u32
@@ -426,17 +425,43 @@ impl SysmemGspQueue {
     fn cmdq_free_slots_620(&mut self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
         let mut new_read = io.read32(NV_PGSP_CMDQ_TAIL_0)?;
         if self.tx_write_ptr.wrapping_sub(new_read) > self.cmdq_count {
-            if new_read == 0 && self.tx_write_ptr.wrapping_sub(self.tx_read_ptr) == self.cmdq_count
-            {
-                new_read = self.tx_write_ptr;
-            } else {
-                new_read = self.tx_read_ptr;
-            }
+            new_read = self.tx_read_ptr;
         }
         self.tx_read_ptr = new_read;
-        Ok(self
-            .cmdq_count
-            .saturating_sub(self.tx_write_ptr.wrapping_sub(self.tx_read_ptr)))
+        let used = self.tx_write_ptr.wrapping_sub(self.tx_read_ptr);
+        let raw_free = self.cmdq_count.saturating_sub(used);
+        if self.cmdq_count == 0 {
+            return Ok(0);
+        }
+        // R620 `msgq` uses free-running `u32` counters with `slot = ptr % cmdq_count`.
+        // When `cmdq_count` does not divide 2^32 (e.g. 63), `slot` jumps across the
+        // `u32` wrap boundary; cap free space to the largest prefix whose mapped
+        // slots do not collide with any currently unread entry `[tx_read_ptr..tx_write_ptr)`.
+        if !self.cmdq_count.is_power_of_two()
+            && (self.tx_read_ptr > self.tx_write_ptr
+                || self.tx_write_ptr.checked_add(raw_free).is_none())
+        {
+            let mut safe = 0u32;
+            while safe < raw_free {
+                let w_slot = self.tx_write_ptr.wrapping_add(safe) % self.cmdq_count;
+                let mut collides = false;
+                let mut j = 0u32;
+                while j < used {
+                    let r_slot = self.tx_read_ptr.wrapping_add(j) % self.cmdq_count;
+                    if w_slot == r_slot {
+                        collides = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if collides {
+                    break;
+                }
+                safe += 1;
+            }
+            return Ok(safe);
+        }
+        Ok(raw_free)
     }
 
     /// Reads `NV_PGSP_MSGQ_HEAD(0)` and returns available entries (`msgqRxGetReadAvailable`, `msgq.c:403`).
@@ -505,8 +530,9 @@ impl SysmemGspQueue {
         }
 
         sync_write();
-        self.tx_write_ptr = self.tx_write_ptr.wrapping_add(n_elements);
-        io.write32(NV_PGSP_QUEUE_HEAD_0, self.tx_write_ptr)?;
+        let new_head = self.tx_write_ptr.wrapping_add(n_elements);
+        io.write32(NV_PGSP_QUEUE_HEAD_0, new_head)?;
+        self.tx_write_ptr = new_head;
         Ok(())
     }
 
@@ -632,7 +658,7 @@ impl SysmemGspQueue {
         scratch: &mut [u8],
         io: &mut impl RegisterIo,
         mut sync_read: impl FnMut(),
-        mut sync_write: impl FnMut(),
+        mut sync_write_page: impl FnMut(usize),
     ) -> Result<Option<(u8, usize)>, NvStatus> {
         if !self.statq_linked || self.statq_count == 0 {
             return Ok(None);
@@ -646,7 +672,11 @@ impl SysmemGspQueue {
             let first_slot = self.rx_read_ptr % self.statq_count;
             let first_off =
                 self.statq_off + self.statq_entry_off + (first_slot as usize) * MSG_PAGE_BYTES;
-            if scratch.len() < MSG_PAGE_BYTES || first_off + MSG_PAGE_BYTES > shared_mem.len() {
+            if scratch.len() < MSG_PAGE_BYTES
+                || first_off
+                    .checked_add(MSG_PAGE_BYTES)
+                    .is_none_or(|end| end > shared_mem.len())
+            {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
             copy_bytes_novec(
@@ -668,13 +698,22 @@ impl SysmemGspQueue {
             if (n_elements as usize) * MSG_PAGE_BYTES > scratch.len() {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            if n_elements > avail && self.statq_avail_620(io)? < n_elements {
-                return Err(NvStatus(0x2f));
+            if n_elements > avail {
+                if self.statq_avail_620(io)? < n_elements {
+                    return Err(NvStatus(0x2f));
+                }
+                sync_read();
             }
             for i in 1..n_elements {
                 let slot = self.rx_read_ptr.wrapping_add(i) % self.statq_count;
                 let src_off =
                     self.statq_off + self.statq_entry_off + (slot as usize) * MSG_PAGE_BYTES;
+                if src_off
+                    .checked_add(MSG_PAGE_BYTES)
+                    .is_none_or(|end| end > shared_mem.len())
+                {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
                 let dst_off = (i as usize) * MSG_PAGE_BYTES;
                 copy_bytes_novec(
                     &mut scratch[dst_off..dst_off + MSG_PAGE_BYTES],
@@ -697,7 +736,7 @@ impl SysmemGspQueue {
 
             // Mark message seen (`MCTP_MAGIC_SEEN`) and advance RX tail (`message_queue_cpu.c:775,814`).
             wr_u32_le(shared_mem, first_off, MCTP_MAGIC_SEEN);
-            sync_write();
+            sync_write_page(first_off);
             self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n_elements);
             io.write32(NV_PGSP_MSGQ_TAIL_0, self.rx_read_ptr)?;
             let nvdm_type = nvdm_header_type(nvdm_hdr);
@@ -896,6 +935,12 @@ impl SysmemGspQueue {
         for i in 1..(elem_count as usize) {
             let slot = (self.rx_read_ptr + i as u32) % self.statq_count;
             let src_off = self.statq_off + self.statq_entry_off + (slot as usize) * MSG_PAGE_BYTES;
+            if src_off
+                .checked_add(MSG_PAGE_BYTES)
+                .is_none_or(|end| end > shared_mem.len())
+            {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
             let dst_off = i * MSG_PAGE_BYTES;
             copy_bytes_novec(
                 &mut scratch[dst_off..dst_off + MSG_PAGE_BYTES],
@@ -1279,7 +1324,6 @@ pub fn execute_gsp_sequencer_core_op(
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     let gsp = FalconRegs::GA102_GSP;
-    let sec2 = FalconRegs::GA102_SEC2;
     match op {
         opcode::CORE_RESET => {
             reset_falcon_ga102(io, gsp, 200_000, &mut delay_us)?;
@@ -1290,29 +1334,12 @@ pub fn execute_gsp_sequencer_core_op(
         }
         opcode::CORE_START => start_falcon_cpu_tu102(io, gsp),
         opcode::CORE_WAIT_FOR_HALT => wait_falcon_halt(io, gsp, 200_000, &mut delay_us),
-        opcode::CORE_RESUME => {
-            reset_into_riscv_ga102(io, gsp, 200_000, &mut delay_us)?;
-            program_libos_boot_args_addr(io, libos_args_dma)?;
-            start_falcon_cpu_tu102(io, sec2)?;
-            let mut reloaded = false;
-            for _ in 0..400_000u32 {
-                let s14 = io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?;
-                if (s14 & NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE) != 0 {
-                    reloaded = true;
-                    break;
-                }
-                delay_us(10);
-            }
-            let sec2_mb0 = io.read32(sec2.reg_base + flcn_off::MAILBOX0)?;
-            if !reloaded || sec2_mb0 != 0 {
-                return Err(NvStatus(0x65));
-            }
-            io.write32(gsp.reg_base + flcn_off::FALCON_OS, boot_app_version)?;
-            if !is_riscv_active_ga102(io, gsp)? {
-                return Err(NvStatus(0x55));
-            }
-            Ok(())
-        }
+        opcode::CORE_RESUME => crate::gpu::gsp_hs_falcon::execute_core_resume_ga102_with(
+            io,
+            boot_app_version,
+            delay_us,
+            |io| program_libos_boot_args_addr(io, libos_args_dma),
+        ),
         _ => Err(NvStatus::INVALID_ARGUMENT),
     }
 }
@@ -1429,57 +1456,65 @@ mod tests {
         assert_eq!(rd_u32_le(&shared, slot62 + 4), 24 + 40 + 5000);
         assert_eq!(shared[slot0], 0xab);
 
-        // Simulate GSP sending a multi-page GMCAPI response wrapping across statq slot 126 -> slot 0,
-        // preceded by a stale MCTP_MAGIC_SEEN slot at 125!
+        // Simulate GSP sending a multi-page GMCAPI response (> 1 page) wrapping across statq
+        // slot 126 -> slot 0, preceded by a stale MCTP_MAGIC_SEEN slot at 125!
         q.rx_read_ptr = 125;
         io.msg_tail = 125;
         let slot125 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + 125 * MSG_PAGE_BYTES;
         wr_u32_le(&mut shared, slot125, MCTP_MAGIC_SEEN);
         wr_u32_le(&mut shared, slot125 + 4, 64);
 
-        let mut nvkv_out = vec![0u8; 256];
+        let mut nvkv_out = vec![0u8; 4600];
         let mut nw = NvkvWriter::new(&mut nvkv_out);
         nw.set_string8(0, sc_key::GPU_NAME_STRING, b"RTX 3060")
             .unwrap();
+        let pad_blob = vec![0x5au8; 4100];
+        nw.set_array8(0, sc_key::ECID_INFO, &pad_blob).unwrap();
         let nvkv_len = nw.bytes_written();
         let gmc_rep = GmcApiHeader::response(gmc_cmd::GSP_INIT, nvkv_len as u32, seq, 0);
         let nvdm_len = GMCAPI_HEADER_BYTES + nvkv_len;
         let total_mctp = MSG_ELEM_HDR_620_NO_ENC + nvdm_len;
+        assert!(total_mctp > MSG_PAGE_BYTES);
 
-        let slot126 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + 126 * MSG_PAGE_BYTES;
-        wr_u32_le(&mut shared, slot126, MCTP_MAGIC);
-        wr_u32_le(&mut shared, slot126 + 4, total_mctp as u32);
-        wr_u32_le(
-            &mut shared,
-            slot126 + 8,
-            mctp_create_transport_header(1, 1, 0, 0, 0),
-        );
-        wr_u32_le(
-            &mut shared,
-            slot126 + 12,
-            mctp_create_nvdm_header(NVDM_TYPE_GMCAPI),
-        );
-        wr_u32_le(&mut shared, slot126 + 16, nvdm_len as u32);
+        let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
+        wr_u32_le(&mut frame, 0, MCTP_MAGIC);
+        wr_u32_le(&mut frame, 4, total_mctp as u32);
+        wr_u32_le(&mut frame, 8, mctp_create_transport_header(1, 1, 0, 0, 0));
+        wr_u32_le(&mut frame, 12, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
+        wr_u32_le(&mut frame, 16, nvdm_len as u32);
         gmc_rep
             .encode(
-                &mut shared[slot126 + MSG_ELEM_HDR_620_NO_ENC
-                    ..slot126 + MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
+                &mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
             )
             .unwrap();
-        shared[slot126 + MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES
-            ..slot126 + MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES + nvkv_len]
+        frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES
+            ..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES + nvkv_len]
             .copy_from_slice(&nvkv_out[..nvkv_len]);
-        io.msg_head = 127;
 
+        let slot126 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + 126 * MSG_PAGE_BYTES;
+        let statq_slot0 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF;
+        shared[slot126..slot126 + MSG_PAGE_BYTES].copy_from_slice(&frame[..MSG_PAGE_BYTES]);
+        shared[statq_slot0..statq_slot0 + MSG_PAGE_BYTES]
+            .copy_from_slice(&frame[MSG_PAGE_BYTES..2 * MSG_PAGE_BYTES]);
+        io.msg_head = 128;
+
+        let mut synced_seen_off = None;
         let (nvdm_t, rlen) = q
-            .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, || {})
+            .recv_one_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                || {},
+                |off| synced_seen_off = Some(off),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(nvdm_t, NVDM_TYPE_GMCAPI);
         assert_eq!(rlen, nvdm_len);
-        // Verify MCTP_MAGIC_SEEN was stamped back into slot 126 and tail advanced to 127
+        assert_eq!(synced_seen_off, Some(slot126));
+        // Verify MCTP_MAGIC_SEEN was stamped back into slot 126 and tail advanced to 128 (slot 0 wrapped)
         assert_eq!(rd_u32_le(&shared, slot126), MCTP_MAGIC_SEEN);
-        assert_eq!(io.msg_tail, 127);
+        assert_eq!(io.msg_tail, 128);
 
         let dec_hdr = GmcApiHeader::decode(
             &scratch
@@ -1495,6 +1530,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&cfg.gpu_name[..9], b"RTX 3060\0");
+        assert_eq!(
+            &scratch[MSG_620_NVDM_PAYLOAD_OFFSET + rlen - 8..MSG_620_NVDM_PAYLOAD_OFFSET + rlen],
+            &frame[total_mctp - 8..total_mctp]
+        );
+    }
+
+    #[test]
+    fn r620_msgq_v2_rejects_undersized_statq_and_u32_wrap_collision() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        // Undersized statq header (size=2048 < MSG_PAGE_BYTES=4096) must return Err(0x25), not panic.
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 4, 2048);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, 1);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, 32);
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Err(NvStatus(0x25)));
+
+        // u32 wrap collision guard: head=0, tail=0xffff_fffc with 63 slots -> slot 0 is unread.
+        q.tx_write_ptr = 0;
+        q.tx_read_ptr = 0xffff_fffc;
+        io.cmd_tail = 0xffff_fffc;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 0);
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[1; 32],
+                || {},
+            ),
+            Err(NvStatus(0x1a))
+        );
     }
 
     #[test]
@@ -1638,5 +1716,27 @@ mod tests {
             classify_gsp_escape(0x2a, &make_ctrl_top(0x00fe_0101, 229392)),
             GspEscapeRoute::LocalOnly
         );
+    }
+
+    #[test]
+    fn r620_cmdq_tail_reset_preserves_full_queue_and_allows_emptied_queue() {
+        let mut io = DummyIo {
+            cmd_head: 100,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.cmdq_count = 63;
+        q.tx_write_ptr = 100;
+        // Cached queue is full (100 - 37 == 63), tail resets to 0 -> must report 0 free slots.
+        q.tx_read_ptr = 37;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 0);
+        assert_eq!(q.tx_read_ptr, 37);
+
+        // Cached queue was already emptied (100 - 100 == 0), tail resets to 0 -> must not stall.
+        q.tx_read_ptr = 100;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 63);
+        assert_eq!(q.tx_read_ptr, 100);
     }
 }

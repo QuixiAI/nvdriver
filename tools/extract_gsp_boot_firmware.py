@@ -86,11 +86,22 @@ SECTION_SPECS = [
 ]
 
 
-def _decompress_bindata(raw: bytes, label: str, expected_len: int | None = None) -> bytes:
-    # Patch metadata scalars (4B/12B) are stored uncompressed; larger images/headers/sigs use raw deflate.
-    if label in ("PATCH_LOC", "PATCH_META", "PATCH_SIG", "NUM_SIGS"):
+def _decompress_bindata(
+    raw: bytes,
+    label: str,
+    expected_len: int | None = None,
+    compressed: bool | None = None,
+) -> bytes:
+    # Patch metadata scalars (4B/12B) are stored uncompressed unless metadata says otherwise.
+    if compressed is False or (
+        compressed is None and label in ("PATCH_LOC", "PATCH_META", "PATCH_SIG", "NUM_SIGS")
+    ):
+        if expected_len is not None and len(raw) < expected_len:
+            raise SystemExit(
+                f"uncompressed bindata truncated for {label}: got {len(raw)}, expected {expected_len}"
+            )
         return raw[:expected_len] if expected_len is not None else raw
-    if expected_len is not None and len(raw) == expected_len:
+    if compressed is None and expected_len is not None and len(raw) == expected_len:
         try:
             out = zlib.decompress(raw, -15)
             if len(out) == expected_len:
@@ -104,7 +115,7 @@ def _decompress_bindata(raw: bytes, label: str, expected_len: int | None = None)
                 return out
         except zlib.error:
             pass
-    return raw[:expected_len] if expected_len is not None else raw
+    raise SystemExit(f"failed to decompress compressed bindata payload for {label}")
 
 
 def _parse_c_bindata_file(path: Path) -> dict[str, bytes]:
@@ -160,6 +171,10 @@ def _parse_c_bindata_file(path: Path) -> dict[str, bytes]:
                     f"decompressed size mismatch for {sym}: got {len(data)}, expected {uncomp_sz}"
                 )
         else:
+            if len(chunk) < uncomp_sz:
+                raise SystemExit(
+                    f"uncompressed size mismatch for {sym}: got {len(chunk)}, expected {uncomp_sz}"
+                )
             data = chunk[:uncomp_sz]
         out[sym] = data
 
@@ -243,10 +258,29 @@ def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
             continue
         end = blob.index(b"\0", str_off + st_name)
         name = blob[str_off + st_name : end].decode("ascii", "replace")
-        if (name.startswith("kgspBinArchive") or name.startswith("ksec2BinArchive")) and name.endswith("_data"):
+        if (name.startswith("kgspBinArchive") or name.startswith("ksec2BinArchive")) and (
+            name.endswith("_data") or name.endswith("_storage_pvt")
+        ):
             _, sec_off, _ = secs[st_shndx]
             out[name] = blob[sec_off + st_val : sec_off + st_val + st_size]
     return out
+
+
+def _decode_object_symbol(
+    syms: dict[str, bytes],
+    sym: str,
+    label: str,
+) -> bytes:
+    raw = syms[sym]
+    expected_len: int | None = None
+    compressed: bool | None = None
+    storage_sym = sym[:-5] + "_storage_pvt" if sym.endswith("_data") else None
+    if storage_sym and storage_sym in syms and len(syms[storage_sym]) >= 20:
+        actual_sz, comp_sz, _ptr, flags, _rel = struct.unpack_from("<IIQII", syms[storage_sym])
+        expected_len = actual_sz
+        compressed = bool(flags & 0x01)
+        raw = raw[:comp_sz]
+    return _decompress_bindata(raw, label, expected_len=expected_len, compressed=compressed)
 
 
 def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -> bytes:
@@ -256,15 +290,26 @@ def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -
     for kind, archive, label in SECTION_SPECS:
         target = boot_chip if archive == "GspRmBoot" else chip_upper
         sym = f"kgspBinArchive{archive}_{target}_BINDATA_LABEL_{label}_data"
+        eff_label = label
         if sym not in syms:
-            raise SystemExit(f"missing expected bindata symbol: {sym}")
-        sections.append((kind, _decompress_bindata(syms[sym], label)))
+            if archive == "GspRmBoot":
+                # Turing uses unsuffixed UCODE_DESC / UCODE_IMAGE labels for GspRmBoot
+                alt_label = label.replace("_PROD", "").replace("_DBG", "")
+                alt_sym = f"kgspBinArchive{archive}_{target}_BINDATA_LABEL_{alt_label}_data"
+                if alt_sym in syms:
+                    sym = alt_sym
+                    eff_label = alt_label
+                else:
+                    raise SystemExit(f"missing expected bindata symbol: {sym}")
+            else:
+                raise SystemExit(f"missing expected bindata symbol: {sym}")
+        sections.append((kind, _decode_object_symbol(syms, sym, eff_label)))
 
     bl_desc_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data"
     bl_img_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_IMAGE_data"
     if bl_desc_sym in syms and bl_img_sym in syms:
         sections.append((30, syms[bl_desc_sym]))
-        sections.append((31, _decompress_bindata(syms[bl_img_sym], "UCODE_IMAGE")))
+        sections.append((31, _decode_object_symbol(syms, bl_img_sym, "UCODE_IMAGE")))
 
     digest = hashlib.sha256(blob).digest()
     return _assemble_pack(chip_id, sections, digest)

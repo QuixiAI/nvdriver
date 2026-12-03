@@ -198,10 +198,14 @@ fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
 pub struct GspBootPack<'a> {
     bytes: &'a [u8],
     pub chip_id: u32,
-    pub count: usize,
+    count: usize,
 }
 
 impl<'a> GspBootPack<'a> {
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
     pub fn parse(bytes: &'a [u8]) -> Result<Self, NvStatus> {
         if bytes.len() < BOOT_PACK_HEADER_BYTES {
             return Err(NvStatus(0x25));
@@ -736,7 +740,10 @@ fn dma_transfer_ga102(
             fb_offset.wrapping_add(pos),
         )?;
         io.write32(regs.reg_base + flcn_off::DMATRFCMD, cmd)?;
-        pos = pos.wrapping_add(0x100);
+        pos = match pos.checked_add(0x100) {
+            Some(p) => p,
+            None => return Err(NvStatus::INVALID_ARGUMENT),
+        };
     }
     wait_dmatrf(io, regs, true, max_polls, delay_us)
 }
@@ -880,23 +887,18 @@ pub fn execute_hs_falcon_ga102(
     Ok(HsFalconOutcome { mailbox0, mailbox1 })
 }
 
-/// Resumes GSP RISC-V core via SEC2 reloader after `EXEC_HS_BINARY` / `EXEC_GENERIC_BOOTLOADER`
-/// (`kgspExecuteCoreResume_TU102` in `kernel_gsp_falcon_tu102.c`).
+/// Resumes GSP RISC-V core via SEC2 reloader using a caller-supplied boot-argument programming step.
 #[inline(never)]
-pub fn execute_core_resume_ga102(
-    io: &mut impl RegisterIo,
-    libos_args_dma: u64,
+pub fn execute_core_resume_ga102_with<I: RegisterIo>(
+    io: &mut I,
     boot_app_version: u32,
     mut delay_us: impl FnMut(u32),
+    program_boot_args: impl FnOnce(&mut I) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
     let gsp = FalconRegs::GA102_GSP;
     let sec2 = FalconRegs::GA102_SEC2;
     reset_into_riscv_ga102(io, gsp, 200_000, &mut delay_us)?;
-    io.write32(gsp.reg_base + flcn_off::MAILBOX0, libos_args_dma as u32)?;
-    io.write32(
-        gsp.reg_base + flcn_off::MAILBOX1,
-        (libos_args_dma >> 32) as u32,
-    )?;
+    program_boot_args(io)?;
     start_falcon_cpu_tu102(io, sec2)?;
     let mut reloaded = false;
     for _ in 0..400_000u32 {
@@ -916,6 +918,25 @@ pub fn execute_core_resume_ga102(
         return Err(NvStatus(0x55));
     }
     Ok(())
+}
+
+/// Resumes GSP RISC-V core via SEC2 reloader after `EXEC_HS_BINARY` / `EXEC_GENERIC_BOOTLOADER`
+/// (`kgspExecuteCoreResume_TU102` in `kernel_gsp_falcon_tu102.c`).
+#[inline(never)]
+pub fn execute_core_resume_ga102(
+    io: &mut impl RegisterIo,
+    libos_args_dma: u64,
+    boot_app_version: u32,
+    delay_us: impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    let gsp = FalconRegs::GA102_GSP;
+    execute_core_resume_ga102_with(io, boot_app_version, delay_us, |io| {
+        io.write32(gsp.reg_base + flcn_off::MAILBOX0, libos_args_dma as u32)?;
+        io.write32(
+            gsp.reg_base + flcn_off::MAILBOX1,
+            (libos_args_dma >> 32) as u32,
+        )
+    })
 }
 
 /// Handles R620 `GMCAPI_CMD_EXEC_HS_BINARY` (`0x0001_0003`) matching `kgspLoadAndExecuteHsBinary_GA102`:
@@ -1023,7 +1044,11 @@ pub fn handle_exec_generic_bootloader_ga102(
         (1, 1) => 2u32, // ADDR_SYSMEM, UNCACHED -> NONCOHERENT_SYSMEM
         _ => return Err(NvStatus::INVALID_ARGUMENT),
     };
-    let bl_size = (bl_desc.bl_code_size + 0xff) & !0xff;
+    let bl_size = bl_desc
+        .bl_code_size
+        .checked_add(0xff)
+        .map(|v| v & !0xff)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
     if bl_img.len() < bl_size as usize {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -1040,45 +1065,60 @@ pub fn handle_exec_generic_bootloader_ga102(
     let saved_transcfg = io.read32(transcfg_reg)?;
     io.write32(transcfg_reg, (saved_transcfg & !7) | target | 4)?;
 
-    // Copy 84-byte RM_FLCN_BL_DMEM_DESC to DMEM offset 0 via DMEMC/DMEMD(0)
-    io.write32(gsp.reg_base + flcn_off::DMEMC_0, 1 << 24)?; // AINCW=1, addr=0
-    for w in 0..21usize {
-        io.write32(
-            gsp.reg_base + flcn_off::DMEMD_0,
-            rd_u32_le(&params.dmem_desc, w * 4),
-        )?;
-    }
-
-    // Load generic bootloader image at top of IMEM
-    let hwcfg = io.read32(gsp.reg_base + flcn_off::HWCFG)?;
-    let imem_size_blk = hwcfg & 0x1ff;
-    let bl_blks = bl_size >> 8;
-    let imem_dst_blk = imem_size_blk.saturating_sub(bl_blks);
-    let virt_addr = bl_desc.bl_start_tag << 8;
-    let imem_dst = imem_dst_blk << 8;
-    io.write32(
-        gsp.reg_base + flcn_off::IMEMC_0,
-        (imem_dst & 0xffec) | (1 << 24),
-    )?;
-    let num_words = (bl_size as usize) >> 2;
-    let mut tag = bl_desc.bl_start_tag;
-    for word_idx in 0..num_words {
-        if (word_idx & 0x3f) == 0 {
-            io.write32(gsp.reg_base + flcn_off::IMEMT_0, tag & 0xffff)?;
-            tag += 1;
+    let mut cpu_started = false;
+    let bl_res: Result<(), NvStatus> = (|| {
+        // Copy 84-byte RM_FLCN_BL_DMEM_DESC to DMEM offset 0 via DMEMC/DMEMD(0)
+        io.write32(gsp.reg_base + flcn_off::DMEMC_0, 1 << 24)?; // AINCW=1, addr=0
+        for w in 0..21usize {
+            io.write32(
+                gsp.reg_base + flcn_off::DMEMD_0,
+                rd_u32_le(&params.dmem_desc, w * 4),
+            )?;
         }
+
+        // Load generic bootloader image at top of IMEM
+        let hwcfg = io.read32(gsp.reg_base + flcn_off::HWCFG)?;
+        let imem_size_blk = hwcfg & 0x1ff;
+        let bl_blks = bl_size >> 8;
+        let imem_dst_blk = imem_size_blk.saturating_sub(bl_blks);
+        let virt_addr = bl_desc.bl_start_tag << 8;
+        let imem_dst = imem_dst_blk << 8;
         io.write32(
-            gsp.reg_base + flcn_off::IMEMD_0,
-            rd_u32_le(bl_img, word_idx * 4),
+            gsp.reg_base + flcn_off::IMEMC_0,
+            (imem_dst & 0xffec) | (1 << 24),
         )?;
+        let num_words = (bl_size as usize) >> 2;
+        let mut tag = bl_desc.bl_start_tag;
+        for word_idx in 0..num_words {
+            if (word_idx & 0x3f) == 0 {
+                io.write32(gsp.reg_base + flcn_off::IMEMT_0, tag & 0xffff)?;
+                tag = tag.wrapping_add(1);
+            }
+            io.write32(
+                gsp.reg_base + flcn_off::IMEMD_0,
+                rd_u32_le(bl_img, word_idx * 4),
+            )?;
+        }
+        io.write32(gsp.reg_base + flcn_off::BOOTVEC, virt_addr)?;
+        io.write32(
+            gsp.reg_base + flcn_off::MAILBOX0,
+            flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
+        )?;
+        cpu_started = true;
+        start_falcon_cpu_tu102(io, gsp)?;
+        wait_falcon_halt(io, gsp, 200_000, &mut delay_us)?;
+        Ok(())
+    })();
+
+    if let Err(err) = bl_res {
+        // Quiesce the Falcon before restoring `transcfg_reg` so a timed-out or
+        // partially started core cannot issue DMA against the restored mapping.
+        if cpu_started {
+            let _ = reset_falcon_ga102(io, gsp, 200_000, &mut delay_us);
+        }
+        let _ = io.write32(transcfg_reg, saved_transcfg);
+        return Err(err);
     }
-    io.write32(gsp.reg_base + flcn_off::BOOTVEC, virt_addr)?;
-    io.write32(
-        gsp.reg_base + flcn_off::MAILBOX0,
-        flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
-    )?;
-    start_falcon_cpu_tu102(io, gsp)?;
-    wait_falcon_halt(io, gsp, 200_000, &mut delay_us)?;
     io.write32(transcfg_reg, saved_transcfg)?;
 
     execute_core_resume_ga102(io, libos_args_dma, boot_app_version, delay_us)
@@ -1514,7 +1554,7 @@ mod tests {
 
         let parsed = GspBootPack::parse(&pack).unwrap();
         assert_eq!(parsed.chip_id, pack_chip::GA102);
-        assert_eq!(parsed.count, 2);
+        assert_eq!(parsed.count(), 2);
         let bl = GenericBlDesc::parse(parsed.section(pack_kind::SEC2_BL_DESC).unwrap()).unwrap();
         assert_eq!(bl.bl_start_tag, 0xfd);
         assert_eq!(bl.bl_code_size, 0x200);
@@ -1670,6 +1710,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(io.regs[&(0x0011_0000 + flcn_off::FALCON_OS)], 0x43);
+
+        // Overflowing bl_code_size must be rejected before alignment/loading.
+        let mut bad_desc = bl_desc;
+        bad_desc.bl_code_size = u32::MAX;
+        assert_eq!(
+            handle_exec_generic_bootloader_ga102(
+                &mut io,
+                &bl_params,
+                &bad_desc,
+                &bl_img,
+                0x2_0000_0000,
+                0x43,
+                |_| {},
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // If wait_falcon_halt times out, Falcon must be reset and transcfg restored.
+        let mut timeout_io = MockFalconIo::new();
+        timeout_io.regs.insert(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
+            0x8000_0000,
+        );
+        timeout_io
+            .regs
+            .insert(FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG, 0x100);
+        let transcfg_reg = FalconRegs::GA102_GSP.fbif_base + bl_params.ctx_dma * 4;
+        timeout_io.regs.insert(transcfg_reg, 0x1234_0002);
+        // Force wait_falcon_halt to fail by clearing CPUCTL_STARTCPU via a wrapper IO.
+        struct HaltFailIo {
+            inner: MockFalconIo,
+            transcfg_reg: u32,
+        }
+        impl RegisterIo for HaltFailIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL {
+                    return Ok(0);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL
+                    && value == flcn_off::CPUCTL_STARTCPU
+                {
+                    return Err(NvStatus(0x65));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut hio = HaltFailIo {
+            inner: timeout_io,
+            transcfg_reg,
+        };
+        assert_eq!(
+            handle_exec_generic_bootloader_ga102(
+                &mut hio,
+                &bl_params,
+                &bl_desc,
+                &bl_img,
+                0x2_0000_0000,
+                0x43,
+                |_| {},
+            ),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(hio.inner.regs[&hio.transcfg_reg], 0x1234_0002);
     }
 
     #[test]
@@ -1761,5 +1867,24 @@ mod tests {
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x20), 0x002f_fe00);
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x24), 0x100);
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x28), 2);
+    }
+
+    #[test]
+    fn dma_transfer_ga102_rejects_wrapping_size() {
+        let mut io = MockFalconIo::new();
+        assert_eq!(
+            dma_transfer_ga102(
+                &mut io,
+                FalconRegs::GA102_GSP,
+                0,
+                0,
+                0xffff_ff80,
+                0x1_0000_0000,
+                0,
+                16,
+                &mut |_| {},
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
     }
 }

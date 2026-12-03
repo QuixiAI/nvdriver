@@ -130,12 +130,16 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		size_t chunk = min_t(size_t, PAGE_SIZE, fw_len - off);
 		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
 		dma_addr_t dma;
+		u8 *dst_page;
+		size_t j;
 
 		if (!pg) {
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
-		memcpy(page_address(pg), fw_bytes + off, chunk);
+		dst_page = (u8 *)page_address(pg);
+		for (j = 0; j < chunk; ++j)
+			WRITE_ONCE(dst_page[j], fw_bytes[off + j]);
 		dma = dma_map_page(r->dev, pg, 0, PAGE_SIZE, DMA_TO_DEVICE);
 		if (dma_mapping_error(r->dev, dma)) {
 			__free_page(pg);
@@ -157,7 +161,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
-		memset(r->lvl2_cpu[i], 0, PAGE_SIZE);
 		pt = r->lvl2_cpu[i];
 		for (j = 0; j < 512 && base + j < num_pages; ++j)
 			pt[j] = (u64)r->data_dmas[base + j];
@@ -174,7 +177,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
-		memset(r->lvl1_cpu[i], 0, PAGE_SIZE);
 		pt = r->lvl1_cpu[i];
 		for (j = 0; j < 512 && base + j < num_lvl2; ++j)
 			pt[j] = (u64)r->lvl2_dmas[base + j];
@@ -186,7 +188,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		nv_rs_gsp_radix3_free(r);
 		return -ENOMEM;
 	}
-	memset(r->lvl0_cpu, 0, PAGE_SIZE);
 	for (i = 0; i < num_lvl1; ++i)
 		((u64 *)r->lvl0_cpu)[i] = (u64)r->lvl1_dmas[i];
 
@@ -205,6 +206,7 @@ struct nv_rs_gsp_queue {
 	struct page **pages;
 	dma_addr_t *dmas;
 	size_t num_pages;
+	size_t cmdq_pages;
 	u8 *vmap_ptr;
 };
 
@@ -281,6 +283,7 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 	q->pci = pci;
 	q->dev = nv_rs_pci_device(pci);
 	q->num_pages = total_pages;
+	q->cmdq_pages = (size_t)cmdq_bytes >> PAGE_SHIFT;
 	q->pages = kvcalloc(total_pages, sizeof(*q->pages), GFP_KERNEL);
 	q->dmas = kvcalloc(total_pages, sizeof(*q->dmas), GFP_KERNEL);
 	if (!q->pages || !q->dmas) {
@@ -337,14 +340,33 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 void nv_rs_gsp_queue_sync_write(void *handle)
 {
 	struct nv_rs_gsp_queue *q = handle;
-	size_t i;
+	size_t i, end;
 
 	if (!q)
 		return;
 	dma_wmb();
-	for (i = 0; i < q->num_pages; ++i)
+	/* Only sync host-written cmdq pages (pages 1..1+cmdq_pages); never sync
+	 * device-written statq pages here so bounced DMA cannot overwrite pending
+	 * GSP status writes. */
+	end = min_t(size_t, q->num_pages, 1 + q->cmdq_pages);
+	for (i = 1; i < end; ++i)
 		dma_sync_single_for_device(q->dev, q->dmas[i], PAGE_SIZE,
 					   DMA_BIDIRECTIONAL);
+}
+
+void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off)
+{
+	struct nv_rs_gsp_queue *q = handle;
+	size_t page_idx;
+
+	if (!q)
+		return;
+	page_idx = byte_off >> PAGE_SHIFT;
+	if (page_idx >= q->num_pages)
+		return;
+	dma_wmb();
+	dma_sync_single_for_device(q->dev, q->dmas[page_idx], PAGE_SIZE,
+				   DMA_BIDIRECTIONAL);
 }
 
 void nv_rs_gsp_queue_sync_read(void *handle)
@@ -397,7 +419,11 @@ static int prom_read_u32(struct nv_rs_pci *pci, size_t off, u32 *out)
 	u32 lo = 0, hi = 0;
 	size_t aligned = off & ~3ULL;
 	unsigned int shift = (unsigned int)(off & 3ULL) * 8U;
-	int err = nv_rs_pci_read32(pci, 0x300000ULL + aligned, &lo);
+	int err;
+
+	if (off >= 0x100000U || aligned + (shift ? 8U : 4U) > 0x100000U)
+		return -ERANGE;
+	err = nv_rs_pci_read32(pci, 0x300000ULL + aligned, &lo);
 	if (err)
 		return err;
 	if (shift == 0) {
@@ -453,39 +479,38 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 		return -ENODEV;
 
 	err = prom_read_u16(pci, 0, &sig16);
-	if (err)
-		return err;
-
-	if (!is_vbios_rom_sig(sig16)) {
-		u32 w0 = 0, w1 = 0, w2 = 0;
-		err = prom_read_u32(pci, 0, &w0);
-		if (!err)
-			err = prom_read_u32(pci, 4, &w1);
-		if (!err)
-			err = prom_read_u32(pci, 8, &w2);
-		if (!err && w0 == 0x4947564eU) { /* "NVGI" */
-			u8 ver = (u8)((w1 >> 8) & 0xffU);
-			u32 start32 = 0;
-			if (ver == 1 || ver == 2) {
-				size_t ptr_off = ((w1 >> 16) & 0x7fffU) + 4U;
-				err = prom_read_u32(pci, ptr_off, &start32);
-			} else if (ver == 3) {
-				u32 rfrd_base = 0, rfrd_sig = 0;
-				err = prom_read_u32(pci, w2 & 0xfffffU, &rfrd_base);
-				if (!err)
-					err = prom_read_u32(pci, (size_t)rfrd_base + 0x1000U,
-							    &rfrd_sig);
-				if (!err && rfrd_sig == 0x44524652U) /* "RFRD" */
-					err = prom_read_u32(pci, (size_t)rfrd_base + 0x1008U,
-							    &start32);
-				else if (!err)
+	if (err || !is_vbios_rom_sig(sig16)) {
+		if (!err) {
+			u32 w0 = 0, w1 = 0, w2 = 0;
+			err = prom_read_u32(pci, 0, &w0);
+			if (!err)
+				err = prom_read_u32(pci, 4, &w1);
+			if (!err)
+				err = prom_read_u32(pci, 8, &w2);
+			if (!err && w0 == 0x4947564eU) { /* "NVGI" */
+				u8 ver = (u8)((w1 >> 8) & 0xffU);
+				u32 start32 = 0;
+				if (ver == 1 || ver == 2) {
+					size_t ptr_off = ((w1 >> 16) & 0x7fffU) + 4U;
+					err = prom_read_u32(pci, ptr_off, &start32);
+				} else if (ver == 3) {
+					u32 rfrd_base = 0, rfrd_sig = 0;
+					err = prom_read_u32(pci, w2 & 0xfffffU, &rfrd_base);
+					if (!err)
+						err = prom_read_u32(pci, (size_t)rfrd_base + 0x1000U,
+								    &rfrd_sig);
+					if (!err && rfrd_sig == 0x44524652U) /* "RFRD" */
+						err = prom_read_u32(pci, (size_t)rfrd_base + 0x1008U,
+								    &start32);
+					else if (!err)
+						err = -EINVAL;
+				} else {
 					err = -EINVAL;
-			} else {
-				err = -EINVAL;
-			}
-			if (!err && (start32 & 3U) == 0 && start32 < 0x400000U) {
-				bios_start = start32;
-				err = prom_read_u16(pci, bios_start, &sig16);
+				}
+				if (!err && (start32 & 3U) == 0 && start32 < 0x100000U) {
+					bios_start = start32;
+					err = prom_read_u16(pci, bios_start, &sig16);
+				}
 			}
 		}
 		if (err || !is_vbios_rom_sig(sig16)) {
@@ -570,6 +595,7 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 	}
 	if (total < 512)
 		total = min_t(size_t, 0x100000, max_bytes);
+	total = min_t(size_t, total, 0x100000 - bios_start);
 
 	for (off = 0; off + 4 <= total; off += 4) {
 		u32 val = 0;
@@ -581,7 +607,7 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 		dst[off + 2] = (u8)((val >> 16) & 0xff);
 		dst[off + 3] = (u8)((val >> 24) & 0xff);
 	}
-	*out_bytes = total;
+	*out_bytes = off;
 	return 0;
 }
 

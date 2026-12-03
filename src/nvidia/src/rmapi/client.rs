@@ -951,35 +951,6 @@ pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x204 `NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS` (4 bytes): bitmask of attached device instances.
-pub fn device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let mut mask = 0u32;
-    for index in 0..MAX_GPUS {
-        let Some(gpu) = system.attached(index) else {
-            break;
-        };
-        if gpu.device_instance < 32 {
-            mask |= 1u32 << gpu.device_instance;
-        }
-    }
-    put(params, 0, mask);
-    status::OK
-}
-
-/// 0x301 `NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS` (16 bytes): fills with `INVALID_ID` (`0xff`).
-pub fn gsync_attached_ids(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    for byte in &mut params[..16] {
-        *byte = core::hint::black_box(0xff);
-    }
-    status::OK
-}
-
 fn find_attached<S: SystemView>(system: &S, gpu_id: u32) -> Option<AttachedGpu> {
     (0..MAX_GPUS)
         .map_while(|index| system.attached(index))

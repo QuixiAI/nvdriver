@@ -1556,19 +1556,25 @@ pub(crate) fn post(
             }
         }
         0x2a => {
-            // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002): arm non-stall engine
-            // interrupts on the channel's GA10x GPU when notifyIndices are bound.
-            if top.len() >= 32
-                && rd(top, 8) == 0x00da_0002
-                && rd(top, 28) == 0
-                && params.len() >= 8
-                && rd(params, 4) > 0
-            {
+            // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002) and
+            // NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER (0x00da_0003): arm non-stall
+            // engine interrupts on the GPU when semaphore bindings or waiters are active.
+            if top.len() >= 32 && rd(top, 28) == 0 {
                 let client = rd(top, 0);
-                let h_channel = rd(params, 0);
-                if let Some(ch) = find(client, h_channel) {
-                    if let Some(g) = ga10x::get(ch.gpu) {
-                        crate::ga10x_events::arm(g);
+                let cmd = rd(top, 8);
+                if cmd == 0x00da_0002 && params.len() >= 8 && rd(params, 4) > 0 {
+                    let h_channel = rd(params, 0);
+                    if let Some(ch) = find(client, h_channel) {
+                        if let Some(g) = ga10x::get(ch.gpu) {
+                            crate::ga10x_events::arm(g);
+                        }
+                    }
+                } else if cmd == 0x00da_0003 {
+                    let h_sem = rd(top, 4);
+                    if let Some(entry) = node.classes.find(client, h_sem) {
+                        if let Some(g) = ga10x::get(entry.gpu_id) {
+                            crate::ga10x_events::arm(g);
+                        }
                     }
                 }
             }
@@ -2052,13 +2058,17 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
     };
     let g = ga10x::get(dev.gpu)?;
     let (explicit_vas, dma_range) = match node.classes.memory.find(client, dma).map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range })
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range, .. })
             if space != 0 && objs::vas_root(g, client, space).is_some() =>
         {
             (Some(space), range)
         }
         Some(nv_rs_core::rmapi::memory::Backing::Virtual { range, .. }) => (None, range),
         _ => (None, None),
+    };
+    let virt_kind = match node.classes.memory.find(client, dma).map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { pte_kind, .. }) => pte_kind,
+        _ => 0,
     };
     let vas_handle = match explicit_vas {
         Some(s) => s,
@@ -2081,12 +2091,17 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
         return Some(ST_INVALID_ARGUMENT);
     };
     let req_len = rd64(top, 0x18);
-    let va = rd64(top, 0x30);
-    if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || mem_offset > size {
+    let dma_flags = rd(top, 0x20);
+    let kind_override = rd(top, 0x28);
+    let out_va = rd64(top, 0x30);
+    let pte_adjust = mem_offset & 0xfff;
+    let mem_off_aligned = mem_offset & !0xfff;
+    let va = out_va & !0xfff;
+    if (out_va & 0xfff) != pte_adjust || mem_offset > size {
         return Some(ST_INVALID_ARGUMENT);
     }
     let avail = size - mem_offset;
-    let map_len = if let Some(r) = dma_range {
+    let req_map = if let Some(r) = dma_range {
         if va < r.base || va > r.last {
             return Some(ST_INVALID_ARGUMENT);
         }
@@ -2105,14 +2120,33 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
     } else {
         avail
     };
-    let Some(va_end_excl) = va.checked_add(map_len) else {
+    let Some(map_len) = req_map.checked_add(pte_adjust) else {
+        return Some(ST_INVALID_ARGUMENT);
+    };
+    let pages_count = map_len.div_ceil(0x1000);
+    let Some(map_len_aligned) = pages_count.checked_mul(0x1000) else {
+        return Some(ST_INVALID_ARGUMENT);
+    };
+    if let Some(r) = dma_range {
+        if map_len_aligned != 0 {
+            let Some(va_end_incl) = va.checked_add(map_len_aligned - 1) else {
+                return Some(ST_INVALID_ARGUMENT);
+            };
+            if va_end_incl > r.last {
+                return Some(ST_INVALID_ARGUMENT);
+            }
+        }
+    }
+    let Some(va_end_excl) = va.checked_add(map_len_aligned) else {
         return Some(ST_INVALID_ARGUMENT);
     };
     // Never allow user DMA mappings to overwrite kernel-reserved GR context-buffer PTEs.
-    if map_len != 0 && va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
+    if map_len_aligned != 0
+        && va <= objs::KERNEL_CTX_VA_END
+        && va_end_excl > objs::KERNEL_CTX_VA_START
+    {
         return Some(ST_INVALID_ARGUMENT);
     }
-    let pages_count = map_len.div_ceil(0x1000);
     let mut mapped = 0u64;
     let res: Result<(), i32> = match backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
@@ -2123,11 +2157,24 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
                 0xca => 0x0f,
                 k => k,
             };
+            let Ok((resolved_kind, read_only, volatile)) =
+                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
+                    true,
+                    dma_flags,
+                    kind_override,
+                    false,
+                    true,
+                    hw_kind,
+                    virt_kind,
+                )
+            else {
+                return Some(ST_INVALID_ARGUMENT);
+            };
             let mut r = Ok(());
             let visit_res = node.classes.memory.visit_video_range(
                 &mem,
-                mem_offset,
-                map_len,
+                mem_off_aligned,
+                map_len_aligned,
                 |seg_delta, seg_phys, seg_len| {
                     if (seg_delta & 0xfff) != 0 || (seg_phys & 0xfff) != 0 {
                         r = Err(crate::ga10x_gsp::EINVAL);
@@ -2141,7 +2188,15 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
                             r = Err(crate::ga10x_gsp::EINVAL);
                             return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
                         };
-                        if let Err(e) = g.mem.map4k_kind(root, va + off, pa, false, hw_kind) {
+                        if let Err(e) = g.mem.map4k_kind_ro(
+                            root,
+                            va + off,
+                            pa,
+                            false,
+                            resolved_kind,
+                            read_only,
+                            volatile,
+                        ) {
                             r = Err(e);
                             return Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES);
                         }
@@ -2158,7 +2213,27 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. }
         | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-            let start_page = mem_offset >> 12;
+            let default_gpu_cacheable = matches!(
+                backing,
+                nv_rs_core::rmapi::memory::Backing::System {
+                    gpu_cacheable: true,
+                    ..
+                }
+            );
+            let Ok((resolved_kind, read_only, volatile)) =
+                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
+                    true,
+                    dma_flags,
+                    kind_override,
+                    true,
+                    default_gpu_cacheable,
+                    0,
+                    virt_kind,
+                )
+            else {
+                return Some(ST_INVALID_ARGUMENT);
+            };
+            let start_page = mem_off_aligned >> 12;
             let mut r = Ok(());
             while mapped < pages_count {
                 let mut pa = 0u64;
@@ -2169,7 +2244,15 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
                     break;
                 }
                 let off = mapped << 12;
-                if let Err(e) = g.mem.map4k_kind(root, va + off, pa, true, 0) {
+                if let Err(e) = g.mem.map4k_kind_ro(
+                    root,
+                    va + off,
+                    pa,
+                    true,
+                    resolved_kind,
+                    read_only,
+                    volatile,
+                ) {
                     r = Err(e);
                     break;
                 }
@@ -2213,7 +2296,7 @@ fn post_unmap_memory_dma(node: &mut Node, top: &[u8]) {
         return;
     };
     let (vas_handle, range) = match node.classes.memory.find(client, dma).map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range })
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range, .. })
             if space != 0 && objs::vas_root(g, client, space).is_some() =>
         {
             (space, range)
@@ -2539,28 +2622,33 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
         if node.is_null() {
             return 0;
         }
-        let node = &*(node as *mut Node);
-        let events = &node.classes.events;
-        let mut registered = 0u32;
-        for e in events.events.iter().flatten() {
-            if !e.nonstall {
-                continue;
+        let node = &mut *(node as *mut Node);
+        let registered = {
+            let events = &node.classes.events;
+            let mut registered = 0u32;
+            for e in events.events.iter().flatten() {
+                if !e.nonstall {
+                    continue;
+                }
+                let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff)
+                else {
+                    continue;
+                };
+                match node.classes.find(e.client, e.source) {
+                    Some(entry) if entry.gpu_id == gpu => {}
+                    _ => continue,
+                }
+                registered += 1;
+                if mask & (1 << slot) == 0 {
+                    continue;
+                }
+                if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                    nv_rs_rmapi_file_post(os.file);
+                }
             }
-            let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
-                continue;
-            };
-            match node.classes.find(e.client, e.source) {
-                Some(entry) if entry.gpu_id == gpu => {}
-                _ => continue,
-            }
-            registered += 1;
-            if mask & (1 << slot) == 0 {
-                continue;
-            }
-            if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-                nv_rs_rmapi_file_post(os.file);
-            }
-        }
+            registered
+        };
+        node.semsurf_event_callback(&mut crate::rmapi_node::KernelOs, gpu, mask);
         registered
     }
 }

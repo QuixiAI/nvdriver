@@ -39,7 +39,7 @@ const CLASS_KERNEL_PRIVILEGED: u32 = 0x400;
 const CLASS_INTERNAL_ONLY: u32 = 0x80;
 const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
-const CONTROL_FLAG_SERIALIZED: u32 = 4;
+pub(crate) const CONTROL_FLAG_SERIALIZED: u32 = 4;
 
 /// Who issued the request: the file it came through (the original compares the client's
 /// `nv_file_private_t` with the caller's) and whether the caller is an administrator.
@@ -385,6 +385,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         count
+    }
+    /// Visits every client handle allocated through `owner`, without any fixed buffer cap.
+    pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
+        for client in self.clients.iter().flatten() {
+            if client.owner == owner {
+                f(client.handle);
+            }
+        }
     }
     /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
@@ -1454,10 +1462,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 }
                 params[0..4].copy_from_slice(&0u32.to_le_bytes());
                 status::OK
-            }
-            crate::rmapi::ctrl_ext7::CMD_ROOT_0102 => {
-                crate::rmapi::ctrl_ext7::dispatch(request.cmd, params)
-                    .unwrap_or(status::NOT_SUPPORTED)
             }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.

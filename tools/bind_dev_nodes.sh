@@ -65,22 +65,32 @@ case "$MODE" in
         # /dev/nvidiactl (195:255) and /dev/nvidia0 (195:0) already route to nvidia_rs;
         # do not shadow them with misc (major 10) nodes because libnvidia-ml checks major==195.
         if grep -qE '^\s*195\s+nvidiactl$' /proc/devices 2>/dev/null; then
-            if [ ! -c /dev/nvidiactl ] || [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" != "c3:ff" ]; then
+            if [ -L /dev/nvidiactl ] || [ ! -c /dev/nvidiactl ] || [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" != "c3:ff" ]; then
+                if mountpoint -q /dev/nvidiactl 2>/dev/null; then
+                    umount /dev/nvidiactl
+                fi
                 rm -f /dev/nvidiactl
                 mknod -m 666 /dev/nvidiactl c 195 255
             fi
+        else
+            bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+        fi
+        if grep -qE '^\s*195\s+nvidiactl$' /proc/devices 2>/dev/null &&
+           grep -qE '^\s*195\s+nvidia$' /proc/devices 2>/dev/null; then
             for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
                 [ -c "$src" ] || continue
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 hex_idx=$(printf '%x' "$idx")
                 dst="/dev/nvidia${idx}"
-                if [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
+                if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
+                    if mountpoint -q "$dst" 2>/dev/null; then
+                        umount "$dst"
+                    fi
                     rm -f "$dst"
                     mknod -m 666 "$dst" c 195 "$idx"
                 fi
             done
         else
-            bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
             for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
                 [ -c "$src" ] || continue
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"

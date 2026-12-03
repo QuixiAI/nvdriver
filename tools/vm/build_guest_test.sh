@@ -19,13 +19,24 @@ KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build
 KERNEL_CONFIG="$KERNEL_BUILD/.config"
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_CONFIG" 2>/dev/null; then export LLVM=1; fi
-if [ "${LLVM:-}" = "1" ]; then
-    LD_BIN="${LD:-ld.lld}"
-    OBJCOPY_BIN="${OBJCOPY:-llvm-objcopy}"
-else
-    LD_BIN="${LD:-ld}"
-    OBJCOPY_BIN="${OBJCOPY:-objcopy}"
-fi
+case "${LLVM:-}" in
+    1)
+        LD_BIN="${LD:-ld.lld}"
+        OBJCOPY_BIN="${OBJCOPY:-llvm-objcopy}"
+        ;;
+    -*)
+        LD_BIN="${LD:-ld.lld${LLVM}}"
+        OBJCOPY_BIN="${OBJCOPY:-llvm-objcopy${LLVM}}"
+        ;;
+    */)
+        LD_BIN="${LD:-${LLVM}ld.lld}"
+        OBJCOPY_BIN="${OBJCOPY:-${LLVM}llvm-objcopy}"
+        ;;
+    *)
+        LD_BIN="${LD:-ld}"
+        OBJCOPY_BIN="${OBJCOPY:-objcopy}"
+        ;;
+esac
 RUSTC=${RUSTC:-$(command -v rustc || PATH="$HOME/.cargo/bin:$PATH" rustup which rustc 2>/dev/null || echo "$HOME/.cargo/bin/rustc")}
 RUSTFLAGS="--cfg=nv_rs_build_product_resolved --cfg=nv_rs_edu_guest --edition=2024 --target=x86_64-unknown-none -C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=kernel -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096 -C no-redzone=yes -C force-frame-pointers=yes -C overflow-checks=yes -C embed-bitcode=yes"
 # Mirror utils.mk kernel mitigation flags so the EDU guest module links and loads cleanly

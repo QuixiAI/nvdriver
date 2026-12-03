@@ -3126,7 +3126,7 @@ pub fn gpu_short_name_string_for_gpu(
         clear(params);
         for (index, &byte) in gsp_short_name[..gsp_len]
             .iter()
-            .take(params.len().min(64))
+            .take(params.len().min(63))
             .enumerate()
         {
             params[index] = byte;
@@ -3309,15 +3309,43 @@ pub fn fb_info_v2_for_gpu(
     allocated_vram_bytes: u64,
     params: &mut [u8],
 ) -> NvStatus {
-    fb_info_v2_for_gpu_with_explicit_heap(gpu, bars, usable_vram_bytes, None, allocated_vram_bytes, params)
+    fb_info_v2_for_gpu_with_heap(
+        gpu,
+        bars,
+        usable_vram_bytes,
+        allocated_vram_bytes,
+        None,
+        params,
+    )
 }
 
-fn fb_info_v2_for_gpu_with_explicit_heap(
+/// Architecture-aware `0x20801303` handler with optional live heap scan `(heap_base, largest_free_bytes, largest_free_base)`.
+pub fn fb_info_v2_for_gpu_with_heap(
+    gpu: &GpuFacts,
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    allocated_vram_bytes: u64,
+    heap_stats: Option<(u64, u64, u64)>,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_for_gpu_with_explicit_heap_and_stats(
+        gpu,
+        bars,
+        usable_vram_bytes,
+        None,
+        allocated_vram_bytes,
+        heap_stats,
+        params,
+    )
+}
+
+fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     gpu: &GpuFacts,
     bars: &PciBars,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
+    heap_stats: Option<(u64, u64, u64)>,
     params: &mut [u8],
 ) -> NvStatus {
     if gpu.is_ga10x() {
@@ -3328,11 +3356,12 @@ fn fb_info_v2_for_gpu_with_explicit_heap(
         } else {
             (256, 0x11, 4, 0xff, 0x40_0000)
         };
-        fb_info_v2_with_arch(
+        fb_info_v2_with_arch_heap(
             bars,
             usable_vram_bytes,
             explicit_heap_bytes,
             allocated_vram_bytes,
+            heap_stats,
             bus_width,
             ram_type,
             fbp_count,
@@ -3341,11 +3370,17 @@ fn fb_info_v2_for_gpu_with_explicit_heap(
             params,
         )
     } else {
-        fb_info_v2_with_heap(
+        fb_info_v2_with_arch_heap(
             bars,
             usable_vram_bytes,
             explicit_heap_bytes,
             allocated_vram_bytes,
+            heap_stats,
+            0x1000,    // 4096-bit HBM2 bus width
+            0xf,       // NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2
+            8,         // FBP count
+            0xff,      // LTC mask
+            0x60_0000, // 6 MiB L2 cache
             params,
         )
     }
@@ -3357,6 +3392,35 @@ fn fb_info_v2_with_arch(
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
+    bus_width: u32,
+    ram_type: u32,
+    fbp_count: u32,
+    ltc_mask: u32,
+    l2_size: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_with_arch_heap(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        None,
+        bus_width,
+        ram_type,
+        fbp_count,
+        ltc_mask,
+        l2_size,
+        params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fb_info_v2_with_arch_heap(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    heap_stats: Option<(u64, u64, u64)>,
     bus_width: u32,
     ram_type: u32,
     fbp_count: u32,
@@ -3380,6 +3444,14 @@ fn fb_info_v2_with_arch(
         None => ram_kib.saturating_sub(0x4_4780),
     };
     let free_kib = heap_kib.saturating_sub((allocated_vram_bytes >> 10) as u32);
+    let (heap_base_kib, largest_free_kib, largest_base_kib) = match heap_stats {
+        Some((heap_base, largest_sz, largest_base)) => (
+            (heap_base >> 10) as u32,
+            (largest_sz >> 10) as u32,
+            (largest_base >> 10) as u32,
+        ),
+        None => (0, free_kib, 0),
+    };
     let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
         (bars.bar1_size >> 10) as u32
     } else {
@@ -3391,6 +3463,7 @@ fn fb_info_v2_with_arch(
     } else {
         u32::MAX
     };
+    let ltc_count = ltc_mask.count_ones();
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
         let val = match idx {
@@ -3398,12 +3471,9 @@ fn fb_info_v2_with_arch(
             | 0x1
             | 0x2
             | 0x3
-            | 0x7
             | 0xc
             | 0xf
             | 0x10
-            | 0x11
-            | 0x13
             | 0x15
             | 0x17
             | 0x18
@@ -3418,19 +3488,23 @@ fn fb_info_v2_with_arch(
             0x4 | 0x19 => fbp_count,
             0x5 => bar1_kib,
             0x6 | 0x1d | 0x1f => bar1_avail_kib,
-            0x8 | 0x20 => ram_kib,
+            0x7 | 0x8 | 0x20 => ram_kib,
             0x9 => heap_kib,
             0xa => heap_kib.min(bar1_kib),
             0xb => bus_width,
             0xd => ram_type,
             0xe => 1, // BANK_COUNT
-            0x12 | 0x16 => free_kib,
+            0x11 => heap_base_kib,
+            0x12 => largest_free_kib,
+            0x13 => largest_base_kib,
             0x14 => partition_mask,
-            0x1a | 0x2b => ltc_mask,
+            0x16 => free_kib,
+            0x1a => partition_mask,
             0x1b => l2_size,
-            0x22 => 0x10, // compbit backing store
+            0x22 => ltc_count,
             0x23 => 0x40, // page size / stride
             0x2a => 1,    // ALLOW_PAGE_RETIREMENT
+            0x2b => ltc_mask,
             0x3b => 0xffff_ffff,
             _ => return status::INVALID_ARGUMENT,
         };
@@ -3667,7 +3741,7 @@ pub fn gr_info_for_arch(
 ) -> NvStatus {
     let count = get(params, 0) as usize;
     let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-    if list_ptr == 0 || count == 0 || count > 0x3a || nested.len() < 8 * count {
+    if list_ptr == 0 || count == 0 || count > 0x3f || nested.len() < 8 * count {
         return status::INVALID_ARGUMENT;
     }
     let gpc_count = fs.gpc_mask.count_ones();
@@ -3679,7 +3753,7 @@ pub fn gr_info_for_arch(
     let sm_count = tpc_count * sms_per_tpc;
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        if idx > 0x39 {
+        if idx > 0x3e {
             return status::INVALID_ARGUMENT;
         }
         let val: u32 = match idx {
@@ -4104,6 +4178,8 @@ pub struct Entry {
     pub dma_limit: u64,
     /// Device default VA space root page directory (for split-VAS GSP-RM `hVASpace == 0`).
     pub default_pdb: Option<PageDir>,
+    /// Unique VA-space identity for this Device's default VA space.
+    pub default_space_id: u64,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -4124,7 +4200,6 @@ struct P2pLinkEntry {
 struct SpaceEntry {
     client: u32,
     handle: u32,
-    /// Shared identity across original and `NV_ESC_RM_DUP_OBJECT` handles to the same VA space.
     space_id: u64,
     space: Constructed,
     /// The page directory the owner of an externally owned space registered.
@@ -4144,6 +4219,12 @@ pub struct SemaphoreSurfaceEntry {
     pub handle: u32,
     pub h_sem_mem: u32,
     pub h_max_mem: u32,
+    pub sem_gpu: u32,
+    pub sem_size: u64,
+    pub sem_backing: Backing,
+    pub max_gpu: u32,
+    pub max_size: u64,
+    pub max_backing: Option<Backing>,
     pub current_value: u64,
     pub max_submitted_value: u64,
 }
@@ -4160,6 +4241,7 @@ pub struct MemoryMapperEntry {
     pub h_notif_mem: u32,
     pub notif_offset: u64,
     pub b_error: bool,
+    pub pending_error: Option<NvStatus>,
     pub next_seq: u64,
 }
 
@@ -4179,13 +4261,57 @@ pub struct MemoryMapperOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemaphoreWaiter {
+    pub client: u32,
+    pub sem_surf: u32,
+    pub index: u64,
+    pub wait_value: u64,
+    pub new_value: u64,
+    pub notif_handle: u64,
+    pub notified: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemaphoreChannelBinding {
+    pub client: u32,
+    pub sem_surf: u32,
+    pub channel: u32,
+    pub num_indices: u8,
+    pub notify_indices: [u32; 8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapperLiveRange {
+    pub client: u32,
+    pub h_virt: u32,
+    pub gpu_id: u32,
+    pub space_pdb: u64,
+    pub va: u64,
+    pub size: u64,
+    pub phys_gpu: u32,
+    pub phys_size: u64,
+    pub phys_backing: Backing,
+    pub phys_off_aligned: u64,
+    pub pte_kind: u8,
+    pub read_only: bool,
+    pub volatile: bool,
+    pub pending_cleanup: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaMapRecord {
     pub client: u32,
     pub dma: u32,
+    pub memory: u32,
+    pub resolved_mem: u32,
     pub gpu: u32,
     pub space_pdb: u64,
     pub va: u64,
     pub size: u64,
+    pub phys_gpu: u32,
+    pub phys_size: u64,
+    pub phys_backing: Option<Backing>,
+    pub pending_cleanup: bool,
 }
 
 /// State of the GPU-bound objects, beside the resource server's handle database.
@@ -4196,8 +4322,11 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     p2p: Slab<P2pEntry, 0, A>,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     sem_surfs: Slab<SemaphoreSurfaceEntry, 0, A>,
+    sem_waiters: Slab<SemaphoreWaiter, 0, A>,
+    sem_chan_binds: Slab<SemaphoreChannelBinding, 0, A>,
     mem_mappers: Slab<MemoryMapperEntry, 0, A>,
     mem_mapper_ops: Slab<MemoryMapperOp, 0, A>,
+    mapper_live_maps: Slab<MapperLiveRange, 0, A>,
     dma_maps: Slab<DmaMapRecord, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -4225,8 +4354,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             p2p: Slab::new(),
             p2p_links: Slab::new(),
             sem_surfs: Slab::new(),
+            sem_waiters: Slab::new(),
+            sem_chan_binds: Slab::new(),
             mem_mappers: Slab::new(),
             mem_mapper_ops: Slab::new(),
+            mapper_live_maps: Slab::new(),
             dma_maps: Slab::new(),
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -4234,6 +4366,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             #[cfg(test)]
             destroyed: std::vec::Vec::new(),
         }
+    }
+    pub fn alloc_space_id(&mut self) -> u64 {
+        let id = self.next_space_id;
+        self.next_space_id = self.next_space_id.wrapping_add(1).max(1);
+        id
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Entry> {
         self.entries
@@ -4387,18 +4524,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .and_then(|entry| entry.directory)
     }
     /// Resolves the SplitVAS/default page directory for `(client, va_space_handle)`,
-    /// falling back to the device default directory when `va_space_handle == 0` or names
-    /// a `Constructed::DeviceDefault` (`0x90f1` index 3) handle.
-    pub fn resolve_space_pdb(
+    /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
+    pub fn resolve_space_page_dir(
         &self,
         client: u32,
         va_space_handle: u32,
         device_handle: u32,
         virt_or_dma_handle: u32,
-    ) -> u64 {
+    ) -> Option<PageDir> {
         if va_space_handle != 0 {
             if let Some(dir) = self.space_directory(client, va_space_handle) {
-                return dir.address;
+                return Some(dir);
             }
             let is_device_default = self.spaces.iter().flatten().any(|entry| {
                 entry.client == client
@@ -4406,7 +4542,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     && matches!(entry.space, Constructed::DeviceDefault)
             });
             if !is_device_default {
-                return 0;
+                return None;
             }
         }
         self.device_default_directory(client, device_handle)
@@ -4418,24 +4554,41 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 self.ancestor_device(client, va_space_handle)
                     .and_then(|d| d.default_pdb)
             })
+    }
+
+    /// Resolves the SplitVAS/default page directory physical address for `(client, va_space_handle)`.
+    pub fn resolve_space_pdb(
+        &self,
+        client: u32,
+        va_space_handle: u32,
+        device_handle: u32,
+        virt_or_dma_handle: u32,
+    ) -> u64 {
+        self.resolve_space_page_dir(client, va_space_handle, device_handle, virt_or_dma_handle)
             .map_or(0, |d| d.address)
     }
-    /// Records the page directory for any `0x90f1` space (including GSP-RM SplitVAS).
+    /// Records the page directory for any `0x90f1` space (including GSP-RM SplitVAS)
+    /// and synchronizes any duplicated aliases sharing the same VA-space identity.
     pub fn set_split_vas_directory(
         &mut self,
         client: u32,
         handle: u32,
         directory: Option<PageDir>,
     ) -> NvStatus {
-        let Some(entry) = self
+        let Some(space_id) = self
             .spaces
-            .iter_mut()
+            .iter()
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
+            .map(|entry| entry.space_id)
         else {
             return status::OBJECT_NOT_FOUND;
         };
-        entry.directory = directory;
+        for entry in self.spaces.iter_mut().flatten() {
+            if entry.space_id == space_id {
+                entry.directory = directory;
+            }
+        }
         status::OK
     }
     /// Records the page directory for a Device (`0x80`) default VA space (`hVASpace == 0`).
@@ -4495,26 +4648,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         handle: u32,
         directory: Option<PageDir>,
     ) -> NvStatus {
-        let target_space_id = {
-            let Some(entry) = self
-                .spaces
-                .iter()
-                .flatten()
-                .find(|entry| entry.client == client && entry.handle == handle)
-            else {
-                return status::OBJECT_NOT_FOUND;
-            };
-            match entry.space {
-                Constructed::New(space) if space.externally_owned => entry.space_id,
-                _ => return status::INVALID_ARGUMENT,
-            }
+        let Some((space, space_id)) = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .map(|entry| (entry.space, entry.space_id))
+        else {
+            return status::OBJECT_NOT_FOUND;
         };
-        for entry in self.spaces.iter_mut().flatten() {
-            if entry.space_id == target_space_id {
-                entry.directory = directory;
+        match space {
+            Constructed::New(space) if space.externally_owned => {
+                for entry in self.spaces.iter_mut().flatten() {
+                    if entry.space_id == space_id {
+                        entry.directory = directory;
+                    }
+                }
+                status::OK
             }
+            _ => status::INVALID_ARGUMENT,
         }
-        status::OK
     }
     /// The device at or above an object.
     pub fn ancestor_device(&self, client: u32, handle: u32) -> Option<Entry> {
@@ -4560,23 +4713,101 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }) else {
             return status::OK;
         };
-        let (h_sem_mem, h_max_mem, current_value, max_submitted_value) = {
-            let s = self.sem_surfs[src_idx].as_ref().unwrap();
-            (
-                s.h_sem_mem,
-                s.h_max_mem,
-                s.current_value,
-                s.max_submitted_value,
-            )
-        };
-        let Some(slot) = self.sem_surfs.ensure_slot() else {
+        let Some(dst_idx) = self.sem_surfs.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        *slot = Some(SemaphoreSurfaceEntry {
+        let (
+            h_sem_mem,
+            h_max_mem,
+            sem_gpu,
+            sem_size,
+            sem_backing,
+            max_gpu,
+            max_size,
+            max_backing,
+            current_value,
+            max_submitted_value,
+        ) = {
+            let src = self.sem_surfs[src_idx].as_ref().unwrap();
+            (
+                src.h_sem_mem,
+                src.h_max_mem,
+                src.sem_gpu,
+                src.sem_size,
+                src.sem_backing,
+                src.max_gpu,
+                src.max_size,
+                src.max_backing,
+                src.current_value,
+                src.max_submitted_value,
+            )
+        };
+        if !self.memory.pin_export(sem_gpu, sem_backing) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        if let Some(max_b) = max_backing {
+            if !self.memory.pin_export(max_gpu, max_b) {
+                self.memory.unpin_export(sem_gpu, sem_backing);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        self.sem_surfs[dst_idx] = Some(SemaphoreSurfaceEntry {
             client: dst_client,
             handle: dst_handle,
             h_sem_mem,
             h_max_mem,
+            sem_gpu,
+            sem_size,
+            sem_backing,
+            max_gpu,
+            max_size,
+            max_backing,
+            current_value,
+            max_submitted_value,
+        });
+        status::OK
+    }
+    #[inline(never)]
+    pub fn insert_sem_surf_copy_for(
+        &mut self,
+        dst_client: u32,
+        dst_handle: u32,
+        src: &SemaphoreSurfaceEntry,
+    ) -> NvStatus {
+        self.insert_sem_surf_copy_with_values(dst_client, dst_handle, src, 0, 0)
+    }
+    #[inline(never)]
+    fn insert_sem_surf_copy_with_values(
+        &mut self,
+        dst_client: u32,
+        dst_handle: u32,
+        src: &SemaphoreSurfaceEntry,
+        current_value: u64,
+        max_submitted_value: u64,
+    ) -> NvStatus {
+        let Some(slot) = self.sem_surfs.ensure_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        if !self.memory.pin_export(src.sem_gpu, src.sem_backing) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        if let Some(max_backing) = src.max_backing {
+            if !self.memory.pin_export(src.max_gpu, max_backing) {
+                self.memory.unpin_export(src.sem_gpu, src.sem_backing);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        *slot = Some(SemaphoreSurfaceEntry {
+            client: dst_client,
+            handle: dst_handle,
+            h_sem_mem: src.h_sem_mem,
+            h_max_mem: src.h_max_mem,
+            sem_gpu: src.sem_gpu,
+            sem_size: src.sem_size,
+            sem_backing: src.sem_backing,
+            max_gpu: src.max_gpu,
+            max_size: src.max_size,
+            max_backing: src.max_backing,
             current_value,
             max_submitted_value,
         });
@@ -4584,11 +4815,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     #[inline(never)]
     pub fn insert_sem_surf_copy(&mut self, entry: SemaphoreSurfaceEntry) -> NvStatus {
-        let Some(slot) = self.sem_surfs.ensure_slot() else {
-            return status::INSUFFICIENT_RESOURCES;
-        };
-        *slot = Some(entry);
-        status::OK
+        self.insert_sem_surf_copy_with_values(
+            entry.client,
+            entry.handle,
+            &entry,
+            entry.current_value,
+            entry.max_submitted_value,
+        )
     }
     pub fn mem_mapper(&self, client: u32, handle: u32) -> Option<&MemoryMapperEntry> {
         self.mem_mappers
@@ -4603,7 +4836,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .find(|entry| entry.client == client && entry.handle == handle)
     }
     pub fn has_pending_mem_mapper_ops(&self) -> bool {
-        self.mem_mapper_ops.iter().flatten().next().is_some()
+        self.mem_mapper_ops.iter().flatten().any(|op| {
+            self.mem_mapper(op.client, op.mapper)
+                .is_some_and(|m| !m.b_error)
+        })
+    }
+    pub fn purge_mem_mapper_ops(&mut self, client: u32, mapper: u32) {
+        for slot in self.mem_mapper_ops.iter_mut() {
+            if slot.is_some_and(|op| op.client == client && op.mapper == mapper) {
+                *slot = None;
+            }
+        }
     }
     fn queued_mem_mapper_op_count(&self, client: u32, mapper: u32) -> usize {
         self.mem_mapper_ops
@@ -4681,36 +4924,191 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
-    pub fn record_dma_map(&mut self, rec: DmaMapRecord) {
-        if rec.size == 0 {
-            return;
-        }
-        for slot in self.dma_maps.iter_mut() {
-            if let Some(existing) = slot.as_mut() {
-                if existing.client == rec.client && existing.dma == rec.dma && existing.va == rec.va
-                {
-                    *existing = rec;
-                    return;
-                }
-            }
-        }
-        if let Some(slot) = self.dma_maps.ensure_slot() {
-            *slot = Some(rec);
-        }
-    }
-    pub fn take_dma_map(
+    /// Reserves a `dma_maps` slot for `(client, dma, memory, va)` before modifying page tables.
+    /// Rejects any overlapping interval in the same `(gpu, space_pdb)` or `(client, dma)` unless
+    /// it is an exact same-key, same-size non-cleanup remap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_dma_map(
         &mut self,
         client: u32,
         dma: u32,
+        memory: u32,
+        gpu: u32,
+        space_pdb: u64,
         va: u64,
         size: u64,
+    ) -> Result<(), NvStatus> {
+        let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
+        let mut exact_match = false;
+        for slot in self.dma_maps.iter().flatten() {
+            if slot.size == 0 {
+                if slot.client == client && slot.dma == dma && slot.va == va {
+                    exact_match = true;
+                }
+                continue;
+            }
+            let same_space = (slot.gpu == gpu && slot.space_pdb == space_pdb)
+                || (slot.client == client && slot.dma == dma);
+            if !same_space {
+                continue;
+            }
+            let s_end = slot.va.saturating_add(slot.size);
+            if slot.va < end && s_end > va {
+                if !slot.pending_cleanup
+                    && slot.client == client
+                    && slot.dma == dma
+                    && slot.va == va
+                    && slot.size == size
+                {
+                    exact_match = true;
+                } else {
+                    return Err(status::INVALID_ARGUMENT);
+                }
+            }
+        }
+        if exact_match {
+            return Ok(());
+        }
+        let Some(slot) = self.dma_maps.ensure_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        *slot = Some(DmaMapRecord {
+            client,
+            dma,
+            memory,
+            resolved_mem: 0,
+            gpu,
+            space_pdb,
+            va,
+            size: 0,
+            phys_gpu: 0,
+            phys_size: 0,
+            phys_backing: None,
+            pending_cleanup: false,
+        });
+        Ok(())
+    }
+    /// Releases a `size == 0` reservation made by [`Self::reserve_dma_map`] if the mapping
+    /// failed before committing; leaves any existing committed mapping intact.
+    pub fn cancel_dma_map(&mut self, client: u32, dma: u32, va: u64) {
+        for slot in self.dma_maps.iter_mut() {
+            if slot.is_some_and(|r| {
+                !r.pending_cleanup
+                    && r.client == client
+                    && r.dma == dma
+                    && r.va == va
+                    && r.size == 0
+            }) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+    pub fn record_dma_map(
+        &mut self,
+        rec: DmaMapRecord,
+    ) -> Result<Option<(u32, u64, Backing)>, NvStatus> {
+        if rec.size == 0 && !rec.pending_cleanup {
+            self.cancel_dma_map(rec.client, rec.dma, rec.va);
+            return Ok(None);
+        }
+        if !rec.pending_cleanup {
+            let end = rec
+                .va
+                .checked_add(rec.size)
+                .ok_or(status::INVALID_ARGUMENT)?;
+            for existing in self.dma_maps.iter().flatten() {
+                if existing.size == 0 {
+                    continue;
+                }
+                let same_space = (existing.gpu == rec.gpu && existing.space_pdb == rec.space_pdb)
+                    || (existing.client == rec.client && existing.dma == rec.dma);
+                if !same_space {
+                    continue;
+                }
+                let e_end = existing.va.saturating_add(existing.size);
+                if existing.va < end && e_end > rec.va {
+                    let exact = !existing.pending_cleanup
+                        && existing.client == rec.client
+                        && existing.dma == rec.dma
+                        && existing.va == rec.va
+                        && existing.size == rec.size;
+                    if !exact {
+                        return Err(status::INVALID_ARGUMENT);
+                    }
+                }
+            }
+            for slot in self.dma_maps.iter_mut() {
+                if let Some(existing) = slot.as_mut() {
+                    if !existing.pending_cleanup
+                        && existing.client == rec.client
+                        && existing.dma == rec.dma
+                        && existing.va == rec.va
+                    {
+                        let prev = existing
+                            .phys_backing
+                            .map(|b| (existing.phys_gpu, existing.phys_size, b));
+                        *existing = rec;
+                        return Ok(prev);
+                    }
+                }
+            }
+        }
+        let Some(slot) = self.dma_maps.ensure_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        *slot = Some(rec);
+        Ok(None)
+    }
+    pub fn has_overlapping_dma_map(&self, client: u32, dma: u32, va: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let end = va.saturating_add(size);
+        self.dma_maps.iter().flatten().any(|rec| {
+            rec.client == client
+                && rec.dma == dma
+                && rec.size != 0
+                && rec.va < end
+                && rec.va.saturating_add(rec.size) > va
+        })
+    }
+    pub fn find_dma_map(
+        &self,
+        client: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
     ) -> Option<DmaMapRecord> {
+        self.dma_maps.iter().flatten().copied().find(|rec| {
+            !rec.pending_cleanup
+                && rec.client == client
+                && rec.dma == dma
+                && rec.va == va
+                && rec.size != 0
+                && (memory == 0 || rec.memory == memory)
+        })
+    }
+    pub fn consume_dma_map(
+        &mut self,
+        client: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+        size: u64,
+    ) -> Option<(DmaMapRecord, bool)> {
         let mut found = None;
         for slot in self.dma_maps.iter_mut() {
             if let Some(rec) = *slot {
-                if rec.client == client && rec.dma == dma && rec.va == va {
-                    found = Some(rec);
-                    if size == 0 || size >= rec.size {
+                if !rec.pending_cleanup
+                    && rec.client == client
+                    && rec.dma == dma
+                    && rec.va == va
+                    && rec.size != 0
+                    && (memory == 0 || rec.memory == memory)
+                {
+                    let removed_full = size == 0 || size >= rec.size;
+                    if removed_full {
                         *slot = None;
                     } else {
                         *slot = Some(DmaMapRecord {
@@ -4719,11 +5117,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             ..rec
                         });
                     }
+                    found = Some((rec, removed_full));
                     break;
                 }
             }
         }
         found
+    }
+    pub fn take_dma_map(
+        &mut self,
+        client: u32,
+        dma: u32,
+        va: u64,
+        size: u64,
+    ) -> Option<DmaMapRecord> {
+        self.consume_dma_map(client, dma, 0, va, size)
+            .map(|(r, _)| r)
     }
     /// The device above a device or subdevice entry.
     fn device_of(&self, entry: &Entry) -> Option<Entry> {
@@ -4799,6 +5208,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 *slot = None;
             }
         }
+        for slot in self.sem_waiters.iter_mut() {
+            if slot.is_some_and(|w| w.client == client && w.sem_surf == handle) {
+                *slot = None;
+            }
+        }
+        for slot in self.sem_chan_binds.iter_mut() {
+            if slot.as_ref().is_some_and(|b| {
+                b.client == client && (b.sem_surf == handle || b.channel == handle)
+            }) {
+                *slot = None;
+            }
+        }
         for slot in self.mem_mappers.iter_mut() {
             if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
                 *slot = None;
@@ -4806,11 +5227,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         for slot in self.mem_mapper_ops.iter_mut() {
             if slot.is_some_and(|op| op.client == client && op.mapper == handle) {
-                *slot = None;
-            }
-        }
-        for slot in self.dma_maps.iter_mut() {
-            if slot.is_some_and(|rec| rec.client == client && rec.dma == handle) {
                 *slot = None;
             }
         }
@@ -4958,6 +5374,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.gpus.accessible(gpu_id, scope.caller) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
+        let shared_space_id = if share != 0 && share != object.client {
+            self.classes
+                .entries
+                .iter()
+                .flatten()
+                .find(|e| e.client == share && e.kind == Kind::Device && e.gpu_id == gpu_id)
+                .map(|e| e.default_space_id)
+        } else {
+            None
+        };
+        let default_space_id = shared_space_id.unwrap_or_else(|| self.classes.alloc_space_id());
         self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
@@ -4972,6 +5399,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
+            default_space_id,
         })
     }
 
@@ -5007,6 +5435,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
+            default_space_id: 0,
         })
     }
 
@@ -5034,8 +5463,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(space) => space,
             Err(status) => return status,
         };
-        let space_id = self.classes.next_space_id;
-        self.classes.next_space_id = space_id.wrapping_add(1).max(1);
+        let space_id = if matches!(space, Constructed::DeviceDefault) {
+            device.default_space_id
+        } else {
+            self.classes.alloc_space_id()
+        };
         let Some(slot) = self.classes.spaces.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
@@ -5460,34 +5892,60 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let target_space_id = if handle == 0 {
-            None
-        } else {
-            self.classes
-                .spaces
+        let GpuClasses {
+            memory,
+            spaces,
+            entries,
+            ..
+        } = &mut *self.classes;
+        let target_space_id = if handle != 0 {
+            spaces
                 .iter()
                 .flatten()
                 .find(|e| e.client == object.client && e.handle == handle)
                 .map(|e| e.space_id)
+        } else {
+            Some(device.default_space_id)
         };
-        let GpuClasses { memory, spaces, .. } = &mut *self.classes;
-        let range = match memory.virtual_alloc_with_reserved_for_arch(
+        let range = match memory.virtual_alloc_reserved_matching(
             &mut reply,
             &heap,
             gsp_reserved,
             turing_plus,
-            |c, s| match target_space_id {
-                Some(id) => spaces
-                    .iter()
-                    .flatten()
-                    .any(|e| e.client == c && e.handle == s && e.space_id == id),
-                None => c == object.client && s == 0,
+            |obj_client, obj_gpu, owner| {
+                if obj_gpu != device.gpu_id {
+                    return false;
+                }
+                let obj_space_id = if owner != 0 {
+                    spaces
+                        .iter()
+                        .flatten()
+                        .find(|e| e.client == obj_client && e.handle == owner)
+                        .map(|e| e.space_id)
+                } else if obj_client == object.client {
+                    Some(device.default_space_id)
+                } else {
+                    entries
+                        .iter()
+                        .flatten()
+                        .find(|e| {
+                            e.client == obj_client && e.kind == Kind::Device && e.gpu_id == obj_gpu
+                        })
+                        .map(|e| e.default_space_id)
+                };
+                target_space_id.is_some() && obj_space_id == target_space_id
             },
         ) {
             Ok(range) => range,
             Err(status) => return status,
         };
         let virt_kind = get(&reply, 32) as u8;
+        let virt_page = match (get(&reply, 24) >> 23) & 3 {
+            1 => memory::PAGE_4K,
+            2 => memory::PAGE_64K,
+            3 => memory::PAGE_2M,
+            _ => memory::PAGE_4K,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -5502,6 +5960,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         space: handle,
                         range: Some(range),
                         pte_kind: virt_kind,
+                        page_size: virt_page,
                     },
                     p2p: 0,
                     duped: false,
@@ -5521,6 +5980,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     space: handle,
                     range,
                     pte_kind: virt_kind,
+                    page_size: virt_page,
                 },
                 p2p: 0,
                 duped: false,
@@ -6061,71 +6521,370 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if flags != 0 {
             return status::INVALID_ARGUMENT;
         }
-        if h_sem_mem == 0 || self.classes.memory.find(object.client, h_sem_mem).is_none() {
+        let Some(sem_mem) = (if h_sem_mem == 0 {
+            None
+        } else {
+            self.classes.memory.find(object.client, h_sem_mem)
+        }) else {
             return status::OBJECT_NOT_FOUND;
+        };
+        if !matches!(sem_mem.backing, Backing::System { .. }) {
+            return status::INVALID_ARGUMENT;
         }
-        if h_max_mem != 0
-            && h_max_mem != h_sem_mem
-            && self.classes.memory.find(object.client, h_max_mem).is_none()
-        {
-            return status::OBJECT_NOT_FOUND;
-        }
+        let max_mem = if h_max_mem == 0 {
+            None
+        } else if h_max_mem == h_sem_mem {
+            Some(sem_mem)
+        } else {
+            let Some(m) = self.classes.memory.find(object.client, h_max_mem) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            if !matches!(m.backing, Backing::System { .. }) {
+                return status::INVALID_ARGUMENT;
+            }
+            Some(m)
+        };
         let Some(slot) = self.classes.sem_surfs.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        if !self.classes.memory.pin_export(sem_mem.gpu, sem_mem.backing) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        if let Some(m) = max_mem {
+            if !self.classes.memory.pin_export(m.gpu, m.backing) {
+                self.classes
+                    .memory
+                    .unpin_export(sem_mem.gpu, sem_mem.backing);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
         *slot = Some(SemaphoreSurfaceEntry {
             client: object.client,
             handle: object.handle,
             h_sem_mem,
             h_max_mem,
+            sem_gpu: sem_mem.gpu,
+            sem_size: sem_mem.size,
+            sem_backing: sem_mem.backing,
+            max_gpu: max_mem.map_or(0, |m| m.gpu),
+            max_size: max_mem.map_or(0, |m| m.size),
+            max_backing: max_mem.map(|m| m.backing),
             current_value: 0,
             max_submitted_value: 0,
         });
         let st = self.child(object, Kind::SemaphoreSurface);
         if st != status::OK {
+            self.classes
+                .memory
+                .unpin_export(sem_mem.gpu, sem_mem.backing);
+            if let Some(m) = max_mem {
+                self.classes.memory.unpin_export(m.gpu, m.backing);
+            }
             self.classes.remove(object.client, object.handle);
         }
         st
     }
 
     #[inline(never)]
-    fn sem_surf_slot_read(&mut self, client: u32, handle: u32, index: u64) -> Option<u64> {
-        let sem = self.classes.sem_surf(client, handle).copied()?;
-        let mem = self.classes.memory.find(sem.client, sem.h_sem_mem)?;
-        let slot_off = index.saturating_mul(32);
-        if slot_off.saturating_add(32) > mem.size {
-            return None;
+    fn sem_surf_slot_read(
+        &mut self,
+        client: u32,
+        handle: u32,
+        index: u64,
+    ) -> Result<u64, NvStatus> {
+        let Some((sem_gpu, sem_size, sem_backing, h_max_mem, max_gpu, max_size, max_backing)) =
+            self.classes.sem_surf(client, handle).map(|sem| {
+                (
+                    sem.sem_gpu,
+                    sem.sem_size,
+                    sem.sem_backing,
+                    sem.h_max_mem,
+                    sem.max_gpu,
+                    sem.max_size,
+                    sem.max_backing,
+                )
+            })
+        else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let Some(slot_off) = index.checked_mul(32) else {
+            return Err(NvStatus(0x2c));
+        };
+        if slot_off.checked_add(32).is_none_or(|end| end > sem_size) {
+            return Err(NvStatus(0x2c)); // NV_ERR_INVALID_INDEX
         }
-        if let Backing::System { pages, .. } = mem.backing {
-            if sem.h_max_mem == 0 {
-                let mut buf = [0u8; 8];
-                if self.os.kernel_read(mem.gpu, pages, slot_off, &mut buf) == status::OK {
-                    return Some(u64::from_le_bytes(buf));
+        let Backing::System { pages, .. } = sem_backing else {
+            return Err(status::INVALID_STATE);
+        };
+        if h_max_mem == 0 {
+            let mut buf = [0u8; 8];
+            let st = self.os.kernel_read(sem_gpu, pages, slot_off, &mut buf);
+            if st != status::OK {
+                return Err(st);
+            }
+            return Ok(u64::from_le_bytes(buf));
+        }
+        let Some(Backing::System {
+            pages: max_pages, ..
+        }) = max_backing
+        else {
+            return Err(status::INVALID_STATE);
+        };
+        if slot_off.checked_add(32).is_none_or(|end| end > max_size) {
+            return Err(NvStatus(0x2c));
+        }
+        let mut lo_buf = [0u8; 4];
+        let mut max_buf = [0u8; 8];
+        let st_lo = self.os.kernel_read(sem_gpu, pages, slot_off, &mut lo_buf);
+        if st_lo != status::OK {
+            return Err(st_lo);
+        }
+        let st_max = self
+            .os
+            .kernel_read(max_gpu, max_pages, slot_off + 24, &mut max_buf);
+        if st_max != status::OK {
+            return Err(st_max);
+        }
+        let sem_val = u64::from(u32::from_le_bytes(lo_buf));
+        let mut max_sub = u64::from_le_bytes(max_buf);
+        if (max_sub & 0xffff_ffff) < sem_val {
+            max_sub = max_sub.saturating_sub(0x1_0000_0000);
+        }
+        Ok(sem_val | (max_sub & 0xffff_ffff_0000_0000))
+    }
+
+    #[inline(never)]
+    fn sem_surf_slot_write_raw(
+        &mut self,
+        client: u32,
+        handle: u32,
+        index: u64,
+        new_value: u64,
+    ) -> NvStatus {
+        let Some((sem_gpu, sem_size, sem_backing, h_max_mem, max_gpu, max_size, max_backing)) =
+            self.classes.sem_surf(client, handle).map(|sem| {
+                (
+                    sem.sem_gpu,
+                    sem.sem_size,
+                    sem.sem_backing,
+                    sem.h_max_mem,
+                    sem.max_gpu,
+                    sem.max_size,
+                    sem.max_backing,
+                )
+            })
+        else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Some(slot_off) = index.checked_mul(32) else {
+            return NvStatus(0x2c);
+        };
+        if slot_off.checked_add(32).is_none_or(|end| end > sem_size) {
+            return NvStatus(0x2c); // NV_ERR_INVALID_INDEX
+        }
+        let Backing::System { pages, .. } = sem_backing else {
+            return status::INVALID_STATE;
+        };
+        if h_max_mem == 0 {
+            let st = self
+                .os
+                .kernel_write(sem_gpu, pages, slot_off, &new_value.to_le_bytes());
+            if st != status::OK {
+                return st;
+            }
+        } else {
+            let Some(Backing::System {
+                pages: max_pages, ..
+            }) = max_backing
+            else {
+                return status::INVALID_STATE;
+            };
+            if slot_off.checked_add(32).is_none_or(|end| end > max_size) {
+                return NvStatus(0x2c);
+            }
+            let mut prev_max = [0u8; 8];
+            let st_read_max = self
+                .os
+                .kernel_read(max_gpu, max_pages, slot_off + 24, &mut prev_max);
+            if st_read_max != status::OK {
+                return st_read_max;
+            }
+            let prev_max_val = u64::from_le_bytes(prev_max);
+            let updated_max = new_value > prev_max_val;
+            if updated_max {
+                let st_max = self.os.kernel_write(
+                    max_gpu,
+                    max_pages,
+                    slot_off + 24,
+                    &new_value.to_le_bytes(),
+                );
+                if st_max != status::OK {
+                    return st_max;
                 }
-            } else if let Some(max_mem) = self.classes.memory.find(sem.client, sem.h_max_mem) {
-                if let Backing::System {
-                    pages: max_pages, ..
-                } = max_mem.backing
-                {
-                    let mut lo_buf = [0u8; 4];
-                    let mut max_buf = [0u8; 8];
-                    if self.os.kernel_read(mem.gpu, pages, slot_off, &mut lo_buf) == status::OK
-                        && self
-                            .os
-                            .kernel_read(max_mem.gpu, max_pages, slot_off + 24, &mut max_buf)
-                            == status::OK
-                    {
-                        let sem_val = u64::from(u32::from_le_bytes(lo_buf));
-                        let mut max_sub = u64::from_le_bytes(max_buf);
-                        if (max_sub & 0xffff_ffff) < sem_val {
-                            max_sub = max_sub.saturating_sub(0x1_0000_0000);
-                        }
-                        return Some(sem_val | (max_sub & 0xffff_ffff_0000_0000));
+            }
+            let st_lo =
+                self.os
+                    .kernel_write(sem_gpu, pages, slot_off, &(new_value as u32).to_le_bytes());
+            if st_lo != status::OK {
+                if updated_max {
+                    let _ = self
+                        .os
+                        .kernel_write(max_gpu, max_pages, slot_off + 24, &prev_max);
+                }
+                return st_lo;
+            }
+        }
+        status::OK
+    }
+
+    #[inline(never)]
+    fn service_sem_waiters(&mut self, client: u32, handle: u32, index: u64, initial_val: u64) {
+        let Some((sem_gpu, sem_backing)) = self
+            .classes
+            .sem_surf(client, handle)
+            .map(|s| (s.sem_gpu, s.sem_backing))
+        else {
+            return;
+        };
+        let mut cur_val = initial_val;
+        let mut failed_mask = 0u64;
+        loop {
+            let mut progressed = false;
+            let total = self.classes.sem_waiters.len();
+            for slot_idx in 0..total {
+                if slot_idx < 64 && (failed_mask & (1u64 << slot_idx)) != 0 {
+                    continue;
+                }
+                let Some(w) = self.classes.sem_waiters[slot_idx] else {
+                    continue;
+                };
+                if w.index != index {
+                    continue;
+                }
+                let is_primary = w.client == client && w.sem_surf == handle;
+                let shares_backing = is_primary
+                    || self
+                        .classes
+                        .sem_surf(w.client, w.sem_surf)
+                        .is_some_and(|other| {
+                            memory::backing_shares_resource(
+                                other.sem_gpu,
+                                other.sem_backing,
+                                sem_gpu,
+                                sem_backing,
+                            )
+                        });
+                if !shares_backing {
+                    continue;
+                }
+                let w_val = if is_primary {
+                    cur_val
+                } else {
+                    match self.sem_surf_slot_read(w.client, w.sem_surf, w.index) {
+                        Ok(v) => v,
+                        Err(_) => continue,
                     }
+                };
+                if w_val < w.wait_value {
+                    continue;
+                }
+                if !w.notified {
+                    if w.notif_handle != 0 {
+                        self.os.signal_event(w.notif_handle);
+                        let mut file_to_post = 0u64;
+                        for os_ev in self.classes.events.os.iter().flatten() {
+                            if os_ev.serial == w.notif_handle {
+                                file_to_post = os_ev.file;
+                                break;
+                            }
+                        }
+                        if file_to_post == 0 {
+                            if let Some(ev) =
+                                self.classes.events.event(w.client, w.notif_handle as u32)
+                            {
+                                for os_ev in self.classes.events.os.iter().flatten() {
+                                    if os_ev.serial == ev.record {
+                                        file_to_post = os_ev.file;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if file_to_post != 0 {
+                            self.os.post_os_event_file(file_to_post);
+                        }
+                    }
+                    if let Some(slot) = self.classes.sem_waiters[slot_idx].as_mut() {
+                        slot.notified = true;
+                    }
+                }
+                if w.new_value > w_val {
+                    let wst =
+                        self.sem_surf_slot_write_raw(w.client, w.sem_surf, w.index, w.new_value);
+                    if wst != status::OK {
+                        if slot_idx < 64 {
+                            failed_mask |= 1u64 << slot_idx;
+                        }
+                        continue;
+                    }
+                    if let Some(entry) = self.classes.sem_surf_mut(w.client, w.sem_surf) {
+                        if w.new_value > entry.current_value {
+                            entry.current_value = w.new_value;
+                        }
+                        if w.new_value > entry.max_submitted_value {
+                            entry.max_submitted_value = w.new_value;
+                        }
+                    }
+                    if is_primary {
+                        cur_val = w.new_value;
+                    }
+                }
+                self.classes.sem_waiters[slot_idx] = None;
+                progressed = true;
+                break;
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    /// `_semsurfEventCallback`: services pending semaphore-surface waiters after GPU completion
+    /// on `gpu_id` (or all GPUs when `gpu_id == 0`) without requiring a subsequent CPU RM call.
+    #[inline(never)]
+    pub fn semsurf_event_callback(&mut self, gpu_id: u32, _slot_mask: u32) {
+        let total = self.classes.sem_waiters.len();
+        for idx in 0..total {
+            let Some(w) = self.classes.sem_waiters[idx] else {
+                continue;
+            };
+            let matches_gpu = gpu_id == 0
+                || self
+                    .classes
+                    .sem_surf(w.client, w.sem_surf)
+                    .is_some_and(|s| s.sem_gpu == gpu_id)
+                || self.classes.sem_chan_binds.iter().flatten().any(|b| {
+                    b.client == w.client
+                        && b.sem_surf == w.sem_surf
+                        && self
+                            .classes
+                            .find(b.client, b.channel)
+                            .is_some_and(|c| c.gpu_id == gpu_id)
+                });
+            if !matches_gpu {
+                continue;
+            }
+            if let Ok(cur_val) = self.sem_surf_slot_read(w.client, w.sem_surf, w.index) {
+                if let Some(entry) = self.classes.sem_surf_mut(w.client, w.sem_surf) {
+                    if cur_val > entry.current_value {
+                        entry.current_value = cur_val;
+                    }
+                }
+                if cur_val >= w.wait_value {
+                    self.service_sem_waiters(w.client, w.sem_surf, w.index, cur_val);
                 }
             }
         }
-        Some(sem.current_value)
     }
 
     #[inline(never)]
@@ -6136,15 +6895,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         index: u64,
         new_value: u64,
     ) -> NvStatus {
-        let Some(sem) = self.classes.sem_surf(client, handle).copied() else {
-            return status::OBJECT_NOT_FOUND;
+        let cur_val = match self.sem_surf_slot_read(client, handle, index) {
+            Ok(v) => v,
+            Err(st) => return st,
         };
-        let Some(mem) = self.classes.memory.find(sem.client, sem.h_sem_mem) else {
-            return status::OBJECT_NOT_FOUND;
-        };
-        let slot_off = index.saturating_mul(32);
-        if slot_off.saturating_add(32) > mem.size {
-            return NvStatus(0x2c); // NV_ERR_INVALID_INDEX
+        if new_value < cur_val {
+            return status::INVALID_ARGUMENT;
+        }
+        let st = self.sem_surf_slot_write_raw(client, handle, index, new_value);
+        if st != status::OK {
+            return st;
         }
         if let Some(entry) = self.classes.sem_surf_mut(client, handle) {
             if new_value > entry.current_value {
@@ -6154,33 +6914,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 entry.max_submitted_value = new_value;
             }
         }
-        if let Backing::System { pages, .. } = mem.backing {
-            if sem.h_max_mem == 0 {
-                let _ = self
-                    .os
-                    .kernel_write(mem.gpu, pages, slot_off, &new_value.to_le_bytes());
-            } else {
-                if let Some(max_mem) = self.classes.memory.find(sem.client, sem.h_max_mem) {
-                    if let Backing::System {
-                        pages: max_pages, ..
-                    } = max_mem.backing
-                    {
-                        let _ = self.os.kernel_write(
-                            max_mem.gpu,
-                            max_pages,
-                            slot_off + 24,
-                            &new_value.to_le_bytes(),
-                        );
-                    }
-                }
-                let _ = self.os.kernel_write(
-                    mem.gpu,
-                    pages,
-                    slot_off,
-                    &(new_value as u32).to_le_bytes(),
-                );
-            }
-        }
+        self.service_sem_waiters(client, handle, index, new_value);
         status::OK
     }
 
@@ -6200,13 +6934,102 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::OBJECT_NOT_FOUND;
         }
         match cmd {
-            ctrl_ext10::CMD_CLS_00DA_0002 | ctrl_ext10::CMD_CLS_00DA_0006 => {
+            ctrl_ext10::CMD_CLS_00DA_0002 => {
                 if params.len() < 40 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                let num_indices = get(params, 4);
+                let h_channel = get(params, 0);
+                let num_indices = get(params, 4) as usize;
+                if !self.classes.is_channel(object.client, h_channel) {
+                    return status::INVALID_OBJECT_HANDLE;
+                }
                 if num_indices > 8 {
-                    return NvStatus(0x3b); // NV_ERR_INVALID_PARAMETER
+                    return status::INVALID_PARAMETER;
+                }
+                let mut indices = [0u32; 8];
+                let mut i = 0usize;
+                while i < num_indices {
+                    indices[i] = get(params, 8 + i * 4);
+                    i += 1;
+                }
+                if let Some(existing) = self.classes.sem_chan_binds.iter_mut().flatten().find(|b| {
+                    b.client == object.client
+                        && b.sem_surf == object.handle
+                        && b.channel == h_channel
+                }) {
+                    for &idx in &indices[..num_indices] {
+                        let cur_n = usize::from(existing.num_indices);
+                        if !existing.notify_indices[..cur_n].contains(&idx) && cur_n < 8 {
+                            existing.notify_indices[cur_n] = idx;
+                            existing.num_indices += 1;
+                        }
+                    }
+                    return status::OK;
+                }
+                let Some(slot) = self.classes.sem_chan_binds.ensure_slot() else {
+                    return status::INSUFFICIENT_RESOURCES;
+                };
+                *slot = Some(SemaphoreChannelBinding {
+                    client: object.client,
+                    sem_surf: object.handle,
+                    channel: h_channel,
+                    num_indices: num_indices as u8,
+                    notify_indices: indices,
+                });
+                status::OK
+            }
+            ctrl_ext10::CMD_CLS_00DA_0006 => {
+                if params.len() < 40 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let h_channel = get(params, 0);
+                let num_indices = get(params, 4) as usize;
+                if !self.classes.is_channel(object.client, h_channel) {
+                    return status::INVALID_OBJECT_HANDLE;
+                }
+                if num_indices > 8 {
+                    return status::INVALID_PARAMETER;
+                }
+                let mut found_idx = None;
+                for (i, slot) in self.classes.sem_chan_binds.iter().enumerate() {
+                    if slot.as_ref().is_some_and(|b| {
+                        b.client == object.client
+                            && b.sem_surf == object.handle
+                            && b.channel == h_channel
+                    }) {
+                        found_idx = Some(i);
+                        break;
+                    }
+                }
+                let Some(bind_idx) = found_idx else {
+                    return status::OBJECT_NOT_FOUND;
+                };
+                if num_indices == 0 {
+                    self.classes.sem_chan_binds[bind_idx] = None;
+                    return status::OK;
+                }
+                let Some(b) = self.classes.sem_chan_binds[bind_idx].as_mut() else {
+                    return status::OBJECT_NOT_FOUND;
+                };
+                let mut k = 0usize;
+                while k < num_indices {
+                    let target_notify = get(params, 8 + k * 4);
+                    let mut n = usize::from(b.num_indices);
+                    let mut pos = 0usize;
+                    while pos < n {
+                        if b.notify_indices[pos] == target_notify {
+                            b.notify_indices[pos] = b.notify_indices[n - 1];
+                            b.notify_indices[n - 1] = 0;
+                            n -= 1;
+                            b.num_indices = n as u8;
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                    k += 1;
+                }
+                if b.num_indices == 0 {
+                    self.classes.sem_chan_binds[bind_idx] = None;
                 }
                 status::OK
             }
@@ -6221,9 +7044,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 if new_value != 0 && new_value <= wait_value {
                     return status::INVALID_STATE;
                 }
-                let Some(cur_val) = self.sem_surf_slot_read(object.client, object.handle, index)
-                else {
-                    return NvStatus(0x2c); // NV_ERR_INVALID_INDEX
+                let cur_val = match self.sem_surf_slot_read(object.client, object.handle, index) {
+                    Ok(v) => v,
+                    Err(st) => return st,
                 };
                 if cur_val >= wait_value {
                     if new_value > cur_val {
@@ -6243,6 +7066,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
                 }
+                let Some(slot) = self.classes.sem_waiters.ensure_slot() else {
+                    return status::INSUFFICIENT_RESOURCES;
+                };
+                *slot = Some(SemaphoreWaiter {
+                    client: object.client,
+                    sem_surf: object.handle,
+                    index,
+                    wait_value,
+                    new_value,
+                    notif_handle,
+                    notified: false,
+                });
                 if let Some(entry) = self.classes.sem_surf_mut(object.client, object.handle) {
                     if wait_value > entry.max_submitted_value {
                         entry.max_submitted_value = wait_value;
@@ -6261,6 +7096,25 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext10::CMD_CLS_00DA_0005 => {
                 if params.len() < 24 {
                     return status::INVALID_PARAM_STRUCT;
+                }
+                let index = u64::from_le_bytes(params[0..8].try_into().unwrap());
+                let wait_value = u64::from_le_bytes(params[8..16].try_into().unwrap());
+                let notif_handle = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let vst = self.sem_surf_validate_slot(object.client, object.handle, index);
+                if vst != status::OK {
+                    return vst;
+                }
+                for slot in self.classes.sem_waiters.iter_mut() {
+                    if slot.is_some_and(|w| {
+                        w.client == object.client
+                            && w.sem_surf == object.handle
+                            && w.index == index
+                            && w.wait_value == wait_value
+                            && w.notif_handle == notif_handle
+                    }) {
+                        *slot = None;
+                        break;
+                    }
                 }
                 status::OK
             }
@@ -6294,15 +7148,45 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if self.classes.sem_surf(object.client, h_sem_surf).is_none() {
             return status::INVALID_ARGUMENT;
         }
-        if self
-            .classes
-            .memory
-            .find(object.client, h_notif_mem)
-            .is_none()
-        {
+        let Some(notif_mem) = self.classes.memory.find(object.client, h_notif_mem) else {
             return status::OBJECT_NOT_FOUND;
+        };
+        let Backing::System {
+            pages: notif_pages, ..
+        } = notif_mem.backing
+        else {
+            return status::INVALID_ARGUMENT;
+        };
+        if notif_offset
+            .checked_add(4)
+            .is_none_or(|end| end > notif_mem.size)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        // Validate notification memory is writable via kernel_write without clobbering existing contents.
+        let mut notif_probe = [0u8; 4];
+        if self
+            .os
+            .kernel_read(notif_mem.gpu, notif_pages, notif_offset, &mut notif_probe)
+            != status::OK
+            || self
+                .os
+                .kernel_write(notif_mem.gpu, notif_pages, notif_offset, &notif_probe)
+                != status::OK
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        if !self.classes.mem_mappers.reserve_extra(1) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let dup_st =
+            self.classes
+                .dup_sem_surf(object.client, h_sem_surf, object.client, object.handle);
+        if dup_st != status::OK {
+            return dup_st;
         }
         let Some(slot) = self.classes.mem_mappers.ensure_slot() else {
+            self.classes.remove(object.client, object.handle);
             return status::INSUFFICIENT_RESOURCES;
         };
         *slot = Some(MemoryMapperEntry {
@@ -6316,30 +7200,72 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             h_notif_mem,
             notif_offset,
             b_error: false,
+            pending_error: None,
             next_seq: 1,
         });
         let st = self.child(object, Kind::MemoryMapper);
         if st != status::OK {
+            let sem_info = self
+                .classes
+                .sem_surf(object.client, object.handle)
+                .map(|s| {
+                    (
+                        s.sem_gpu,
+                        s.sem_size,
+                        s.sem_backing,
+                        s.max_gpu,
+                        s.max_size,
+                        s.max_backing,
+                    )
+                });
             self.classes.remove(object.client, object.handle);
+            if let Some((sg, ss, sb, mg, ms, mb)) = sem_info {
+                self.unpin_and_release_backing(sg, ss, sb);
+                if let Some(max_b) = mb {
+                    self.unpin_and_release_backing(mg, ms, max_b);
+                }
+            }
         }
         st
     }
 
     #[inline(never)]
-    fn memory_mapper_set_error(&mut self, mapper: MemoryMapperEntry, err: NvStatus) {
+    fn write_mapper_notif(&mut self, mapper: MemoryMapperEntry, err: NvStatus) -> NvStatus {
+        let Some(mem) = self.classes.memory.find(mapper.client, mapper.h_notif_mem) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Backing::System { pages, .. } = mem.backing else {
+            return status::INVALID_ARGUMENT;
+        };
+        if mapper
+            .notif_offset
+            .checked_add(4)
+            .is_none_or(|end| end > mem.size)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        self.os
+            .kernel_write(mem.gpu, pages, mapper.notif_offset, &err.0.to_le_bytes())
+    }
+
+    #[inline(never)]
+    fn memory_mapper_set_error(&mut self, mapper: MemoryMapperEntry, err: NvStatus) -> NvStatus {
         if mapper.b_error {
-            return;
+            return status::OK;
         }
         if let Some(m) = self.classes.mem_mapper_mut(mapper.client, mapper.handle) {
             m.b_error = true;
+            m.pending_error = Some(err);
         }
-        if let Some(mem) = self.classes.memory.find(mapper.client, mapper.h_notif_mem) {
-            if let Backing::System { pages, .. } = mem.backing {
-                let _ =
-                    self.os
-                        .kernel_write(mem.gpu, pages, mapper.notif_offset, &err.0.to_le_bytes());
+        self.classes
+            .purge_mem_mapper_ops(mapper.client, mapper.handle);
+        let st = self.write_mapper_notif(mapper, err);
+        if st == status::OK {
+            if let Some(m) = self.classes.mem_mapper_mut(mapper.client, mapper.handle) {
+                m.pending_error = None;
             }
         }
+        st
     }
 
     fn turing_plus_gpu(&mut self, gpu_id: u32) -> bool {
@@ -6350,17 +7276,368 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     fn sem_surf_validate_slot(&self, client: u32, handle: u32, index: u64) -> NvStatus {
-        let Some(sem) = self.classes.sem_surf(client, handle) else {
+        let Some(sem_size) = self.classes.sem_surf(client, handle).map(|s| s.sem_size) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Some(mem) = self.classes.memory.find(sem.client, sem.h_sem_mem) else {
-            return status::OBJECT_NOT_FOUND;
+        let Some(slot_off) = index.checked_mul(32) else {
+            return NvStatus(0x2c);
         };
-        let slot_off = index.saturating_mul(32);
-        if slot_off.saturating_add(32) > mem.size {
+        if slot_off.checked_add(32).is_none_or(|end| end > sem_size) {
             return NvStatus(0x2c); // NV_ERR_INVALID_INDEX
         }
         status::OK
+    }
+
+    #[inline(never)]
+    fn unpin_and_release_backing(&mut self, gpu: u32, size: u64, backing: Backing) {
+        self.classes.memory.unpin_export(gpu, backing);
+        if !self.classes.memory.has_backing_ref(gpu, backing) {
+            self.classes.memory.release_video_scatter(backing);
+            let tmp = memory::Object {
+                client: 0,
+                handle: 0,
+                gpu,
+                size,
+                backing,
+                p2p: 0,
+                duped: false,
+            };
+            memory::release(&tmp, self.os);
+        }
+    }
+
+    #[inline(never)]
+    fn count_mapper_splits(
+        &self,
+        client: u32,
+        h_virt: u32,
+        space_pdb: u64,
+        va: u64,
+        len: u64,
+    ) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let end = va.saturating_add(len);
+        self.classes
+            .mapper_live_maps
+            .iter()
+            .flatten()
+            .filter(|r| {
+                !r.pending_cleanup
+                    && r.client == client
+                    && r.h_virt == h_virt
+                    && r.space_pdb == space_pdb
+                    && r.size != 0
+                    && r.va < va
+                    && r.va.saturating_add(r.size) > end
+            })
+            .count()
+    }
+
+    #[inline(never)]
+    fn reserve_mapper_slots_and_pins(&mut self, slots: usize, pins: usize) -> bool {
+        if !self.classes.mapper_live_maps.reserve_extra(slots) {
+            return false;
+        }
+        if !self.classes.memory.reserve_export_pins(pins) {
+            return false;
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn retire_mapper_live_range(
+        &mut self,
+        client: u32,
+        h_virt: u32,
+        space_pdb: u64,
+        va: u64,
+        len: u64,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let end = va.saturating_add(len);
+        let total = self.classes.mapper_live_maps.len();
+        for idx in 0..total {
+            let Some(r) = self.classes.mapper_live_maps[idx] else {
+                continue;
+            };
+            if r.pending_cleanup
+                || r.client != client
+                || r.h_virt != h_virt
+                || r.space_pdb != space_pdb
+                || r.size == 0
+            {
+                continue;
+            }
+            let r_end = r.va.saturating_add(r.size);
+            if r_end <= va || r.va >= end {
+                continue;
+            }
+            if r.va >= va && r_end <= end {
+                self.classes.mapper_live_maps[idx] = None;
+                self.unpin_and_release_backing(r.phys_gpu, r.phys_size, r.phys_backing);
+            } else if r.va >= va {
+                let delta = end - r.va;
+                self.classes.mapper_live_maps[idx] = Some(MapperLiveRange {
+                    va: end,
+                    size: r_end - end,
+                    phys_off_aligned: r.phys_off_aligned.saturating_add(delta),
+                    ..r
+                });
+            } else if r_end <= end {
+                self.classes.mapper_live_maps[idx] = Some(MapperLiveRange {
+                    size: va - r.va,
+                    ..r
+                });
+            } else {
+                // Split existing range into [r.va, va) and [end, r_end); caller pre-reserved
+                // both the extra slot and pin before modifying PTEs.
+                self.classes.mapper_live_maps[idx] = Some(MapperLiveRange {
+                    size: va - r.va,
+                    ..r
+                });
+                let delta = end - r.va;
+                if self.classes.memory.pin_export(r.phys_gpu, r.phys_backing) {
+                    if let Some(slot) = self.classes.mapper_live_maps.ensure_slot() {
+                        *slot = Some(MapperLiveRange {
+                            va: end,
+                            size: r_end - end,
+                            phys_off_aligned: r.phys_off_aligned.saturating_add(delta),
+                            ..r
+                        });
+                    } else {
+                        self.classes.memory.unpin_export(r.phys_gpu, r.phys_backing);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn unmap_range_for_pdb(&mut self, gpu_id: u32, space_pdb: u64, va: u64, len: u64) -> NvStatus {
+        if len == 0 {
+            return status::OK;
+        }
+        if space_pdb != 0 {
+            self.engine.unmap_space(gpu_id, space_pdb, va, len)
+        } else {
+            self.engine.unmap_default_vram_checked(gpu_id, va, len)
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_mapper_cleanup(
+        &mut self,
+        gpu_id: u32,
+        space_pdb: u64,
+        va: u64,
+        size: u64,
+        phys_gpu: u32,
+        phys_size: u64,
+        phys_backing: Backing,
+    ) -> bool {
+        if let Some(slot) = self.classes.mapper_live_maps.ensure_slot() {
+            *slot = Some(MapperLiveRange {
+                client: 0,
+                h_virt: 0,
+                gpu_id,
+                space_pdb,
+                va,
+                size,
+                phys_gpu,
+                phys_size,
+                phys_backing,
+                phys_off_aligned: 0,
+                pte_kind: 0,
+                read_only: false,
+                volatile: false,
+                pending_cleanup: true,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    pub fn drain_pending_unmap_cleanups(&mut self) {
+        let total = self.classes.mapper_live_maps.len();
+        for idx in 0..total {
+            let Some(r) = self.classes.mapper_live_maps[idx] else {
+                continue;
+            };
+            if !r.pending_cleanup {
+                continue;
+            }
+            let st = self.unmap_range_for_pdb(r.gpu_id, r.space_pdb, r.va, r.size);
+            if st == status::OK || !self.engine.address_space_active(r.gpu_id) {
+                self.classes.mapper_live_maps[idx] = None;
+                self.unpin_and_release_backing(r.phys_gpu, r.phys_size, r.phys_backing);
+            }
+        }
+        let dtotal = self.classes.dma_maps.len();
+        for idx in 0..dtotal {
+            let Some(rec) = self.classes.dma_maps[idx] else {
+                continue;
+            };
+            if !rec.pending_cleanup {
+                continue;
+            }
+            let st = self.unmap_range_for_pdb(rec.gpu, rec.space_pdb, rec.va, rec.size);
+            if st == status::OK || !self.engine.address_space_active(rec.gpu) {
+                self.classes.dma_maps[idx] = None;
+                if let Some(b) = rec.phys_backing {
+                    self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn restore_mapper_live_range(
+        &mut self,
+        r: MapperLiveRange,
+        ov_start: u64,
+        ov_end: u64,
+    ) -> NvStatus {
+        let len = ov_end.saturating_sub(ov_start);
+        if len == 0 {
+            return status::OK;
+        }
+        let rel_off = r.phys_off_aligned.saturating_add(ov_start - r.va);
+        match r.phys_backing {
+            Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
+                self.engine.map_space_sysmem_with_flags(
+                    r.gpu_id,
+                    r.space_pdb,
+                    ov_start,
+                    pages,
+                    rel_off / 0x1000,
+                    len.div_ceil(0x1000),
+                    r.pte_kind,
+                    r.read_only,
+                    r.volatile,
+                )
+            }
+            Backing::Video {
+                offset,
+                scatter_id: 0,
+                ..
+            } => self.engine.map_space_vram_with_flags(
+                r.gpu_id,
+                r.space_pdb,
+                ov_start,
+                offset.saturating_add(rel_off),
+                len,
+                r.pte_kind,
+                r.read_only,
+                r.volatile,
+            ),
+            Backing::Video { .. } => {
+                let tmp = memory::Object {
+                    client: 0,
+                    handle: 0,
+                    gpu: r.phys_gpu,
+                    size: r.phys_size,
+                    backing: r.phys_backing,
+                    p2p: 0,
+                    duped: false,
+                };
+                let engine = &mut *self.engine;
+                match self.classes.memory.visit_video_range(
+                    &tmp,
+                    rel_off,
+                    len,
+                    |cur, phys, chunk| {
+                        let dst_va = ov_start.checked_add(cur).ok_or(status::NO_MEMORY)?;
+                        let st = engine.map_space_vram_with_flags(
+                            r.gpu_id,
+                            r.space_pdb,
+                            dst_va,
+                            phys,
+                            chunk,
+                            r.pte_kind,
+                            r.read_only,
+                            r.volatile,
+                        );
+                        if st == status::OK {
+                            Ok(())
+                        } else {
+                            Err(st)
+                        }
+                    },
+                ) {
+                    Ok(()) => status::OK,
+                    Err(st) => st,
+                }
+            }
+            _ => status::INVALID_ARGUMENT,
+        }
+    }
+
+    #[inline(never)]
+    fn rollback_scatter_map_prefix(
+        &mut self,
+        client: u32,
+        h_virt: u32,
+        gpu_id: u32,
+        space_pdb: u64,
+        va: u64,
+        mapped_bytes: u64,
+    ) -> bool {
+        let end_m = va.saturating_add(mapped_bytes);
+        let mut cursor = va;
+        while cursor < end_m {
+            let mut next_range: Option<MapperLiveRange> = None;
+            for r in self.classes.mapper_live_maps.iter().flatten() {
+                if r.pending_cleanup
+                    || r.client != client
+                    || r.h_virt != h_virt
+                    || r.space_pdb != space_pdb
+                    || r.size == 0
+                {
+                    continue;
+                }
+                let r_end = r.va.saturating_add(r.size);
+                if r_end <= cursor || r.va >= end_m {
+                    continue;
+                }
+                if next_range.is_none_or(|b| r.va < b.va) {
+                    next_range = Some(*r);
+                }
+            }
+            let Some(r) = next_range else {
+                if self.unmap_range_for_pdb(gpu_id, space_pdb, cursor, end_m - cursor) != status::OK
+                {
+                    return false;
+                }
+                break;
+            };
+            if r.va > cursor {
+                let gap_end = r.va.min(end_m);
+                if self.unmap_range_for_pdb(gpu_id, space_pdb, cursor, gap_end - cursor)
+                    != status::OK
+                {
+                    return false;
+                }
+                cursor = gap_end;
+            }
+            if cursor < end_m {
+                let ov_start = cursor.max(r.va);
+                let ov_end = end_m.min(r.va.saturating_add(r.size));
+                if ov_end > ov_start
+                    && self.restore_mapper_live_range(r, ov_start, ov_end) != status::OK
+                {
+                    return false;
+                }
+                cursor = ov_end;
+            }
+        }
+        true
     }
 
     #[inline(never)]
@@ -6379,8 +7656,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         };
         let Backing::Virtual {
             space,
-            range,
+            range: Some(virt_range),
             pte_kind: virt_kind,
+            page_size: virt_page_size,
         } = virt_mem.backing
         else {
             return status::INVALID_ARGUMENT;
@@ -6388,20 +7666,80 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if virt_mem.gpu != mapper.gpu_id {
             return status::INVALID_ARGUMENT;
         }
-        let space_pdb = self
-            .classes
-            .resolve_space_pdb(client, space, mapper.device, h_virt);
+        let virt_page = virt_page_size.max(0x1000);
+        let page_mask = virt_page - 1;
+        if (virt_off & page_mask) != 0 || (phys_off & page_mask) != 0 || (size & page_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let space_pdb =
+            match self
+                .classes
+                .resolve_space_page_dir(client, space, mapper.device, h_virt)
+            {
+                Some(dir) if dir.sysmem => return status::NOT_SUPPORTED,
+                Some(dir) => dir.address,
+                None => 0,
+            };
         let pte_adjust = phys_off & 0xfff;
         let phys_off_aligned = phys_off & !0xfff;
-        let va = range.map_or(0, |r| r.base).wrapping_add(virt_off) & !0xfff;
+        let Some(raw_va) = virt_range.base.checked_add(virt_off) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let va = raw_va & !0xfff;
         let Some(phys_mem) = self.classes.memory.find(client, h_phys) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let avail = phys_mem.size.saturating_sub(phys_off);
-        let req_len = if size != 0 { size.min(avail) } else { avail };
-        let map_len = req_len.saturating_add(pte_adjust);
+        if matches!(phys_mem.backing, Backing::Video { .. }) && phys_mem.gpu != mapper.gpu_id {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(avail) = phys_mem.size.checked_sub(phys_off) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let req_len = if size != 0 {
+            if size > avail {
+                return status::INVALID_ARGUMENT;
+            }
+            size
+        } else {
+            avail
+        };
+        if (req_len & page_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(map_len) = req_len.checked_add(pte_adjust) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(map_len_aligned) = map_len.div_ceil(0x1000).checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if map_len_aligned != 0 {
+            let Some(va_end) = va.checked_add(map_len_aligned - 1) else {
+                return status::INVALID_ARGUMENT;
+            };
+            if va < virt_range.base || va_end > virt_range.last {
+                return status::INVALID_ARGUMENT;
+            }
+        } else if raw_va < virt_range.base || raw_va > virt_range.last {
+            return status::INVALID_ARGUMENT;
+        }
+        if map_len_aligned != 0 {
+            let split_count =
+                self.count_mapper_splits(client, h_virt, space_pdb, va, map_len_aligned);
+            // Reserve 1 slot for the new mapping (or cleanup record) + `split_count` slots/pins
+            // before taking any backing pin or writing PTEs.
+            if !self.reserve_mapper_slots_and_pins(1 + split_count, 1 + split_count) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            if !self
+                .classes
+                .memory
+                .pin_export(phys_mem.gpu, phys_mem.backing)
+            {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
         let turing_plus = self.turing_plus_gpu(mapper.gpu_id);
-        match phys_mem.backing {
+        let (map_st, mapped_kind, mapped_ro, mapped_vol) = match phys_mem.backing {
             Backing::System {
                 pages,
                 gpu_cacheable,
@@ -6416,9 +7754,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     0,
                     virt_kind,
                 ) else {
+                    if map_len_aligned != 0 {
+                        self.unpin_and_release_backing(
+                            phys_mem.gpu,
+                            phys_mem.size,
+                            phys_mem.backing,
+                        );
+                    }
                     return status::INVALID_ARGUMENT;
                 };
-                self.engine.map_space_sysmem_with_flags(
+                let st = self.engine.map_space_sysmem_with_flags(
                     mapper.gpu_id,
                     space_pdb,
                     va,
@@ -6428,7 +7773,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind,
                     read_only,
                     volatile,
-                )
+                );
+                (st, pte_kind, read_only, volatile)
             }
             Backing::UserPages { pages, .. } => {
                 let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
@@ -6440,9 +7786,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     0,
                     virt_kind,
                 ) else {
+                    if map_len_aligned != 0 {
+                        self.unpin_and_release_backing(
+                            phys_mem.gpu,
+                            phys_mem.size,
+                            phys_mem.backing,
+                        );
+                    }
                     return status::INVALID_ARGUMENT;
                 };
-                self.engine.map_space_sysmem_with_flags(
+                let st = self.engine.map_space_sysmem_with_flags(
                     mapper.gpu_id,
                     space_pdb,
                     va,
@@ -6452,10 +7805,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind,
                     read_only,
                     volatile,
-                )
+                );
+                (st, pte_kind, read_only, volatile)
             }
             Backing::Video {
-                offset, pte_kind, ..
+                offset,
+                pte_kind,
+                scatter_id,
+                ..
             } => {
                 let Ok((resolved_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
                     turing_plus,
@@ -6466,21 +7823,184 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind,
                     virt_kind,
                 ) else {
+                    if map_len_aligned != 0 {
+                        self.unpin_and_release_backing(
+                            phys_mem.gpu,
+                            phys_mem.size,
+                            phys_mem.backing,
+                        );
+                    }
                     return status::INVALID_ARGUMENT;
                 };
-                self.engine.map_space_vram_with_flags(
-                    mapper.gpu_id,
+                if scatter_id == 0 {
+                    let Some(phys_base) = offset.checked_add(phys_off_aligned) else {
+                        if map_len_aligned != 0 {
+                            self.unpin_and_release_backing(
+                                phys_mem.gpu,
+                                phys_mem.size,
+                                phys_mem.backing,
+                            );
+                        }
+                        return status::INVALID_ARGUMENT;
+                    };
+                    let st = self.engine.map_space_vram_with_flags(
+                        mapper.gpu_id,
+                        space_pdb,
+                        va,
+                        phys_base,
+                        map_len,
+                        resolved_kind,
+                        read_only,
+                        volatile,
+                    );
+                    (st, resolved_kind, read_only, volatile)
+                } else {
+                    if let Err(st) = self.classes.memory.visit_video_range(
+                        &phys_mem,
+                        phys_off_aligned,
+                        map_len_aligned,
+                        |cur, phys, chunk| {
+                            if (cur & 0xfff) != 0 || (phys & 0xfff) != 0 || (chunk & 0xfff) != 0 {
+                                Err(status::INVALID_ARGUMENT)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    ) {
+                        if map_len_aligned != 0 {
+                            self.unpin_and_release_backing(
+                                phys_mem.gpu,
+                                phys_mem.size,
+                                phys_mem.backing,
+                            );
+                        }
+                        return st;
+                    }
+                    let prep_st = self.engine.prepare_space_map(
+                        mapper.gpu_id,
+                        space_pdb,
+                        va,
+                        map_len_aligned,
+                    );
+                    if prep_st != status::OK {
+                        if map_len_aligned != 0 {
+                            self.unpin_and_release_backing(
+                                phys_mem.gpu,
+                                phys_mem.size,
+                                phys_mem.backing,
+                            );
+                        }
+                        return prep_st;
+                    }
+                    let mut mapped_bytes = 0u64;
+                    let engine = &mut *self.engine;
+                    let res = self.classes.memory.visit_video_range(
+                        &phys_mem,
+                        phys_off_aligned,
+                        map_len_aligned,
+                        |cur, phys, chunk| {
+                            let dst_va = va.checked_add(cur).ok_or(status::NO_MEMORY)?;
+                            let seg_len = chunk.min(map_len.saturating_sub(cur));
+                            let st = engine.map_space_vram_with_flags(
+                                mapper.gpu_id,
+                                space_pdb,
+                                dst_va,
+                                phys,
+                                seg_len,
+                                resolved_kind,
+                                read_only,
+                                volatile,
+                            );
+                            if st == status::OK {
+                                mapped_bytes = mapped_bytes.saturating_add(chunk);
+                                Ok(())
+                            } else {
+                                Err(st)
+                            }
+                        },
+                    );
+                    match res {
+                        Ok(()) => (status::OK, resolved_kind, read_only, volatile),
+                        Err(st) => {
+                            let mut retained_recovery = self.engine.last_map_unconfirmed();
+                            if mapped_bytes > 0 {
+                                let rolled_back = self.rollback_scatter_map_prefix(
+                                    client,
+                                    h_virt,
+                                    mapper.gpu_id,
+                                    space_pdb,
+                                    va,
+                                    mapped_bytes,
+                                );
+                                if !rolled_back {
+                                    retained_recovery = true;
+                                }
+                            }
+                            if retained_recovery && map_len_aligned != 0 {
+                                let rec_span = mapped_bytes.max(0x1000).min(map_len_aligned);
+                                let _ = self.record_pending_mapper_cleanup(
+                                    mapper.gpu_id,
+                                    space_pdb,
+                                    va,
+                                    rec_span,
+                                    phys_mem.gpu,
+                                    phys_mem.size,
+                                    phys_mem.backing,
+                                );
+                                return st;
+                            }
+                            (st, resolved_kind, read_only, volatile)
+                        }
+                    }
+                }
+            }
+            _ => {
+                if map_len_aligned != 0 {
+                    self.unpin_and_release_backing(phys_mem.gpu, phys_mem.size, phys_mem.backing);
+                }
+                return status::INVALID_ARGUMENT;
+            }
+        };
+        if map_st != status::OK {
+            if map_len_aligned != 0 {
+                if self.engine.last_map_unconfirmed() {
+                    let _ = self.record_pending_mapper_cleanup(
+                        mapper.gpu_id,
+                        space_pdb,
+                        va,
+                        map_len_aligned,
+                        phys_mem.gpu,
+                        phys_mem.size,
+                        phys_mem.backing,
+                    );
+                } else {
+                    self.unpin_and_release_backing(phys_mem.gpu, phys_mem.size, phys_mem.backing);
+                }
+            }
+            return map_st;
+        }
+        if map_len_aligned != 0 {
+            self.retire_mapper_live_range(client, h_virt, space_pdb, va, map_len_aligned);
+            if let Some(slot) = self.classes.mapper_live_maps.ensure_slot() {
+                *slot = Some(MapperLiveRange {
+                    client,
+                    h_virt,
+                    gpu_id: mapper.gpu_id,
                     space_pdb,
                     va,
-                    offset.saturating_add(phys_off_aligned),
-                    map_len,
-                    resolved_kind,
-                    read_only,
-                    volatile,
-                )
+                    size: map_len_aligned,
+                    phys_gpu: phys_mem.gpu,
+                    phys_size: phys_mem.size,
+                    phys_backing: phys_mem.backing,
+                    phys_off_aligned,
+                    pte_kind: mapped_kind,
+                    read_only: mapped_ro,
+                    volatile: mapped_vol,
+                    pending_cleanup: false,
+                });
             }
-            _ => status::INVALID_ARGUMENT,
         }
+        status::OK
     }
 
     #[inline(never)]
@@ -6496,24 +8016,129 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(virt_mem) = self.classes.memory.find(client, h_virt) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Backing::Virtual { space, range, .. } = virt_mem.backing else {
+        let Backing::Virtual {
+            space,
+            range: Some(virt_range),
+            page_size: virt_page_size,
+            ..
+        } = virt_mem.backing
+        else {
             return status::INVALID_ARGUMENT;
         };
         if virt_mem.gpu != mapper.gpu_id {
             return status::INVALID_ARGUMENT;
         }
-        let space_pdb = self
-            .classes
-            .resolve_space_pdb(client, space, mapper.device, h_virt);
-        let va = range.map_or(0, |r| r.base).wrapping_add(virt_off) & !0xfff;
-        let avail = virt_mem.size.saturating_sub(virt_off);
-        let unmap_len = if size != 0 { size } else { avail };
-        if space_pdb != 0 && unmap_len != 0 {
-            self.engine
-                .unmap_space(mapper.gpu_id, space_pdb, va, unmap_len)
-        } else {
-            status::OK
+        let virt_page = virt_page_size.max(0x1000);
+        let page_mask = virt_page - 1;
+        if (virt_off & page_mask) != 0 || (size & page_mask) != 0 {
+            return status::INVALID_ARGUMENT;
         }
+        let space_pdb =
+            match self
+                .classes
+                .resolve_space_page_dir(client, space, mapper.device, h_virt)
+            {
+                Some(dir) if dir.sysmem => return status::NOT_SUPPORTED,
+                Some(dir) => dir.address,
+                None => 0,
+            };
+        let Some(raw_va) = virt_range.base.checked_add(virt_off) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if raw_va > virt_range.last {
+            return status::INVALID_ARGUMENT;
+        }
+        let va = raw_va & !0xfff;
+        let intra = raw_va & 0xfff;
+        let Some(avail) = virt_mem.size.checked_sub(virt_off) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let unmap_len_aligned = if size != 0 {
+            if size > avail {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(span) = size.checked_add(intra) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let Some(aligned) = span.div_ceil(0x1000).checked_mul(0x1000) else {
+                return status::INVALID_ARGUMENT;
+            };
+            aligned
+        } else {
+            if (avail & page_mask) != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            avail
+                .saturating_add(intra)
+                .div_ceil(0x1000)
+                .saturating_mul(0x1000)
+        };
+        if unmap_len_aligned != 0 {
+            let Some(va_end) = va.checked_add(unmap_len_aligned - 1) else {
+                return status::INVALID_ARGUMENT;
+            };
+            if va_end > virt_range.last {
+                return status::INVALID_ARGUMENT;
+            }
+            let end = va.saturating_add(unmap_len_aligned);
+            let split_count = self
+                .classes
+                .mapper_live_maps
+                .iter()
+                .flatten()
+                .filter(|r| {
+                    !r.pending_cleanup
+                        && r.client == client
+                        && r.h_virt == h_virt
+                        && r.size != 0
+                        && r.va < va
+                        && r.va.saturating_add(r.size) > end
+                })
+                .count();
+            if split_count > 0 && !self.reserve_mapper_slots_and_pins(split_count, split_count) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            // First unmap and retire any live range recorded under a different VA-space root
+            // (e.g. if the VA-space root was replaced after that range was mapped).
+            let total = self.classes.mapper_live_maps.len();
+            for idx in 0..total {
+                let Some(r) = self.classes.mapper_live_maps[idx] else {
+                    continue;
+                };
+                if r.pending_cleanup
+                    || r.client != client
+                    || r.h_virt != h_virt
+                    || r.size == 0
+                    || r.space_pdb == space_pdb
+                {
+                    continue;
+                }
+                let r_end = r.va.saturating_add(r.size);
+                if r_end <= va || r.va >= end {
+                    continue;
+                }
+                let ov_start = va.max(r.va);
+                let ov_end = end.min(r_end);
+                let st =
+                    self.unmap_range_for_pdb(r.gpu_id, r.space_pdb, ov_start, ov_end - ov_start);
+                if st != status::OK {
+                    return st;
+                }
+                self.retire_mapper_live_range(
+                    client,
+                    h_virt,
+                    r.space_pdb,
+                    ov_start,
+                    ov_end - ov_start,
+                );
+            }
+            let st = self.unmap_range_for_pdb(mapper.gpu_id, space_pdb, va, unmap_len_aligned);
+            if st != status::OK {
+                return st;
+            }
+            self.retire_mapper_live_range(client, h_virt, space_pdb, va, unmap_len_aligned);
+        }
+        status::OK
     }
 
     #[inline(never)]
@@ -6528,17 +8153,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             3 => {
                 let idx = op.h_phys_or_sem_idx;
                 let wait_val = op.phys_off_or_val;
-                match self.sem_surf_slot_read(mapper.client, mapper.h_sem_surf, idx) {
-                    None => NvStatus(0x2c),
-                    Some(cur) if cur >= wait_val => status::OK,
-                    Some(_) => {
+                match self.sem_surf_slot_read(mapper.client, mapper.handle, idx) {
+                    Err(st) => st,
+                    Ok(cur) if cur >= wait_val => {
+                        self.service_sem_waiters(mapper.client, mapper.handle, idx, cur);
+                        status::OK
+                    }
+                    Ok(_) => {
                         for _ in 0..128 {
                             core::hint::spin_loop();
-                            if self
-                                .sem_surf_slot_read(mapper.client, mapper.h_sem_surf, idx)
-                                .is_some_and(|v| v >= wait_val)
-                            {
-                                return status::OK;
+                            match self.sem_surf_slot_read(mapper.client, mapper.handle, idx) {
+                                Ok(v) if v >= wait_val => {
+                                    self.service_sem_waiters(mapper.client, mapper.handle, idx, v);
+                                    return status::OK;
+                                }
+                                Ok(_) => {}
+                                Err(st) => return st,
                             }
                         }
                         NvStatus(0x03) // NV_ERR_BUSY_RETRY
@@ -6547,7 +8177,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             4 => self.sem_surf_slot_write(
                 mapper.client,
-                mapper.h_sem_surf,
+                mapper.handle,
                 op.h_phys_or_sem_idx,
                 op.phys_off_or_val,
             ),
@@ -6573,7 +8203,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             self.classes.pop_mem_mapper_op(client, handle, op.seq);
             if st != status::OK {
-                self.memory_mapper_set_error(mapper, st);
+                let _ = self.memory_mapper_set_error(mapper, st);
                 return st;
             }
         }
@@ -6583,10 +8213,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// Returns `true` when at least one mapper still has operations blocked on a semaphore wait.
     #[inline(never)]
     pub fn drain_pending_mappers(&mut self) -> bool {
+        self.drain_pending_unmap_cleanups();
+        self.semsurf_event_callback(0, u32::MAX);
         let len = self.classes.mem_mappers.len();
         for idx in 0..len {
             let entry = self.classes.mem_mappers.get(idx);
             if let Some(m) = entry {
+                if let Some(err) = m.pending_error {
+                    if self.write_mapper_notif(m, err) == status::OK {
+                        if let Some(mm) = self.classes.mem_mapper_mut(m.client, m.handle) {
+                            mm.pending_error = None;
+                        }
+                    }
+                }
                 if !m.b_error
                     && self
                         .classes
@@ -6641,6 +8280,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 if count > 4096 {
                     return status::INVALID_ARGUMENT;
                 }
+                if let Some(err) = mapper.pending_error {
+                    if self.write_mapper_notif(mapper, err) == status::OK {
+                        if let Some(m) = self.classes.mem_mapper_mut(mapper.client, mapper.handle) {
+                            m.pending_error = None;
+                        }
+                    } else {
+                        return err;
+                    }
+                }
                 if mapper.b_error {
                     return status::INVALID_STATE;
                 }
@@ -6688,10 +8336,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         }
                     } else if matches!(op_type, 3 | 4) {
                         let idx = u64::from(get(params, off + 8));
-                        let vst =
-                            self.sem_surf_validate_slot(mapper.client, mapper.h_sem_surf, idx);
+                        let vst = self.sem_surf_validate_slot(mapper.client, mapper.handle, idx);
                         if vst != status::OK {
-                            self.memory_mapper_set_error(mapper, vst);
+                            let _ = self.memory_mapper_set_error(mapper, vst);
                             status_out = vst;
                             break;
                         }
@@ -6709,7 +8356,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                             kind_override: 0,
                         }
                     } else {
-                        self.memory_mapper_set_error(mapper, status::INVALID_ARGUMENT);
+                        let _ = self.memory_mapper_set_error(mapper, status::INVALID_ARGUMENT);
                         status_out = status::INVALID_ARGUMENT;
                         break;
                     };
@@ -6720,7 +8367,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                             // poisoning `b_error`, matching OpenRM `mem_mapper.c:275,606`.
                             enqueued_mode = true;
                         } else if st != status::OK {
-                            self.memory_mapper_set_error(mapper, st);
+                            let _ = self.memory_mapper_set_error(mapper, st);
                             status_out = st;
                             break;
                         } else {
@@ -6731,13 +8378,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     let queued = self
                         .classes
                         .queued_mem_mapper_op_count(mapper.client, mapper.handle);
-                    if queued >= mapper.max_queue_size as usize {
+                    if queued + 1 >= mapper.max_queue_size as usize {
                         status_out = status::NOT_READY;
                         break;
                     }
                     next_seq = next_seq.wrapping_add(1);
                     if let Err(st) = self.classes.push_mem_mapper_op(op) {
-                        self.memory_mapper_set_error(mapper, st);
+                        let _ = self.memory_mapper_set_error(mapper, st);
                         status_out = st;
                         break;
                     }
@@ -6776,6 +8423,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
+            default_space_id: 0,
         })
     }
 }
@@ -6951,6 +8599,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 space: h_va_space,
                                 range: None,
                                 pte_kind: 0,
+                                page_size: memory::PAGE_4K,
                             },
                             p2p: 0,
                             duped: false,
@@ -7151,7 +8800,65 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .classes
             .channels
             .userd_released(object.client, object.handle);
+        self.drain_pending_unmap_cleanups();
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
+            if matches!(memory.backing, Backing::Virtual { .. }) {
+                let total = self.classes.mapper_live_maps.len();
+                for idx in 0..total {
+                    let Some(r) = self.classes.mapper_live_maps[idx] else {
+                        continue;
+                    };
+                    if !r.pending_cleanup && r.client == object.client && r.h_virt == object.handle
+                    {
+                        let st = self.unmap_range_for_pdb(r.gpu_id, r.space_pdb, r.va, r.size);
+                        if st == status::OK || !self.engine.address_space_active(r.gpu_id) {
+                            self.classes.mapper_live_maps[idx] = None;
+                            self.unpin_and_release_backing(r.phys_gpu, r.phys_size, r.phys_backing);
+                        } else {
+                            // Unmap failed while the GPU address space is still active: keep the
+                            // range and mapper backing pinned for deferred cleanup instead of
+                            // releasing pages still referenced by live PTEs.
+                            self.classes.mapper_live_maps[idx] = Some(MapperLiveRange {
+                                client: 0,
+                                h_virt: 0,
+                                pending_cleanup: true,
+                                ..r
+                            });
+                        }
+                    }
+                }
+            }
+            // Tear down any RM_MAP_MEMORY_DMA mappings referencing this handle (either as the
+            // virtual DMA object or as the backing memory) before releasing the backing.
+            let dtotal = self.classes.dma_maps.len();
+            for idx in 0..dtotal {
+                let Some(rec) = self.classes.dma_maps[idx] else {
+                    continue;
+                };
+                if !rec.pending_cleanup
+                    && rec.client == object.client
+                    && (rec.dma == object.handle
+                        || rec.memory == object.handle
+                        || rec.resolved_mem == object.handle)
+                {
+                    let st = self.unmap_range_for_pdb(rec.gpu, rec.space_pdb, rec.va, rec.size);
+                    if st == status::OK || !self.engine.address_space_active(rec.gpu) {
+                        self.classes.dma_maps[idx] = None;
+                        if let Some(b) = rec.phys_backing {
+                            self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
+                        }
+                    } else {
+                        self.classes.dma_maps[idx] = Some(DmaMapRecord {
+                            client: 0,
+                            dma: 0,
+                            memory: 0,
+                            resolved_mem: 0,
+                            pending_cleanup: true,
+                            ..rec
+                        });
+                    }
+                }
+            }
             // The object's CPU mappings end with it, in the order they were made.
             let os = &mut *self.os;
             self.classes
@@ -7191,9 +8898,79 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             self.classes.remove_client(object.client);
             return;
         }
+        let sem_removed = self
+            .classes
+            .sem_surf(object.client, object.handle)
+            .map(|sem| {
+                (
+                    sem.client,
+                    sem.h_sem_mem,
+                    sem.sem_gpu,
+                    sem.sem_size,
+                    sem.sem_backing,
+                    sem.h_max_mem,
+                    sem.max_gpu,
+                    sem.max_size,
+                    sem.max_backing,
+                )
+            });
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
             return;
         };
+        if let Some((
+            sem_client,
+            h_sem_mem,
+            sem_gpu,
+            sem_size,
+            sem_backing,
+            h_max_mem,
+            max_gpu,
+            max_size,
+            max_backing,
+        )) = sem_removed
+        {
+            self.classes.memory.unpin_export(sem_gpu, sem_backing);
+            if !self.classes.memory.has_backing_ref(sem_gpu, sem_backing) {
+                self.classes.memory.release_video_scatter(sem_backing);
+                let tmp = memory::Object {
+                    client: sem_client,
+                    handle: h_sem_mem,
+                    gpu: sem_gpu,
+                    size: sem_size,
+                    backing: sem_backing,
+                    p2p: 0,
+                    duped: false,
+                };
+                memory::release(&tmp, self.os);
+            }
+            if let Some(max_backing) = max_backing {
+                self.classes.memory.unpin_export(max_gpu, max_backing);
+                if !self.classes.memory.has_backing_ref(max_gpu, max_backing) {
+                    self.classes.memory.release_video_scatter(max_backing);
+                    let tmp = memory::Object {
+                        client: sem_client,
+                        handle: h_max_mem,
+                        gpu: max_gpu,
+                        size: max_size,
+                        backing: max_backing,
+                        p2p: 0,
+                        duped: false,
+                    };
+                    memory::release(&tmp, self.os);
+                }
+            }
+        }
+        // Discard any queued mapper ops referencing a freed allocation so a reused handle
+        // cannot map a replacement object on a later drain.
+        for slot in self.classes.mem_mapper_ops.iter_mut() {
+            if slot.is_some_and(|op| {
+                op.client == object.client
+                    && (op.h_virt == object.handle
+                        || (op.op_type == 1 && op.h_phys_or_sem_idx as u32 == object.handle))
+            }) {
+                *slot = None;
+            }
+        }
         if entry.kind == Kind::VaSpace {
             self.classes
                 .memory
@@ -7301,9 +9078,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
         }
         if self.classes.mem_mappers.iter().flatten().any(|m| {
-            m.client == client
-                && m.handle == candidate.handle
-                && (m.h_sem_surf == object.handle || m.h_notif_mem == object.handle)
+            m.client == client && m.handle == candidate.handle && m.h_notif_mem == object.handle
+        }) || self.classes.mem_mapper_ops.iter().flatten().any(|op| {
+            op.client == client
+                && op.mapper == candidate.handle
+                && (op.h_virt == object.handle
+                    || (op.op_type == 1 && op.h_phys_or_sem_idx as u32 == object.handle))
         }) {
             return true;
         }
@@ -7721,13 +9501,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             None,
                         )
                     };
+                    let heap_stats = if let Some(v) = gpu.video {
+                        match self.classes.memory.video_heap_stats_with_base(
+                            entry.gpu_id,
+                            memory::Extent {
+                                base: v.base,
+                                last: v.last,
+                            },
+                        ) {
+                            Ok((_, largest_sz, largest_base)) => {
+                                Some((v.base, largest_sz, largest_base))
+                            }
+                            Err(st) => return st,
+                        }
+                    } else {
+                        None
+                    };
                     match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
-                        Ok(used) => fb_info_v2_for_gpu_with_explicit_heap(
+                        Ok(used) => fb_info_v2_for_gpu_with_explicit_heap_and_stats(
                             gpu,
                             bars,
                             usable_vram,
                             explicit_heap,
                             used,
+                            heap_stats,
                             params,
                         ),
                         Err(st) => st,
@@ -8996,25 +10793,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     holder.watchdog = requests;
                 }
                 result
-            }
-            // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (`0x00da_0002`, 40 bytes) &
-            // NV_SEMAPHORE_SURFACE_CTRL_CMD_UNBIND_CHANNEL (`0x00da_0006`, 40 bytes):
-            // validate `hChannel` belongs to this client and `numNotifyIndices <= 8`
-            // (per 580.126.09 `sem_surf.c:semsurfCtrlCmdBindChannel_IMPL` /
-            // `semsurfCtrlCmdUnbindChannel_IMPL`).
-            0x00da_0002 | 0x00da_0006 => {
-                if params.len() < 40 {
-                    return status::INVALID_PARAM_STRUCT;
-                }
-                let h_channel = get(params, 0);
-                let num_indices = get(params, 4);
-                if !self.classes.is_channel(object.client, h_channel) {
-                    return status::INVALID_OBJECT_HANDLE;
-                }
-                if num_indices > 8 {
-                    return status::INVALID_PARAMETER;
-                }
-                status::OK
             }
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))

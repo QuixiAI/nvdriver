@@ -423,6 +423,7 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
     nv_rs_gpu_nice_schedule_if_active(has_tracked);
 }
 static atomic_t nv_rs_mapper_stopping = ATOMIC_INIT(0);
+static atomic_t nv_rs_mapper_delay_jiffies = ATOMIC_INIT(1);
 static void nv_rs_mapper_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_mapper_work, nv_rs_mapper_work_fn);
 
@@ -436,12 +437,21 @@ static void nv_rs_mapper_work_fn(struct work_struct *work)
         mutex_lock(&nv_rs_rmapi_lock);
         pending = nv_rs_rmapi_state ? nv_rs_rmapi_drain_mappers(nv_rs_rmapi_state) : false;
         mutex_unlock(&nv_rs_rmapi_lock);
-        if (!pending)
+        if (!pending) {
+            atomic_set(&nv_rs_mapper_delay_jiffies, 1);
             break;
+        }
         usleep_range(50, 150);
     }
-    if (pending && !atomic_read(&nv_rs_mapper_stopping))
-        schedule_delayed_work(&nv_rs_mapper_work, 1);
+    if (pending && !atomic_read(&nv_rs_mapper_stopping)) {
+        unsigned long cur = (unsigned long)atomic_read(&nv_rs_mapper_delay_jiffies);
+        unsigned long max_delay = max(1UL, (unsigned long)(HZ / 10));
+        unsigned long next_delay;
+        cur = clamp(cur, 1UL, max_delay);
+        next_delay = min(cur * 2UL, max_delay);
+        atomic_set(&nv_rs_mapper_delay_jiffies, (int)next_delay);
+        schedule_delayed_work(&nv_rs_mapper_work, cur);
+    }
 }
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_RM_GET_EVENT_DATA 0x52
@@ -3417,8 +3427,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         mutex_unlock(&nv_rs_rmapi_lock);
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
     }
-    if (schedule_mapper && !atomic_read(&nv_rs_mapper_stopping))
-        schedule_delayed_work(&nv_rs_mapper_work, 0);
+    if (schedule_mapper && !atomic_read(&nv_rs_mapper_stopping)) {
+        atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+        mod_delayed_work(system_wq, &nv_rs_mapper_work, 0);
+    }
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
                             request.command, request.size, result);
@@ -4231,8 +4243,16 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
         nv_rs_rmapi_set_driver_version(driver_version ? driver_version : "",
                                        driver_version ? strlen(driver_version) : 0);
-        if (gsp_boot_fw && *gsp_boot_fw)
-            nv_rs_rmapi_set_gsp_boot_fw(gsp_boot_fw, strlen(gsp_boot_fw));
+        if (gsp_boot_fw && *gsp_boot_fw) {
+            size_t fw_len = strlen(gsp_boot_fw);
+            if (fw_len > 255) {
+                pr_err("nvidia_rs: gsp_boot_fw path length %zu exceeds 255 bytes; ignoring override\n",
+                       fw_len);
+                nv_rs_rmapi_set_gsp_boot_fw(NULL, 0);
+            } else {
+                nv_rs_rmapi_set_gsp_boot_fw(gsp_boot_fw, fw_len);
+            }
+        }
     }
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);

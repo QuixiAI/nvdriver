@@ -306,24 +306,43 @@ impl<'a> NvkvWriter<'a> {
         Ok(())
     }
 
-    const fn hdr_word(op: u8, idx: u16, key: u16, count_or_imm: u32) -> u64 {
-        (key as u64)
-            | (((idx & 0x0fff) as u64) << 16)
-            | (((op & 0x0f) as u64) << 28)
-            | ((count_or_imm as u64) << 32)
+    fn checked_hdr_word(op: u8, idx: u16, key: u16, count_or_imm: u32) -> Result<u64, NvStatus> {
+        if idx > 0x0fff {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok((key as u64)
+            | ((u64::from(idx)) << 16)
+            | ((u64::from(op & 0x0f)) << 28)
+            | (u64::from(count_or_imm) << 32))
+    }
+
+    fn require_capacity(&self, payload_bytes: usize) -> Result<(), NvStatus> {
+        let total_bytes = 8usize.checked_add(payload_bytes).ok_or(NvStatus(0x02))?;
+        let end = self
+            .byte_pos
+            .checked_add(total_bytes)
+            .ok_or(NvStatus(0x02))?;
+        if end > self.buf.len() {
+            return Err(NvStatus(0x02));
+        }
+        Ok(())
     }
 
     pub fn set_imm32(&mut self, idx: u16, key: u16, val: u32) -> Result<(), NvStatus> {
-        self.push_u64(Self::hdr_word(opcode::IMM32, idx, key, val))
+        let hdr = Self::checked_hdr_word(opcode::IMM32, idx, key, val)?;
+        self.push_u64(hdr)
     }
 
     pub fn set_seq32(&mut self, idx: u16, first_key: u16, vals: &[u32]) -> Result<(), NvStatus> {
-        self.push_u64(Self::hdr_word(
-            opcode::SEQ32,
-            idx,
-            first_key,
-            vals.len() as u32,
-        ))?;
+        let count = u32::try_from(vals.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let hdr = Self::checked_hdr_word(opcode::SEQ32, idx, first_key, count)?;
+        let needed = vals
+            .len()
+            .div_ceil(2)
+            .checked_mul(8)
+            .ok_or(NvStatus(0x02))?;
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
         let mut i = 0usize;
         while i < vals.len() {
             let lo = u64::from(vals[i]);
@@ -339,12 +358,11 @@ impl<'a> NvkvWriter<'a> {
     }
 
     pub fn set_seq64(&mut self, idx: u16, first_key: u16, vals: &[u64]) -> Result<(), NvStatus> {
-        self.push_u64(Self::hdr_word(
-            opcode::SEQ64,
-            idx,
-            first_key,
-            vals.len() as u32,
-        ))?;
+        let count = u32::try_from(vals.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let hdr = Self::checked_hdr_word(opcode::SEQ64, idx, first_key, count)?;
+        let needed = vals.len().checked_mul(8).ok_or(NvStatus(0x02))?;
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
         for &v in vals {
             self.push_u64(v)?;
         }
@@ -352,12 +370,12 @@ impl<'a> NvkvWriter<'a> {
     }
 
     pub fn set_array8(&mut self, idx: u16, key: u16, bytes: &[u8]) -> Result<(), NvStatus> {
-        self.push_u64(Self::hdr_word(opcode::ARRAY8, idx, key, bytes.len() as u32))?;
+        let count = u32::try_from(bytes.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let hdr = Self::checked_hdr_word(opcode::ARRAY8, idx, key, count)?;
         let count64 = bytes.len().div_ceil(8);
-        let needed = count64 * 8;
-        if self.byte_pos + needed > self.buf.len() {
-            return Err(NvStatus(0x02));
-        }
+        let needed = count64.checked_mul(8).ok_or(NvStatus(0x02))?;
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
         let mut i = 0usize;
         while i < bytes.len() {
             self.buf[self.byte_pos + i] = core::hint::black_box(bytes[i]);
@@ -374,13 +392,13 @@ impl<'a> NvkvWriter<'a> {
     /// Encodes a NUL-terminated ASCII string (`NVKV_SET_STRING8` includes trailing NUL in count).
     pub fn set_string8(&mut self, idx: u16, key: u16, s: &[u8]) -> Result<(), NvStatus> {
         let str_len = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-        let total = str_len + 1;
-        self.push_u64(Self::hdr_word(opcode::ARRAY8, idx, key, total as u32))?;
+        let total = str_len.checked_add(1).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let count = u32::try_from(total).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let hdr = Self::checked_hdr_word(opcode::ARRAY8, idx, key, count)?;
         let count64 = total.div_ceil(8);
-        let needed = count64 * 8;
-        if self.byte_pos + needed > self.buf.len() {
-            return Err(NvStatus(0x02));
-        }
+        let needed = count64.checked_mul(8).ok_or(NvStatus(0x02))?;
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
         let mut i = 0usize;
         while i < str_len {
             self.buf[self.byte_pos + i] = core::hint::black_box(s[i]);
@@ -395,7 +413,15 @@ impl<'a> NvkvWriter<'a> {
     }
 
     pub fn set_array32(&mut self, idx: u16, key: u16, vals: &[u32]) -> Result<(), NvStatus> {
-        self.push_u64(Self::hdr_word(opcode::ARRAY32, idx, key, vals.len() as u32))?;
+        let count = u32::try_from(vals.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let hdr = Self::checked_hdr_word(opcode::ARRAY32, idx, key, count)?;
+        let needed = vals
+            .len()
+            .div_ceil(2)
+            .checked_mul(8)
+            .ok_or(NvStatus(0x02))?;
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
         let mut i = 0usize;
         while i < vals.len() {
             let lo = u64::from(vals[i]);
@@ -411,7 +437,11 @@ impl<'a> NvkvWriter<'a> {
     }
 
     pub fn set_array64(&mut self, idx: u16, key: u16, vals: &[u64]) -> Result<(), NvStatus> {
-        self.push_u64(Self::hdr_word(opcode::ARRAY64, idx, key, vals.len() as u32))?;
+        let count = u32::try_from(vals.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let hdr = Self::checked_hdr_word(opcode::ARRAY64, idx, key, count)?;
+        let needed = vals.len().checked_mul(8).ok_or(NvStatus(0x02))?;
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
         for &v in vals {
             self.push_u64(v)?;
         }
@@ -1030,5 +1060,35 @@ mod tests {
         assert_eq!(cfg.fb_regions[0].base, 0);
         assert_eq!(cfg.fb_regions[0].limit, 0x2_efff_ffff);
         assert_eq!(cfg.sriov_max_gfid, 8);
+    }
+
+    #[test]
+    fn nvkv_writer_rejects_short_buffers_and_out_of_range_indices_atomically() {
+        let mut small = [0xeeu8; 16];
+        let mut w = NvkvWriter::new(&mut small);
+        w.set_imm32(0, 0x0070, 1).unwrap();
+        assert_eq!(w.bytes_written(), 8);
+        // Only 8 bytes left: a 2-word record (header + 8B) must fail without advancing bytes_written.
+        assert_eq!(w.set_seq64(0, 0x1010, &[42]), Err(NvStatus(0x02)));
+        assert_eq!(w.bytes_written(), 8);
+        assert_eq!(w.set_seq32(0, 0x0001, &[1]), Err(NvStatus(0x02)));
+        assert_eq!(w.bytes_written(), 8);
+        assert_eq!(w.set_array8(0, 0x2000, b"hi"), Err(NvStatus(0x02)));
+        assert_eq!(w.bytes_written(), 8);
+        assert_eq!(w.set_string8(0, 0x2000, b"hi"), Err(NvStatus(0x02)));
+        assert_eq!(w.bytes_written(), 8);
+        assert_eq!(w.set_array32(0, 0x0210, &[1]), Err(NvStatus(0x02)));
+        assert_eq!(w.bytes_written(), 8);
+        assert_eq!(w.set_array64(0, 0x1100, &[1]), Err(NvStatus(0x02)));
+        assert_eq!(w.bytes_written(), 8);
+
+        // Index > 0x0fff must be rejected rather than silently masked to 12 bits.
+        let mut big = [0u8; 64];
+        let mut wb = NvkvWriter::new(&mut big);
+        assert_eq!(
+            wb.set_imm32(4096, 0x0070, 1),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(wb.bytes_written(), 0);
     }
 }

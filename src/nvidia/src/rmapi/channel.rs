@@ -626,7 +626,7 @@ pub trait Engine {
         _start_page: u64,
         _page_count: u64,
     ) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
     }
 
     /// Maps a `0x40` VRAM allocation (`vram_phys`, `size` bytes) at GPU virtual address `va`
@@ -639,25 +639,36 @@ pub trait Engine {
         _size: u64,
         _pte_kind: u8,
     ) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
     }
 
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
     /// (used to roll back partial scatter DMA mappings when a later segment fails).
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
 
+    /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and propagates TLB flush errors.
+    fn unmap_default_vram_checked(&mut self, gpu: u32, va: u64, size: u64) -> NvStatus {
+        self.unmap_default_vram(gpu, va, size);
+        status::OK
+    }
+
+    /// Pre-allocates intermediate page tables covering `[va, va + size)` in `pdb_phys`
+    /// without modifying existing leaf PTEs.
+    fn prepare_space_map(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
+        status::OK
+    }
+
     /// Maps a `0x3e` / `0x71` system-memory allocation into the explicit page directory `pdb_phys`.
     fn map_space_sysmem(
         &mut self,
-        gpu: u32,
-        pdb_phys: u64,
-        va: u64,
-        os_token: u64,
-        start_page: u64,
-        page_count: u64,
+        _gpu: u32,
+        _pdb_phys: u64,
+        _va: u64,
+        _os_token: u64,
+        _start_page: u64,
+        _page_count: u64,
     ) -> NvStatus {
-        let _ = pdb_phys;
-        self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+        status::NOT_SUPPORTED
     }
 
     /// Maps a `0x3e` / `0x71` system-memory allocation with explicit `NV_MMU_VER2_PTE` attributes
@@ -671,30 +682,28 @@ pub trait Engine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
-        pte_kind: u8,
-        read_only: bool,
-        volatile: bool,
+        _pte_kind: u8,
+        _read_only: bool,
+        _volatile: bool,
     ) -> NvStatus {
-        let _ = (pte_kind, read_only, volatile);
-        if pdb_phys != 0 {
-            self.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
-        } else {
+        if pdb_phys == 0 {
             self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+        } else {
+            self.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
         }
     }
 
     /// Maps a `0x40` VRAM allocation into the explicit page directory `pdb_phys`.
     fn map_space_vram(
         &mut self,
-        gpu: u32,
-        pdb_phys: u64,
-        va: u64,
-        vram_phys: u64,
-        size: u64,
-        pte_kind: u8,
+        _gpu: u32,
+        _pdb_phys: u64,
+        _va: u64,
+        _vram_phys: u64,
+        _size: u64,
+        _pte_kind: u8,
     ) -> NvStatus {
-        let _ = pdb_phys;
-        self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+        status::NOT_SUPPORTED
     }
 
     /// Maps a `0x40` VRAM allocation with explicit `NV_MMU_VER2_PTE` attributes
@@ -708,20 +717,30 @@ pub trait Engine {
         vram_phys: u64,
         size: u64,
         pte_kind: u8,
-        read_only: bool,
-        volatile: bool,
+        _read_only: bool,
+        _volatile: bool,
     ) -> NvStatus {
-        let _ = (read_only, volatile);
-        if pdb_phys != 0 {
-            self.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind)
-        } else {
+        if pdb_phys == 0 {
             self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+        } else {
+            self.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind)
         }
     }
 
     /// Unmaps `[va, va + size)` from the explicit page directory `pdb_phys` and invalidates TLB.
     fn unmap_space(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
+    }
+
+    /// Returns `true` if the most recent mapping failure left newly written PTEs installed in an
+    /// active address space because rollback TLB invalidation could not be confirmed.
+    fn last_map_unconfirmed(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if `gpu` has an active hardware/GSP address space whose PTEs are still live.
+    fn address_space_active(&self, gpu: u32) -> bool {
+        self.present(gpu)
     }
 }
 
