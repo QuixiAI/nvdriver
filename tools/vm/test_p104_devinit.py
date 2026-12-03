@@ -460,13 +460,94 @@ class StageOnlyTests(unittest.TestCase):
             )
         self.assertEqual(self.loads, 1)
 
-    def test_pmu_prepare_fbq_guest_cli_passes_only_the_prepare_opt_in(self):
+    def test_pmu_preserve_acr_requires_exact_fresh_stopped_checkpoints(self):
+        token = "fresh-pmu-preservation"
+        prefix = "nvidia_rs 0000:03:00.0: bringup note "
+        def note(code, value):
+            return f"{prefix}{code:08x} {value:08x}"
+
+        begin = (token, note(0x4c470360, 8136), note(0x4c470361, 8144),
+                 note(0x4c470394, 0x1fcd00), note(0x4c470395, 0x1fcde0),
+                 note(0x4c4703b1, 0x1fcaf1), note(0x4c4703b2, 0x1fcaf8),
+                 note(0x4c4703b0, 1), note(0x4c4703c0, 1),
+                 note(0x4c4703b0, 2), note(0x4c4703c0, 2))
+        instance = 0x401fcaf1
+        samples = [
+            tuple(note(0x4c470400 + i, value) for i, value in enumerate(values))
+            for values in (
+                (1, 0x50, 0x7021, 0x5e00, 1, 0, 0, 0x3f),
+                (3, 0x50, 0x7021, 0x5e00, 1, 0, 0, 0x3f),
+                (4, 0x50, 0x7021, 0x5e00, 1, 0, instance, 0x3f),
+            )
+        ]
+        terminal = self.terminal.replace("stage=5", "stage=20").replace(
+            "acr=scratch-unregistered", "acr=wpr-held"
+        )
+        end = (note(0x4c4703b5, instance), note(0x4c4703b0, 3), note(0x4c4703c0, 3), terminal)
+        exact = (*begin, *samples[0], *samples[1], *samples[2], *end)
+
+        def verify(rows, **kwargs):
+            guest.validate_stage_log("\n".join(rows), token, expected_range=(8136, 8144),
+                                     signed=True, pmu_preserve=True, **kwargs)
+
+        with patch("builtins.print"):
+            verify(exact)
+            for label, rows in {
+                "stale": (*samples[0], *begin, *samples[1], *samples[2], *end),
+                "after-terminal": (*begin, *samples[0], *samples[1], *end, *samples[2]),
+                "reordered": (*begin, *samples[1], *samples[0], *samples[2], *end),
+                "duplicate": (*exact[:-1], samples[1][-1], terminal),
+                "missing": tuple(row for row in exact if row != samples[1][0]),
+                "reset": tuple(row.replace(samples[1][0], note(0x4c470400, 2)) for row in exact),
+                "unreadable": tuple(row.replace(samples[2][-1], note(0x4c470407, 0x3d)) for row in exact),
+                "changed-sctl": (*begin, *samples[0], *samples[1],
+                                 *samples[2][:2], note(0x4c470402, 0x3000), *samples[2][3:], *end),
+                "badf-bootvec": tuple(row.replace(samples[0][3], note(0x4c470403, 0xbadf1301)) for row in exact),
+                "wrong-instance": tuple(row.replace(samples[2][6], note(0x4c470406, 0x401fcd00)) for row in exact),
+                "wrong-instance-receipt": (*exact[:-4], note(0x4c4703b5, 0x401fcd00), *exact[-3:]),
+                "wrong-device": tuple(row.replace("03:00.0", "03:00.1") if row in samples[2] else row
+                                      for row in exact),
+                "wrong-errno": (*exact[:-1], terminal.replace("rc=-95", "rc=-11")),
+                "wrong-stage": (*exact[:-1], terminal.replace("stage=20", "stage=19")),
+                "dirty-pci": (*exact[:-1], terminal.replace("pci_quiet=1", "pci_quiet=0")),
+            }.items():
+                with self.subTest(label=label), self.assertRaises(guest.AttemptUnconfirmed):
+                    verify(rows)
+            with self.assertRaisesRegex(guest.AttemptUnconfirmed, "exclusive"):
+                verify(exact, pmu_prepare=True)
+
+        self.after = list(exact[1:])
+
+        def dirty_load(module):
+            self.load(module)
+            self.set_command(0x6)
+
+        with patch.object(guest, "verify_signed_inputs") as firmware, \
+                self.assertRaises(guest.AttemptUnconfirmed):
+            guest.run_guest(
+                "pmu-preserve-acr", self.dev, self.module, "p104_devinit_guest=1",
+                dirty_load, self.logs.append, lambda *_: self.fail("unexpected legacy attribute write"),
+                lambda: "\n".join(self.logs), expected_sha256=self.digest, root=self.root,
+                expected_range=(8136, 8144),
+            )
+        firmware.assert_called_once_with(self.root)
+        self.assertEqual(self.loads, 1)
+
+    def test_pmu_fbq_guest_cli_passes_only_the_selected_opt_in(self):
+        for mode, option, verdict in (
+            ("pmu-prepare-fbq", "gp104_same_owner_pmu_prepare_fbq=1", guest.PMU_PREPARE_RESULT),
+            ("pmu-preserve-acr", "gp104_same_owner_pmu_preserve_acr=1", guest.PMU_PRESERVE_RESULT),
+        ):
+            with self.subTest(mode=mode):
+                self.assert_pmu_fbq_cli(mode, option, verdict)
+
+    def assert_pmu_fbq_cli(self, selected_mode, option, verdict):
         def run(mode, dev, module, cmdline, load, *_args, **kwargs):
-            self.assertEqual(mode, "pmu-prepare-fbq")
+            self.assertEqual(mode, selected_mode)
             self.assertEqual(kwargs["expected_range"], (8136, 8144))
             load(module)
 
-        args = ["guest", "pmu-prepare-fbq", "--expected-sha256", self.digest,
+        args = ["guest", selected_mode, "--expected-sha256", self.digest,
                 "--scratch-mb", "8", "--confirmed-fb-mb", "8192", "--vram-limit-mb", "8136"]
         with patch.object(sys, "argv", args), patch.object(Path, "read_text", return_value="p104_devinit_guest=1"), \
                 patch.object(guest, "run_guest", side_effect=run), patch.object(guest.subprocess, "run") as insmod, \
@@ -475,10 +556,10 @@ class StageOnlyTests(unittest.TestCase):
         insmod.assert_called_once_with(
             ["/bin/insmod", "/kmods/nvidia_rs.ko", "gp104_same_owner_target=0000:03:00.0",
              "gp104_scratch_preflight_mb=8", "gp104_scratch_confirmed_fb_mb=8192", "vram_limit_mb=8136",
-             "gp104_same_owner_signed_acr=1", "gp104_same_owner_pmu_prepare_fbq=1"],
+             "gp104_same_owner_signed_acr=1", option],
             check=True, timeout=45,
         )
-        emit.assert_called_once_with(guest.PMU_PREPARE_RESULT, flush=True)
+        emit.assert_called_once_with(verdict, flush=True)
 
         short = args.copy()
         short[short.index("--scratch-mb") + 1] = "5"
@@ -554,7 +635,13 @@ class DigestTests(unittest.TestCase):
                 prepare.prepare("inspect", out, Path(sys.executable), module, "0" * 64)
             self.assertFalse(out.exists())
 
-    def test_preparer_packs_signed_pmu_prepare_fbq_and_requires_its_distinct_verdict(self):
+    def test_preparer_packs_signed_pmu_fbq_modes_and_requires_their_distinct_verdicts(self):
+        for mode, verdict in (("pmu-prepare-fbq", guest.PMU_PREPARE_RESULT),
+                              ("pmu-preserve-acr", guest.PMU_PRESERVE_RESULT)):
+            with self.subTest(mode=mode):
+                self.assert_preparer_packs_pmu_fbq_mode(mode, verdict)
+
+    def assert_preparer_packs_pmu_fbq_mode(self, mode, verdict):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             module = root / "nvidia_rs.ko"
@@ -564,7 +651,6 @@ class DigestTests(unittest.TestCase):
             for path in inputs:
                 path.write_bytes(b"firmware fixture")
             out = root / "out"
-            mode = "pmu-prepare-fbq"
             reservation = ("--scratch-mb", "8", "--confirmed-fb-mb", "8192", "--vram-limit-mb", "8136")
 
             def build(cmd, _, driver, directory, image, *, guest_files, kernel_image):
@@ -591,7 +677,7 @@ class DigestTests(unittest.TestCase):
                                 reservation=reservation, signed_inputs=inputs)
 
             launcher = (out / "launch.sh").read_text()
-            self.assertIn(guest.PMU_PREPARE_RESULT, launcher)
+            self.assertIn(verdict, launcher)
             self.assertNotIn(guest.PMU_BIND_RESULT, launcher)
             self.assertIn("firmware_class.path=/gp104-firmware", launcher)
             self.assertFalse((out / "started").exists())

@@ -13,7 +13,8 @@ import uuid
 BDF = "0000:03:00.0"
 PCI_IDS = ("0x10de", "0x1b87", "0x10de", "0x1237")
 DRIVER = "nvidia_rs_gp104_cold"
-SIGNED_MODES = ("signed-only", "fecs-only", "pmu-only", "pmu-bind-only", "pmu-prepare-fbq")
+PMU_FBQ_MODES = ("pmu-prepare-fbq", "pmu-preserve-acr")
+SIGNED_MODES = ("signed-only", "fecs-only", "pmu-only", "pmu-bind-only", *PMU_FBQ_MODES)
 RESERVATION_MODES = ("reserve-only", *SIGNED_MODES)
 OWNER_MODES = ("stage-only", *RESERVATION_MODES)
 MODES = ("inspect", "run-once", *OWNER_MODES)
@@ -24,6 +25,7 @@ FECS_RESULT = "P104_SAME_OWNER_RESULT fecs-only context-size"
 PMU_RESULT = "P104_SAME_OWNER_RESULT pmu-only observation"
 PMU_BIND_RESULT = "P104_SAME_OWNER_RESULT pmu-bind-only retained-instance"
 PMU_PREPARE_RESULT = "P104_SAME_OWNER_RESULT pmu-prepare-fbq retained-fbq"
+PMU_PRESERVE_RESULT = "P104_SAME_OWNER_RESULT pmu-preserve-acr retained-stopped-fbq"
 FIRMWARE_ROOT = "/gp104-firmware"
 SIGNED_INPUTS = (
     ("gp10x.fw", 135832, "41fcdb551194ee3dfd65232737da81176fc77aa3962a4509d52b6e9b80806739"),
@@ -35,7 +37,7 @@ PMU_FBQ = SIGNED_WPR[0] - ((0x207a00 + PMU_PAGE - 1) // PMU_PAGE) * PMU_PAGE
 PMU_TABLES = PMU_FBQ - 7 * PMU_PAGE
 STAGE_TERMINAL = re.compile(
     rf"nvidia_rs {re.escape(BDF)}: same-owner DEVINIT "
-    r"stage=(5|9|11|13|14|16|18) rc=(-95|-11) owner=3 phase=17 consumed=1 core_error=0 io=0 "
+    r"stage=(5|9|11|13|14|16|18|20) rc=(-95|-11) owner=3 phase=17 consumed=1 core_error=0 io=0 "
     r"last_write=([0-9a-f]{6}) fb=00000208 sample=1 pci_quiet=1 "
     r"post=00000002 cstatus=00000208 mailbox=([0-9a-f]{8}) "
     r"private_generation=([1-9][0-9]{0,19}) acr=(scratch-unregistered|scratch-private|wpr-held) runtime=blocked"
@@ -138,7 +140,9 @@ def require_stage_isolation(dev, root):
 
 
 def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=False, pmu=False,
-                       pmu_bind=False, pmu_prepare=False):
+                       pmu_bind=False, pmu_prepare=False, pmu_preserve=False):
+    if pmu_preserve and (not signed or any((fecs, pmu, pmu_bind, pmu_prepare))):
+        raise AttemptUnconfirmed("stopped PMU preservation requires the exclusive signed mode")
     # BusyBox dmesg prepends a monotonic timestamp; match the whole message.
     messages = [re.sub(r"^\[\s*\d+\.\d+\]\s+", "", line) for line in log.splitlines()]
     markers = [i for i, line in enumerate(messages) if line == token]
@@ -152,8 +156,9 @@ def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=Fa
             emit_fecs_notes(messages, markers[0], records[0][0])
         if pmu:
             emit_pmu_notes(messages, markers[0], records[0][0])
-        if pmu_bind or pmu_prepare:
-            for _, _, message in pmu_bind_notes(messages[markers[0] + 1:records[0][0]]):
+        if pmu_bind or pmu_prepare or pmu_preserve:
+            window = messages[markers[0] + 1:records[0][0]]
+            for _, _, message in pmu_bind_notes(window, residency=pmu_preserve):
                 print(f"P104_SAME_OWNER_PMU_BIND_LOG {message}", flush=True)
         raise AttemptUnconfirmed("terminal record did not confirm the requested checkpoint")
     stage, errno, write, mailbox, generation, scratch = match.groups()
@@ -166,8 +171,8 @@ def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=Fa
         expected = ("14", "wpr-held")
     if pmu_bind:
         expected = ("16", "wpr-held")
-    if pmu_prepare:
-        expected = ("18", "wpr-held")
+    if pmu_prepare or pmu_preserve:
+        expected = ("20" if pmu_preserve else "18", "wpr-held")
         if expected_range is None or not (
             expected_range[0] << 20 <= PMU_TABLES < SIGNED_WPR[1] <= expected_range[1] << 20
         ):
@@ -180,7 +185,7 @@ def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=Fa
         raise AttemptUnconfirmed("stage-only: missing write or invalid mailbox completion")
     if expected_range:
         validate_reservation_range(messages, markers[0], records[0][0], expected_range)
-    if signed or fecs or pmu or pmu_bind or pmu_prepare:
+    if signed or fecs or pmu or pmu_bind or pmu_prepare or pmu_preserve:
         start, end = SIGNED_WPR
         wpr_seen = validate_bounds(messages, markers[0], records[0][0], ("4c470394", "4c470395"),
                                    (start >> 12, end >> 12), "WPR")
@@ -189,8 +194,9 @@ def validate_stage_log(log, token, *, expected_range=None, signed=False, fecs=Fa
             validate_fecs_size(messages, markers[0], wpr_seen, records[0][0])
         if pmu:
             validate_pmu_snapshot(messages, markers[0], wpr_seen, records[0][0], int(errno))
-        if pmu_bind or pmu_prepare:
-            validate_pmu_binding(messages, markers[0], wpr_seen, records[0][0], prepared=pmu_prepare)
+        if pmu_bind or pmu_prepare or pmu_preserve:
+            validate_pmu_binding(messages, markers[0], wpr_seen, records[0][0],
+                                 prepared=pmu_prepare or pmu_preserve, preserve=pmu_preserve)
 
 
 def validate_bounds(messages, marker, terminal, codes, bounds, name):
@@ -262,33 +268,42 @@ def validate_pmu_snapshot(messages, marker, wpr_seen, terminal, errno):
           f"cursors={','.join(map(str, cursors))} transport=unconfirmed", flush=True)
 
 
-def pmu_bind_notes(messages):
-    pattern = re.compile(rf"nvidia_rs {re.escape(BDF)}: bringup note (4c4703b[0-5]|4c4703c0)(?: (.*))?")
+def pmu_bind_notes(messages, *, residency=False):
+    codes = "4c4703b[0-5]|4c4703c0"
+    if residency:
+        codes += "|4c47040[0-7]"
+    pattern = re.compile(rf"nvidia_rs {re.escape(BDF)}: bringup note ({codes})(?: (.*))?")
     for i, message in enumerate(messages):
         if match := pattern.fullmatch(message):
             value = match[2] or ""
             yield i, (int(match[1], 16), int(value, 16) if re.fullmatch(r"[0-9a-f]{8}", value) else None), message
 
 
-def validate_pmu_binding(messages, marker, wpr_seen, terminal, *, prepared=False):
+def validate_pmu_binding(messages, marker, wpr_seen, terminal, *, prepared=False, preserve=False):
     instance = 0x40000000 | PMU_TABLES // PMU_PAGE
+    checkpoints = []
+    if preserve:
+        for point, attached in ((1, 0), (3, 0), (4, instance)):
+            values = (point, 0x50, 0x7021, 0x5e00, 1, 0, attached, 0x3f)
+            checkpoints.extend((0x4c470400 + i, value) for i, value in enumerate(values))
     expected = [
         (0x4c4703b1, PMU_TABLES // PMU_PAGE), (0x4c4703b2, PMU_FBQ // PMU_PAGE),
         (0x4c4703b0, 1), *([(0x4c4703c0, 1)] if prepared else []),
         (0x4c4703b0, 2), *([(0x4c4703c0, 2)] if prepared else []),
+        *checkpoints,
         (0x4c4703b5, instance), (0x4c4703b0, 3),
         *([(0x4c4703c0, 3)] if prepared else []),
     ]
-    notes = [(i, value) for i, value, _ in pmu_bind_notes(messages) if i > marker]
+    notes = [(i, value) for i, value, _ in pmu_bind_notes(messages, residency=preserve) if i > marker]
     if [value for _, value in notes] != expected or any(not wpr_seen < i < terminal for i, _ in notes):
         raise AttemptUnconfirmed("missing, misordered or inconsistent private PMU bind/FBQ evidence")
-    label = "PMU_FBQ" if prepared else "PMU_BIND"
+    label = "PMU_PRESERVE" if preserve else ("PMU_FBQ" if prepared else "PMU_BIND")
     print(f"P104_SAME_OWNER_{label} tables={PMU_TABLES:#x} fbq={PMU_FBQ:#x} "
           f"instance={instance:#x} init=unconfirmed", flush=True)
 
 
 def run_stage_only(dev, module, load, mark, read_log, root, *, expected_range=None, signed=False, fecs=False,
-                   pmu=False, pmu_bind=False, pmu_prepare=False):
+                   pmu=False, pmu_bind=False, pmu_prepare=False, pmu_preserve=False):
     require_stage_isolation(dev, root)
     token = "p104-same-owner-" + uuid.uuid4().hex
     mark(token)
@@ -301,7 +316,8 @@ def run_stage_only(dev, module, load, mark, read_log, root, *, expected_range=No
             raise Refused("same-owner PCI binding was not retained")
         require_stage_isolation(dev, root)
         validate_stage_log(read_log(), token, expected_range=expected_range, signed=signed,
-                           fecs=fecs, pmu=pmu, pmu_bind=pmu_bind, pmu_prepare=pmu_prepare)
+                           fecs=fecs, pmu=pmu, pmu_bind=pmu_bind, pmu_prepare=pmu_prepare,
+                           pmu_preserve=pmu_preserve)
     except (Refused, OSError, subprocess.SubprocessError) as error:
         raise AttemptUnconfirmed(f"stage-only: {error}") from error
 
@@ -325,7 +341,7 @@ def run_guest(mode, dev, module, cmdline, load, mark, write, read_log, *, expect
         return run_stage_only(dev, module, load, mark, read_log, root,
                               expected_range=expected_range, signed=mode in SIGNED_MODES,
                               fecs=mode == "fecs-only", pmu=mode == "pmu-only", pmu_bind=mode == "pmu-bind-only",
-                              pmu_prepare=mode == "pmu-prepare-fbq")
+                              pmu_prepare=mode == "pmu-prepare-fbq", pmu_preserve=mode == "pmu-preserve-acr")
     load(module)
     round_trip("inspect", require_binding(dev), mark, write, read_log)
     if mode == "run-once":
@@ -355,7 +371,8 @@ def verify_signed_inputs(root):
 def owner_result(mode):
     return {"reserve-only": RESERVE_RESULT, "signed-only": SIGNED_RESULT,
             "fecs-only": FECS_RESULT, "pmu-only": PMU_RESULT,
-            "pmu-bind-only": PMU_BIND_RESULT, "pmu-prepare-fbq": PMU_PREPARE_RESULT}.get(mode, STAGE_RESULT)
+            "pmu-bind-only": PMU_BIND_RESULT, "pmu-prepare-fbq": PMU_PREPARE_RESULT,
+            "pmu-preserve-acr": PMU_PRESERVE_RESULT}.get(mode, STAGE_RESULT)
 
 
 def write_word(path, word):
@@ -395,7 +412,7 @@ def reservation_parameters(parser, args):
         start, end = expected_reservation(args)
         if fb != 8192 or not (start << 20 <= SIGNED_WPR[0] < SIGNED_WPR[1] <= end << 20):
             parser.error("signed ACR requires the captured 8 GiB GP104 layout within scratch")
-        if args.mode == "pmu-prepare-fbq" and start << 20 > PMU_TABLES:
+        if args.mode in PMU_FBQ_MODES and start << 20 > PMU_TABLES:
             parser.error("PMU FBQ preparation requires scratch covering the retained PMU tables")
     names = ("gp104_scratch_preflight_mb", "gp104_scratch_confirmed_fb_mb", "vram_limit_mb")
     return [f"{name}={value}" for name, value in zip(names, values, strict=True)]
@@ -419,10 +436,12 @@ def main():
         params.append("gp104_same_owner_pmu_bind=1")
     if args.mode == "pmu-prepare-fbq":
         params.append("gp104_same_owner_pmu_prepare_fbq=1")
+    if args.mode == "pmu-preserve-acr":
+        params.append("gp104_same_owner_pmu_preserve_acr=1")
     result = "P104_SAME_OWNER_RESULT" if stage_only else "P104_DEVINIT_RESULT"
     target = "gp104_same_owner_target" if stage_only else "gp104_vfio_target"
     # This mode snapshots, writes and verifies the entire mapped FBQ in insmod.
-    load_timeout = 45 if args.mode == "pmu-prepare-fbq" else 10
+    load_timeout = 45 if args.mode in PMU_FBQ_MODES else 10
     try:
         run_guest(
             args.mode, Path("/sys/bus/pci/devices") / BDF, Path("/kmods/nvidia_rs.ko"),
