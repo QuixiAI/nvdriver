@@ -657,3 +657,20 @@ The runtime image builder now checks both SEC2 loader records in the
 copied GP104 firmware before preparing an image. The twelve-test
 runtime suite passed. A staging attempt using the historical ten-record
 pack was refused, and one using the current twelve-record pack passed.
+
+## GP104 inactive logical GPC query
+
+For known GP104 topology, GR_GET_TPC_MASK now reports success with a
+zero mask for an inactive logical GPC. Replaying the 580.178.04 selector
+0x1f with synthetic topology returned masks 0x1d and 0x17 for logical
+indices 0 and 1, and success with zero for 2, 3 and UINT32_MAX.
+The preserved behavior for absent topology is NOT_SUPPORTED.
+GP100, GP106 and GP107 retain their previous out-of-range behavior.
+This follows the GP104 discovery result discussed in
+[PR 358](https://github.com/QuixiAI/nvdriver/pull/358). It does not
+establish an INIT or CUDA result on P104-100.
+
+All 1367 Rust tests passed. Module compilation, the static gate
+and the UVM bridge passed with 77/77 stock CRCs. The two normal-runtime
+guests were prepared with module SHA-256 3e91f5821aee5d17916443dec75576e272796119a0d25a4ac6f75c179fa35a59.
+No physical GPU was switched for this verification.
