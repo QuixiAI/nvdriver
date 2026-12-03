@@ -584,6 +584,8 @@ pub struct R620SystemInfo {
     pub vf_first_bar0: u64,
     pub vf_first_bar1: u64,
     pub vf_first_bar2: u64,
+    pub driver_version: &'static str,
+    pub driver_changelist: u32,
 }
 
 impl R620SystemInfo {
@@ -670,9 +672,19 @@ impl R620SystemInfo {
             &[pcie_flags, platform_flags, feature_flags, vf_flags],
         )?;
 
+        let drv_ver = if self.driver_version.is_empty() {
+            "620.73.04"
+        } else {
+            self.driver_version
+        };
+        let drv_cl = if self.driver_changelist == 0 {
+            39357056
+        } else {
+            self.driver_changelist
+        };
         w.set_string8(0, si_key::KERNEL_DRIVER_NAME, b"NVRM")?;
-        w.set_string8(0, si_key::KERNEL_DRIVER_VERSION_STRING, b"620.73.04")?;
-        w.set_imm32(0, si_key::KERNEL_DRIVER_CHANGELIST, 39357056)?;
+        w.set_string8(0, si_key::KERNEL_DRIVER_VERSION_STRING, drv_ver.as_bytes())?;
+        w.set_imm32(0, si_key::KERNEL_DRIVER_CHANGELIST, drv_cl)?;
         w.set_imm32(0, si_key::UNSTABLE_INTERFACE_SUPPORT, 0x3)?; // RPC | EVENTS
 
         // Registry overrides encoded via NVGMC_SI_REGKEY_NAME + NVGMC_SI_REGKEY_VALUE_U32
@@ -1009,6 +1021,8 @@ mod tests {
             vf_first_bar0: 0,
             vf_first_bar1: 0,
             vf_first_bar2: 0,
+            driver_version: "620.73.04",
+            driver_changelist: 39357056,
         };
         let mut tx = vec![0u8; 4096];
         let n = si.encode_nvkv(&mut tx).unwrap();

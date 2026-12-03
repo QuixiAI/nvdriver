@@ -2364,6 +2364,7 @@ struct LiveGspSession {
     pci: *mut c_void,
     family: ArchFamily,
     abi: GspAbiVersion,
+    fw_release: gsp_image::GspFwRelease,
     queue: SysmemGspQueue,
     shared: SharedQueueOwned,
     fw_radix3: Option<Radix3Owned>,
@@ -2442,6 +2443,7 @@ impl LiveGspSession {
             pci: ptr::null_mut(),
             family: ArchFamily::Ampere,
             abi: DEFAULT_GSP_ABI,
+            fw_release: gsp_image::GspFwRelease::V580_178_04,
             queue: SysmemGspQueue::new(),
             shared: SharedQueueOwned::empty(),
             fw_radix3: None,
@@ -6781,6 +6783,23 @@ fn next_client_handle() -> u32 {
     }
 }
 
+const fn has_v2_gsp_translator(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x0080_0201
+            | 0x0080_1102
+            | 0x0080_1104
+            | 0x0080_1301
+            | 0x0080_1401
+            | 0x0080_1701
+            | 0x2080_0123
+            | 0x2080_0802
+            | 0x2080_1201
+            | 0x2080_1301
+            | 0x2080_1802
+    )
+}
+
 const fn has_embedded_user_ptr(cmd: u32) -> bool {
     matches!(
         cmd,
@@ -7608,7 +7627,10 @@ fn dispatch_gsp_rm_control(
             NvStatus::OK
         }
         _ => {
-            if has_embedded_user_ptr(cmd) || !nested.is_empty() {
+            if !nv_rs_core::gpu::gsp_pointer_controls::forwards_flat(session.abi, cmd)
+                || has_embedded_user_ptr(cmd)
+                || !nested.is_empty()
+            {
                 return NvStatus::NOT_SUPPORTED;
             }
             let total = RM_CONTROL_HEADER_BYTES.saturating_add(params.len());
@@ -8937,7 +8959,11 @@ pub fn forward_escape_with_gpu(
     // on the CPU side, and nvdriver's own server answers it (`gsp_pointer_controls`). The three
     // ROUTE_TO_PHYSICAL controls FINN does not serialize (DEFERRED_API, DEFERRED_API_INTERNAL,
     // MIGRATE_ENGINE_CTX_DATA) still go flat, as they do in stock.
-    if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
+    let translated_v1_control =
+        escape == 0x2a && top.len() >= 0x20 && has_v2_gsp_translator(rd_u32_le(top, 8));
+    if !translated_v1_control
+        && !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top)
+    {
         return None;
     }
     if top.len() >= 4 && rd_u32_le(top, 0) == SCRUB_CE_CLIENT {
@@ -9738,6 +9764,11 @@ fn run_gsp_init_620_live(
 
     let notify_op_addr = session.notify_op_dma.as_ref().ok_or(-12)?.mapping.address;
     let p = state.pci_info;
+    let (drv_ver, drv_cl) = match session.fw_release {
+        gsp_image::GspFwRelease::V620_85_02 => ("620.85.02", 39540525u32),
+        gsp_image::GspFwRelease::V620_73_04 => ("620.73.04", 39357056u32),
+        _ => ("620.70.06", 39357056u32),
+    };
     let si = R620SystemInfo {
         gpu_phys_addr: p.bar0_phys,
         gpu_phys_fb_addr: p.bar1_phys,
@@ -9765,6 +9796,8 @@ fn run_gsp_init_620_live(
         vf_first_bar0: 0,
         vf_first_bar1: 0,
         vf_first_bar2: 0,
+        driver_version: drv_ver,
+        driver_changelist: drv_cl,
     };
     let si_len = si
         .encode_nvkv(&mut state.tx_payload)
@@ -11132,6 +11165,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         session.pci = pci;
         session.family = family;
         session.abi = resolved_abi;
+        session.fw_release = resolved_release;
         session.shared = shared;
         let radix3_lvl0 = radix3.lvl0_dma;
         session.fw_radix3 = Some(radix3);
