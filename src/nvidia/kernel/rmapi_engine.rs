@@ -2862,6 +2862,14 @@ impl LiveEngine {
         if require_ack { Err(TlbInvalidateError::NoAck) } else { Ok(()) }
     }
 
+    fn read_runlist_status(&self, reg: u64) -> u32 {
+        if self.arch_mode.is_pascal() {
+            self.read_invalidate_register(reg).unwrap_or(u32::MAX)
+        } else {
+            self.rd32(reg)
+        }
+    }
+
     fn read_invalidate_register(&self, reg: u64) -> Result<u32, TlbInvalidateError> {
         self.read_pci_checked(reg)
             .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
@@ -4344,7 +4352,7 @@ impl Engine for LiveEngine {
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
+            || self.read_runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
         );
         if cleared {
@@ -4362,7 +4370,7 @@ impl Engine for LiveEngine {
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
             let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-            let v = self.rd32(eng_rl_reg);
+            let v = self.read_runlist_status(eng_rl_reg);
             if v == u32::MAX || (v & (1 << 20)) != 0 {
                 return NvStatus(0x65);
             }
@@ -4519,18 +4527,10 @@ impl Engine for LiveEngine {
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let mut cleared = false;
-        for _ in 0..50_000 {
-            let v = self.rd32(eng_rl_reg);
-            if v == u32::MAX {
-                break;
-            }
-            if v & (1 << 20) == 0 {
-                cleared = true;
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
+        let cleared = runlist_wait_loop(
+            || self.read_runlist_status(eng_rl_reg),
+            || unsafe { nv_rs_os_busy_us(1) },
+        );
         if cleared {
             self.runlist_pending[rl] = [false; 2];
         } else {
