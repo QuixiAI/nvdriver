@@ -1499,6 +1499,16 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             self.parts.notes.note(0x504d_00b9, dbg);
             self.parts.notes.note(0x504d_00ba, pc0e);
             self.parts.notes.note(0x504d_00bb, pc15);
+            // The ucode handler at 0x25d80 loads a byte from [$r12] and exits
+            // unless it is 2. ICD 0x0e is r14 (the PR reads it as such), so
+            // r12 is 0x0c. Read r12, then the first word at that address
+            // through the Falcon data window (0x10a1c0 index / 0x10a1c4 data).
+            let _ = self.registers.write32(0x0010_a200, 0x0000_0c08);
+            let r12 = self.registers.read32(0x0010_a20c).unwrap_or(0);
+            let _ = self.registers.write32(0x0010_a1c0, r12);
+            let at_r12 = self.registers.read32(0x0010_a1c4).unwrap_or(0);
+            self.parts.notes.note(0x504d_00bc, r12);
+            self.parts.notes.note(0x504d_00bd, at_r12);
         }
     }
     /// Name the reply-queue refusal instead of leaving a bare `Err(0x56)`.
