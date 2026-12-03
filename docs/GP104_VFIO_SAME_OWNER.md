@@ -785,3 +785,22 @@ reported raw with its validity bit clear. Failed transport reads use
 all ones and also clear their validity bit. These are rejection-time
 readbacks and may differ from the value seen on an earlier poll.
 The stage-20 success criteria and guest launch mode stay the same.
+
+The physical `168bcb9` guest log
+(`p104-stock-bind-168bcb9/serial.log`, lines 581–599) stopped at
+substage 11. All fourteen registers were valid. The snapshot recorded
+IRQ `8`, BIND_DONE `0`, BIND_STATE `0x008ed03d`, attached `0`, request
+`0x401fcaf1` and INSTANCE `0xc01fcaf1` against the written
+`0x401fcaf1`. The no-reset CPUCTL/SCTL/BOOTVEC tuple was still exact.
+The INSTANCE difference was bit 31 alone. BIND_STATE matches the
+first stock pre-ACK sample at line 596191.
+
+Only the preserved first bind can now admit that one bit, after it
+has ruled out a pre-existing phase 5 before writing INSTANCE. The
+exception applies immediately after the write and again before ACK
+only for the exact observed pending word and fresh owned request,
+unattached state, context IRQ alone, and zero BIND_DONE. ACK still
+requires the preserved tuple. Completion requires phase 0, the
+completion bit and exact unflagged INSTANCE and attached readbacks
+before IRQ clear. The final readback keeps those checks. Stage 20
+still ends with the PMU stopped.

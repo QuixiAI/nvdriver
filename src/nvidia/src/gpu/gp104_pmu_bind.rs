@@ -22,6 +22,8 @@ const PMU_IRQ_STATUS: u32 = pmu::PMU_BASE + 0x08;
 const POLLS: usize = 1000;
 const CPUCTL_RESET_STATE: u32 = 0x20;
 const CPUCTL_HALTED_ALIAS: u32 = flcn::CPUCTL_HALTED | flcn::CPUCTL_ALIAS_EN;
+const INSTANCE_PENDING: u32 = 1 << 31;
+const STOCK_PENDING_STATE: u32 = 0x008e_d03d;
 const PMU_SCTL: u32 = pmu::PMU_BASE + 0x240;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -340,14 +342,27 @@ fn bind_idle(
     Err(pmu::TIMEOUT)
 }
 
-fn stock_context(io: &mut impl RegisterIo, word: u32) -> Result<(), NvStatus> {
+fn stock_context(io: &mut impl RegisterIo, word: u32, before_ack: bool) -> Result<(), NvStatus> {
     let request = read(io, PMU_CTX_REQUEST)?;
     let attached = read(io, pmu::REG_10A050)?;
+    let instance = read(io, pmu::INSTANCE)?;
+    let irq = read(io, PMU_IRQ_STATUS)?;
+    if before_ack && instance == (word | INSTANCE_PENDING) {
+        // Physical 168bcb9: hardware set bit 31 on the exact owned
+        // instance while the first stock-shaped phase-5 request was live.
+        return require(
+            request == word
+                && attached == 0
+                && irq == pmu::IRQ_CONTEXT_SWITCH
+                && read(io, pmu::BIND_DONE)? == 0
+                && read(io, pmu::BIND_STATE)? == STOCK_PENDING_STATE,
+        );
+    }
     require(
         (request == 0 || request == word)
-            && (attached == 0 || attached == word)
-            && read(io, pmu::INSTANCE)? == word
-            && read(io, PMU_IRQ_STATUS)? & !pmu::IRQ_CONTEXT_SWITCH == 0,
+            && (attached == word || (before_ack && attached == 0))
+            && instance == word
+            && irq & !pmu::IRQ_CONTEXT_SWITCH == 0,
     )
 }
 
@@ -376,11 +391,13 @@ fn bind_preserved(
     preserved_acr_state(io)?;
     require(unbound(io)? == 0)?;
 
+    require((read(io, pmu::BIND_STATE)? >> 12) & 7 != 5)?;
+
     *stage = Stage::StockInstance;
     io.write32(pmu::INSTANCE, word)?;
     *stage = Stage::StockAfterInstance;
     preserved_acr_state(io)?;
-    stock_context(io, word)?;
+    stock_context(io, word, true)?;
 
     *stage = Stage::StockWaitRequest;
     require(read(io, pmu::BIND_DONE)? & 1 == 0)?;
@@ -392,7 +409,7 @@ fn bind_preserved(
             require(acknowledged && phase == 0)?;
             *stage = Stage::StockBeforeIrqClear;
             preserved_acr_state(io)?;
-            stock_context(io, word)?;
+            stock_context(io, word, false)?;
             require(read(io, pmu::BIND_STATE)? & 0x7002 == 2)?;
             *stage = Stage::StockIrqClear;
             return io.write32(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH);
@@ -403,9 +420,9 @@ fn bind_preserved(
         if phase == 5 && !acknowledged {
             *stage = Stage::StockBeforeAck;
             preserved_acr_state(io)?;
-            stock_context(io, word)?;
             let state = read(io, pmu::BIND_STATE)?;
             require(state & 2 == 0 && (state >> 12) & 7 == 5)?;
+            stock_context(io, word, true)?;
             *stage = Stage::StockAck;
             io.write32(pmu::CTXACK, 2)?;
             acknowledged = true;
