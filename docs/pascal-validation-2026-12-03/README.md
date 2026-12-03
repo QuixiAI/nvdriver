@@ -476,3 +476,25 @@ conflicting modes and reached PCI selection with the complete mode.
 The guest was prepared with module SHA-256
 e3aeb484bde8c64e229d5e1c3aabdb866489b2188a4313cc8125de80eb1bcebc.
 This revision has no physical GP104 bind, INIT or CUDA result.
+
+## GP100 private ownership after cold DEVINIT
+
+The GP100 handoff-only path keeps the same PCI owner across cold DEVINIT
+and preparation of the private KernelGpu. It maps BAR0 through the final
+FBPA amount register at 0x0093c20c and requires two consistent,
+non-sentinel CSTATUS and FBPA readings. The default mapping is unchanged.
+The private preparation leaves runtime blocked and does not enable DMA
+or PCI bus mastering. The GP104 retained PMU binding is also present in
+this build.
+
+Linux 7.0.0-44: 1350 Rust tests passed (154 ignored), 57 Pascal guest
+tests passed, and the PCI and P100 DEVINIT fixture checks passed. The
+kernel module static checks passed and the UVM bridge matched 77/77 stock
+CRCs. In QEMU without PCI passthrough, enabling private preparation
+without a target returned EINVAL; specifying an absent target returned
+ENODEV. The module was not retained in either case.
+
+The GP100 handoff and GP104 PMU-bind guests were prepared with module
+SHA-256 63e777f6b392ce995c4beca6a68f6a3eb3b7794b0b592823d9841f0b7c5658cc.
+Neither guest was run with a physical GPU for this revision. CUDA and
+model inference remain unverified.
