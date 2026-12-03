@@ -69,6 +69,19 @@ fn main() {
 }
 '''
 
+def cpu_model():
+    """Best-effort CPU identity without hostnames or hardware serial numbers."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            key, sep, value = line.partition(":")
+            if sep and key.strip().lower() in {"model name", "hardware", "cpu model"}:
+                if value.strip():
+                    return value.strip()
+    except OSError:
+        pass
+    return platform.processor() or "unavailable"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_ref", help="Commit containing the baseline cache implementation")
@@ -129,6 +142,7 @@ def main():
         "baseline": base,
         "candidate_cache_sha256": hashlib.sha256(candidate).hexdigest(),
         "architecture": platform.machine(),
+        "cpu_model": cpu_model(),
         "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
         "rustc": subprocess.check_output(["rustc", "--version"], cwd=ROOT, text=True).strip(),
