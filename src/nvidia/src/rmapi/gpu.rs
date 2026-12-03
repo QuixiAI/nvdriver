@@ -2500,7 +2500,9 @@ pub struct GpuFacts {
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
-    /// `0x2080012f` answer `NV_ERR_NOT_SUPPORTED`.
+    /// `0x2080012f` answer `NV_ERR_NOT_SUPPORTED`. Only the Maxwell/Pascal activation path
+    /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
+    /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
