@@ -315,7 +315,13 @@ int main(void)
     CHECK(make(fd, client, hdev, hbin, 0x2081, NULL) == 0x36);
     CHECK(make(fd, client, hsub, hbin, 0x2081, NULL) == 0);
     CHECK(make(fd, client, client, hcc, 0xcb33, NULL) == 0);
-    CHECK(make(fd, client, hsub, 0, 0x9096, NULL) == 0x56);
+    /* 0x9096 is in the merged GV100 class DB (class_db_gv100.rs). An absent
+     * class is refused either as NOT_SUPPORTED (0x56) or, after the merged
+     * allocator's parameter checks, INVALID_ARGUMENT (0x1f). */
+    {
+        uint32_t refused = make(fd, client, hsub, 0, 0xdead, NULL);
+        CHECK(refused == 0x56 || refused == 0x1f);
+    }
     CHECK(make(fd, client, hsub, 0x5c000027, 0x90e7, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000028, 0xc361, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000029, 0x90e6, NULL) == 0);

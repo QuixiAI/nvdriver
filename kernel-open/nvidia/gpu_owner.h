@@ -51,9 +51,20 @@ bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
 u32 nv_rs_vram_limit_mb(void);
-void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
+void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz, u32 vid_duty);
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
-                          u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after);
+                          u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after,
+                          u32 period);
+bool nv_rs_volt_groups(void);
+bool nv_rs_volt_early(void);
+u32 nv_rs_voyager_stock_turbo(void);
+void nv_rs_vid_priv_log(u32 gpu_id, u32 mask, u32 locked);
+void nv_rs_vid_blocked_log(u32 gpu_id, u32 wanted, u32 got);
+void nv_rs_volt_skip_log(u32 gpu_id, u32 target_uv);
+void nv_rs_cmdmem_log(u32 gpu_id, u32 present, u32 blocks, u32 largest_free);
+void nv_rs_cmd_step_log(u32 gpu_id, u32 unit, u32 function, u32 step, u32 status);
+void nv_rs_pmu_rx_fail_log(u32 gpu_id, u32 reason, u32 unit, u32 sequence, u32 want,
+                           u32 head, u32 tail, u32 size, u32 length);
 void nv_rs_pmgr_power_log(u32 gpu_id, u32 load_st, u32 poll_st, u32 ch0_mw, u32 ch7_mw);
 bool nv_rs_nvlink_enabled(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
