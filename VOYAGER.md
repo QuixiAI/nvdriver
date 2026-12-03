@@ -250,3 +250,30 @@ and the earlier merges. Host gate: 1313 unit tests / 0 failed, **33 PASS
 IOMMU runs after accepting any nonzero refusal for an absent class;
 `result_gate` passes. Pre-merge rollback: tag
 `voyager/pre-merge-23db150` (`6e1487c`).
+
+### Third merge, same day: `979f595` (DRM/GEM)
+
+`979f595` merges the newer `origin/master` DRM/GEM work: real GEM mmap and
+get_sg_table callbacks, version-guarded DMA-BUF mmap and delegation,
+GEM_IDENTIFY_OBJECT wire constants, host PAGE_SIZE on mmap and the seven
+CodeRabbit findings. No conflicts; the Voyager `vbios_tables.rs` survives.
+On top of the merge the OBJVOLT model is corrected and the OEM's in-INIT
+VOLT placement is implemented:
+
+- `_nv060941rm`/`_nv060968rm`/`_nv060945rm` register a second surface per
+  rail/policy group at `0x1e6da0`/`0x1e6190` (hdr `0x10`, entry `0x60`,
+  fb `0xc10`). `_nv012207rm` flushes the primary, submits and invalidates
+  the copy-out (`_nv052565rm(...,0/1)`), so the secondaries are PMU output
+  buffers, not missing writers. `pmu_objvolt` models all five
+  `_nv017931rm` regions and its `+0x152` gate now requires them to fit the
+  `0x207a00` super surface.
+- `runtime_pmu_volt_init_and_scale` aborts on any failed primary surface
+  write (CMDSTEP `0x21..0x26`) instead of posting stale data.
+- `volt_init=1` runs the three group posts, `VOLT_LOAD` and GET/SET from
+  `Io::init_done` (`_nv051824rm`/`_nv016598rm`), the only OEM placement;
+  the post-`wait_init`/post-FECS variants remain and both halt at
+  `PC 0x560`. `volt_attempted` prevents a second run.
+
+Module `c5a92ab4...` (stack 1016 B). Host gate: **1319 unit tests / 0
+failed, 33 PASS + 2 SKIP + 0 FAIL, `live` PASS**. Pre-merge rollback:
+`f829715`.

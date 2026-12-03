@@ -27,6 +27,10 @@
       600
     ],
     [
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      472
+    ],
+    [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
       456
     ],
@@ -37,10 +41,6 @@
     [
       "<nv_rs_codegen_audit::device_software::Stored>::construct",
       408
-    ],
-    [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      392
     ],
     [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
@@ -75,11 +75,11 @@
       248
     ],
     [
-      "nv_rs_core::gpu::firmware_unpack::unpack",
+      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       232
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct::{closure#0}::{closure#1}",
+      "nv_rs_core::gpu::firmware_unpack::unpack",
       232
     ],
     [
@@ -87,11 +87,11 @@
       232
     ],
     [
-      "<nv_rs_codegen_audit::bar2_tables::LinuxArena>::prepare",
-      216
+      "<nv_rs_codegen_audit::device_software::Stored>::construct::{closure#0}::{closure#1}",
+      232
     ]
   ],
-  "object_sha256": "877077d87d9d5e8b516511b671d832f57c259b92ee11af5b6e609cf8bbf59e48",
+  "object_sha256": "351a3430219ef4cf6f9cca035a435b5e62bb9830c4a658afa69ec05057c676ca",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -327,6 +327,8 @@
     "                 U nv_rs_vid_priv_log",
     "                 U nv_rs_volt_early",
     "                 U nv_rs_volt_groups",
+    "                 U nv_rs_volt_init",
+    "                 U nv_rs_volt_probe",
     "                 U nv_rs_volt_scale_log",
     "                 U nv_rs_volt_skip_log",
     "                 U nv_rs_voyager_stock_turbo",
