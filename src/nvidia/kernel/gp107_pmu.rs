@@ -860,8 +860,13 @@ impl Session {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
-        clock.data().hardware.restore(&mut io, &mut self.transport).map_err(errno)?;
-        BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno)
+        let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
+        if clock.data().hardware.mclk_restore_failed {
+            // DRAM frequency is unknown: leave VFE running with the clocks and the rail.
+            return restored.and(Err(INVALID_STATE)).map_err(errno);
+        }
+        let disabled = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false);
+        restored.and(disabled).map_err(errno)
     }
 
     #[inline(never)]
@@ -881,7 +886,9 @@ impl Session {
             io: &mut io, transport: &mut self.transport, hardware: &mut clock.hardware,
         };
         if let Some([client, handle, flags, duration, destroy]) = request {
-            if destroy != 0 || flags == gp107_boost::CLEAR_CUDA {
+            if (destroy != 0 || flags == gp107_boost::CLEAR_CUDA)
+                && unsafe { nv_rs_gp10x_mclk_p0() } != 0
+            {
                 policy.io.note(0x4c47_0201, destroy);
                 policy.io.note(0x4c47_0202, client);
                 policy.io.note(0x4c47_0203, handle);
@@ -1023,7 +1030,7 @@ impl Drop for RuntimeClock<'_> {
 
 impl ClockHardware<'_> {
     fn raise(&mut self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        if self.mclk_restore_failed || transport.has_failed() {
+        if self.mclk_restore_failed {
             return Err(INVALID_STATE);
         }
         if self.raised {
