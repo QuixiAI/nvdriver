@@ -1023,17 +1023,25 @@ impl ClockHardware<'_> {
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         self.raised = false;
-        if self.clock_changed {
-            BoardGroups::set_fll_requests(io, transport, self.fll, self.baseline, false, packet)?;
-            self.clock_changed = false;
-            io.note(0x4c47_01ae, 1);
-        }
-        if self.voltage_changed {
-            let duty = BoardGroups::set_verified_voltage(io, transport, &self.vid, self.baseline.rail, packet)?;
-            self.voltage_changed = false;
-            io.note(0x4c47_01a8, duty);
-        }
-        Ok(())
+        let fll = self.fll;
+        let vid = &self.vid;
+        let baseline = self.baseline;
+        let mut ctx = (io, transport, packet);
+        gp107_clock_transition::restore_clock_and_voltage(
+            &mut ctx,
+            &mut self.clock_changed,
+            &mut self.voltage_changed,
+            |(io, transport, packet)| {
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                io.note(0x4c47_01ae, 1);
+                Ok(())
+            },
+            |(io, transport, packet)| {
+                let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet)?;
+                io.note(0x4c47_01a8, duty);
+                Ok(())
+            },
+        )
     }
 }
 
