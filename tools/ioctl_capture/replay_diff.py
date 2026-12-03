@@ -14,6 +14,8 @@ Opaque handles, addresses and pids are never compared.
 import argparse
 import difflib
 import json
+import sys
+import re
 import struct
 from collections import Counter
 from itertools import islice
@@ -22,14 +24,19 @@ from tempfile import NamedTemporaryFile
 
 NODE = {
     "nvidiactl": "ctl", "nvidia-rs-rmapi-ctl": "ctl",
-    "nvidia0": "gpu", "nvidia-rs-rmapi-gpu0": "gpu",
     "nvidia-uvm": "uvm", "nvidia-rs-uvm": "uvm",
     "nvidia-uvm-tools": "uvmtools",
 }
+GPU_NODE_RE = re.compile(r"^(?:nvidia|nvidia-rs-rmapi-gpu)\d+$")
 
 
 def node_kind(dev):
-    return NODE.get(dev.rsplit("/", 1)[-1], dev.rsplit("/", 1)[-1])
+    base = dev.rsplit("/", 1)[-1]
+    if base in NODE:
+        return NODE[base]
+    if GPU_NODE_RE.match(base):
+        return "gpu"
+    return base
 
 
 def u32(b, off):
@@ -155,6 +162,9 @@ def cmd_diff(a):
     with open(a.golden, encoding="utf-8") as stream:
         golden = json.load(stream)["workloads"]
     name = a.workload
+    if name not in golden:
+        print(f"error: workload {name!r} not found in golden (available: {sorted(golden)})", file=sys.stderr)
+        return 1
     cand = load_raw(a.candidate)
     issues = diff_workload(name, golden[name], cand)
     baseline = Counter() if a.update_baseline else read_baseline(a.baseline)
@@ -172,7 +182,7 @@ def cmd_diff(a):
     return 1 if new else 0
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("golden")
@@ -188,9 +198,10 @@ def main():
     d.add_argument("--update-baseline", action="store_true")
     d.add_argument("--limit", type=int, default=40)
     d.set_defaults(fn=cmd_diff)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.cmd == "diff" and a.update_baseline and not a.baseline:
-        d.error("--update-baseline requires --baseline")
+        print("error: --update-baseline requires --baseline", file=sys.stderr)
+        return 2
     try:
         return a.fn(a) or 0
     except (OSError, ValueError, KeyError, TypeError) as err:

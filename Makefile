@@ -10,10 +10,10 @@ modules:
 	cd $(ROOT) && python3 tools/check_kernel_module.py
 uvm-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
-	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py
+	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(UVM_CONFORMANCE_ARGS)
 modeset-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
-	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py
+	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
@@ -63,6 +63,7 @@ check:
 	cd $(ROOT) && $(CARGO) test --workspace --lib
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/test_audit_bad_patterns.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py

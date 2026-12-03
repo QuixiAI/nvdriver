@@ -17,10 +17,43 @@ import argparse
 import json
 import math
 import os
+from pathlib import Path
 import subprocess
 import time
 
 from cuda_transfer_bench import bench_pcie_and_d2d
+try:
+    import torch
+except ImportError:  # pragma: no cover - allows offline helper imports without torch
+    torch = None  # type: ignore[assignment]
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _pick_path(env_var: str, rel_path: str) -> Path:
+    override = os.environ.get(env_var)
+    if override:
+        return Path(override).resolve()
+    local = REPO_ROOT / rel_path
+    if local.exists():
+        return local
+    vm_path = Path("/repo") / rel_path
+    if vm_path.exists():
+        return vm_path
+    return local
+
+
+def resolve_llama_paths() -> tuple[Path, Path, str]:
+    bin_path = _pick_path("LLAMA_BENCH", "target/llama.cpp/build/bin/llama-bench")
+    model_path = _pick_path("LLAMA_MODEL", "target/models/smollm2-135m-instruct-q4_k_m.gguf")
+    cuda_lib = os.environ.get("CUDA_LIB_DIR", "/usr/local/cuda-12.9/lib64")
+    ld_parts = [str(bin_path.parent)]
+    if cuda_lib and Path(cuda_lib).is_dir():
+        ld_parts.append(cuda_lib)
+    elif cuda_lib:
+        ld_parts.append(cuda_lib)
+    return bin_path, model_path, ":".join(ld_parts)
 
 
 def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
@@ -37,7 +70,7 @@ def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
         fn()
     end.record()
     torch.cuda.synchronize()
-    return (start.elapsed_time(end) / 1000.0) / iters
+    return max((start.elapsed_time(end) / 1000.0) / iters, 1e-12)
 
 
 def bench_pytorch() -> dict:
@@ -154,12 +187,15 @@ def parse_llama_bench(rows) -> dict:
 
 
 def bench_llama_cpp() -> dict:
-    bin_path = "/repo/target/llama.cpp/build/bin/llama-bench"
-    model_path = "/repo/target/models/smollm2-135m-instruct-q4_k_m.gguf"
+    bin_path, model_path, ld = resolve_llama_paths()
+    if not bin_path.is_file() or not model_path.is_file():
+        missing = str(bin_path) if not bin_path.is_file() else str(model_path)
+        if os.environ.get("LLAMA_REQUIRED", "").strip() in ("1", "true", "yes"):
+            raise FileNotFoundError(f"llama.cpp benchmark asset missing: {missing}")
+        return {"llama_skipped": f"missing {missing}"}
     env = os.environ.copy()
-    ld = "/repo/target/llama.cpp/build/bin:/usr/local/cuda-12.9/lib64"
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    cmd = [bin_path, "-m", model_path, "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
+    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
@@ -171,8 +207,12 @@ def main(argv=None) -> int:
     parser.add_argument("--queued-transfers", action="store_true",
                         help="also time pinned copies queued on a private CUDA stream")
     args = parser.parse_args(argv)
-    import torch
-
+    if torch is None:
+        print(json.dumps({"passed": False, "error": "PyTorch is not installed"}))
+        return 1
+    if torch.cuda.device_count() < 1:
+        print(json.dumps({"passed": False, "error": "no CUDA GPUs detected"}))
+        return 1
     name = torch.cuda.get_device_name(0)
     # Force CUDA primary context creation before direct libcuda calls.
     _init = torch.empty(1, device="cuda:0")

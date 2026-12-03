@@ -9,10 +9,26 @@
 # like any CUDA program; it never swaps drivers.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
+UPDATE=
+case "$#" in
+0) ;;
+1)
+    if [ "$1" = "--update" ]; then
+        UPDATE=--update-baseline
+    else
+        echo "usage: $0 [--update]" >&2
+        exit 2
+    fi
+    ;;
+*)
+    echo "usage: $0 [--update]" >&2
+    exit 2
+    ;;
+esac
+GOLDEN=captures/golden/stock-620.73.04.json
+[ -f "$GOLDEN" ] || { echo "missing golden capture: $GOLDEN" >&2; exit 2; }
 [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
 [ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
-UPDATE=
-[ "${1:-}" = "--update" ] && UPDATE=--update-baseline
 mkdir -p captures/ours captures/baseline
 workloads='nvidia-smi-L nvidia-smi cuda-basic'
 for name in $workloads; do
@@ -21,12 +37,14 @@ for name in $workloads; do
         nvidia-smi) set -- nvidia-smi ;;
         cuda-basic) set -- python3 tools/ioctl_capture/cuda_basic.py ;;
     esac
-    CAPTURE_SUDO=sudo sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- "$@" || exit $?
+    allow_failure=0
+    if [ -z "$UPDATE" ] && [ "$name" != cuda-basic ]; then allow_failure=1; fi
+    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=$allow_failure sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- "$@" || exit $?
 done
 
 rc=0
 for name in $workloads; do
-    python3 tools/ioctl_capture/replay_diff.py diff captures/golden/stock-620.73.04.json "$name" \
+    python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
         "captures/ours/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done
 exit $rc

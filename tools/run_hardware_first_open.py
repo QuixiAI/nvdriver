@@ -130,7 +130,8 @@ def driver():
 
 
 def kernel_log():
-    return subprocess.run(["dmesg"], capture_output=True, text=True).stdout.splitlines()
+    result = subprocess.run(["dmesg"], capture_output=True, text=True)
+    return result.returncode, result.stderr.strip(), result.stdout.splitlines()
 
 
 report = {
@@ -152,7 +153,18 @@ if FIRMWARE.exists():
         INSTALLED.parent.mkdir(parents=True, exist_ok=True)
         INSTALLED.write_bytes(FIRMWARE.read_bytes())
     report["firmware_container_sha256"] = hashlib.sha256(INSTALLED.read_bytes()).hexdigest()
-log_before = len(kernel_log())
+# The kernel log is a fixed-size ring. Once it has wrapped, a line count taken here stays
+# about the same as old lines drop off, so slicing by it returns few or none of the lines
+# this run adds. A unique marker written to /dev/kmsg finds where this run starts instead.
+log_marker = f"nvdriver run_hardware_first_open {arguments.label} {os.getpid()} {time.time_ns()}"
+log_before = None
+try:
+    Path("/dev/kmsg").write_text(log_marker + "\n")
+except OSError as error:
+    # Without a writable /dev/kmsg, fall back to the line count and say so in the report.
+    log_marker = None
+    log_before = len(kernel_log()[2])
+    report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
 loaded = False
 try:
@@ -172,6 +184,22 @@ try:
     report["driver_after_load"] = driver()
     if report["driver_after_load"] != "nvidia_rs":
         raise RuntimeError(f"GPU is bound to {report['driver_after_load']}")
+    # Read the loaded module's parameters rather than guessing from a spelling such as
+    # runtime_engines=Y/on/1. Any positive bringup=N overrides runtime_engines in
+    # resolve_bringup_mode(), so diagnostic mode expects EOPNOTSUPP while effective
+    # runtime mode (runtime_engines=Y and bringup=0) must open successfully (#57).
+    runtime = Path("/sys/module/nvidia_rs/parameters/runtime_engines").read_text().strip()
+    if runtime not in ("Y", "N"):
+        raise RuntimeError(f"unexpected runtime_engines value {runtime!r}")
+    bringup_raw = Path("/sys/module/nvidia_rs/parameters/bringup").read_text().strip()
+    try:
+        bringup_param = int(bringup_raw, 0)
+    except ValueError as error:
+        raise RuntimeError(f"unexpected bringup value {bringup_raw!r}") from error
+    if bringup_param < 0:
+        raise RuntimeError(f"unexpected negative bringup value {bringup_param!r}")
+    report["runtime_engines"] = runtime == "Y"
+    report["effective_runtime_engines"] = (runtime == "Y") and (bringup_param == 0)
     for _ in range(50):
         if node.exists():
             break
@@ -183,7 +211,10 @@ try:
         report["first_open"] = errno.errorcode.get(error.errno, str(error.errno))
         report["first_open_errno"] = error.errno
     # Linux gives EOPNOTSUPP and ENOTSUP the same number; errorcode names it ENOTSUP.
-    if report.get("first_open_errno") != errno.EOPNOTSUPP:
+    expected_open = (report.get("first_open") == "succeeded"
+                     if report["effective_runtime_engines"]
+                     else report.get("first_open_errno") == errno.EOPNOTSUPP)
+    if not expected_open:
         raise RuntimeError(f"unexpected first open result {report['first_open']}")
 except Exception as error:  # the restore below must still run
     failure = str(error)
@@ -194,7 +225,21 @@ finally:
     report["steps"].append(step)
     if step["exit_code"] != 0 and failure is None:
         failure = "restore failed"
-lines = kernel_log()[log_before:]
+dmesg_status, dmesg_error, lines = kernel_log()
+if dmesg_status != 0:
+    lines = []
+    if failure is None:
+        failure = f"dmesg failed (exit {dmesg_status}): {dmesg_error}"
+elif log_marker is None:
+    lines = lines[log_before:]
+else:
+    starts = [index for index, line in enumerate(lines) if log_marker in line]
+    if starts:
+        lines = lines[starts[-1] + 1:]
+    else:
+        lines = []
+        if failure is None:
+            failure = "kernel log marker not found: the log wrapped past the start of this run"
 report["kernel_log"] = [line for line in lines if "nvidia_rs" in line or bdf in line
                         or "inventory" in line]
 # One pass is logged at entry; a second follows when a bring-up level ran.

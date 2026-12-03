@@ -37,7 +37,7 @@ tree.
 `src/nvidia/kernel` is built by the kernel Makefile, not by Cargo, and is
 outside this gate. Comment lines are ignored. `// audit-allow:` waives a line.
 
-## [P] Panicking error handling — strict, zero
+## [P] Panicking error handling
 
 `.unwrap()`, `.expect(`, `.unwrap_or_default()`, `.unwrap_err()`, `.expect_err(`,
 `panic!`, `unreachable!`, `todo!`, `unimplemented!`. A panic in the driver's
@@ -52,7 +52,7 @@ closed:
 | `expect("slot is live")` in a `()`-returning destructor | `let Some(..) = .. else { return }` |
 | `Recovery::prepared() -> &Prepared` | `Option<&Prepared>` — a channel that is no longer pending has no `Prepared` to hand out |
 
-## [B] Silent error swallowing — strict, zero
+## [B] Silent error swallowing
 
 A discarded `Result` hides a real failure. Two rules are narrowed here, because
 in peregrine's form they flag this workspace's sanctioned error model:
@@ -95,7 +95,7 @@ says at the call site that the drop is intentional.
 `static mut`, `mem::forget`, `MaybeUninit::assume_init()`, `unwrap_unchecked`,
 `transmute`. The workspace is `#![forbid(unsafe_code)]` and uses none of them.
 
-## [C] Lint suppression — strict, zero
+## [C] Lint suppression
 
 Two different outcomes:
 
@@ -135,12 +135,12 @@ source location. The committed wiring inventories record an earlier scan.
 
 ## Current status
 
-`scripts/audit-bad-patterns.sh --production --strict` reports
-**P=0, B=0, U=0, C=0, Q=0, I=0** and exits 0. The baseline
-(`scripts/audit-baseline.json`) is empty — there is no legacy debt left, so the
-ratchet's only job is to keep it that way. `cargo test --workspace` is green
-(985 passed), as are `cargo fmt --all -- --check` and
-`cargo clippy --workspace --all-targets -- -D warnings`.
+The original audit cleared the strict findings in its starting tree. The
+production check with `--baseline --strict` fails when the branch adds any
+strict finding. After the December 3 upstream merge, the baseline records
+88 findings verified on upstream `23db150` (5 panics, 72 silent discards, and
+11 lint suppressions). The baseline records the upstream commit and exact
+matching source lines. A corrected finding should be removed from the baseline.
 
 The gate is wired into `tools/validate_all.sh` as the `bad_patterns` step.
 

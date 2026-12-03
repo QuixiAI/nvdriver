@@ -1,5 +1,397 @@
 {
  "version": 1,
  "production": true,
- "hits": []
+ "upstream_commit": "23db150755ebfcadb52f4cab0256f51d3b937aff",
+ "hits": [
+  [
+   "B",
+   "src/nvidia/src/gpu/ga10x_gsp.rs",
+   ".map_err(|_| Error::BadLayout)?;",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gddr5x_timings.rs",
+   "let _ = func;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gmcapi.rs",
+   "let payload_bytes = u32::try_from(payload_bytes).map_err(|_| Error::BadLayout)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gp106_sec2_boot.rs",
+   "u32::try_from(code.len()).map_err(|_| Error::Loader(falcon_imem::Error::Bounds))?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gp106_upload.rs",
+   "let (primary_end, shadow_end) = region.ends().map_err(|_| Error::Region)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gr_golden.rs",
+   "let _ = io.read32(BE_FORCE_CLK);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gr_golden.rs",
+   "let _ = io.read32(FECS_FORCE_CLK);",
+   3
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gr_golden.rs",
+   "let _ = io.read32(GPCCS_FORCE_CLK);",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gr_golden.rs",
+   "let _ = io.read32(reg);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gsp_image.rs",
+   "usize::try_from(u64_le(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gsp_image.rs",
+   "usize::try_from(u64_le(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/gv100_p0_boost.rs",
+   "let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "if let Ok(header) = parse_inforom_header(slice) {",
+   3
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "if let Ok(v) = parse_inforom_ecc(slice) {",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "if let Ok(v) = parse_inforom_img(slice) {",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "if let Ok(v) = parse_inforom_pwr(slice) {",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "if let Ok(v) = parse_inforom_rrl(slice) {",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "let _ = self.ecc.take();",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "let _ = self.img.take();",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "let _ = self.obd.take();",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "let _ = self.oem.take();",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "let _ = self.pbl.take();",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "let _ = self.pwr.take();",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/inforom_spi.rs",
+   "let _ = self.rrl.take();",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/pcie_bif.rs",
+   "Err(_) => {",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/pcie_bif.rs",
+   "let _ = set_upstream_tls(prev_upstream);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/pmgr_i2c.rs",
+   ".map_err(|_| I2cError::BusError)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/pmgr_i2c.rs",
+   "let ack = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/pmgr_i2c.rs",
+   "let ovr = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/pmgr_i2c.rs",
+   "let raw = regs.read32(data_reg).map_err(|_| I2cError::BusError)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu/pmgr_i2c.rs",
+   "let s = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu_nice.rs",
+   "let _ = self.mark_pid_dirty(idx);",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu_nice.rs",
+   "let _ = self.mark_pid_dirty(pidx);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/gpu_nice.rs",
+   "let _ = self.refresh_tsg_dirty_state(t, pidx);",
+   5
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_bar2_tables.rs",
+   ".map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_bar2_tables.rs",
+   ".map_err(|_| NvStatus::INVALID_ARGUMENT)?,",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_bar2_tables.rs",
+   ".map_err(|_| NvStatus::INVALID_ARGUMENT)?;",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_bar2_tables.rs",
+   "Err(_) => {",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_bar2_tables.rs",
+   "let _ = heap.release(reserved);",
+   3
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_bar2_tables.rs",
+   "let _ = heap.release(verify);",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_bootstrap.rs",
+   ".map_err(|_| p::Error::Capacity)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_sec2.rs",
+   ".map_err(|_| Error::Address)?;",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/mmu/gp106_sec2.rs",
+   ".map_err(|_| Error::Buffer)?;",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let _ = engine.disable(channel.gpu, channel.id);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let _ = engine.unbind(ch.gpu, ch.id);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let _ = engine.unbind(channel.gpu, channel.id);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let _ = engine.unbind(gpu, id);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let _ = self.retired_userds.try_push(RetiredUserd {",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let _ = self.set_runlist(client, channel.handle, runlist);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let _ = self.submit_runlist(engine, gpu, runlist);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/gpu.rs",
+   "let _ = self.classes.memory.insert(orphan);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/node.rs",
+   "let _ = self.classes.memory.remove(obj.client, obj.handle);",
+   2
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/node.rs",
+   "let _ = self.classes.remove_entry(device.client, device.handle);",
+   1
+  ],
+  [
+   "B",
+   "src/nvidia/src/rmapi/node.rs",
+   "let _ = self.server.free(&caller, client, object, &mut bound);",
+   1
+  ],
+  [
+   "C",
+   "src/nvidia/src/gpu/pmu_pmgr.rs",
+   "#[allow(clippy::too_many_arguments)]",
+   1
+  ],
+  [
+   "C",
+   "src/nvidia/src/gpu_nice.rs",
+   "#[allow(clippy::too_many_arguments)]",
+   4
+  ],
+  [
+   "C",
+   "src/nvidia/src/rmapi/channel.rs",
+   "#[allow(clippy::too_many_arguments)]",
+   3
+  ],
+  [
+   "C",
+   "src/nvidia/src/rmapi/node.rs",
+   "#[allow(clippy::too_many_arguments)]",
+   1
+  ],
+  [
+   "C",
+   "src/nvidia/src/rmapi/server.rs",
+   "#[allow(clippy::too_many_arguments)]",
+   1
+  ],
+  [
+   "C",
+   "src/nvidia/src/uvm/interface_dispatch.rs",
+   "#[allow(dead_code)]",
+   1
+  ],
+  [
+   "P",
+   "src/nvidia/src/gpu/gp106_sec2_inputs.rs",
+   "_ => unreachable!(),",
+   1
+  ],
+  [
+   "P",
+   "src/nvidia/src/gpu/gp106_sec2_run.rs",
+   "|| u32::from_le_bytes(descriptor[0x20..0x24].try_into().unwrap()) != 1",
+   1
+  ],
+  [
+   "P",
+   "src/nvidia/src/mmu/gp106_sec2_remove.rs",
+   "_ => unreachable!(),",
+   1
+  ],
+  [
+   "P",
+   "src/nvidia/src/rmapi/channel.rs",
+   "let channel = self.channels[index].expect(\"slot is live\");",
+   1
+  ],
+  [
+   "P",
+   "src/nvidia/src/rmapi/node.rs",
+   ".expect(\"routed escapes have a status\");",
+   1
+  ]
+ ]
 }

@@ -44,17 +44,58 @@ class VfioPreflightTests(unittest.TestCase):
         self.bind_fixture("vfio-pci")
         self.assertEqual(run_vfio_guest.validate_device(self.bdf, no_rebind=True), "vfio-pci")
 
-    def test_shared_iommu_group_is_refused_even_if_bound_to_vfio(self):
+    def test_unrelated_iommu_member_is_refused_even_if_bound_to_vfio(self):
         self.bind_fixture("vfio-pci")
-        (self.members / "0000:b3:00.1").mkdir()
+        (self.members / "0000:b3:01.0").mkdir()
         with self.assertRaisesRegex(RuntimeError, "IOMMU group is not isolated"):
             run_vfio_guest.validate_device(self.bdf, no_rebind=True)
+
+    def test_same_slot_sibling_must_also_be_bound_for_no_rebind(self):
+        self.bind_fixture("vfio-pci")
+        sibling = "0000:b3:00.1"
+        (self.members / sibling).mkdir()
+        (self.root / sibling).mkdir()
+        with self.assertRaisesRegex(RuntimeError, "--no-rebind requires vfio-pci"):
+            run_vfio_guest.validate_device(self.bdf, no_rebind=True)
+        (self.root / sibling / "driver").symlink_to(self.root / "vfio-pci")
+        self.assertEqual(run_vfio_guest.validate_device(self.bdf, no_rebind=True), "vfio-pci")
 
     def test_non_nvidia_endpoint_is_refused(self):
         (self.device / "vendor").write_text("0x1af4\n")
         with self.assertRaisesRegex(RuntimeError, "not an NVIDIA display or 3D controller"):
             run_vfio_guest.validate_device(self.bdf, no_rebind=False)
 
+    def test_busy_second_gpu_prevents_any_unbind(self):
+        self.bind_fixture("nvidia")
+        second_bdf = "0000:b4:00.0"
+        second = self.root / second_bdf
+        (second / "iommu_group/devices" / second_bdf).mkdir(parents=True)
+        (second / "vendor").write_text("0x10de\n")
+        (second / "class").write_text("0x030200\n")
+        (second / "driver").symlink_to(self.root / "nvidia")
+
+        def check_client(bdf):
+            if bdf == second_bdf:
+                raise RuntimeError("GPU is in use")
+
+        with (
+            patch.object(run_vfio_guest, "check_no_active_gpu_clients", side_effect=check_client),
+            patch.object(run_vfio_guest, "write_sysfs") as write,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "GPU is in use"):
+                run_vfio_guest.ensure_vfio_bound([self.bdf, second_bdf])
+            write.assert_not_called()
+
+    def test_missing_vfio_driver_is_reported_before_unbind(self):
+        self.bind_fixture("nvidia")
+        with (
+            patch.object(run_vfio_guest, "write_sysfs") as write,
+            patch.object(run_vfio_guest.subprocess, "run") as run,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "VFIO PCI driver is unavailable"):
+                run_vfio_guest.ensure_vfio_bound([self.bdf], force_unbind=True)
+            run.assert_called_once()
+            write.assert_not_called()
 
 class VfioGuestTests(unittest.TestCase):
     def test_workload_deadline_reserves_boot_and_shutdown_time(self):
@@ -148,11 +189,16 @@ class VfioGuestTests(unittest.TestCase):
             (fs / "lib64").symlink_to("usr/lib64")
             binary = root / "busybox"
             binary.write_bytes(b"busybox")
-            deps = subprocess.CompletedProcess([], 0, "    /lib64/ld-linux.so (0x1234)\n", "")
+            host_lib = root / "host" / "lib64" / "ld-linux.so"
+            host_lib.parent.mkdir(parents=True)
+            host_lib.write_bytes(b"loader")
+            (fs / host_lib.parent.relative_to("/")).parent.mkdir(parents=True)
+            (fs / host_lib.parent.relative_to("/")).symlink_to(fs / "usr/lib64")
+            deps = subprocess.CompletedProcess([], 0, f"    {host_lib} (0x1234)\n", "")
             with patch.object(run_vfio_guest.subprocess, "run", return_value=deps), \
                  patch.object(run_vfio_guest.shutil, "copy2") as copy:
                 run_vfio_guest.stage_busybox(fs, binary)
-            copy.assert_any_call(Path("/lib64/ld-linux.so"), fs / "usr/lib64/ld-linux.so")
+            copy.assert_any_call(host_lib, fs / "usr/lib64/ld-linux.so")
             self.assertTrue((fs / "usr/lib64").is_dir())
 
 

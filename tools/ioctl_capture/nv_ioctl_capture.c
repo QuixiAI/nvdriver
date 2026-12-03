@@ -241,7 +241,7 @@ int ioctl(int fd, unsigned long req, ...) {
 
     char link[64], dev[DEVICE_BYTES];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t dn = readlink(link, dev, sizeof dev - 1);
+    ssize_t dn = fd >= 0 ? readlink(link, dev, sizeof dev - 1) : -1;
     int nv = 0;
     if (dn > 0) {
         dev[dn] = 0;
@@ -269,7 +269,7 @@ int ioctl(int fd, unsigned long req, ...) {
         uint32_t l = 0;
         memcpy(&pptr, top_in + 16, 8);
         memcpy(&l, top_in + len_offset, 4);
-        plen = l > sizeof pin ? sizeof pin : l;
+        if (pptr) plen = l > sizeof pin ? sizeof pin : l;
     }
     size_t pin_n = plen ? safe_read(pid, (void *)(uintptr_t)pptr, pin, plen) : 0;
 
