@@ -4901,10 +4901,13 @@ fn runtime_pmu_volt_set_only(
     let raw_period = io.registers.read32(0x0002_0340).unwrap_or(0xa0) & 0x0fff;
     let raw_period = if raw_period == 0 { 0xa0 } else { raw_period };
 
-    // #257: func 5 is the SET payload's sibling. A failure keeps SET closed.
+    // #257: func 5 is the SET payload's sibling and precedes the *first*
+    // SET, so it carries the first ramp step (737,500 uV on this board),
+    // not the final target. A failure keeps SET closed.
+    let first_uv = pmu_volt::next_volt_step_uv(start_uv, target_uv);
     let sanity_st = if unsafe { nv_rs_volt_sanity() } {
         let rpc = field!(io, volt_rpc_buf);
-        pmu_volt::init_volt_sanity_rpc(rpc, pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, target_uv);
+        pmu_volt::init_volt_sanity_rpc(rpc, pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, first_uv);
         let st = match {
             transport.execute(io, rpc)
         } {
