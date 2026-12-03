@@ -417,9 +417,14 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
         list_add_tail(&sf->global_link, &nv_rs_drm_all_fences);
         dma_fence_get(&sf->base);
         drm_gem_object_get(&ctx->base);
+        /*
+         * Queue timeout work while holding the publication locks so a
+         * concurrent GEM_CLOSE or unload drain that removes sf cannot race
+         * ahead of queue_delayed_work() and miss cancelling the timer.
+         */
+        queue_delayed_work(nv_rs_drm_wq, &sf->timeout_work, msecs_to_jiffies(timeout_ms));
         spin_unlock_irqrestore(&ctx->sem_lock, flags);
         spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
-        queue_delayed_work(nv_rs_drm_wq, &sf->timeout_work, msecs_to_jiffies(timeout_ms));
     }
     return &sf->base;
 }
