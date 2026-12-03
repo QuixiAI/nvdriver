@@ -5489,6 +5489,143 @@ fn gv100_get_pids_and_get_pid_info_report_processes_and_vram() {
 }
 
 #[test]
+fn deprecated_v1_nvdec_get_caps_and_perf_get_level_info_match_580_178_04() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::memory::NoOs;
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let c1 = caller(1, false, 1);
+
+    let client = root(&mut node, &c1);
+
+    let mut dev_req = [0u8; 0x30];
+    dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+    dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+    dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut dev_params = device_block(client).to_vec();
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &dev_req,
+        &mut dev_params,
+    );
+    assert_eq!((rc, word(&reply, 40)), (0, status::OK.0));
+    let dev = word(&reply, 8);
+
+    let mut sub_req = [0u8; 0x30];
+    sub_req[0..4].copy_from_slice(&client.to_le_bytes());
+    sub_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    sub_req[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut sub_params = std::vec![0u8; 4];
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &sub_req,
+        &mut sub_params,
+    );
+    assert_eq!((rc, word(&reply, 40)), (0, status::OK.0));
+    let sub = word(&reply, 8);
+
+    // 1. 0x0080_1c01 NV0080_CTRL_CMD_NVDEC_GET_CAPS (`_nv012973rm`, 24 B):
+    //    capsTblSize == 8 with non-null capsTbl populates nested [0x01, 0, 0, 0, 0x16, 0, 0, 0].
+    let mut nvdec_p = [0u8; 24];
+    nvdec_p[0..4].copy_from_slice(&8u32.to_le_bytes());
+    nvdec_p[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut ctrl_top = [0u8; 32];
+    ctrl_top[0..4].copy_from_slice(&client.to_le_bytes());
+    ctrl_top[4..8].copy_from_slice(&dev.to_le_bytes());
+    ctrl_top[8..12].copy_from_slice(&0x0080_1c01u32.to_le_bytes());
+    ctrl_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+    let nested = Node::nested_plan(&ctrl_top, &nvdec_p);
+    assert_eq!(nested.map(|n| n.len), Some(8));
+    let mut caps_buf = [0xffu8; 8];
+    let mut writes = UserWrites::new();
+    let rc = node.execute_full(
+        &mut NoOs,
+        &mut NoEngine,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &mut ctrl_top,
+        &mut nvdec_p,
+        &mut caps_buf,
+        &mut writes,
+    );
+    assert_eq!((rc, word(&ctrl_top, 28)), (0, status::OK.0));
+    assert_eq!(caps_buf, [0x01, 0, 0, 0, 0x16, 0, 0, 0]);
+
+    // Invalid capsTblSize != 8 returns INVALID_ARGUMENT.
+    nvdec_p[0..4].copy_from_slice(&4u32.to_le_bytes());
+    ctrl_top[28..32].fill(0);
+    let rc = node.execute_full(
+        &mut NoOs,
+        &mut NoEngine,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &mut ctrl_top,
+        &mut nvdec_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&ctrl_top, 28)), (0, status::INVALID_ARGUMENT.0));
+
+    // 2. 0x2080_2002 NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B):
+    //    size > 32 -> INVALID_ARGUMENT; valid size -> delegates to 0x2080_200b (NOT_SUPPORTED).
+    let mut perf_p = std::vec![0u8; 24];
+    perf_p[16..20].copy_from_slice(&33u32.to_le_bytes());
+    ctrl_top = [0u8; 32];
+    ctrl_top[0..4].copy_from_slice(&client.to_le_bytes());
+    ctrl_top[4..8].copy_from_slice(&sub.to_le_bytes());
+    ctrl_top[8..12].copy_from_slice(&0x2080_2002u32.to_le_bytes());
+    ctrl_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &ctrl_top,
+        &mut perf_p,
+    );
+    assert_eq!((rc, word(&reply, 28)), (0, status::INVALID_ARGUMENT.0));
+
+    perf_p[16..20].copy_from_slice(&0u32.to_le_bytes());
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &ctrl_top,
+        &mut perf_p,
+    );
+    assert_eq!((rc, word(&reply, 28)), (0, status::NOT_SUPPORTED.0));
+}
+
+#[test]
 fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
     let mut node = Node::new();
     node.classes

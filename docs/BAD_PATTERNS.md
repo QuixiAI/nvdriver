@@ -138,7 +138,7 @@ source location. The committed wiring inventories record an earlier scan.
 The original audit cleared the strict findings in its starting tree. The
 production check with `--baseline --strict` fails when the branch adds any
 strict finding. After the December 3 upstream merge, the baseline records
-88 findings verified on upstream `23db150` (5 panics, 72 silent discards, and
+88 findings verified on upstream `97a67df` (5 panics, 72 silent discards, and
 11 lint suppressions). The baseline records the upstream commit and exact
 matching source lines. A corrected finding should be removed from the baseline.
 

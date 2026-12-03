@@ -528,3 +528,208 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         0
     }
 }
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: returns the exact 580.178.04
+/// `paramsSize` for `cmd` (0 if out of range).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
+    nv_rs_core::nvkms::param_size_580(cmd)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
+    address: u64,
+    size: u32,
+    rm_device_id: u32,
+    mig_device: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_alloc_device(address, size, rm_device_id, mig_device) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_DECLARE_EVENT_INTEREST`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, mask: u32) -> i32 {
+    match nv_rs_core::nvkms::validate_event_interest(address, size, mask) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_SWAP_GROUP`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
+    address: u64,
+    size: u32,
+    head_masks: *const u32,
+) -> i32 {
+    if head_masks.is_null() {
+        return nv_rs_core::nvkms::EINVAL;
+    }
+    let mut masks = [0u32; 8];
+    let mut i = 0;
+    while i < 8 {
+        masks[i] = unsafe { *head_masks.add(i) };
+        i += 1;
+    }
+    match nv_rs_core::nvkms::validate_alloc_swap_group(address, size, &masks) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// Global NVKMS exclusive display ownership table; caller (`nvidia_rs_modeset.c`)
+/// serializes all mutations under `nv_rs_modeset_owner_lock`.
+static mut NVKMS_OWNERSHIP: nv_rs_core::nvkms::OwnershipTable =
+    nv_rs_core::nvkms::OwnershipTable::new();
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FREE_DEVICE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_free_device(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_free_device(address, size, device_handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_GET_NEXT_EVENT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32 {
+    match nv_rs_core::nvkms::validate_get_next_event(address, size) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FREE_SWAP_GROUP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_free_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_free_swap_group(
+        address,
+        size,
+        device_handle,
+        swap_group_handle,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: grabs exclusive display ownership.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_grab(
+    rm_device_id: u32,
+    file_id: u64,
+    device_handle: u32,
+) -> i32 {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    match tbl.grab(rm_device_id, file_id, device_handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: releases exclusive display ownership.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_release(
+    rm_device_id: u32,
+    file_id: u64,
+    device_handle: u32,
+) -> i32 {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    match tbl.release(rm_device_id, file_id, device_handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: checks exclusive display ownership.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_is_owner(
+    rm_device_id: u32,
+    file_id: u64,
+    device_handle: u32,
+) -> u8 {
+    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_OWNERSHIP) };
+    u8::from(tbl.is_owner(rm_device_id, file_id, device_handle))
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: clears ownership for one device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_release_device(file_id: u64, device_handle: u32) {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    tbl.release_device(file_id, device_handle);
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: clears all ownership for a closed file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_ownership_release_file(file_id: u64) {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
+    tbl.release_all_for_file(file_id);
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_fbcon_disabled_userspace(
+    address: u64,
+    size: u32,
+    device_exists: u8,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_fbcon_disabled_userspace(address, size, device_exists != 0) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY`
+/// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms` implementation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_validate_gem_alloc_nvkms(
+    modeset_enabled: u8,
+    pad0: u16,
+    pad1: u32,
+    memory_size: u64,
+    out_aligned_size: *mut u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_alloc_nvkms(modeset_enabled != 0, pad0, pad1, memory_size) {
+        Ok(aligned) => {
+            if !out_aligned_size.is_null() {
+                unsafe { *out_aligned_size = aligned };
+            }
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_USERSPACE_MEMORY`
+/// via the unit-tested `nv_rs_core::drm::validate_gem_import_userspace_with_page_size`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_userspace(
+    address: u64,
+    size: u64,
+    page_size: u64,
+    out_pages_count: *mut u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_import_userspace_with_page_size(address, size, page_size) {
+        Ok(pages_count) => {
+            if !out_pages_count.is_null() {
+                unsafe { *out_pages_count = pages_count };
+            }
+            0
+        }
+        Err(err) => err,
+    }
+}
