@@ -40,13 +40,30 @@ queued command nodes, then call every client's vtable `+0x68`**. This matches
 - For an active node it increments `+0x0c`; `index > count` is an error.
   The call is `fn(*(container + 0x80), 1)`.
 
-Open point: some builders pass `rsi = 0` (e.g. `_nv060690rm` at
-`0x9d756e`), so a node built that way would call address 0 if it ever
-reached `index == count`. Either those nodes never reach their count in
-the INIT pass, or `+0x18` is filled by another path. The exact trigger
-semantics therefore need one runtime confirmation before the port
-depends on them; the two-phase structure (drain 45 nodes, then client
-vtable `+0x68` walk) is confirmed.
+Resolved: the `rsi = 0` seen in objdump is an unrelocated immediate.
+The instruction is `mov $imm32,%rsi`, and a section-relative
+`R_X86_64_32S .text+<addr>` patches the real callback at the immediate's
+offset (e.g. `_nv060690rm` at `0x9d7565` carries `.text+0x9d7300` =
+`_nv016598rm`). All 54 `_nv052999rm` sites have a real callback; the map
+is in `init-node-map.txt`. The two-phase structure (drain the queued
+nodes, then client vtable `+0x68` walk) is confirmed.
+
+## The VOLT node callback
+
+`_nv060690rm` builds the VOLT node with `_nv016598rm` (`0x9d7300`).
+That callback has two branches on its `esi` flag:
+
+- flag != 0: `_nv060700rm` (the three VOLT group posts), then
+  `_nv060702rm` (VOLT LOAD), then `_nv053004rm(container, 7)`.
+- flag == 0: `_nv053004rm(container, 7)` first, then `_nv060701rm`, which
+  drains six more nodes and calls `+0xe0`/`+0x20` methods on the rail and
+  policy sub-objects (`obj+0x400/0x160/0x158`). This second pass is the
+  best candidate for the late `VOLT_SET_VOLTAGE`; it runs after the
+  groups and LOAD, not with them.
+
+The rail node (`_nv060697rm`) uses `_nv016599rm` (`0x9d7810`), a sibling
+with the same flag structure. This is why the SET belongs after the INIT
+pass and why window15's SET-at-#21 was too early.
 
 ## `_nv052999rm` (nm `0x5e7560`) — node builder
 
