@@ -120,6 +120,7 @@ struct nv_rs_drm_gem_object {
     u32 sem_rm_client;
     u32 sem_rm_surface;
     u64 sem_surface_size;
+    bool sem_closing;
     struct list_head sem_fences;
     struct list_head sem_waits;
 };
@@ -280,12 +281,15 @@ static void nv_rs_semsurf_wait_work(struct work_struct *work)
     struct nv_rs_drm_gem_object *ctx = w->ctx;
     unsigned long flags;
 
+    /* Keep ctx alive across drain_waits even if close() runs concurrently. */
+    drm_gem_object_get(&ctx->base);
     spin_lock_irqsave(&ctx->sem_lock, flags);
     w->cb_armed = false;
     w->input_signaled = true;
     spin_unlock_irqrestore(&ctx->sem_lock, flags);
 
     nv_rs_semsurf_drain_waits(ctx);
+    drm_gem_object_put(&ctx->base);
 }
 
 static void nv_rs_semsurf_wait_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
@@ -588,6 +592,7 @@ static void nv_rs_drm_gem_close_object(struct drm_gem_object *obj, struct drm_fi
     /* Detach any armed or unsatisfiable waits when the client closes its context handle. */
     spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
     spin_lock_irqsave(&nv_gem->sem_lock, flags);
+    nv_gem->sem_closing = true;
     list_for_each_entry_safe(w, tmp, &nv_gem->sem_waits, link) {
         if (!w->cb_armed || dma_fence_remove_callback(w->in_fence, &w->cb)) {
             w->cb_armed = false;
@@ -1313,6 +1318,7 @@ static int nv_rs_drm_semsurf_fence_wait(struct drm_device *dev, void *data,
         return -ENOMEM;
     }
     INIT_WORK(&w->work, nv_rs_semsurf_wait_work);
+    INIT_LIST_HEAD(&w->cb.node);
     INIT_LIST_HEAD(&w->link);
     INIT_LIST_HEAD(&w->global_link);
     w->ctx = ctx;
@@ -1325,6 +1331,14 @@ static int nv_rs_drm_semsurf_fence_wait(struct drm_device *dev, void *data,
     /* Cap pending waits per context and enqueue before arming callback. */
     spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
     spin_lock_irqsave(&ctx->sem_lock, flags);
+    if (ctx->sem_closing) {
+        spin_unlock_irqrestore(&ctx->sem_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        kfree(w);
+        dma_fence_put(in_fence);
+        drm_gem_object_put(ctx_obj);
+        return -ECANCELED;
+    }
     {
         unsigned int pending = 0;
         struct nv_rs_semsurf_wait *iter;
@@ -1345,6 +1359,8 @@ static int nv_rs_drm_semsurf_fence_wait(struct drm_device *dev, void *data,
     spin_unlock_irqrestore(&ctx->sem_lock, flags);
     spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
 
+    /* Keep ctx alive for post-callback drain or closing check. */
+    drm_gem_object_get(&ctx->base);
     ret = dma_fence_add_callback(in_fence, &w->cb, nv_rs_semsurf_wait_cb);
     if (ret == -ENOENT) {
         spin_lock_irqsave(&ctx->sem_lock, flags);
@@ -1352,20 +1368,40 @@ static int nv_rs_drm_semsurf_fence_wait(struct drm_device *dev, void *data,
         w->input_signaled = true;
         spin_unlock_irqrestore(&ctx->sem_lock, flags);
         nv_rs_semsurf_drain_waits(ctx);
+        drm_gem_object_put(&ctx->base);
         return 0;
     }
     if (ret < 0) {
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
         spin_lock_irqsave(&ctx->sem_lock, flags);
         list_del_init(&w->link);
-        spin_unlock_irqrestore(&ctx->sem_lock, flags);
-        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
         list_del_init(&w->global_link);
+        spin_unlock_irqrestore(&ctx->sem_lock, flags);
         spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
         kfree(w);
         dma_fence_put(in_fence);
         drm_gem_object_put(ctx_obj);
+        drm_gem_object_put(&ctx->base);
         return ret;
     }
+    /* If close() raced between publishing w and arming the callback, detach w now. */
+    spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+    spin_lock_irqsave(&ctx->sem_lock, flags);
+    if (ctx->sem_closing && dma_fence_remove_callback(in_fence, &w->cb)) {
+        w->cb_armed = false;
+        list_del_init(&w->link);
+        list_del_init(&w->global_link);
+        spin_unlock_irqrestore(&ctx->sem_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        kfree(w);
+        dma_fence_put(in_fence);
+        drm_gem_object_put(ctx_obj);
+        drm_gem_object_put(&ctx->base);
+        return -ECANCELED;
+    }
+    spin_unlock_irqrestore(&ctx->sem_lock, flags);
+    spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+    drm_gem_object_put(&ctx->base);
     return 0;
 }
 
