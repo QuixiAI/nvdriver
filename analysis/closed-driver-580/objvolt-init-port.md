@@ -399,3 +399,37 @@ state, which is why the PMU halts instead of evaluating the payload.
 
 The gated direct post remains fail-closed (`volt_groups=0`); the opt-in
 halt clear is the only new runtime path in this build.
+
+## 2026-12-03 SM70 expert read: unit vs class, and the task-stack caveat
+
+The OEM constructors separate the RPC **unit** (`object+0xa0`) from the
+**class** (`object+3` or the group class):
+
+- PERF `_nv050927rm`: unit `0x13`, class `0x1c`.
+- VOLT device `_nv060941rm`: unit `0x0e`, class `0x13`,
+  `0x10` hdr / `0x40` entry / `0x810` fb.
+- VOLT rail `_nv060968rm`: unit `0x0e`, class `0x12`, primary
+  `0x20` / `0x50` / `0xa20`, secondary `0x10` / `0x60` / `0xc10`.
+- VOLT policy `_nv060945rm`: unit `0x0e`, class `0x14`, primary
+  `0x10` / `0x20` / `0x410`, secondary `0x10` / `0x60` / `0xc10`.
+- PMGR `_nv053467rm`: unit `0x18`.
+
+So the INIT scaffold's PERF unit `0x13` is the OEM unit, not a mistake.
+`pmu_task_stack`'s `RM_PMU_UNIT_PERF = 0x09` is the VFE-side label, not
+the PERF group unit; today that module only calls `mark_stage_loaded`
+(no RPC), so it must not drive the INIT group port. The
+`VFE -> THERM -> VOLT -> CLK -> PMGR -> PERF` order in that module is
+also not the OEM order: the OEM runs the INIT client list
+(`_nv053004rm(0x2d)` plus the client callbacks, Perf/Pmgr groups 1-9,
+OBJVOLT 17-19).
+
+The 1380 V/F chain on this board (VBIOS `88.00.48.00.02`, Performance
+345/1380, P-State GPC 1230 / XBAR 1380 / SYS 1380, TGP 250 W, VFE slot14
+1912) is a PMU state, not a VBIOS limit. `0x20324` bit 7 keeps the CPU
+out of the VID duty; the stock driver reaches 1380 through the signed
+VOLT unit tasks. The open path therefore needs the full OBJVOLT object
+(primary **and** secondary `0xc10` surfaces) and the INIT client loop.
+The driver currently writes only the primary surfaces; the secondary
+rail/policy writers are the first missing code. Until they exist the
+`+0x152` gate stays closed (`pmu_objvolt::evaluate(...).constructed ==
+false`) and `volt_groups=0` remains the default.

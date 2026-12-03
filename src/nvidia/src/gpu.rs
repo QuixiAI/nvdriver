@@ -146,6 +146,7 @@ pub mod pmu_irq;
 pub mod pmu_irq_service;
 pub mod pmu_level;
 pub mod pmu_ls_start;
+pub mod pmu_objvolt;
 pub mod pmu_pmgr;
 pub mod pmu_post_init;
 pub mod pmu_queue;
