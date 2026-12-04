@@ -3555,8 +3555,15 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
-        if self.uvm_page_map_poisoned.is_some() {
-            return Err(-16);
+        // Poison is scoped to the device that produced it. `deactivate` deliberately keeps
+        // both the status and `gpu_id` so a repeat activation of that same card fails closed;
+        // a different card binding this engine must not inherit the verdict, or one failed
+        // teardown permanently disables the runtime for every later device.
+        if let Some(_status) = self.uvm_page_map_poisoned {
+            if self.gpu_id == gpu_id {
+                return Err(-16);
+            }
+            self.uvm_page_map_poisoned = None;
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
