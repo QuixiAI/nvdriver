@@ -117,7 +117,13 @@ int main(void){
  CHECK(nv_rs_pci_drain_removed_dma(lease)==-EBUSY&&p.master);
  p.driver=NULL;
  CHECK(!nv_rs_pci_drain_removed_dma(lease)&&!p.master);
- nv_rs_pci_put(lease);clean(&p);
+ /* A new driver can enable DMA before the drained owner's last put. */
+ p.driver=&other;
+ CHECK(!pci_enable_device_mem(&p));
+ pci_set_master(&p);
+ nv_rs_pci_put(lease);
+ CHECK(p.master&&p.enables==1);
+ pci_disable_device(&p);clean(&p);
  CHECK(fixture_pci_module_refs==0);
 
  /* A rebinding probe owns the device lock. It can drain the old binding

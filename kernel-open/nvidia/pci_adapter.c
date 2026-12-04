@@ -79,7 +79,9 @@ static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     bool retained = p->devinit_dma_retained;
-    pci_clear_master(p->pdev);
+    /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
+    if (!retained)
+        pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
