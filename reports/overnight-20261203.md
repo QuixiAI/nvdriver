@@ -87,7 +87,7 @@ Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
 
 1. `window16.sh`: late SET with sanity off, the one variable against
    window15. Stop on the first AER.
-2. `window17.sh` (same + `volt_sanity=1`) only if 16 is clean.
+2. `window16.sh 1 9 1` (same + `volt_sanity=1`) only if 16 is clean.
 3. If 16 AERs, the THERM/CLK prefix is implicated; wait for
    Cool3reeze's #39-258 fields and build the THERM group entries.
 4. Copy-out stays **off**: the reference shape and ours differ only in
@@ -98,3 +98,5 @@ Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
    func 3 is `_nv012608rm` (unit `0x0d`, len `0x24`).
 6. Use the local ucode to decode the VOLT func-2 handler if window16
    still AERs; no hardware is needed to read it.
+7. Operational checklist: `reports/window16-checklist.md` (module hash,
+   expected statuses, stop rules).
