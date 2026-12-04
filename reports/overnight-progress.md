@@ -166,9 +166,9 @@ Done today:
 ## 05:10 UTC — wrap-up complete
 
 - Morning update posted: `7402011984`.
-- Final backup `/v/backups/voyager-stack-20261204-0506`: 26 files,
-  1,668,356,806 bytes, **0 mismatches**; manifest `7f1601ca`; module
-  inside.
+- Final backup `/v/backups/voyager-stack-20261204-0515`: 26 files,
+  1,668,358,584 bytes, **0 mismatches**; manifest `70654b6d`; module
+  inside. Final gate at the same HEAD: 1334/0, module `c9c4b584`.
 - Final report `reports/overnight-20261203.md` updated.
 
 ## Remaining
