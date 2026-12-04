@@ -3935,6 +3935,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
                                 }
                                 nv_rs_rmapi_set_power_cap_mw(gid, f.power_limit_mw);
+                                // GP100: nothing enforces it (no PMU power loop, no clock
+                                // control); say so where `nvidia-smi -pl` users look.
+                                if f.is_gp100() {
+                                    unsafe extern "C" {
+                                        fn nv_rs_gp100_power_limit_log(gpu_id: u32, limit_mw: u32);
+                                    }
+                                    nv_rs_gp100_power_limit_log(gid, f.power_limit_mw);
+                                }
                             }
                         } else if (cmd & 0xffff_0000) == 0xa06f_0000
                             || (cmd & 0xffff_0000) == 0xc36f_0000

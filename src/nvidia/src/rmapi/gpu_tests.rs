@@ -8363,3 +8363,30 @@ fn gp100_memory_clock_is_na_until_read_then_the_live_pll_clock() {
     assert_eq!(p100.control(0x2080_a0a8, &mut st), 0);
     assert_eq!(word(&st, 0x788), 729_000);
 }
+
+#[test]
+fn gp100_power_limits_accept_125_to_250_w_and_default_to_250_w() {
+    let mut p100 = Gp100Subdevice::new();
+    assert_eq!(p100.facts().power_limit_mw, 250_000);
+    let mut info = std::vec![0u8; 8620];
+    assert_eq!(p100.control(0x2080_a618, &mut info), 0);
+    assert_eq!(
+        (word(&info, 0x3f0), word(&info, 0x3f4), word(&info, 0x3f8)),
+        (125_000, 250_000, 250_000)
+    );
+    let set = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    assert_eq!(p100.control(0x2080_e61e, &mut set(125_000)), 0);
+    assert_eq!(p100.facts().power_limit_mw, 125_000);
+    assert_eq!(
+        p100.control(0x2080_e61e, &mut set(300_000)),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(p100.facts().power_limit_mw, 125_000);
+    let mut out = std::vec![0u8; 12];
+    assert_eq!(p100.control(0x2080_a61d, &mut out), 0);
+    assert_eq!(word(&out, 4), 125_000);
+}

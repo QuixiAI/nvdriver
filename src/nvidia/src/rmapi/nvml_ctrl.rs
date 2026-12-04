@@ -940,10 +940,20 @@ pub const GV11B_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 30_000,
 };
 
+/// Tesla P100 PCIe (`GP100`) board envelope (`125 W`..`250 W`, `250 W` default). Stored and
+/// reported only: nothing under this driver enforces a power limit on GP100.
+pub const GP100_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 125_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
 /// Returns the power policy envelope for `[arch, imp, rev]`.
 pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
     if arch[0] == 0x150 && arch[1] == 0xb {
         GV11B_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 0 {
+        GP100_PWR_LIMITS
     } else {
         GV100_PWR_LIMITS
     }
@@ -1864,5 +1874,55 @@ mod tests {
             perf_pstates_info_with_mclk(Some(1), &mut short),
             status::INVALID_PARAM_STRUCT
         );
+    }
+
+    #[test]
+    fn gp100_power_limits_are_the_p100_envelope() {
+        let gp100 = pwr_limits_for_arch([0x130, 0, 0xa1]);
+        assert_eq!(gp100, GP100_PWR_LIMITS);
+        // GP107 and the other Pascal chips keep their envelope.
+        assert_eq!(pwr_limits_for_arch([0x130, 7, 0xa1]), GV100_PWR_LIMITS);
+
+        let mut info = [0u8; 8620];
+        assert_eq!(
+            pmgr_pwr_policy_info_for_limits(gp100, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x03f0), 125_000);
+        assert_eq!(get(&info, 0x03f4), 250_000);
+        assert_eq!(get(&info, 0x03f8), 250_000);
+
+        // nvidia-smi -pl 125 and -pl 200 are stored, -pl 124 and -pl 251 refused.
+        let mut slot = gp100.default_mw;
+        let mut req = [0u8; 12];
+        for mw in [125_000, 200_000, 250_000] {
+            put(&mut req, 4, mw);
+            assert_eq!(
+                pmgr_pwr_policy_limit_arb_input_set_for_limits(gp100, &mut slot, &mut req),
+                status::OK
+            );
+            assert_eq!(slot, mw);
+        }
+        for mw in [124_000, 251_000, 300_000] {
+            put(&mut req, 4, mw);
+            assert_eq!(
+                pmgr_pwr_policy_limit_arb_input_set_for_limits(gp100, &mut slot, &mut req),
+                status::INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(slot, 250_000);
+        let mut out = [0u8; 8];
+        assert_eq!(
+            pmgr_pwr_policy_limit_get_for_limits(gp100, 0, &mut out),
+            status::OK
+        );
+        assert_eq!(get(&out, 4), 250_000);
+        put(&mut req, 4, 0xffff_ffff);
+        slot = 125_000;
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(gp100, &mut slot, &mut req),
+            status::OK
+        );
+        assert_eq!(slot, 250_000);
     }
 }

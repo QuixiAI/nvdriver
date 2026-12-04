@@ -232,6 +232,12 @@ void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_nd
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
+void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw)
+{
+    pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored, not enforced "
+                        "(no power control on GP100)\n",
+                        gpu_id, limit_mw / 1000, limit_mw % 1000);
+}
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
                                  u32 lock_us, u32 reason_mask)
 {
