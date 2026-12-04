@@ -2869,18 +2869,26 @@ fn restore_acr_transaction(
     let pci = aperture.guard.pci_token();
     let after = wpr_bounds(aperture.guard)?;
     if gm200 {
-        // WPR1 before the load and after the unload, in 64 KiB units: lo and hi of before
-        // (0x4c470344/345) and after (0x4c470346/347).
-        unsafe {
-            nv_rs_bringup_note(pci, 0x4c47_0344, (before[0].0 >> 16) as u32);
-            nv_rs_bringup_note(pci, 0x4c47_0345, (before[0].1 >> 16) as u32);
-            nv_rs_bringup_note(pci, 0x4c47_0346, (after[0].0 >> 16) as u32);
-            nv_rs_bringup_note(pci, 0x4c47_0347, (after[0].1 >> 16) as u32);
+        // WPR1 and WPR2 before the load and after the unload, in 64 KiB units: WPR1 lo/hi before
+        // (0x4c470344/345) and after (0x4c470346/347), WPR2 likewise (0x4c470348..34b).
+        for (region, (was, now)) in before.iter().zip(after.iter()).enumerate() {
+            let code = 0x4c47_0344 + 4 * region as u32;
+            unsafe {
+                nv_rs_bringup_note(pci, code, (was.0 >> 16) as u32);
+                nv_rs_bringup_note(pci, code + 1, (was.1 >> 16) as u32);
+                nv_rs_bringup_note(pci, code + 2, (now.0 >> 16) as u32);
+                nv_rs_bringup_note(pci, code + 3, (now.1 >> 16) as u32);
+            }
         }
     }
-    // A card no driver has used yet starts with its power-on WPR registers, which the gm200 ACR
-    // unload does not put back: there, accept a released WPR1 (WPR2 untouched).
-    let released = gm200 && after[1] == before[1] && gm200::wpr_released(after[0]);
+    // The gm200 ACR unload releases WPR1 but does not put back the exact register values found
+    // before the load (power-on values on a never-used card, NVIDIA's driver's on a warm one): on
+    // GP100 accept every region that is unchanged or released by the test the load applied.
+    let released = gm200
+        && after
+            .iter()
+            .zip(before.iter())
+            .all(|(&now, &was)| now == was || gm200::wpr_released(now));
     if after != before && !released {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
         return Err(-5);

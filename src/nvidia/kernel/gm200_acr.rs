@@ -401,10 +401,10 @@ pub(super) fn unload_protection(
     result
 }
 
-/// WPR1 holds no protected region: with gm200_acr_wpr_check's limit (hi + 0x20000) the region
-/// [lo, limit) is empty, or both registers read their power-on zero.
+/// A WPR region holds nothing protected, by the test the load itself applies before it starts
+/// (`ActiveAcrCycle::prepare` refuses `hi >= lo` unless both are zero): `hi < lo`, or both zero.
 pub(crate) fn wpr_released((lo, hi): (u64, u64)) -> bool {
-    (lo == 0 && hi == 0) || hi.saturating_add(0x20000) <= lo
+    hi < lo || (lo == 0 && hi == 0)
 }
 
 /// Reads the PMU debug fuse without touching the PMU. The PMU must already be out of reset in
