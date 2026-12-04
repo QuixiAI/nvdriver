@@ -75,6 +75,7 @@ pub mod gp100_clock_tables;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
 pub mod gp100_cold_post;
+pub mod gp100_inforom;
 pub mod gp100_nonstall;
 pub mod gp100_perf_tables;
 #[cfg(test)]

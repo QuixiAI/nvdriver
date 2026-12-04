@@ -1750,6 +1750,13 @@ pub(crate) unsafe fn stop_channel_context(
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
 /// Shared scratch buffer for BAR0 PROM InfoROM scans during GPU activation (protected by
 /// the RM API lock, keeping the scan buffers and `LiveInfoRom` completely off the kernel stack).
+/// GP100 InfoROM per GPU instance (`gp100_inforom`), referenced from `GpuFacts`.
+#[cfg(not(nv_rs_edu_guest))]
+const GP100_INFOROM_SLOTS: usize = 8;
+#[cfg(not(nv_rs_edu_guest))]
+static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
+    [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
+
 #[cfg(not(nv_rs_edu_guest))]
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
     nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
@@ -2127,6 +2134,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let inforom_slot = node.gpus.instance_of(gpu_id).map(|i| i as usize);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
@@ -2158,6 +2166,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 if let Some(sku) = nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd) {
                     facts.vbios_chip_sku = sku;
                 }
+                facts.gp100_inforom = None;
+                if let Some(slot) = inforom_slot.filter(|&i| i < GP100_INFOROM_SLOTS) {
+                    // SAFETY: activation runs under the RM API lock; each slot belongs to one
+                    // GPU instance and is only written here.
+                    let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
+                    if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
+                        facts.gp100_inforom = Some(&*ir);
+                    }
+                }
+                facts.gp100_pdi =
+                    nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses(rd(0x2_1344), rd(0x2_1358));
             }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);

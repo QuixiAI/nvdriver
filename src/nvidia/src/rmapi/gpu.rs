@@ -2507,6 +2507,15 @@ pub struct GpuFacts {
     /// GP100 only: the chip SKU from the VBIOS (BIT `i` + 0x30, `read_prom_chip_sku`),
     /// NUL-terminated; all zero while unknown.
     pub vbios_chip_sku: [u8; 4],
+    /// GP100 only: the InfoROM read from the flash file system behind the PROM window
+    /// (`gp100_inforom`); `None` while unread. The data lives in a per-slot static of the
+    /// kernel side, which keeps this struct small (a 300-byte zeroed field here makes the
+    /// compiler call `memset`, which the module check rejects).
+    pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
+    /// GP100 only: the 48-bit GPU PDI as NVIDIA's driver reads it for `nvidia-smi -q`
+    /// (fuse words at BAR0 0x21344, low 32 bits, and 0x21358, high 16 bits); `None` while
+    /// unread.
+    pub gp100_pdi: Option<u64>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2758,6 +2767,8 @@ impl GpuFacts {
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             vbios_chip_sku: [0; 4],
+            gp100_inforom: None,
+            gp100_pdi: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: xbar_khz, // 1230 MHz (0 on GP100)
             live_sys_khz: sys_khz,   // 1200 MHz (0 on GP100)
@@ -3212,6 +3223,17 @@ pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`_nv057817rm` -> `_nv029324rm`, 564 bytes).
 pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi(0x0000_d2c3_d23f_25ce, params)
+}
+
+/// GP100 GPU PDI from the two fuse words NVIDIA's driver reads while answering
+/// `nvidia-smi -q` (mmiotrace on both P100s): BAR0 0x21344 gives the low 32 bits and the
+/// low 16 bits of BAR0 0x21358 the high 16. `None` on a priv error or a lost device.
+pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
+    let bad = |w: u32| (w >> 20) == 0xbad || w == u32::MAX;
+    if bad(low) || bad(high) {
+        return None;
+    }
+    Some((u64::from(high & 0xffff) << 32) | u64::from(low))
 }
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI
@@ -7478,6 +7500,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
+            // GP100: the PDI from the fuse words NVIDIA's driver reads (`gp100_pdi_from_fuses`).
+            CMD_GPU_INFO_V2 if gpu.is_gp100() && gpu.gp100_pdi.is_some() => {
+                gpu_info_v2_with_pdi(gpu.gp100_pdi.unwrap_or_default(), params)
+            }
             CMD_GPU_INFO_V2 => {
                 let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
                     u64::from_le_bytes([
@@ -7514,6 +7540,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
+            }
+            // GP100: board info, InfoROM image and object versions from the InfoROM flash file
+            // system (`gp100_inforom`), which the flat-object scan does not understand.
+            CMD_GPU_GET_OEM_BOARD_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.gp100_inforom, params)
+            }
+            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_object_version(gpu.gp100_inforom, params)
+            }
+            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(gpu.gp100_inforom, params)
             }
             CMD_GPU_GET_OEM_BOARD_INFO => {
                 if params.len() < 136 {

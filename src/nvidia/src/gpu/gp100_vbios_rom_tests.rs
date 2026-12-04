@@ -191,3 +191,42 @@ fn gp100_rom_chip_sku_is_892() {
         );
     }
 }
+
+/// The InfoROM flash file system of both cards gives what NVIDIA's driver prints:
+/// image version H400.0201.00.xx, a 900-2H400 board part number, a serial number,
+/// and object versions OBD 1.1 ("OEM Object"), ECC 4.1, no PWR object. Nothing
+/// card-specific is printed.
+#[test]
+fn gp100_rom_inforom_file_system() {
+    use super::gp100_inforom::{read_into, Gp100InfoRom};
+    for card in ["0a", "09"] {
+        let Some(rom) = read_rom(card) else {
+            continue;
+        };
+        let prom = |addr: u64| {
+            let at = (addr - 0x30_0000) as usize;
+            rom.get(at..at + 4)
+                .map_or(u32::MAX, |w| u32::from_le_bytes(w.try_into().unwrap()))
+        };
+        let mut ir = Gp100InfoRom::EMPTY;
+        assert!(read_into(prom, &mut ir), "{card}: no InfoROM file system");
+        let mut version = [0u8; 16];
+        assert!(ir.image_version_into(&mut version), "{card}: IMG");
+        assert_eq!(&version[..13], b"H400.0201.00.", "{card}");
+        let obd = ir.obd().expect("OBD");
+        assert_eq!(&obd[79..89], b"900-2H400-", "{card}");
+        let serial = &obd[36..52];
+        let len = serial.iter().position(|&b| b == 0).unwrap_or(16);
+        assert!(
+            len >= 8 && serial[..len].iter().all(u8::is_ascii_alphanumeric),
+            "{card}: serial number field"
+        );
+        assert_eq!(&obd[12..32], b"Tesla P100-PCIE-16GB", "{card}");
+        assert_eq!(ir.object_version(b"OBD"), Some((1, 1)), "{card}");
+        assert_eq!(ir.object_version(b"ECC"), Some((4, 1)), "{card}");
+        assert_eq!(ir.object_version(b"EEN"), Some((1, 0)), "{card}");
+        assert_eq!(ir.object_version(b"PBL"), Some((3, 0)), "{card}");
+        assert_eq!(ir.object_version(b"PWR"), None, "{card}");
+        println!("{card}: InfoROM read, {} objects", ir.version_count);
+    }
+}

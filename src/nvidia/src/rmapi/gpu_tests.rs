@@ -8638,3 +8638,116 @@ fn gp100_name_and_part_number_from_pci_table_and_vbios_sku_gv100_unchanged() {
     assert_eq!(rc, status::OK.0);
     assert_eq!(&params[4..8], b"896\0");
 }
+
+/// A GP100 InfoROM as `gp100_inforom::read_into` leaves it (synthetic values).
+fn gp100_test_inforom() -> crate::gpu::gp100_inforom::Gp100InfoRom {
+    use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
+    let mut ir = Gp100InfoRom::EMPTY;
+    ir.found = true;
+    let mut img = [0u8; 64];
+    img[..8].copy_from_slice(&[b'I', b'M', b'G', 1, 0, 64, 0, 0]);
+    img[8..23].copy_from_slice(b"T000.0000.00.01");
+    ir.img = img;
+    ir.img_valid = true;
+    let mut obd = [0u8; 128];
+    obd[..8].copy_from_slice(&[b'O', b'B', b'D', 1, 1, 128, 0, 0]);
+    obd[8..12].copy_from_slice(&0x2016_0903u32.to_le_bytes());
+    obd[12..19].copy_from_slice(b"Product");
+    obd[36..41].copy_from_slice(b"SN123");
+    obd[79..86].copy_from_slice(b"900-TST");
+    obd[99..103].copy_from_slice(b"C01P");
+    obd[103..110].copy_from_slice(b"699-TST");
+    ir.obd = obd;
+    ir.obd_valid = true;
+    for (i, (tag, version, subversion)) in [(*b"OBD", 1, 1), (*b"ECC", 4, 1), (*b"EEN", 1, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        ir.versions[i] = ObjectVersion {
+            tag,
+            version,
+            subversion,
+        };
+    }
+    ir.version_count = 3;
+    ir
+}
+
+#[test]
+fn gp100_inforom_controls_come_from_the_flash_file_system_gv100_unchanged() {
+    let board = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0xa5u8; 136];
+        let rc = sub.control(0x2080_013f, &mut params);
+        (rc, params)
+    };
+    let image = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 16];
+        let rc = sub.control(0x2080_0156, &mut params);
+        (rc, params)
+    };
+    let object = |sub: &mut Gp100Subdevice, tag: &[u8; 3]| {
+        let mut params = std::vec![tag[0], tag[1], tag[2], 0, 0];
+        let rc = sub.control(0x2080_014b, &mut params);
+        (rc, params[3], params[4])
+    };
+    let mut p100 = Gp100Subdevice::new();
+    // Unread InfoROM: everything N/A, no GV100 constants.
+    assert_eq!(board(&mut p100).0, status::NOT_SUPPORTED.0);
+    assert_eq!(image(&mut p100).0, status::NOT_SUPPORTED.0);
+    assert_eq!(object(&mut p100, b"ECC").0, status::OBJECT_NOT_FOUND.0);
+    assert_eq!(object(&mut p100, b"OBD").0, status::OBJECT_NOT_FOUND.0);
+
+    p100.facts().gp100_inforom = Some(Box::leak(Box::new(gp100_test_inforom())));
+    let (rc, params) = board(&mut p100);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(word(&params, 0), 0x2016_0903);
+    assert_eq!(&params[0x04..0x0c], b"Product\0");
+    assert_eq!(&params[0x1c..0x22], b"SN123\0");
+    assert_eq!(&params[0x47..0x4f], b"900-TST\0"); // productPartNumber
+    assert_eq!(&params[0x5b..0x5f], b"C01P"); // boardRevision + boardType
+    assert_eq!(&params[0x5f..0x66], b"699-TST");
+    assert!(params[0x73..].iter().all(|&b| b == 0));
+    let (rc, params) = image(&mut p100);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(&params[..], b"T000.0000.00.01\0");
+    assert_eq!(object(&mut p100, b"ECC"), (status::OK.0, 4, 1));
+    assert_eq!(object(&mut p100, b"OBD"), (status::OK.0, 1, 1));
+    assert_eq!(object(&mut p100, b"EEN"), (status::OK.0, 1, 0));
+    assert_eq!(object(&mut p100, b"PWR").0, status::OBJECT_NOT_FOUND.0);
+
+    // GV100 keeps its answers, even with a GP100 InfoROM in its facts.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().gp100_inforom = Some(Box::leak(Box::new(gp100_test_inforom())));
+    assert_eq!(board(&mut v100).0, status::NOT_SUPPORTED.0);
+    assert_eq!(image(&mut v100).0, status::NOT_SUPPORTED.0);
+    assert_eq!(object(&mut v100, b"ECC"), (status::OK.0, 5, 0));
+    assert_eq!(object(&mut v100, b"OBD"), (status::OK.0, 1, 1));
+}
+
+#[test]
+fn gp100_pdi_comes_from_the_fuse_words_gv100_unchanged() {
+    assert_eq!(
+        gp100_pdi_from_fuses(0x1234_5678, 0xffff_abcd),
+        Some(0xabcd_1234_5678)
+    );
+    assert_eq!(gp100_pdi_from_fuses(0xbadf_1100, 0), None);
+    assert_eq!(gp100_pdi_from_fuses(0, u32::MAX), None);
+    let pdi = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 564];
+        params[0..4].copy_from_slice(&2u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x23u32.to_le_bytes());
+        params[12..16].copy_from_slice(&0x24u32.to_le_bytes());
+        assert_eq!(sub.control(0x2080_0102, &mut params), status::OK.0);
+        (u64::from(word(&params, 16)) << 32) | u64::from(word(&params, 8))
+    };
+    let mut p100 = Gp100Subdevice::new();
+    let before = pdi(&mut p100);
+    p100.facts().gp100_pdi = Some(0xabcd_1234_5678);
+    assert_eq!(pdi(&mut p100), 0xabcd_1234_5678);
+    p100.facts().gp100_pdi = None;
+    assert_eq!(pdi(&mut p100), before);
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let before = pdi(&mut v100);
+    v100.facts().gp100_pdi = Some(0xabcd_1234_5678);
+    assert_eq!(pdi(&mut v100), before);
+}
