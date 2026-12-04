@@ -12,6 +12,7 @@
 //! its BOOT0 predicate and silently returns to probing an uninitialized framebuffer, so the
 //! dispatch below is explicit and refuses anything it does not implement.
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
@@ -26,6 +27,22 @@ use nv_rs_core::gpu::{
 
 use crate::gpu::LockedGpuRegisters;
 
+/// Set once a replay has been allowed to touch the PMU, keyed by PCI token. Kept outside
+/// `LegacyIo` because `run_on_legacy_path` builds a fresh adapter per call: a per-object flag
+/// let a second open replay DEVINIT on a board the first attempt had left partly running.
+static DEVINIT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Release the latch for a board that has reached a fresh cold state (module unload, or a
+/// successful runtime init). Without this, a card that was re-bound after a failed replay
+/// could never be retried in the same boot.
+pub(crate) fn clear_devinit_epoch(pci: *mut c_void) {
+    let me = pci as u64;
+    if me != 0 {
+        let _ = DEVINIT_EPOCH.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+const NOTE_LATCH: u32 = 0x4c47_005b;
 const NOTE_PHASE: u32 = 0x4c47_005c;
 const NOTE_ERROR: u32 = 0x4c47_005d;
 const NOTE_FB: u32 = 0x4c47_005e;
@@ -170,7 +187,21 @@ impl DevinitIo for LegacyIo<'_> {
     /// a second attempt without a fresh cold state would write to a PMU a failed run may
     /// have left partly started.
     fn quarantine_before_pmu_write(&mut self) -> Result<(), NvStatus> {
-        if !self.verified || self.consumed {
+        if !self.verified {
+            return Err(NvStatus(0x16));
+        }
+        // Claim the one-shot epoch for this board. A board that was already claimed by an
+        // earlier attempt is refused here, before the first PMU write, whatever object ran it.
+        let me = self.pci as u64;
+        if me == 0 {
+            return Err(NvStatus(0x16));
+        }
+        let claimed = DEVINIT_EPOCH
+            .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| true)
+            .unwrap_or_else(|held| held == me);
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_LATCH, u32::from(claimed)) };
+        if !claimed {
             return Err(NvStatus(0x16));
         }
         self.consumed = true;
