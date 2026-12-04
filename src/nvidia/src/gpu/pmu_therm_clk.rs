@@ -154,6 +154,45 @@ pub fn init_clk_0a_on_rpc(rpc: &mut [u8; RPC_SIZE_CLK_0A]) {
     rpc[0x14] = CLK_0A_ON;
 }
 
+/// CLK `0x0b`: four NAFLL domains plus the rail (`_nv020896rm`, length `0xd8`).
+///
+/// Request layout: `+0x10` = entry count (max `0xb`), then entries of `0xc`
+/// bytes at `+0x14`: u32 `a`, u32 `b`, byte `c` (`+0x08`), three pad bytes.
+pub const RPC_SIZE_CLK_0B: usize = 0xd8;
+/// `_nv020896rm` refuses more than eleven clock objects.
+pub const CLK_0B_MAX_ENTRIES: usize = 0x0b;
+
+/// One `CLK 0x0b` entry (`0xc` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clk0bEntry {
+    pub a: u32,
+    pub b: u32,
+    pub c: u8,
+}
+
+/// Build the `CLK 0x0b` NAFLL/rail request. `None` if there are too many
+/// entries; the caller supplies the values from the matched clock objects
+/// (`[obj+0x74]`, `[obj+0x50]`, `[obj+0x5b]`).
+pub fn init_clk_0b_rpc(rpc: &mut [u8; RPC_SIZE_CLK_0B], entries: &[Clk0bEntry]) -> Option<()> {
+    if entries.len() > CLK_0B_MAX_ENTRIES {
+        return None;
+    }
+    let zero = core::hint::black_box(0u8);
+    for byte in rpc.iter_mut() {
+        *byte = core::hint::black_box(zero);
+    }
+    rpc[1] = UNIT_CLK;
+    rpc[2] = FUNC_CLK_0B;
+    rpc[0x10] = entries.len() as u8;
+    for (index, entry) in entries.iter().enumerate() {
+        let at = 0x14 + index * 0xc;
+        rpc[at..at + 4].copy_from_slice(&entry.a.to_le_bytes());
+        rpc[at + 4..at + 8].copy_from_slice(&entry.b.to_le_bytes());
+        rpc[at + 8] = entry.c;
+    }
+    Some(())
+}
+
 /// One CLK (`unit 0x0d`) primary SET group. Copy-outs are not part of the
 /// SET path; the stock capture resolves them separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,6 +526,42 @@ mod tests {
         assert_eq!(on[2], FUNC_CLK_0A);
         assert_eq!(on[0x14], 0x02);
         assert_eq!(on[0x10], 0);
+    }
+
+    #[test]
+    fn clk_0b_rpc_carries_up_to_eleven_entries() {
+        let entries = [
+            Clk0bEntry {
+                a: 0x1122_3344,
+                b: 0x5566_7788,
+                c: 0x99,
+            },
+            Clk0bEntry { a: 1, b: 2, c: 3 },
+        ];
+        let mut rpc = [0xa5u8; RPC_SIZE_CLK_0B];
+        init_clk_0b_rpc(&mut rpc, &entries).unwrap();
+        assert_eq!(rpc[1], UNIT_CLK);
+        assert_eq!(rpc[2], FUNC_CLK_0B);
+        assert_eq!(rpc[0x10], 2);
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x14..0x18].try_into().unwrap()),
+            0x1122_3344
+        );
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
+            0x5566_7788
+        );
+        assert_eq!(rpc[0x1c], 0x99);
+        assert_eq!(u32::from_le_bytes(rpc[0x20..0x24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(rpc[0x24..0x28].try_into().unwrap()), 2);
+        assert_eq!(rpc[0x28], 3);
+        for (index, &byte) in rpc.iter().enumerate() {
+            if !matches!(index, 1 | 2 | 0x10 | 0x14..=0x1c | 0x20..=0x28) {
+                assert_eq!(byte, 0, "unexpected byte at {index:#x}");
+            }
+        }
+        let many = [Clk0bEntry { a: 0, b: 0, c: 0 }; CLK_0B_MAX_ENTRIES + 1];
+        assert!(init_clk_0b_rpc(&mut rpc, &many).is_none());
     }
 
     #[test]
