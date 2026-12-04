@@ -1,0 +1,255 @@
+//! Stock V/F change sequence and the class-5 curve pick.
+//!
+//! The stock driver does not extrapolate NDIV; it reads the class-5 curve the
+//! PMU publishes and picks the **first point whose frequency reaches the
+//! target** (`#353` field report, corroborated by the read-only super-surface
+//! capture of 2026-12-04).
+//!
+//! A voltage change is five commands (`#245-#259` in the trace):
+//!
+//! 1. CLK `0x0a` controller off (`03` at `+0x10`, `04` at `+0x1c`).
+//! 2. VOLT func 5 sanity (target at `+0x1c`, floor at `+0x20`).
+//! 3. CLK `0x0b` (four NAFLL domains plus the rail) - builder not recovered.
+//! 4. VOLT func 2 SET (target at `+0x1c`).
+//! 5. CLK `0x0a` controller on (`02` at `+0x14`).
+//!
+//! For a **lower** clock the SET comes before the CLK `0x0b`; for a raise it
+//! comes after.
+
+/// Class-5 copy-out super-surface offset (`0xb8c50`).
+pub const CLASS5_COPY_OFFSET: u32 = 0xb8c50;
+/// The copy-out header is `0x110` bytes.
+pub const CLASS5_HEADER_BYTES: usize = 0x110;
+/// Each curve entry is `0xa0` bytes.
+pub const CLASS5_ENTRY_BYTES: usize = 0xa0;
+/// The stock curve has 132 entries.
+pub const CLASS5_ENTRIES: usize = 132;
+
+/// One class-5 curve entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CurvePoint {
+    /// 2 = fixed domain, 3 = NAFLL grid point.
+    pub kind: u8,
+    pub mhz: u32,
+    pub uv: u32,
+}
+
+/// The class-5 curve, in table order.
+#[derive(Clone, Copy, Debug)]
+pub struct Class5Curve {
+    points: [CurvePoint; CLASS5_ENTRIES],
+    len: usize,
+}
+
+impl Class5Curve {
+    pub const fn empty() -> Self {
+        Self {
+            points: [CurvePoint {
+                kind: 0,
+                mhz: 0,
+                uv: 0,
+            }; CLASS5_ENTRIES],
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn points(&self) -> &[CurvePoint] {
+        &self.points[..self.len]
+    }
+
+    /// The stock pick: the first entry (table order) whose frequency reaches
+    /// `target_mhz`. This is the lowest voltage that covers the target, not
+    /// the nearest frequency.
+    pub fn pick(&self, target_mhz: u32) -> Option<(usize, CurvePoint)> {
+        self.points()
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, point)| point.kind != 2 && point.mhz >= target_mhz)
+    }
+
+    /// The fixed-domain point for an exact frequency (type 2).
+    pub fn fixed(&self, mhz: u32) -> Option<CurvePoint> {
+        self.points()
+            .iter()
+            .copied()
+            .find(|point| point.kind == 2 && point.mhz == mhz)
+    }
+}
+
+/// Parse the class-5 copy-out region. `buf` starts at the group header.
+pub fn parse_class5(buf: &[u8]) -> Option<Class5Curve> {
+    if buf.len() < CLASS5_HEADER_BYTES || buf[2] != 5 {
+        return None;
+    }
+    let count = u16::from_le_bytes([*buf.get(4)?, *buf.get(5)?]) as usize;
+    let count = count.min(CLASS5_ENTRIES);
+    let need = CLASS5_HEADER_BYTES.checked_add(count.checked_mul(CLASS5_ENTRY_BYTES)?)?;
+    if buf.len() < need {
+        return None;
+    }
+    let mut curve = Class5Curve::empty();
+    for index in 0..count {
+        let at = CLASS5_HEADER_BYTES + index * CLASS5_ENTRY_BYTES;
+        let rd32 = |off: usize| -> u32 {
+            u32::from_le_bytes([
+                buf[at + off],
+                buf[at + off + 1],
+                buf[at + off + 2],
+                buf[at + off + 3],
+            ])
+        };
+        curve.points[index] = CurvePoint {
+            kind: buf[at],
+            mhz: rd32(0x0c),
+            uv: rd32(0x10),
+        };
+    }
+    curve.len = count;
+    Some(curve)
+}
+
+/// The five steps of a stock voltage change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeStep {
+    /// CLK `0x0a` controller off.
+    ClkOff,
+    /// VOLT func 5 sanity.
+    VoltSanity,
+    /// CLK `0x0b` NAFLL domains + rail.
+    ClkDomains,
+    /// VOLT func 2 SET.
+    VoltSet,
+    /// CLK `0x0a` controller on.
+    ClkOn,
+}
+
+/// Stock order: raising puts the NAFLL update before the SET; lowering puts
+/// the SET first.
+pub const fn change_steps(lower: bool) -> [ChangeStep; 5] {
+    if lower {
+        [
+            ChangeStep::ClkOff,
+            ChangeStep::VoltSanity,
+            ChangeStep::VoltSet,
+            ChangeStep::ClkDomains,
+            ChangeStep::ClkOn,
+        ]
+    } else {
+        [
+            ChangeStep::ClkOff,
+            ChangeStep::VoltSanity,
+            ChangeStep::ClkDomains,
+            ChangeStep::VoltSet,
+            ChangeStep::ClkOn,
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn curve_with(
+        entries: &[(u8, u32, u32)],
+    ) -> [u8; CLASS5_HEADER_BYTES + 6 * CLASS5_ENTRY_BYTES] {
+        const LEN: usize = CLASS5_HEADER_BYTES + 6 * CLASS5_ENTRY_BYTES;
+        let mut buf = [0u8; LEN];
+        buf[0] = 5;
+        buf[1] = 0xff;
+        buf[2] = 5;
+        buf[4..6].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (i, &(kind, mhz, uv)) in entries.iter().enumerate() {
+            let at = CLASS5_HEADER_BYTES + i * CLASS5_ENTRY_BYTES;
+            buf[at] = kind;
+            buf[at + 0x0c..at + 0x10].copy_from_slice(&mhz.to_le_bytes());
+            buf[at + 0x10..at + 0x14].copy_from_slice(&uv.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn pick_is_the_first_point_reaching_the_target() {
+        let buf = curve_with(&[
+            (3, 405, 450_000),
+            (3, 1387, 775_000),
+            (3, 1387, 781_250),
+            (3, 1537, 843_750),
+            (2, 877, 700_000),
+        ]);
+        let curve = parse_class5(&buf).unwrap();
+        assert_eq!(curve.len(), 5);
+        assert_eq!(
+            curve.pick(1380),
+            Some((
+                1,
+                CurvePoint {
+                    kind: 3,
+                    mhz: 1387,
+                    uv: 775_000
+                }
+            ))
+        );
+        assert_eq!(
+            curve.pick(1388),
+            Some((
+                3,
+                CurvePoint {
+                    kind: 3,
+                    mhz: 1537,
+                    uv: 843_750
+                }
+            ))
+        );
+        assert_eq!(curve.pick(2000), None);
+        assert_eq!(
+            curve.fixed(877),
+            Some(CurvePoint {
+                kind: 2,
+                mhz: 877,
+                uv: 700_000
+            })
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_truncated_region() {
+        let buf = curve_with(&[(3, 405, 450_000)]);
+        assert!(parse_class5(&buf[..CLASS5_HEADER_BYTES + 4]).is_none());
+        let mut wrong = buf;
+        wrong[2] = 4;
+        assert!(parse_class5(&wrong).is_none());
+    }
+
+    #[test]
+    fn change_order_matches_the_stock_rule() {
+        assert_eq!(
+            change_steps(false),
+            [
+                ChangeStep::ClkOff,
+                ChangeStep::VoltSanity,
+                ChangeStep::ClkDomains,
+                ChangeStep::VoltSet,
+                ChangeStep::ClkOn,
+            ]
+        );
+        assert_eq!(
+            change_steps(true),
+            [
+                ChangeStep::ClkOff,
+                ChangeStep::VoltSanity,
+                ChangeStep::VoltSet,
+                ChangeStep::ClkDomains,
+                ChangeStep::ClkOn,
+            ]
+        );
+    }
+}

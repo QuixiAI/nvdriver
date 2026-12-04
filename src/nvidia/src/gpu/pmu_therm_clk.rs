@@ -53,6 +53,12 @@ pub const RPC_SIZE_THERM_6: usize = 0x1c;
 pub const RPC_SIZE_THERM_3: usize = 0x14;
 /// CLK func 0xa.
 pub const RPC_SIZE_CLK_0A: usize = 0x20;
+/// CLK func 0x0b (NAFLL domains + rail); the builder is not recovered.
+pub const FUNC_CLK_0B: u8 = 0x0b;
+/// The observed controller-off payload: `03` at `+0x10`, `04` at `+0x1c`.
+pub const CLK_0A_OFF: (u8, u8) = (0x03, 0x04);
+/// The observed controller-on payload: `02` at `+0x14`.
+pub const CLK_0A_ON: u8 = 0x02;
 
 /// The two CLK func-0xa domain bytes the stock builders hard-code.
 pub const CLK_DOMAIN_A: u8 = 5;
@@ -119,6 +125,33 @@ pub fn init_therm_3_rpc(rpc: &mut [u8]) {
     rpc[0x10] = 0x6c;
     rpc[0x11] = 0x18;
     rpc[0x12] = 0x04;
+}
+
+/// CLK `0x0a` controller off: `03` at `+0x10`, `04` at `+0x1c`.
+///
+/// Payload observed on a stock replay (`#353`), not yet REA-matched to a
+/// builder; kept separate from the INIT `0x0a` builder, whose `+0x10` field
+/// is the domain byte (`5`/`6`).
+pub fn init_clk_0a_off_rpc(rpc: &mut [u8; RPC_SIZE_CLK_0A]) {
+    let zero = core::hint::black_box(0u8);
+    for byte in rpc.iter_mut() {
+        *byte = core::hint::black_box(zero);
+    }
+    rpc[1] = UNIT_CLK;
+    rpc[2] = FUNC_CLK_0A;
+    rpc[0x10] = CLK_0A_OFF.0;
+    rpc[0x1c] = CLK_0A_OFF.1;
+}
+
+/// CLK `0x0a` controller on: `02` at `+0x14` (observed, `#353`).
+pub fn init_clk_0a_on_rpc(rpc: &mut [u8; RPC_SIZE_CLK_0A]) {
+    let zero = core::hint::black_box(0u8);
+    for byte in rpc.iter_mut() {
+        *byte = core::hint::black_box(zero);
+    }
+    rpc[1] = UNIT_CLK;
+    rpc[2] = FUNC_CLK_0A;
+    rpc[0x14] = CLK_0A_ON;
 }
 
 /// One CLK (`unit 0x0d`) primary SET group. Copy-outs are not part of the
@@ -433,6 +466,27 @@ mod tests {
                 assert_eq!(byte, 0, "unexpected byte at {index:#x}");
             }
         }
+    }
+
+    #[test]
+    fn clk_0a_change_payloads_match_the_observation() {
+        let mut off = [0xa5u8; RPC_SIZE_CLK_0A];
+        init_clk_0a_off_rpc(&mut off);
+        assert_eq!(off[1], UNIT_CLK);
+        assert_eq!(off[2], FUNC_CLK_0A);
+        assert_eq!(off[0x10], 0x03);
+        assert_eq!(off[0x1c], 0x04);
+        for (index, &byte) in off.iter().enumerate() {
+            if !matches!(index, 1 | 2 | 0x10 | 0x1c) {
+                assert_eq!(byte, 0, "unexpected byte at {index:#x}");
+            }
+        }
+        let mut on = [0xa5u8; RPC_SIZE_CLK_0A];
+        init_clk_0a_on_rpc(&mut on);
+        assert_eq!(on[1], UNIT_CLK);
+        assert_eq!(on[2], FUNC_CLK_0A);
+        assert_eq!(on[0x14], 0x02);
+        assert_eq!(on[0x10], 0);
     }
 
     #[test]

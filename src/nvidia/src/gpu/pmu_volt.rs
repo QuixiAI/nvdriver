@@ -558,6 +558,22 @@ pub fn init_volt_sanity_rpc(
     }
 }
 
+/// Stock func-5 sanity with the floor at `+0x20`.
+///
+/// The pinned vector had `+0x20 = 656,250 uV` (the 877 MHz fixed domain), so
+/// the floor is a fixed-domain rail value, not the previous target and not a
+/// clamped target. The target at `+0x1c` keeps the normal clamp.
+pub fn init_volt_sanity_rpc_floor(
+    rpc: &mut [u8; RPC_SIZE_VOLT_SANITY_CHECK],
+    client_id: u8,
+    target_uv: u32,
+    floor_uv: u32,
+) {
+    init_volt_sanity_rpc(rpc, client_id, target_uv);
+    let floor = floor_uv.to_le_bytes();
+    rpc[0x20..0x24].copy_from_slice(&floor);
+}
+
 /// VBIOS `BIT 'P'` (`0x50`) Performance Table pointers parsed from a GPU's VBIOS ROM
 /// (`_nv060700rm` / `_nv016598rm`, `GPU_PREREQ` 6/7 V/F init).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -723,6 +739,20 @@ mod tests {
         assert_eq!(STOCK_VOLT_CALIBRATION_UV[2], BOOT_VOLT_UV);
         // Not a monotonic ramp: the last SET returns to the boot rail.
         assert!(STOCK_VOLT_CALIBRATION_UV[1] > STOCK_VOLT_CALIBRATION_UV[2]);
+    }
+
+    #[test]
+    fn sanity_floor_is_raw_at_20() {
+        let mut rpc = [0u8; RPC_SIZE_VOLT_SANITY_CHECK];
+        init_volt_sanity_rpc_floor(&mut rpc, VOLT_CLIENT_PERF_CORE_VF_SEQ, 737_500, 656_250);
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x1c..0x20].try_into().unwrap()),
+            737_500
+        );
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x20..0x24].try_into().unwrap()),
+            656_250
+        );
     }
 
     #[test]

@@ -84,3 +84,14 @@ emitter); C is unsafe before B (a wrong Therm group halts the PMU).
 - PR #534 — the branch (draft).
 - `analysis/closed-driver-580/therm-clock-init.md`,
   `analysis/closed-driver-580/objvolt-init-port.md`.
+
+## What "free" means
+
+Volta is free when the open driver reaches the same V/F points as stock with
+no closed-driver dependency: the nine groups, the Therm/Clock client loop,
+the VOLT node (command 47), the five-command change, and the class-5 curve
+lookup. The hardware's own power and thermal limits then govern.
+
+This is parity, not overclocking. Above-stock voltage/clock, HBM changes and
+VBIOS edits remain separate owner decisions; they are not a side effect of
+this milestone.

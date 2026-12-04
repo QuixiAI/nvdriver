@@ -166,6 +166,7 @@ pub mod pmu_task_stack;
 pub mod pmu_therm_clk;
 pub mod pmu_unload;
 pub mod pmu_volt;
+pub mod pmu_volt_path;
 pub mod pmu_wait;
 pub mod rc_recovery;
 pub mod rc_watchdog;
