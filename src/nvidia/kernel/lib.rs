@@ -57,6 +57,7 @@ mod ga10x_objects;
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+mod gp100_gr;
 mod gp107_firmware;
 mod gp107_gr;
 mod gr_bringup;

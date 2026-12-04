@@ -2375,7 +2375,7 @@ fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
 fn try_gp107_runtime_clock(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
-    graphics: &crate::gp107_gr::NonContextInit,
+    graphics: &crate::gp107_firmware::PascalGraphics<'_>,
     shadow: u64,
     fb_bytes: u64,
 ) -> Result<bool, i32> {
@@ -2450,6 +2450,7 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
+    let graphics = gp107_firmware::PascalGraphics::Gp107(&graphics);
     if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
         return Ok(true);
     }

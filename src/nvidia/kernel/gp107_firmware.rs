@@ -17,12 +17,76 @@ use crate::{
     dma::LinuxDma,
     firmware::Firmware,
     firmware_pack::{self, FirmwareBytes, LoadedPack},
+    gp100_gr,
     gp107_gr::{NonContextInit, BUNDLE_BYTES, GOLDEN_BUFFER_BYTES, PAGEPOOL_BYTES},
     gpu::{GpuLease, LockedGpuRegisters},
 };
 
 #[path = "gp107_pmu.rs"]
 mod pmu;
+
+#[path = "gm200_acr.rs"]
+mod gm200;
+pub(crate) use gm200::{pmu_debug_fuse as gm200_pmu_debug_fuse, prepare as prepare_gm200};
+
+/// The graphics engine setup of the chip the runtime brings up: GP107 (`gp107_gr`) or GP100
+/// (`gp100_gr`). Both run sw_nonctx and the golden context the same way; they differ in topology,
+/// context-buffer layout and compute class. Borrowed, so selecting the chip never moves the
+/// firmware handles (a by-value move would be a memcpy call in the kernel object).
+#[derive(Clone, Copy)]
+pub(crate) enum PascalGraphics<'a> {
+    Gp107(&'a NonContextInit),
+    Gp100(&'a gp100_gr::NonContextInit),
+}
+
+impl PascalGraphics<'_> {
+    // Kept out of line so the two chip bodies do not stack up in the callers' frames.
+    #[inline(never)]
+    fn initialize(
+        &self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<nv_rs_core::rmapi::gpu::GrFloorsweeping, i32> {
+        match self {
+            Self::Gp107(graphics) => graphics.initialize(guard),
+            Self::Gp100(graphics) => graphics.initialize(guard),
+        }
+    }
+
+    #[inline(never)]
+    fn initialize_context(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        buffer_base: u64,
+    ) -> Result<(), i32> {
+        match self {
+            Self::Gp107(graphics) => graphics.initialize_context(guard, buffer_base),
+            Self::Gp100(graphics) => graphics.initialize_context(guard, buffer_base),
+        }
+    }
+
+    /// GP100: the gm200 ACR runs on the PMU, the WPR image is written in place (no shadow copy)
+    /// and the ACR loads FECS/GPCCS itself. Taken from the graphics setup rather than stored in
+    /// `PreparedFirmware`, whose by-value moves must stay small enough to be inlined.
+    fn gm200(&self) -> bool {
+        matches!(self, Self::Gp100(_))
+    }
+
+    /// The scratch layout of the chip.
+    fn layout(&self) -> ScratchLayout {
+        match self {
+            Self::Gp107(_) => ScratchLayout::Gp107,
+            Self::Gp100(_) => ScratchLayout::Gp100,
+        }
+    }
+
+    /// The compute class the context self-test binds.
+    fn compute_class(&self) -> u32 {
+        match self {
+            Self::Gp107(_) => 0xc1c0,
+            Self::Gp100(_) => gp100_gr::COMPUTE_CLASS,
+        }
+    }
+}
 
 const REGION_BYTES: u32 = 0x40000;
 const PMU_REGION_BYTES: u32 = 0x100000;
@@ -79,6 +143,15 @@ macro_rules! gp107_file {
         concat!("nvidia/gp107/", $name, ".bin\0").as_bytes()
     };
 }
+
+/// GP100's linux-firmware set: the gm200-style ACR (acr/bl, acr/ucode_load, acr/ucode_unload, no
+/// acr/unload_bl), FECS/GPCCS and the GR netlists; no sec2/ (linux-firmware WHENCE).
+macro_rules! gp100_file {
+    ($name:literal) => {
+        concat!("nvidia/gp100/", $name, ".bin\0").as_bytes()
+    };
+}
+pub(crate) use gp100_file;
 
 struct Graphics {
     boot: FirmwareBytes,
@@ -461,22 +534,73 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0xf4, 0),
     (0xf8, 0),
 ];
-const CONTEXT_LIMIT: usize = 0x100000;
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
-const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
-const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
-const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const USERD_CHANNELS: u32 = 4096;
 const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
 const USERD_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
-const SCRATCH_BYTES: usize = GRAPHICS_INSTANCE_BYTES
-    + SCRATCH_MAPPED_BYTES
-    + PAGE as usize
-    + USERD_INSTANCE_BYTES
-    + 2 * MMU_BUFFER_BYTES
-    + USERD_POOL_BYTES;
+
+/// The scratch graphics layout of one chip: the area for the saved MAIN image and its clone, the
+/// golden global buffers (bundle + pagepool + attribute) and the leaf page tables that map them.
+/// The per-chip form follows the GP104/GP106/GP102 generalisation in PRs #358 and #411; the
+/// GP107 values are the fixed ones this runtime used before. One byte, so the runtime owner that
+/// moves through the stack does not grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScratchLayout {
+    Gp107,
+    /// MAIN 0x15c600 on a P100 (original + clone 0x2ba000), golden buffer for up to 30 TPCs
+    /// (#411's GP102 sizes), five leaf tables (10 MiB of VA).
+    Gp100,
+}
+
+impl ScratchLayout {
+    /// Bytes reserved for the MAIN image plus its clone.
+    const fn context_limit(&self) -> usize {
+        match self {
+            Self::Gp107 => 0x100000,
+            Self::Gp100 => 0x2c0000,
+        }
+    }
+
+    /// Bundle + pagepool + attribute buffer bytes.
+    const fn golden_bytes(&self) -> usize {
+        match self {
+            Self::Gp107 => GOLDEN_BUFFER_BYTES,
+            Self::Gp100 => crate::gp100_gr::GOLDEN_BUFFER_BYTES,
+        }
+    }
+
+    /// Leaf page tables (2 MiB of VA each) behind the graphics instance.
+    const fn leaf_tables(&self) -> usize {
+        match self {
+            Self::Gp107 => 2,
+            Self::Gp100 => 5,
+        }
+    }
+
+    const fn golden_offset(&self) -> usize {
+        CONTEXT_PREFIX + self.context_limit() + GPFIFO_BYTES
+    }
+
+    const fn mapped_bytes(&self) -> usize {
+        self.golden_offset() + self.golden_bytes()
+    }
+
+    /// Instance block, root, three directories and the leaf tables.
+    const fn instance_bytes(&self) -> usize {
+        (5 + self.leaf_tables()) * PAGE as usize
+    }
+
+    const fn scratch_bytes(&self) -> usize {
+        self.instance_bytes()
+            + self.mapped_bytes()
+            + PAGE as usize
+            + USERD_INSTANCE_BYTES
+            + 2 * MMU_BUFFER_BYTES
+            + USERD_POOL_BYTES
+    }
+}
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;
@@ -809,7 +933,7 @@ fn instance_image(
     if (instance | data | virtual_base) & (PAGE - 1) != 0
         || virtual_base >= 0x20000000
         || bytes == 0
-        || leaves > 2
+        || leaves > 5
         || virtual_base / REGION + leaves > 256
         || image.len() != (5 + leaves as usize) * PAGE as usize
     {
@@ -1125,7 +1249,11 @@ struct ScratchChannel {
 }
 
 impl ScratchChannel {
-    fn locate(guard: &mut LockedGpuRegisters, instance: u64) -> Result<Self, i32> {
+    fn locate(
+        guard: &mut LockedGpuRegisters,
+        instance: u64,
+        layout: ScratchLayout,
+    ) -> Result<Self, i32> {
         let (runlist, runlists) = gr_runlists(guard)?;
         let mut aperture_bytes = 0;
         let status = unsafe { nv_rs_pci_bar1_bytes(guard.pci_token(), &mut aperture_bytes) };
@@ -1135,6 +1263,24 @@ impl ScratchChannel {
         // FIFO post-load places the USERD array downwards at 64 KiB
         // alignment below the reserved final page of the BAR1 aperture.
         // The current BAR1 table builder owns one 512 MiB directory.
+        // A Tesla P100 exposes a 16 GiB BAR1; NVIDIA's own driver keeps its BAR1 use (the USERD
+        // doorbells) in the low 256 MiB there. On GP100 use only the low 512 MiB of a larger
+        // aperture; other chips are unchanged.
+        if layout == ScratchLayout::Gp100 {
+            let total_bytes = aperture_bytes;
+            if aperture_bytes.is_power_of_two() && aperture_bytes > 0x20000000 {
+                aperture_bytes = 0x20000000;
+            }
+            let pci = guard.pci_token();
+            unsafe {
+                nv_rs_bringup_note(pci, gm200::note::BAR1_MIB, (total_bytes >> 20) as u32);
+                nv_rs_bringup_note(
+                    pci,
+                    gm200::note::BAR1_USED_MIB,
+                    (aperture_bytes >> 20) as u32,
+                );
+            }
+        }
         if !aperture_bytes.is_power_of_two() || !(0x400000..=0x20000000).contains(&aperture_bytes) {
             return Err(-95);
         }
@@ -1149,8 +1295,8 @@ impl ScratchChannel {
                 break;
             }
         }
-        let data = instance + GRAPHICS_INSTANCE_BYTES as u64;
-        let runlist_address = data + SCRATCH_MAPPED_BYTES as u64;
+        let data = instance + layout.instance_bytes() as u64;
+        let runlist_address = data + layout.mapped_bytes() as u64;
         let previous_runlist_base = guard.read(0x2270)?;
         let previous_runlist_block = guard.read(0x2630)?;
         let previous_bar1 = guard.read(BAR1_BLOCK)?;
@@ -1206,22 +1352,23 @@ impl ScratchChannel {
     }
 
     #[inline(never)]
-    fn stage(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
-        let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + PAGE as usize)?;
-        let mut tables = ImageBuffer::allocate(GRAPHICS_INSTANCE_BYTES)?;
+    fn stage(&self, aperture: &mut Aperture<'_>, layout: ScratchLayout) -> Result<(), i32> {
+        let mapped_bytes = layout.mapped_bytes();
+        let mut memory = ImageBuffer::allocate(mapped_bytes + PAGE as usize)?;
+        let mut tables = ImageBuffer::allocate(layout.instance_bytes())?;
         let context_pointer = (GRAPHICS_VA + CONTEXT_PREFIX as u64) | 4;
         instance_image(
             self.instance,
             self.data,
             GRAPHICS_VA,
-            SCRATCH_MAPPED_BYTES,
+            mapped_bytes,
             context_pointer,
             tables.bytes_mut(),
         )?;
 
         // The GPFIFO precedes the graphics buffers. The runlist and the
         // FIFO-wide USERD pool use separate physical allocations.
-        let gpfifo_va = GRAPHICS_VA + (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
+        let gpfifo_va = GRAPHICS_VA + (layout.golden_offset() - GPFIFO_BYTES) as u64;
         let userd = self.userd_pool() + self.userd_offset();
         let ramfc = tables.bytes_mut();
         // The working GP107 Nouveau channel uses this RAMFC variant with
@@ -1245,7 +1392,7 @@ impl ScratchChannel {
             ramfc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
 
-        let list = &mut memory.bytes_mut()[SCRATCH_MAPPED_BYTES..];
+        let list = &mut memory.bytes_mut()[mapped_bytes..];
         use nv_rs_core::gpu::legacy_hal::fifo::encode_pascal_runlist_tsg;
         let group = encode_pascal_runlist_tsg(self.chid, 1, 3, 128).ok_or(-22)?;
         let entry = self.runlist_entry(self.instance)?;
@@ -1261,7 +1408,7 @@ impl ScratchChannel {
         check_image(
             aperture,
             self.runlist_address,
-            &memory.bytes()[SCRATCH_MAPPED_BYTES..][..16],
+            &memory.bytes()[mapped_bytes..][..16],
         )?;
 
         drop(tables);
@@ -1398,14 +1545,18 @@ impl ScratchChannel {
     }
 
     #[inline(never)]
-    fn bind_userd_bar(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+    fn bind_userd_bar(
+        &self,
+        aperture: &mut Aperture<'_>,
+        layout: ScratchLayout,
+    ) -> Result<(), i32> {
         // Prove that the hub can walk the actual graphics PDB and read the
         // context page before asking FECS to access the same mapping.
         Self::activate_bar1(aperture, self.instance)?;
         let context_va = GRAPHICS_VA + CONTEXT_PREFIX as u64;
         let context = self.data + CONTEXT_PREFIX as u64;
         Self::verify_bar1_word(aperture, context_va, 0, context, 0x4c47_00b6)?;
-        let last_page = SCRATCH_MAPPED_BYTES as u64 - PAGE;
+        let last_page = layout.mapped_bytes() as u64 - PAGE;
         Self::verify_bar1_word(
             aperture,
             GRAPHICS_VA + last_page,
@@ -1630,13 +1781,13 @@ fn verify_context_transfer(
     aperture: &mut Aperture<'_>,
     channel: &ScratchChannel,
     main_bytes: usize,
-    graphics: &NonContextInit,
+    graphics: &PascalGraphics<'_>,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::gr_fecs_start::FECS_HOST_INTERRUPT_ENABLE;
     use nv_rs_core::gpu::gr_golden::{
         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
     };
-    if !(0x1000..=CONTEXT_LIMIT).contains(&main_bytes) || main_bytes & 3 != 0 {
+    if !(0x1000..=graphics.layout().context_limit()).contains(&main_bytes) || main_bytes & 3 != 0 {
         return Err(-22);
     }
 
@@ -1662,7 +1813,10 @@ fn verify_context_transfer(
     if aperture.read(channel.data + 0x1c)? != 1 {
         return Err(-5);
     }
-    graphics.initialize_context(aperture.guard, GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64)?;
+    graphics.initialize_context(
+        aperture.guard,
+        GRAPHICS_VA + graphics.layout().golden_offset() as u64,
+    )?;
     context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
     masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
 
@@ -1677,7 +1831,7 @@ fn verify_context_transfer(
     if changed == 0 {
         return Err(-5);
     }
-    verify_context_reuse(aperture, channel, main_bytes)
+    verify_context_reuse(aperture, channel, main_bytes, graphics)
 }
 
 /// Exercise a real GR operation using a private copy of the saved MAIN image.
@@ -1689,6 +1843,7 @@ fn verify_context_reuse(
     aperture: &mut Aperture<'_>,
     channel: &ScratchChannel,
     main_bytes: usize,
+    graphics: &PascalGraphics<'_>,
 ) -> Result<(), i32> {
     const REUSE_INSTANCE_OFFSET: u64 = 0x20000;
     const PUSH_OFFSET: u64 = 0x40000;
@@ -1696,7 +1851,7 @@ fn verify_context_reuse(
     const MARKER: u32 = 0x51c0_da42;
     let image = channel.data + CONTEXT_PREFIX as u64;
     let clone_offset = CONTEXT_PREFIX as u64 + (main_bytes as u64).div_ceil(PAGE) * PAGE;
-    let ring_offset = (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
+    let ring_offset = (graphics.layout().golden_offset() - GPFIFO_BYTES) as u64;
     if clone_offset + main_bytes as u64 > ring_offset {
         return Err(-22);
     }
@@ -1735,8 +1890,8 @@ fn verify_context_reuse(
     if aperture.read(output)? != 0 {
         return Err(-5);
     }
-    // C1C0 on compute subchannel 1. Set the object, write one pitched DMA
-    // line from inline data, then wait for the engine to go idle.
+    // C1C0 (C0C0 on GP100) on compute subchannel 1. Set the object, write one
+    // pitched DMA line from inline data, then wait for the engine to go idle.
     let push = [
         0x2001_2000,
         0xc1c0,
@@ -1755,7 +1910,14 @@ fn verify_context_reuse(
         0,
     ];
     for (index, word) in push.iter().enumerate() {
-        aperture.write(channel.data + PUSH_OFFSET + index as u64 * 4, *word)?;
+        // Word 1 is the compute class. The table itself stays constant: a table with a
+        // variable word is built by a memcpy call in the kernel object.
+        let word = if index == 1 {
+            graphics.compute_class()
+        } else {
+            *word
+        };
+        aperture.write(channel.data + PUSH_OFFSET + index as u64 * 4, word)?;
     }
     let ring = channel.data + ring_offset;
     aperture.write(ring, (GRAPHICS_VA + PUSH_OFFSET) as u32)?;
@@ -2002,7 +2164,7 @@ impl PreparedFirmware {
         lease: &GpuLease,
         shadow: u64,
         fb_bytes: u64,
-        graphics: &NonContextInit,
+        graphics: &PascalGraphics<'_>,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
         self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _| {
@@ -2019,7 +2181,7 @@ impl PreparedFirmware {
         lease: &GpuLease,
         shadow: u64,
         fb_bytes: u64,
-        graphics: &NonContextInit,
+        graphics: &PascalGraphics<'_>,
         board: &RuntimeClockBoard,
         run: impl FnOnce(
             &Gp107RuntimeResources,
@@ -2042,7 +2204,7 @@ impl PreparedFirmware {
         lease: &GpuLease,
         shadow: u64,
         fb_bytes: u64,
-        graphics: &NonContextInit,
+        graphics: &PascalGraphics<'_>,
         board: Option<&RuntimeClockBoard>,
         run: impl FnOnce(
             &Gp107RuntimeResources,
@@ -2070,6 +2232,7 @@ impl PreparedFirmware {
             fb_bytes,
             owner_lease,
             pmu_baseline,
+            graphics.gm200(),
         ));
         let cycle = match &*staged {
             Ok(cycle) => unsafe {
@@ -2175,6 +2338,8 @@ struct ActiveAcrCycle {
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
     pmu_baseline: Option<[u32; 10]>,
+    /// GP100 (gm200 ACR on the PMU); see `PascalGraphics::gm200`.
+    gm200: bool,
     _owner_lease: GpuLease,
 }
 
@@ -2187,6 +2352,7 @@ impl ActiveAcrCycle {
         fb_bytes: u64,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
+        gm200: bool,
     ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
         let region = if with_pmu {
@@ -2197,7 +2363,15 @@ impl ActiveAcrCycle {
         if firmware.shadow.size != region as usize {
             return Err(Gp107ClockRunError::Fatal(-22));
         }
-        let protected = shadow.checked_add(u64::from(region)).ok_or(-22)?;
+        if gm200 && with_pmu {
+            return Err(Gp107ClockRunError::Fatal(-22));
+        }
+        // GP100 writes the protected image in place: there is no separate shadow copy.
+        let protected = if gm200 {
+            shadow
+        } else {
+            shadow.checked_add(u64::from(region)).ok_or(-22)?
+        };
         let code = protected.checked_add(u64::from(region)).ok_or(-22)?;
         let instance = code.checked_add(ACR_CODE_BYTES as u64).ok_or(-22)?;
         let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
@@ -2209,7 +2383,9 @@ impl ActiveAcrCycle {
         let scratch = framebuffer
             .as_ref()
             .map_or(firmware_end, |allocation| allocation.end);
-        let end = scratch.checked_add(SCRATCH_BYTES as u64).ok_or(-22)?;
+        let end = scratch
+            .checked_add(Self::layout_of(gm200).scratch_bytes() as u64)
+            .ok_or(-22)?;
         if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
             return Err(Gp107ClockRunError::Fatal(-22));
         }
@@ -2222,7 +2398,13 @@ impl ActiveAcrCycle {
             return Err(Gp107ClockRunError::Fatal(-16));
         }
         avoid_protected(aperture.guard, shadow, end)?;
-        let sec2_mask = engine_pmc_mask(aperture.guard, 0x0d)?;
+        // GP100 lists a SEC falcon in PTOP but its ACR runs on the PMU (Nouveau gm200_acr): leave
+        // SEC2 alone.
+        let sec2_mask = if gm200 {
+            0
+        } else {
+            engine_pmc_mask(aperture.guard, 0x0d)?
+        };
         let sec2_pmc = aperture.guard.read(PMC_ENABLE)?;
         let pmu_debug = aperture.guard.read(PMU + 0xc08)? & (1 << 20) != 0;
         let unload = AcrFirmware::parse(firmware.unload.bytes(), firmware.unload_boot.bytes())
@@ -2272,6 +2454,7 @@ impl ActiveAcrCycle {
             pmu_running: false,
             clock: None,
             pmu_baseline,
+            gm200,
             _owner_lease: owner_lease,
         })
     }
@@ -2280,9 +2463,16 @@ impl ActiveAcrCycle {
     fn start(
         &mut self,
         aperture: &mut Aperture<'_>,
-        graphics: &NonContextInit,
+        graphics: &PascalGraphics<'_>,
         board: Option<&RuntimeClockBoard>,
     ) -> Result<(), pmu::StartError> {
+        if self.gm200 {
+            self.start_gm200(aperture, graphics)
+                .map_err(pmu::StartError::Init)?;
+            return self
+                .detach_scratch(aperture.guard)
+                .map_err(pmu::StartError::Init);
+        }
         self.load_acr(aperture).map_err(pmu::StartError::Init)?;
         let session = if let Some(board) = board {
             let session = self.pmu.as_mut().ok_or(pmu::StartError::Init(-22))?.get();
@@ -2293,8 +2483,15 @@ impl ActiveAcrCycle {
         } else {
             None
         };
-        start_graphics(aperture, graphics, self.scratch, &mut self.state, session)
-            .map_err(pmu::StartError::Init)?;
+        start_graphics(
+            aperture,
+            graphics,
+            self.scratch,
+            Self::layout_of(self.gm200),
+            &mut self.state,
+            session,
+        )
+        .map_err(pmu::StartError::Init)?;
         if self.state.context_bytes == 0 || self.state.channel.is_none() {
             return Err(pmu::StartError::Init(-5));
         }
@@ -2326,6 +2523,71 @@ impl ActiveAcrCycle {
         )
     }
 
+    fn layout_of(gm200: bool) -> ScratchLayout {
+        if gm200 {
+            ScratchLayout::Gp100
+        } else {
+            ScratchLayout::Gp107
+        }
+    }
+
+    fn layout(&self) -> ScratchLayout {
+        Self::layout_of(self.gm200)
+    }
+
+    /// GP100: stage the in-place WPR image, the ACR and its page tables, then bring up graphics
+    /// with the PMU ACR load placed after the GR reset and non-context init.
+    #[inline(never)]
+    fn start_gm200(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        graphics: &PascalGraphics<'_>,
+    ) -> Result<(), i32> {
+        let pci = aperture.guard.pci_token();
+        self.stage_gm200(aperture)?;
+        unsafe { nv_rs_bringup_note(pci, gm200::note::GRAPHICS_STAGE, 0) };
+        let acr = self
+            .firmware
+            .load_ucode
+            .parse(&self.firmware.load_boot)
+            .inspect_err(|&error| unsafe {
+                nv_rs_bringup_note(pci, gm200::note::GRAPHICS_FAILED_STAGE, 0);
+                nv_rs_bringup_note(pci, gm200::note::GRAPHICS_ERROR, error as u32);
+            })?;
+        let load = gm200::Load {
+            acr: &acr,
+            instance: self.instance,
+            wpr_start: self.shadow,
+            wpr_end: self.shadow + self.firmware.shadow.size as u64,
+        };
+        gm200::start_graphics(aperture, graphics, self.scratch, &mut self.state, &load)?;
+        if self.state.context_bytes == 0 || self.state.channel.is_none() {
+            return Err(-5);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn stage_gm200(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        let unload = AcrFirmware::parse(
+            self.firmware.unload.bytes(),
+            self.firmware.unload_boot.bytes(),
+        )
+        .map_err(|_| -22)?;
+        self.flush.program(aperture.guard)?;
+        gm200::stage(
+            aperture,
+            self.shadow,
+            self.code,
+            self.instance,
+            &self.firmware.shadow,
+            &self.firmware.load,
+            &self.page_tables,
+            &unload,
+            &mut self.state,
+        )
+    }
+
     fn detach_scratch(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         if !self.state.scratch_detached {
             if let Some(channel) = self.state.channel.as_ref() {
@@ -2348,7 +2610,8 @@ impl ActiveAcrCycle {
             vram_limit: self.shadow,
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
-            globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
+            globals: channel.data + self.layout().golden_offset() as u64,
+            layout: self.layout(),
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
         })
@@ -2390,6 +2653,7 @@ impl ActiveAcrCycle {
             self.before,
             self.sec2_mask,
             &self.state,
+            self.gm200,
         )?;
         self.flush.restore(aperture.guard)?;
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
@@ -2436,11 +2700,12 @@ pub(crate) struct Gp107RuntimeResources {
     globals: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
+    layout: ScratchLayout,
 }
 
 impl Gp107RuntimeResources {
     pub(crate) fn global_mappings(&self) -> [(u64, u64, u64); 3] {
-        let va = GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64;
+        let va = GRAPHICS_VA + self.layout.golden_offset() as u64;
         let bundle = u64::from(BUNDLE_BYTES);
         let pagepool = u64::from(PAGEPOOL_BYTES);
         [
@@ -2449,7 +2714,7 @@ impl Gp107RuntimeResources {
             (
                 va + bundle + pagepool,
                 self.globals + bundle + pagepool,
-                GOLDEN_BUFFER_BYTES as u64 - bundle - pagepool,
+                self.layout.golden_bytes() as u64 - bundle - pagepool,
             ),
         ]
     }
@@ -2513,13 +2778,14 @@ fn start_acr_transaction(
 #[inline(never)]
 fn start_graphics(
     aperture: &mut Aperture<'_>,
-    graphics: &NonContextInit,
+    graphics: &PascalGraphics<'_>,
     scratch: u64,
+    layout: ScratchLayout,
     state: &mut AcrState,
     pmu: Option<&mut pmu::Session>,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
-    let channel = ScratchChannel::locate(aperture.guard, scratch)?;
+    let channel = ScratchChannel::locate(aperture.guard, scratch, layout)?;
     let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
     // The idle check in locate precedes the Pascal GR and FIFO reset.
     let mask = graphics_mask | PMC_ENABLE_FIFO;
@@ -2534,11 +2800,11 @@ fn start_graphics(
     aperture.guard.write(PMC_ENABLE, u32::MAX)?;
     let enabled = aperture.guard.read(PMC_ENABLE)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0152, enabled) };
-    channel.stage(aperture)?;
+    channel.stage(aperture, layout)?;
     state.channel = Some(channel);
     let channel = state.channel.as_ref().ok_or(-5)?;
     channel.configure_mmu(aperture.guard)?;
-    channel.bind_userd_bar(aperture)?;
+    channel.bind_userd_bar(aperture, layout)?;
     channel.publish(aperture.guard)?;
     state.floorsweeping = Some(graphics.initialize(aperture.guard)?);
     let main_bytes = if let Some(pmu) = pmu {
@@ -2565,6 +2831,7 @@ fn restore_acr_transaction(
     before: [(u64, u64); 2],
     sec2_mask: u32,
     state: &AcrState,
+    gm200: bool,
 ) -> Result<(), i32> {
     if let Some(mask) = state.graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
@@ -2585,10 +2852,18 @@ fn restore_acr_transaction(
         }
     }
     if state.touched_pmu {
-        reset_falcon(aperture.guard, PMU)?;
+        if gm200 {
+            gm200::reset_pmu(aperture.guard)?;
+        } else {
+            reset_falcon(aperture.guard, PMU)?;
+        }
     }
     if state.started {
-        unload_protection(aperture, code, instance, unload, unload_image.bytes())?;
+        if gm200 {
+            gm200::unload_protection(aperture, code, instance, unload, unload_image.bytes())?;
+        } else {
+            unload_protection(aperture, code, instance, unload, unload_image.bytes())?;
+        }
     }
 
     let pci = aperture.guard.pci_token();
