@@ -939,3 +939,29 @@ when it is 2. r12=0x528 with byte 2 should continue, yet the PC is the
 the halted r12, or the DMEM port needs the DMB base (ICD 0x17) added /
 a word-scaled address. Next probe would read DMB and DMB+r12; the
 reliable alternative is the stock VOLT bytes from the #136 dump offer.
+
+## ROM anchor for the 1380 point (2026-12-04)
+
+Searching the valid 256 KiB image of the live VBIOS (`88.00.48.00.02`, sha
+`5fc8f90e...`) for the u32 values in the 1380 neighbourhood gives exactly one
+hit in the whole image:
+
+| value | occurrences | offset |
+|---|---|---|
+| 775000 | 1 | `0x32f64` |
+| 781250 | 0 | — |
+| 768750 | 0 | — |
+| 718750 | 0 | — |
+| 737500 | 0 | — |
+| 650000 | 0 | — |
+
+`0x32f64` sits in the VFE 3.0 fixed-point block: after P[10] (`0x3259c`,
+tag `0x20`, 7 x `0x15`, ends `0x32637`) and P[11] (`0x3298a`, tag `0x30`,
+20 x `0x36`, ends `0x32de9`), before P[18] (`0x330f4`). Its neighbours are
+Q12 `0x1000` constants and `ffff` sentinels, so it is a fixed-point constant,
+not a per-point table entry. The idle 1380 rail (775,000 uV) is therefore in
+the ROM; the loaded 781,250 uV is not, which matches the live observation
+that the loaded point is one 6,250 uV VID step applied by the PMU.
+
+`pmu_volt::P0_1380_IDLE_UV` and `P0_1380_LOADED_UV` pin both points, and
+`target_volt_uv_for_ndiv(184)` equals the loaded one.

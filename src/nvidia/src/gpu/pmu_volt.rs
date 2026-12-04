@@ -78,6 +78,18 @@ pub const fn vid_duty_to_uv(duty: u32, period: u32) -> u32 {
 
 /// Decoded VBIOS boot voltage (`0x43` at period 160) = 718 750 uV.
 pub const BOOT_VOLT_UV: u32 = vid_duty_to_uv(BOOT_VID_DUTY, BOOT_VID_PERIOD);
+
+/// The live 1380 MHz P0 idle rail: duty 76 at period 160 = 775 000 uV.
+///
+/// This is also the only `775000` u32 in the 256 KiB VBIOS image, at image
+/// offset `0x32f64`, inside the VFE 3.0 fixed-point block between the
+/// P[10]/P[11] tables and P[18]. The ROM anchors the idle point.
+pub const P0_1380_IDLE_UV: u32 = vid_duty_to_uv(76, BOOT_VID_PERIOD);
+
+/// The loaded 1380 MHz rail: duty 77 at period 160 = 781 250 uV, one 6 250 uV
+/// VID step above idle. `781250` does not occur anywhere in the VBIOS image,
+/// so the loaded point is the PMU's dynamic step, not a ROM constant.
+pub const P0_1380_LOADED_UV: u32 = vid_duty_to_uv(77, BOOT_VID_PERIOD);
 /// Never request below the boot point: the rail is already there.
 pub const MIN_SAFE_VOLT_UV: u32 = BOOT_VOLT_UV;
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
@@ -682,6 +694,21 @@ mod tests {
         assert_eq!(target_volt_uv_for_ndiv(190), 806_250);
         assert_eq!(target_volt_uv_for_ndiv(204), 862_500);
         assert!(target_volt_uv_for_ndiv(250) <= MAX_SAFE_VOLT_UV);
+    }
+
+    #[test]
+    fn the_1380_point_is_rom_anchored() {
+        // VBIOS search (256 KiB image, 88.00.48.00.02): `775000` occurs once,
+        // at `0x32f64`; `781250` does not occur at all. The idle point is a
+        // ROM constant, the loaded point is the PMU's +1 VID step.
+        assert_eq!(P0_1380_IDLE_UV, 775_000);
+        assert_eq!(P0_1380_LOADED_UV, 781_250);
+        assert_eq!(P0_1380_LOADED_UV - P0_1380_IDLE_UV, 6_250);
+        assert_eq!(vid_duty_to_uv(76, BOOT_VID_PERIOD), P0_1380_IDLE_UV);
+        assert_eq!(vid_duty_to_uv(77, BOOT_VID_PERIOD), P0_1380_LOADED_UV);
+        assert_eq!(stock_vid_duty_for_ndiv(184), 77);
+        assert_eq!(target_volt_uv_for_ndiv(184), P0_1380_LOADED_UV);
+        assert_eq!(target_volt_uv_for_ndiv(172), BOOT_VOLT_UV);
     }
 
     #[test]
