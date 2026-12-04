@@ -152,7 +152,14 @@ with `type = 2` at `+0` and `+0x58 = 0`, passed to `_nv059439rm`.
 `_nv018074rm` then sets `obj[0]=type`, `obj[2..4]=0xffff`,
 `obj[4]=(1<<type)|src[4]`, zeroes `+8/+0x10/+0x18`, and `_nv058931rm`
 copies `src[0x58]` to `obj[0x58]`. So the class-0x25 group's object
-type is **2**, not 0x25; the entry fields are the next decode.
+type is **2**, not 0x25.
+
+`_nv059442rm` registers only the primary (`0x3c8c0`, `0x220`, `0x20`
+stride) and the copy-out (`0x41d20`, `0x410`); it writes **no entry
+payload** at registration. The flush (`_nv012207rm`) serializes the
+0x60-byte object into the 0x20-byte entry. The object's class-specific
+fields (the table-`0x12` value at `obj+0x7730` and `obj+0x58`) are the
+next decode for a full builder.
 
 ## Missing payloads
 
