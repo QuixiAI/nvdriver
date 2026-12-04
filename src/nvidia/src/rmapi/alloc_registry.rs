@@ -585,6 +585,44 @@ mod tests {
     }
 
     #[test]
+    fn sysmem_batch_matches_single_pop_across_wrap_and_partial_batches() {
+        // Non-power-of-two capacity exercises both wrap directions.
+        let mut a = SysmemPagePool::new();
+        let mut b = SysmemPagePool::new();
+        let mut sa = [0usize; 7];
+        let mut sb = [0usize; 7];
+        for page in 1..=7 {
+            assert_eq!(a.push(&mut sa, page), b.push(&mut sb, page));
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                a.pop_cold_for_trim(&mut sa, 0),
+                b.pop_cold_for_trim(&mut sb, 0)
+            );
+        }
+        for page in 8..=10 {
+            assert_eq!(a.push(&mut sa, page), b.push(&mut sb, page));
+        }
+        assert_eq!(b.pop_hot_batch(&mut sb, 0, |_| panic!("empty batch")), 0);
+        for limit in [1usize, 3, 32, 1] {
+            let mut taken = 0;
+            let count = b.pop_hot_batch(&mut sb, limit, |page| {
+                assert_eq!(a.pop_hot(&mut sa), Some(page));
+                taken += 1;
+            });
+            assert_eq!(count, taken);
+            assert_eq!(a.len(), b.len());
+            assert_eq!(sa, sb);
+        }
+        assert_eq!(a.len(), 0);
+        assert_eq!(a, b);
+        assert_eq!(b.push(&mut sb, 11), Ok(()));
+        assert_eq!(b.pop_hot_batch(&mut sb, 32, |page| assert_eq!(page, 11)), 1);
+        assert_eq!(b.len(), 0);
+        assert_eq!(b.pop_hot_batch(&mut [], 32, |_| panic!("empty pool")), 0);
+    }
+
+    #[test]
     fn sysmem_page_pool_preserves_lifo_hot_pop_fifo_cold_trim_and_repack() {
         let mut pool = SysmemPagePool::new();
         let mut slots = [0usize; 4];
@@ -1318,6 +1356,34 @@ impl SysmemPagePool {
             self.head = 0;
         }
         Some(page)
+    }
+
+    /// Takes at most limit hot pages, in the same LIFO order as pop_hot.
+    /// The callback consumes each owned page exactly once. The caller holds
+    /// the pool lock and clears the pages before exposing them to users.
+    pub fn pop_hot_batch(
+        &mut self,
+        slots: &mut [usize],
+        limit: usize,
+        mut take: impl FnMut(usize),
+    ) -> usize {
+        let n = self.count.min(limit);
+        let cap = slots.len();
+        if n == 0 || cap == 0 {
+            return 0;
+        }
+        let mut idx = (self.head + self.count - 1) % cap;
+        for _ in 0..n {
+            let page = slots[idx];
+            slots[idx] = 0;
+            take(page);
+            idx = if idx == 0 { cap - 1 } else { idx - 1 };
+        }
+        self.count -= n;
+        if self.count == 0 {
+            self.head = 0;
+        }
+        n
     }
 
     /// Evicts one oldest (cold) page from the head while `self.count > retain`.
