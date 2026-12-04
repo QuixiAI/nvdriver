@@ -95,12 +95,69 @@ unsafe extern "C" {
     );
 }
 
-static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
+/// Golden scratch instance block, one slot per live GPU. A single value was wrong on a mixed
+/// machine: a second card resets GR through `runtime_gr_reset_and_reload`, reads this and
+/// would rebuild golden state from the other card's instance block.
+struct GoldenScratch {
+    pci: AtomicPtr<c_void>,
+    instance: AtomicU64,
+}
+
+impl GoldenScratch {
+    const EMPTY: Self = Self {
+        pci: AtomicPtr::new(core::ptr::null_mut()),
+        instance: AtomicU64::new(0),
+    };
+}
+
+static GOLDEN_SCRATCH: [GoldenScratch; MAX_LIVE_GPUS] =
+    [const { GoldenScratch::EMPTY }; MAX_LIVE_GPUS];
+
+/// Claim (or find) this board's slot. `None` when every slot belongs to another board.
+fn golden_scratch_slot(pci: *mut c_void) -> Option<usize> {
+    if pci.is_null() {
+        return None;
+    }
+    for (index, slot) in GOLDEN_SCRATCH.iter().enumerate() {
+        if slot.pci.load(Ordering::Acquire) == pci {
+            return Some(index);
+        }
+    }
+    for (index, slot) in GOLDEN_SCRATCH.iter().enumerate() {
+        if slot
+            .pci
+            .compare_exchange(
+                core::ptr::null_mut(),
+                pci,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Release this board's slot, so a later open does not inherit its golden surface.
+pub(crate) fn clear_golden_scratch(pci: *mut c_void) {
+    if let Some(index) = golden_scratch_slot(pci) {
+        GOLDEN_SCRATCH[index].instance.store(0, Ordering::Release);
+        GOLDEN_SCRATCH[index]
+            .pci
+            .store(core::ptr::null_mut(), Ordering::Release);
+    }
+}
 
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
-pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
-    let inst = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
+pub(crate) fn golden_reset_params(
+    pci: *mut c_void,
+) -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
+    let inst = GOLDEN_SCRATCH[golden_scratch_slot(pci)?]
+        .instance
+        .load(Ordering::Acquire);
     if inst == 0 {
         return None;
     }
@@ -2007,7 +2064,11 @@ impl LiveEngine {
                 if let Some(global_cbs) =
                     self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
                 {
-                    GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
+                    if let Some(slot) = golden_scratch_slot(pci) {
+                        GOLDEN_SCRATCH[slot]
+                            .instance
+                            .store(scratch_inst, Ordering::Release);
+                    }
                     let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                         self,
                         scratch_inst,
@@ -2917,6 +2978,7 @@ impl LiveEngine {
         // The card has been told to stop and can be re-opened; release the one-shot DEVINIT
         // latch so a later replay on the same board is judged on its own merits.
         crate::pascal_devinit::clear_devinit_epoch(self.pci);
+        clear_golden_scratch(self.pci);
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
