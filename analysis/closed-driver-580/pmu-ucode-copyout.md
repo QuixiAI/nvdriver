@@ -84,6 +84,21 @@ mask 0x83ff -> the `D[0x10e4]` fault. The status path appears to support
 only the reference's 8 device slots; the 16-device mask is not
 representable.
 
+## Five VOLT super-surface offsets in the ucode
+
+The firmware itself references every region the driver models:
+
+| offset | region | ucode site |
+|---|---|---|
+| `0x1e4b50` | VOLT_DEVICE primary | `0x25efa` |
+| `0x1e5770` | VOLT_RAIL primary | `0x25e26` |
+| `0x1e5360` | VOLT_POLICY primary | `0x2601b` |
+| `0x1e6da0` | VOLT_RAIL copy-out | `0x24e94` |
+| `0x1e6190` | VOLT_POLICY copy-out | `0x254d6` |
+
+This independently confirms the `pmu_objvolt` five-region model and the
+`0x207a00` super-surface layout from the firmware side.
+
 ## Consequence
 
 - The copy-out failure is a **ucode shape/state** problem, and the

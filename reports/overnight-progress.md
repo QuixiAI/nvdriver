@@ -124,6 +124,13 @@ Done today:
   func-2 dispatch is relative or built at runtime. A full decode is
   deferred until a window16 AER makes it necessary.
 
+## 01:50 UTC — five VOLT offsets confirmed in the ucode
+
+- All five regions appear in the firmware: `0x1e4b50`, `0x1e5770`,
+  `0x1e5360`, `0x1e6da0`, `0x1e6190` (sites `0x25efa`, `0x25e26`,
+  `0x2601b`, `0x24e94`, `0x254d6`). The `pmu_objvolt` model is confirmed
+  from the firmware side.
+
 ## Next
 
 1. 05:30 wrap-up: final report, backup refresh, #136 summary.
