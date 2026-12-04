@@ -655,3 +655,9 @@ pub mod gv11b_dvfs;
 pub mod gv11b_fb;
 pub mod gv11b_fw;
 pub mod gv11b_gr;
+
+pub mod gv100_pmu_clk;
+pub mod gv100_pmu_clk_prog;
+pub mod gv100_pmu_clk_wire;
+pub mod gv100_pmu_fll;
+pub mod gv100_pmu_stock;
