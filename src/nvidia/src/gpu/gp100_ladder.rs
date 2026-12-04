@@ -56,10 +56,15 @@ const fn rung(
 impl Rung {
     /// The point of this rung: the targets, floors equal to them, the clocks.
     pub fn point(&self) -> Point {
+        self.point_with(0)
+    }
+
+    /// `point` with `margin_uv` (`gp100_pmu_margin` steps) added to both targets and floors.
+    pub fn point_with(&self, margin_uv: u32) -> Point {
         Point {
             rails: self.target_uv.map(|uv| Rail {
-                target_uv: uv,
-                floor_uv: uv,
+                target_uv: uv.saturating_add(margin_uv),
+                floor_uv: uv.saturating_add(margin_uv),
             }),
             clocks: self.clocks,
         }
@@ -98,7 +103,15 @@ pub enum Reason {
     Mixed = 9,
     /// A zero target.
     Zero = 10,
+    /// A margin of more than `MARGIN_MAX_STEPS` steps, or not a whole number of steps.
+    Margin = 11,
 }
+
+/// The most steps of 6.25 mV `gp100_pmu_margin` may add to every rung's targets. Stock's
+/// regulators were seen one step (card 0a) and three steps (card 09) above the highest target
+/// its host asked for, and card 0a's clock does not pass 2151000 kHz at the table's voltage. The
+/// guard window (NVIDIA's own regulator maximum per card at most) still bounds every target.
+pub const MARGIN_MAX_STEPS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refused {
@@ -129,6 +142,23 @@ pub fn check_move(
     current: &Point,
     cap_uv: [u32; RAILS],
 ) -> Result<(Point, Order), Refused> {
+    check_move_with(ladder, from, to, current, cap_uv, 0)
+}
+
+/// `check_move` with `margin_uv` added to every target of the ladder (at most
+/// `MARGIN_MAX_STEPS` whole steps; the table itself is checked against stock as before, and the
+/// raised target against the guard window).
+pub fn check_move_with(
+    ladder: &[Rung],
+    from: Option<usize>,
+    to: usize,
+    current: &Point,
+    cap_uv: [u32; RAILS],
+    margin_uv: u32,
+) -> Result<(Point, Order), Refused> {
+    if !margin_uv.is_multiple_of(STEP_UV) || margin_uv / STEP_UV > MARGIN_MAX_STEPS {
+        return refuse(Reason::Margin, 0);
+    }
     let Some(rung) = ladder.get(to) else {
         return refuse(Reason::BeyondLadder, 0);
     };
@@ -144,16 +174,17 @@ pub fn check_move(
         }
     }
     for rail in 0..RAILS {
-        let target = rung.target_uv[rail];
-        if target == 0 {
+        let table = rung.target_uv[rail];
+        if table == 0 {
             return refuse(Reason::Zero, rail);
         }
-        if target < rung.stock_uv[rail] {
+        if table < rung.stock_uv[rail] {
             return refuse(Reason::BelowStock, rail);
         }
-        if target > rung.stock_uv[rail].saturating_add(STEP_UV) {
+        if table > rung.stock_uv[rail].saturating_add(STEP_UV) {
             return refuse(Reason::AboveStockStep, rail);
         }
+        let target = table.saturating_add(margin_uv);
         if target > cap_uv[rail] {
             return refuse(Reason::AboveCap, rail);
         }
@@ -164,7 +195,7 @@ pub fn check_move(
             _ => {}
         }
     }
-    let point = rung.point();
+    let point = rung.point_with(margin_uv);
     match order(current, &point) {
         Some(order) => Ok((point, order)),
         None => refuse(Reason::Mixed, 0),
@@ -180,16 +211,27 @@ pub fn check_plan(
     current: &Point,
     cap_uv: [u32; RAILS],
 ) -> Result<(), Refused> {
+    check_plan_with(ladder, top, current, cap_uv, 0)
+}
+
+/// `check_plan` with `margin_uv` added to every target (`check_move_with`).
+pub fn check_plan_with(
+    ladder: &[Rung],
+    top: usize,
+    current: &Point,
+    cap_uv: [u32; RAILS],
+    margin_uv: u32,
+) -> Result<(), Refused> {
     if top >= ladder.len() {
         return refuse(Reason::BeyondLadder, 0);
     }
     let (mut at, mut from) = (*current, None);
     for to in 0..=top {
-        at = check_move(ladder, from, to, &at, cap_uv)?.0;
+        at = check_move_with(ladder, from, to, &at, cap_uv, margin_uv)?.0;
         from = Some(to);
     }
     for to in (0..top).rev() {
-        at = check_move(ladder, from, to, &at, cap_uv)?.0;
+        at = check_move_with(ladder, from, to, &at, cap_uv, margin_uv)?.0;
         from = Some(to);
     }
     Ok(())
@@ -630,6 +672,44 @@ mod tests {
         assert!(within(987_000, 988_010));
         assert!(!within(2_657_000, 2_662_315));
         assert!(!within(1_037_000, 1_063_000));
+    }
+
+    #[test]
+    fn margin() {
+        // Card 0a with one step: rung 0 is the boot voltage, rung 36 one step above the table,
+        // the top rung 800 mV (NVIDIA's own regulator maximum on that card, duty 80 / code 64).
+        let (rungs, boot_uv) = cards()[0];
+        let current = boot(boot_uv);
+        let top = rungs.len() - 1;
+        assert_eq!(rungs[0].point_with(STEP_UV).rails.map(|r| r.target_uv), boot_uv);
+        assert_eq!(rungs[top].point_with(STEP_UV).rails.map(|r| r.target_uv), [800_000; RAILS]);
+        assert_eq!(check_plan_with(rungs, top, &current, [800_000; RAILS], STEP_UV), Ok(()));
+        // The guard window still bounds it: one step short of the top rung's raised target.
+        assert_eq!(
+            check_plan_with(rungs, top, &current, [793_750; RAILS], STEP_UV).map_err(|r| r.reason),
+            Err(Reason::AboveCap)
+        );
+        // No more than MARGIN_MAX_STEPS whole steps.
+        for margin_uv in [4 * STEP_UV, STEP_UV + 1] {
+            assert_eq!(
+                check_plan_with(rungs, 0, &current, [900_000; RAILS], margin_uv)
+                    .map_err(|r| r.reason),
+                Err(Reason::Margin)
+            );
+        }
+        // Card 09 with three steps: the top rung is 850 mV (duty 88 / code 56).
+        let (rungs, boot_uv) = cards()[1];
+        let top = rungs.len() - 1;
+        assert_eq!(
+            rungs[top].point_with(3 * STEP_UV).rails.map(|r| r.target_uv),
+            [850_000; RAILS]
+        );
+        assert_eq!(
+            check_plan_with(rungs, top, &boot(boot_uv), [850_000; RAILS], 3 * STEP_UV),
+            Ok(())
+        );
+        // Without a margin nothing changes.
+        assert_eq!(rungs[top].point_with(0), rungs[top].point());
     }
 
     #[test]

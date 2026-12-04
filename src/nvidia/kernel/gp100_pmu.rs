@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_step() -> u32;
     fn nv_rs_gp100_pmu_point() -> u32;
     fn nv_rs_gp100_pmu_hold_s() -> u32;
+    fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
@@ -372,7 +373,8 @@ pub(crate) mod note {
     /// Stage 3.6 (step 15), after step 10's actions: the rung asked for (`gp100_pmu_point`), the
     /// ladder's length, the guard window's voltage on rail 0 and rail 1 (µV), the hold limit
     /// (s), then 0 when every move of the climb and the way back passed the hard limits
-    /// (`gp100_ladder::check_plan`; otherwise its refusal code, and nothing is sent).
+    /// (`gp100_ladder::check_plan`; otherwise its refusal code, and nothing is sent), then the
+    /// margin added to every target (`gp100_pmu_margin`, µV).
     pub const LADDER_PLAN: u32 = 0x4c47_03c4;
     /// Before each move: rung << 8 | 1 going down (0 up), rail 0 and rail 1 target (µV; floor
     /// equal), the GPC clock (kHz), the order (0 voltage first, 1 clocks first). Then
@@ -821,6 +823,9 @@ pub(crate) struct Rtos {
     /// Step 15: `gp100_pmu_point` and the hold limit (`gp100_pmu_hold_s`, s).
     point_parameter: u32,
     hold_limit_s: u32,
+    /// Step 15: `gp100_pmu_margin` steps in µV, added to every rung's targets (`check_move_with`
+    /// refuses more than `MARGIN_MAX_STEPS`).
+    margin_uv: u32,
     /// Step 15: the rung the card is at (`NO_RUNG` before the ladder), held until `release`.
     rung: u32,
     holding: bool,
@@ -900,6 +905,8 @@ impl RtosStorage {
             (&raw mut (*rtos).replay_bytes).write(copy_bytes);
             (&raw mut (*rtos).point_parameter).write(nv_rs_gp100_pmu_point());
             (&raw mut (*rtos).hold_limit_s).write(ladder::hold_limit_s(nv_rs_gp100_pmu_hold_s()));
+            (&raw mut (*rtos).margin_uv)
+                .write(nv_rs_gp100_pmu_margin().saturating_mul(point::STEP_UV));
             (&raw mut (*rtos).rung).write(NO_RUNG);
             (&raw mut (*rtos).holding).write(false);
             (&raw mut (*rtos).hold_ns).write(0);
@@ -2543,7 +2550,7 @@ impl Rtos {
             }),
             clocks: limits.reported_khz,
         };
-        let plan = ladder::check_plan(rungs, top, &current, cap_uv);
+        let plan = ladder::check_plan_with(rungs, top, &current, cap_uv, self.margin_uv);
         for value in [
             top as u32,
             rungs.len() as u32,
@@ -2551,6 +2558,7 @@ impl Rtos {
             cap_uv[1],
             self.hold_limit_s,
             plan.err().map_or(0, ladder::Refused::code),
+            self.margin_uv,
         ] {
             note(pci, note::LADDER_PLAN, value);
         }
@@ -2625,7 +2633,9 @@ impl Rtos {
         summary: &mut Summary,
     ) -> Result<Moved, i32> {
         let pci = self.pci;
-        let (target, order) = match ladder::check_move(rungs, from, to, at, self.ladder_cap_uv) {
+        let checked =
+            ladder::check_move_with(rungs, from, to, at, self.ladder_cap_uv, self.margin_uv);
+        let (target, order) = match checked {
             Ok(checked) => checked,
             Err(refused) => {
                 note(pci, note::RUNG_REFUSED, refused.code());
@@ -2835,7 +2845,10 @@ impl Rtos {
             return;
         }
         let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
-        let at = rungs.get(held).map_or_else(point::Point::default, Rung::point);
+        let margin_uv = self.margin_uv;
+        let at = rungs
+            .get(held)
+            .map_or_else(point::Point::default, |rung| rung.point_with(margin_uv));
         let walked = self.walk_down(aperture, transport, buffer, rungs, held, at);
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         transport.shut_down();

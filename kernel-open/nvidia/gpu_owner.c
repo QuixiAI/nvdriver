@@ -122,6 +122,11 @@ static unsigned int gp100_pmu_hold_s = 90;
 module_param(gp100_pmu_hold_s, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_hold_s, "With gp100_pmu_step=15 only, seconds the card stays at rung gp100_pmu_point after the bring-up before the driver walks it back down to the first point on its own (unbind or remove walks down sooner); 0 = walk down at once; at most 3600 (default: 90)");
 unsigned int nv_rs_gp100_pmu_hold_s(void) { return gp100_pmu_hold_s; }
+
+static unsigned int gp100_pmu_margin;
+module_param(gp100_pmu_margin, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_margin, "With gp100_pmu_step=15 only, steps of 6.25 mV added to both voltage targets of every rung (0..3, default 0; more is refused). The guard window (gp100_pmu_pwm_cap, gp100_pmu_vid_floor) still bounds every target.");
+unsigned int nv_rs_gp100_pmu_margin(void) { return gp100_pmu_margin; }
 static unsigned int gp100_pmu_guard_test;
 module_param(gp100_pmu_guard_test, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_guard_test, "With gp100_pmu_rtos only, the voltage guard trip test: N > 0 makes the always-on guard, N ms after the RTOS CPU start, treat the unchanged PWM duty as out of window (cap one below the duty), so the whole trip runs: PMU stopped, the same PWM value written back and verified, the device latched as failed (default: 0, off)");
