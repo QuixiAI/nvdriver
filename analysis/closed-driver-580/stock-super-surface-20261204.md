@@ -64,19 +64,36 @@ of `0xa0` bytes**. Entry fields used here: type at `+0`, frequency MHz at
 
 - Entries 0-127: type 3, the NAFLL curve on the 6.25 mV grid from 450,000 uV;
   frequency rises from 405 MHz.
-- Entries 128-131: type 2, the four fixed domains:
-  `877 MHz @ 700,000`, `810 @ 643,750`, `1080 @ 687,500`, `1325 @ 768,750`.
+- Entries 128-131: type 2, the four fixed domains. These are per-card too:
+  GPU0 `877 @ 700,000`, `810 @ 643,750`, `1080 @ 687,500`, `1325 @ 768,750`;
+  GPU1 `877 @ 700,000`, `810 @ 650,000`, `1080 @ 700,000`, `1325 @ 775,000`.
 - The stock driver selects the **lowest grid point whose frequency reaches
   the target**:
   - GPU0: 1380 -> entry 52 = 1387 MHz, **775,000 uV**;
   - GPU1: 1380 -> entry 53 = 1387 MHz, **781,250 uV** (one 6.25 mV step up).
-- First point reaching 1530: entry 63 = 1537 MHz, 843,750 uV.
+- First point reaching 1530: GPU0 entry 63 = 1537 MHz, 843,750 uV;
+  GPU1 entry 64 = 1530 MHz, 850,000 uV.
 
-This independently confirms the live NVAPI rail result (775,000 idle /
-781,250 loaded at 1380) and the per-card one-step difference: the curve is
-per-part and moves with temperature/load, exactly as the `#353` field report
-described. It also explains why the ROM has one `775000` constant but no
-`781250`.
+The NAFLL grid is also per-card. Both start at 405 MHz / 450,000 uV and share
+the 6.25 mV step, but the frequency a step is rated for moves by 15-22 MHz
+between the two cards, and not by a constant:
+
+| entry | GPU0 | GPU1 |
+|---|---|---|
+| 48 | 1327 @ 750,000 | 1305 @ 750,000 |
+| 51 | 1372 @ 768,750 | 1350 @ 768,750 |
+| 52 | 1387 @ 775,000 | 1372 @ 775,000 |
+| 53 | 1402 @ 781,250 | 1387 @ 781,250 |
+| 54 | 1417 @ 787,500 | 1402 @ 787,500 |
+| 55 | 1432 @ 793,750 | 1410 @ 793,750 |
+
+The class-5 table is therefore per-part: both the fixed domains and the NAFLL
+grid carry a card-specific frequency-to-voltage mapping, so a 1380 target can
+land on different entries (and different voltages) on identical SKUs. It also
+explains why the ROM has one `775000` constant but no `781250`: the ROM
+carries the ladder, the mapping lives in the PMU curve. The live rail read
+(775,000 idle / 781,250 loaded at 1380) sits on the same ladder and moves with
+load, matching the `#353` field report's per-part behavior.
 
 ## Consequences
 
