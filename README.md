@@ -91,7 +91,7 @@ Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to 
 | **GeForce RTX 40 Series** (`4090`–`4050`, Desktop & Laptop; *4090, 4060 verified*) | Ada (`AD102`–`AD107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX 4090 (#236) and RTX 4060 (#145/#167); AD103/AD104/AD106 pending" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - 37/37 CUDA parity checks on RTX 4090 (#236) and verified on RTX 4060 (#167)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS/Vulkan UAPI wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Display/DCB/KMS scaffolding" /> | |
 | **Ampere Datacenter HBM** (`A100`, `A800`, `A30`) | Ampere (`GA100`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - gsp_tu10x.bin + GA100 HBM2e profile wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GA100 compute/UVM classes wired offline" /> | | `n/a` | |
 | **Ampere Datacenter PCIe Headless** (`A16`, `A10`, `A10G`, `A2`) | Ampere (`GA102`/`GA107`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GA10x GSP-RM path wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GA10x compute/UVM classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired" /> | `n/a` | |
-| **Ampere Workstation & Display Datacenter** (`A40`, `RTX A6000`–`A400`) | Ampere (`GA102`–`GA107`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GA10x GSP-RM path wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GA10x compute/UVM classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Display/DCB/KMS scaffolding" /> | |
+| **Ampere Workstation & Display Datacenter** (`A40`, `RTX A6000`–`A400`; *RTX A4500 verified*) | Ampere (`GA102`–`GA107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX A4500 (GA102GL, #504); GA104/GA106/GA107 pending" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified CUDA + llama.cpp bench parity on RTX A4500 (#504)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Display/DCB/KMS scaffolding" /> | |
 | **GeForce RTX 30 Series** (`3090 Ti`–`3050`, `RTX 2050`/`MX570`; *3090, 3080 Ti, 3050/3050 Ti Laptop verified*) | Ampere (`GA102`–`GA107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX 3090 (#25), RTX 3080 Ti (#383), and RTX 3050/3050 Ti Laptop (#147/#187); GA104/GA106 pending" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified CUDA + V100<->3090 P2P (#25) and CUDA 12 matrix on RTX 3050 Laptop (#187)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live OpenGL (Xonotic 250 fps) + Vulkan/sparse (CS2) on RTX 3080 Ti (#383) and Vulkan 1.4 on GA107M (#266)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live Dual-4K@60Hz GNOME Wayland desktop (DP-2 + HDMI-1) on RTX 3080 Ti (#383) via modeset bridge; standalone nvidia_rs_modeset/drm wired" /> | |
 | **Ampere Mining** (`CMP 170HX`, `90HX`, `70HX`) | Ampere (`GA100`/`GA102`/`GA104`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Unlocked in CMP_UNLOCK_PRODUCTS; community CMP 90HX bring-up (#57)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Compute classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Headless PRIME render offload scaffolding (#172)" /> | `n/a` | |
 | **Tesla T4** | Turing (`TU104`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Turing FWSEC-FRTS & SEC2 booters landed (#267/#268); T4 bring-up (#3)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Turing compute/CE classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired" /> | `n/a` | |
@@ -264,6 +264,23 @@ the flaky first start after boot, `power.draw` reading `N/A`, and the empty proc
 (since wired for Pre-GSP in `#354`; `utilization.gpu` does work — it tracks load correctly;
 an earlier note claiming otherwise was sampled during model load).
 
+### RTX A4500 (GA102GL, 20 GB), NixOS 27.05, kernel 7.3.6 — [full report](docs/FIELD-REPORT-rtx-a4500-ga102gl.md)
+
+Single card, bare metal (`#504`), tested on default `ga10x_gsp=1` with `580.178.04` GSP firmware
+and `580.178.04` userspace (`runtime_engines=1`), against stock `620.73.04` with the same
+`llama.cpp` binary (`ee4671584`) and GGUF weights (`-ngl 99 -r 3 -fa on -b 4096 -ub 2048`):
+
+| Model | KV | Test | Stock `620.73.04` | `nvidia_rs` (`580.178.04`) |
+|---|---|---|---:|---:|
+| Qwen3.8-27B UD-Q3_K_XL (12.23 GiB) | `q4_0` | pp512 / tg128 | 1038.42 / 32.31 t/s | 1064.87 / 32.73 t/s |
+| Qwen3.8-27B UD-Q3_K_XL (12.23 GiB) | `q4_0` | pp4096 / tg128 | 1033.17 / 31.54 t/s | 1061.39 / 32.24 t/s |
+| gemma-4-26B-A4B IQ4_NL (12.66 GiB) | `q8_0` | pp512 / tg128 | 3454.47 / 104.28 t/s | 3497.15 / 105.09 t/s |
+
+GSP-RM booted in 1.75 s (`20470 MiB` FB, `nvidia-smi`, `hwmon`, and CUDA Driver API all passed)
+and unloaded cleanly (`fwsec-sb` + `booter-unload`, `WPR2 hi=0`). The report also documents two
+edge cases: R620 userspace controls returning `0x1f` against 580.178.04 GSP-RM (`cuInit=100`),
+and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
+
 ---
 
 ## Documentation
@@ -308,7 +325,7 @@ an earlier note claiming otherwise was sampled during model load).
 ## Known Limitations & Roadmap
 
 - **Linux desktop video output:** Native display output (`nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`) is in progress. VBIOS DCB connector enumeration (`#189`) and Vulkan 1.4 compute/transfer + DRM/NVKMS UAPI parity (`#266`) are underway; next up are KMS CRTC/plane/connector wiring, DP/HDMI/eDP link training, EDID/HPD, and live monitor scanout.
-- **Multi-arch silicon validation:** Physical silicon parity is verified on Tesla V100 (`GV100`), and live bring-up/CUDA is verified on RTX 4090 (`AD102`), RTX 4060 (`AD107`), RTX 3090 (`GA102`), and RTX 3050 / 3050 Ti Laptop (`GA107M`). Other Maxwell through Rubin dies have HALs and GSP-RM paths verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`) and are going through community hardware bring-up.
+- **Multi-arch silicon validation:** Physical silicon parity is verified on Tesla V100 (`GV100`), and live bring-up/CUDA is verified on RTX 4090 (`AD102`), RTX 4060 (`AD107`), RTX 3090 / RTX 3080 Ti / RTX A4500 (`GA102`/`GA102GL`), and RTX 3050 / 3050 Ti Laptop (`GA107M`). Other Maxwell through Rubin dies have HALs and GSP-RM paths verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`) and are going through community hardware bring-up.
 - **GV100 dynamic V/F above 1290 MHz:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V`) for `1425–1530 MHz` across all bins needs the full PMU `VFE` + `THERM` + `CLK` + `VOLT` bring-up. Until then, `nvidia_rs.ko` caps GPC to `1290 MHz` whenever voltage scaling is inactive.
 - **Discrete PCIe GPUs first (`x86_64` and `arm64`):** Early `Jetson Xavier (T194 / GV11B)` SoC scaffolding has started (`#355`, `#356`); `Jetson Orin` and `Thor` are not supported yet.
 
