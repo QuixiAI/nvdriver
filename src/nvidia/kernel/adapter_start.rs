@@ -2531,6 +2531,42 @@ fn restore_gp100_hbm_after_runtime(
     }
 }
 
+/// GP100 PCIe: PTOP lists LCE 0..5, but the runtime hands out only the copy engines the PCE
+/// crossbar feeds (stock CE0, CE1 and the GRCE CE2; `LiveEngine::engine_runlist`). Notes:
+/// 0x4c470340 present mask, 0x4c470341 the runlists of LCE 0..3 and 0x4c470342 of LCE 4..5 (one
+/// byte each, 0xff = not handed out).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn note_gp100_copy_engines(pci: *mut core::ffi::c_void, guard: &mut LockedGpuRegisters) {
+    use nv_rs_core::gpu::legacy_hal::{fifo, mmu_v1};
+    use nv_rs_core::rmapi::providers::kernel_ce::{self, CeMapping};
+    let mut words = [u32::MAX; kernel_ce::REGISTERS.len()];
+    for (word, register) in words.iter_mut().zip(kernel_ce::REGISTERS) {
+        if let Ok(value) = guard.read(register) {
+            *word = value;
+        }
+    }
+    let present = CeMapping::gp100_pcie_present(&words);
+    let ptop = (0..64).map(|index| {
+        guard
+            .read(mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4)
+            .unwrap_or(u32::MAX)
+    });
+    let mut copies = [u8::MAX; 6];
+    if let Some(runlists) = fifo::pascal_copy_runlists(ptop) {
+        for (index, slot) in copies.iter_mut().enumerate() {
+            if (present >> index) & 1 != 0 {
+                *slot = runlists[index].unwrap_or(u8::MAX);
+            }
+        }
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0340, present);
+        nv_rs_bringup_note(pci, 0x4c47_0341, u32::from_le_bytes([copies[0], copies[1], copies[2], copies[3]]));
+        nv_rs_bringup_note(pci, 0x4c47_0342, u32::from(copies[4]) | (u32::from(copies[5]) << 8));
+    }
+}
+
 /// GP100 (Tesla P100): the signed runtime with the gm200-style ACR on the PMU and the GP100 GR
 /// tables. No PMU clock or boost path exists for this chip; the opt-in HBM2 clock (#207) is applied
 /// before the bring-up and restored after teardown, as on the legacy GP100 path. Missing
@@ -2587,6 +2623,7 @@ fn try_gp100_signed_runtime(
     {
         let mut guard = unsafe { lease.lock_register_io()? };
         tune_gp100_hbm(lease, pci, &mut guard)?;
+        note_gp100_copy_engines(pci, &mut guard);
     }
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
         serve_gp107_runtime(pci, profile, fb_bytes, resources, None)

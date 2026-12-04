@@ -2810,6 +2810,17 @@ impl GpuFacts {
         let fuse = self
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
+        let arch = self.arch();
+        if arch[0] == 0x130 && arch[1] == 0 && self.active_nvlink_mask == 0 {
+            // GP100 PCIe: LCE3..5 are listed in PTOP but have no PCE; leave only CE0..CE2 in
+            // the class database, whatever the mapping says.
+            let mapping = match self.ce {
+                CeState::Loaded(mapping) => mapping,
+                CeState::NotLoaded | CeState::Unknown => CeMapping::default_for_arch(arch)?,
+            };
+            let absent = !kernel_ce::GP100_PCIE_PRESENT & ((1 << kernel_ce::LCE_COUNT) - 1);
+            return Some(Stage::Loaded(fuse, mapping.stubbed() | absent));
+        }
         Some(match self.ce {
             CeState::Loaded(mapping) if self.is_quadro_p2000_mobile() => {
                 // Keep the class database consistent with the four reported logical CEs.
@@ -3849,10 +3860,22 @@ pub fn ce_all_caps_for_arch(
             } else {
                 3
             };
-            let max_mask: u32 = (1u32 << max_lce) - 1;
+            // GP100 PCIe: only CE0..CE2 have a PCE behind them; LCE3..5 are never reported.
+            let gp100_pcie = arch[1] == 0 && active_nvlink_mask == 0;
+            let max_mask: u32 = if gp100_pcie {
+                kernel_ce::GP100_PCIE_PRESENT
+            } else {
+                (1u32 << max_lce) - 1
+            };
             let mut present = (!mapping.stubbed()) & max_mask;
             if present == 0 {
-                present = if arch[1] >= 7 { 0x05 } else { 0x0f };
+                present = if gp100_pcie {
+                    kernel_ce::GP100_PCIE_PRESENT
+                } else if arch[1] >= 7 {
+                    0x05
+                } else {
+                    0x0f
+                };
             }
             for lce in 0..max_lce {
                 if (present >> lce) & 1 == 0 {
@@ -8134,7 +8157,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_SET_CTXSW_PREEMPTION_MODE
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice
+                    && self.engine.uses_pascal_runtime_ramfc(entry.gpu_id) =>
             {
                 self.classes.channels.set_gp107_compute_preemption(
                     &mut *self.engine,
@@ -8244,6 +8268,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let gpc_id = get(params, 0x10);
                     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+                        status::OK
+                    } else if gpu.arch()[0] == 0x130 && gpu.arch()[1] == 0 {
+                        // GP100 in the Pascal runtime: CUDA walks the six GPC slots of the chip
+                        // and fails device discovery on INVALID_ARGUMENT past the active count;
+                        // answer an empty TPC mask, as the GP100 runtime branch did.
+                        put(params, 0x14, 0);
                         status::OK
                     } else {
                         status::INVALID_ARGUMENT

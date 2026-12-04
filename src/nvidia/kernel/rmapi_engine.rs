@@ -2542,6 +2542,23 @@ impl LiveEngine {
         self.gp107_graphics.is_some()
     }
 
+    /// GP100 PCIe copy engines that may be handed out (`kernel_ce::GP100_PCIE_PRESENT` at most),
+    /// from the live PCE crossbar; a failed BAR0 read counts as unreadable.
+    #[inline(never)]
+    fn gp100_copy_present(&self) -> u32 {
+        use nv_rs_core::rmapi::providers::kernel_ce::{self, CeMapping};
+        let mut words = [u32::MAX; kernel_ce::REGISTERS.len()];
+        for (word, register) in words.iter_mut().zip(kernel_ce::REGISTERS) {
+            let mut value = 0;
+            if !self.pci.is_null()
+                && unsafe { nv_rs_pci_read32(self.pci, u64::from(register), &mut value) } == 0
+            {
+                *word = value;
+            }
+        }
+        CeMapping::gp100_pcie_present(&words)
+    }
+
     fn copy_gr_context(
         &mut self,
         address: u64,
@@ -4196,7 +4213,15 @@ impl Engine for LiveEngine {
                         u32::MAX
                     }
                 });
-                legacy_fifo::pascal_copy_runlists(words)?[(engine - 9) as usize].map(u32::from)
+                let lce = engine - 9;
+                // GP100 PCIe: PTOP lists LCE 0..5, but a channel on an LCE without a PCE
+                // never completes its first method; hand out only CE0..CE2 (stock present 0x07).
+                if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
+                    && (self.gp100_copy_present() >> lce) & 1 == 0
+                {
+                    return None;
+                }
+                legacy_fifo::pascal_copy_runlists(words)?[lce as usize].map(u32::from)
             }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
@@ -4211,6 +4236,11 @@ impl Engine for LiveEngine {
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
         self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+    }
+
+    fn uses_pascal_runtime_ramfc(&self, gpu: u32) -> bool {
+        self.uses_gp107_ramfc(gpu)
+            || (self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) && self.has_gp107_graphics())
     }
 
     fn gp107_cuda_boost(
@@ -6009,6 +6039,10 @@ impl Engine for LiveEnginePool {
 
     fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
+    }
+
+    fn uses_pascal_runtime_ramfc(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|engine| engine.uses_pascal_runtime_ramfc(gpu))
     }
 
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
