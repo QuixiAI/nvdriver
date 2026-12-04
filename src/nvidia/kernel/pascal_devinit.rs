@@ -49,25 +49,6 @@ pub(crate) fn clear_devinit_epoch(pci: *mut c_void) {
     }
 }
 
-/// Index of this board's latch, or `None` when every slot is taken by another board.
-fn epoch_slot(pci: *mut c_void) -> Option<usize> {
-    let me = pci as u64;
-    if me == 0 {
-        return None;
-    }
-    let mut free = None;
-    for (index, slot) in DEVINIT_EPOCH.iter().enumerate() {
-        let held = slot.load(Ordering::Acquire);
-        if held == me {
-            return Some(index);
-        }
-        if held == 0 && free.is_none() {
-            free = Some(index);
-        }
-    }
-    free
-}
-
 const NOTE_LATCH: u32 = 0x4c47_005b;
 const NOTE_PHASE: u32 = 0x4c47_005c;
 const NOTE_ERROR: u32 = 0x4c47_005d;
@@ -222,11 +203,14 @@ impl DevinitIo for LegacyIo<'_> {
         if me == 0 {
             return Err(NvStatus(0x16));
         }
-        let claimed = epoch_slot(self.pci).is_some_and(|index| {
-            DEVINIT_EPOCH[index]
-                .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                || DEVINIT_EPOCH[index].load(Ordering::Acquire) == me
+        // Two boards can reach this line at the same time: `lock_register_io` serialises one
+        // owner's register work, not the epoch. Scan every slot so a lost compare_exchange
+        // moves to the next free one instead of failing a board whose slot is still free.
+        let claimed = DEVINIT_EPOCH.iter().any(|slot| {
+            slot.load(Ordering::Acquire) == me
+                || slot
+                    .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
         });
         unsafe { nv_rs_bringup_note(self.pci, NOTE_LATCH, u32::from(claimed)) };
         if !claimed {
