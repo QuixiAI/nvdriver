@@ -2,7 +2,8 @@
 //! (+0x38), VFE variables and equations (+0x20) with the BIT `V` v1 fuse
 //! field tables, and the thermal device (+0x14) and channel (+0x48) tables.
 //!
-//! Layouts are nvgpu's P-state 5.x, VFE 3.x, VFIELD 1.0 and thermal 1.x.
+//! Layouts are nvgpu's P-state 5.x (`vbios_pstate_header_5x`, l4t-r28),
+//! VFE 3.x, VFIELD 1.0 and thermal 1.x (`include/nvgpu/bios.h`).
 //! The base-clock table is version 0x20, which neither nvgpu nor nouveau
 //! (version 0x10 only) parses; its records are kept raw.
 
@@ -299,7 +300,10 @@ impl<'a> Vfe<'a> {
             let bad = Error::Record(Table::Vfe, index as u8);
             let reference = Error::Reference(Table::Vfe, index as u8);
             match variable[0] {
-                VAR_DISABLED | VAR_VOLTAGE => {}
+                // Both images: no disabled variables. The voltage variable
+                // carries nonzero param0 bytes whose meaning for a voltage
+                // variable nvgpu does not define; they are not checked.
+                VAR_VOLTAGE => {}
                 VAR_SENSED_TEMP => {
                     if !thermal.is_channel(variable[9]) {
                         return Err(reference);
@@ -348,7 +352,13 @@ impl<'a> Vfe<'a> {
             let bad = Error::Record(Table::Vfe, index as u8);
             let reference = Error::Reference(Table::Vfe, index as u8);
             match equation[0] {
-                EQU_DISABLED => continue,
+                // Disabled equations are blank: no variable, no successor.
+                EQU_DISABLED => {
+                    if equation[1..3] != [SKIP, SKIP] || equation[3..].iter().any(|&b| b != 0) {
+                        return Err(bad);
+                    }
+                    continue;
+                }
                 EQU_QUADRATIC | EQU_COMPARE | EQU_QUADRATIC_FXP => {
                     let variable = self.variables.get(usize::from(equation[1]));
                     if variable.is_none_or(|v| v[0] == VAR_DISABLED) {
@@ -453,8 +463,8 @@ pub const THERM_CHANNEL_DEVICE: u8 = 1;
 pub struct Thermal<'a> {
     devices: &'a [[u8; 3]],
     channels: &'a [[u8; 5]],
-    /// Channel header bytes 4..9: GPU average, GPU max, board and memory
-    /// primary channel indices (nvgpu), then one unnamed byte.
+    /// Channel header bytes 4..9: GPU average, GPU max, board, memory and
+    /// power-supply primary channel indices (nvgpu `therm_channel_1x_header`).
     pub channel_header: [u8; 5],
 }
 
@@ -491,7 +501,8 @@ impl<'a> Thermal<'a> {
             channels,
             channel_header: header[4..9].try_into().unwrap_or([0; 5]),
         };
-        if thermal.channel_header[..4]
+        if thermal
+            .channel_header
             .iter()
             .any(|&index| index != SKIP && !thermal.is_channel(index))
         {
@@ -599,7 +610,7 @@ pub(super) mod tests {
             equation(EQU_QUADRATIC_FXP, 0, SKIP, [0; 2], 2),
             equation(EQU_MINMAX, 0, SKIP, [0, 1], 2),
             equation(EQU_COMPARE, 1, 0, [1, 2], 2),
-            equation(EQU_DISABLED, 0, 0, [0; 2], 0),
+            equation(EQU_DISABLED, SKIP, SKIP, [0; 2], 0),
         ];
         let mut vfe = std::vec![0x30, 7, 0x19, 4, 0x18, 5, 200];
         for v in &variables {
@@ -676,7 +687,7 @@ pub(super) mod tests {
     #[test]
     fn gp100_perf_tables_reject_other_shapes() {
         type Edit = fn(&mut Image);
-        let cases: [(Edit, Error); 10] = [
+        let cases: [(Edit, Error); 12] = [
             // GP107's nine P-state clock entries.
             (|i| { let p = pointer(i, 0); i.rom[p + 5] = 9 }, Error::Header(Table::Pstates)),
             // Initial P-state not enabled.
@@ -695,6 +706,10 @@ pub(super) mod tests {
             (|i| { let p = vfe_at(i, 0); i.rom[p + 2] = 4 }, Error::Reference(Table::Vfe, 0)),
             // A cycle: 0 -> 3 -> 0.
             (|i| { let p = vfe_at(i, 0); i.rom[p + 2] = 3 }, Error::Reference(Table::Vfe, u8::MAX)),
+            // A disabled variable.
+            (|i| { let p = pointer(i, 0x20); i.rom[p + 7 + 2 * VARIABLE_BYTES] = 0 }, Error::Record(Table::Vfe, 2)),
+            // A disabled equation with a successor.
+            (|i| { let p = vfe_at(i, 4); i.rom[p + 2] = 0 }, Error::Record(Table::Vfe, 4)),
             // Fuse register descriptor with an index register.
             (|i| { let p = u16::from_le_bytes([i.rom[0x1f2], i.rom[0x1f3]]) as usize; i.rom[p + 3] = 0x54 }, Error::Record(Table::VfieldRegisters, 0)),
         ];

@@ -65,6 +65,18 @@ fn survey(name: &str) -> String {
         );
     }
     o += &format!(" zero_tail={}\n", all[12..].iter().all(|r| mask(r) == 0));
+    let mut pats: Vec<String> = all[12..].iter().map(|r| hex(r)).collect();
+    pats.dedup();
+    o += &format!("TAIL {:?}\n", pats);
+    let fl = &rom[u32p(c, 0x10)..];
+    o += &format!("FLLTAIL {}\n", hex(&fl[6 + 9 * 15..6 + 10 * 15]));
+    let th = &rom[u32p(p, 0x48)..];
+    o += &format!("THCH {}\n", hex(&th[..9]));
+    let vf = &rom[u32p(p, 0x20)..];
+    let nv0 = vf[3] as usize;
+    let eq0 = &vf[7 + nv0 * 25..];
+    let dis: Vec<String> = (0..vf[5] as usize).filter(|i| eq0[i * 24] == 0).map(|i| hex(&eq0[i * 24..i * 24 + 3])).collect();
+    o += &format!("EQDIS {:?}\n", dis);
     // FLL: type, domain, ctrl id, vin a, vin b, mask.
     let t = &rom[u32p(c, 0x10)..];
     o += "FLL";

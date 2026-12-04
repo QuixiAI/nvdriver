@@ -2,10 +2,17 @@
 //! voltage device (+0x6c), rail (+0x68) and policy (+0x70) tables.
 //!
 //! Both P100 images are split-rail boards: the rail table's domain HAL is 1
-//! (nvgpu `CTRL_VOLT_DOMAIN_HAL_GP10X_SPLIT_RAIL`, VBIOS domain 0 = LOGIC,
-//! 1 = SRAM), with one device per domain and one split-rail multi-step
-//! policy. The DCB has GPIO VID lines and no VID PWM (0x81) entry, unlike
-//! the GP107 board `gp107_voltage` was written for.
+//! (nvgpu `CTRL_VOLT_DOMAIN_HAL_GP10X_SPLIT_RAIL`; nvgpu l4t-r28
+//! `volt_rail_vbios_volt_domain_convert_to_internal` maps VBIOS domain 0 to
+//! LOGIC and 1 to SRAM), with one device per domain and one split-rail
+//! multi-step policy. The DCB has seven GPIO VID lines (nouveau
+//! `DCB_GPIO_VID0..6`) and no VID PWM (0x81) entry, unlike the GP107 board
+//! `gp107_voltage` was written for.
+//!
+//! The PWM device is on VBIOS domain 1. Its duty is the one measured to
+//! follow the core clock under NVIDIA's driver (0x20348/0x2034c), so the
+//! campaign calls it the core rail; by nvgpu's naming it is the SRAM rail.
+//! Which name is right is not known from open sources.
 
 use super::gp100_vbios_tables::{
     records, table_v10, u16_at, u24_at, u32_at, Error, Gp100Rom, Result, Table,
@@ -19,7 +26,7 @@ const RAIL_BYTES: usize = 11;
 const POLICY_BYTES: usize = 9;
 const MAX_DEVICES: usize = 4;
 
-/// nvgpu `CTRL_VOLT_DOMAIN_HAL_GP10X_SPLIT_RAIL`.
+/// nvgpu (l4t-r28 `ctrlvolt.h`) `CTRL_VOLT_DOMAIN_HAL_GP10X_SPLIT_RAIL`.
 pub const DOMAIN_HAL_SPLIT_RAIL: u8 = 1;
 pub const DOMAIN_LOGIC: u8 = 0;
 pub const DOMAIN_SRAM: u8 = 1;
@@ -27,21 +34,25 @@ pub const DOMAIN_SRAM: u8 = 1;
 /// nvgpu `NV_VBIOS_VOLTAGE_DEVICE_1X_ENTRY_TYPE_PSV` (PWM serial VID).
 pub const DEVICE_PSV: u8 = 2;
 /// Device type 1 is not defined in nvgpu or nouveau. The P100 LOGIC-rail
-/// device has it; its fields are kept raw.
+/// device has it; its fields are kept raw. Its base (1.2 V), a negative
+/// 24-bit scale of -6.25 mV and the seven GPIO VID lines would fit a
+/// 128-step GPIO VID regulator, but that is an inference only.
 pub const DEVICE_TYPE_1: u8 = 1;
 
 /// nvgpu `NV_VBIOS_VOLTAGE_POLICY_1X_ENTRY_TYPE_SR_MULTI_STEP`.
 pub const POLICY_SPLIT_RAIL_MULTI_STEP: u8 = 2;
 
-/// THERM VID PWM register pairs: channel 0 at 0x20340/0x20344 (as on
-/// GP107), and the P100 SRAM-domain duty measured at 0x20348/0x2034c
-/// under NVIDIA's driver. nvgpu's PSV device selects
-/// `THERM_VID_PWM_0` for LOGIC and `THERM_VID_PWM_1` for SRAM; the
-/// eight-byte channel stride is inferred from those two pairs.
+/// THERM VID PWM register pairs. nvgpu (l4t-r28 `volt_dev.c`) gives a
+/// default-operation PSV device the source `THERM_VID_PWM_0` on LOGIC and
+/// `THERM_VID_PWM_1` on SRAM. PWM 0 is 0x20340/0x20344 (nouveau
+/// `gk104_volt`, `gp107_voltage`); the P100 domain-1 duty was measured at
+/// 0x20348/0x2034c under NVIDIA's driver. The eight-byte stride per
+/// channel is inferred from those two pairs, not documented.
 pub const VID_PWM_PERIOD_BASE: u32 = 0x20340;
 pub const VID_PWM_CHANNEL_STRIDE: u32 = 8;
 /// Measured: the P100 period register reads 160 for the 675 kHz device,
-/// so the VID PWM counts at 108 MHz (as `gp107_voltage` source 4).
+/// so the VID PWM counts at 108 MHz (as `gp107_voltage` source 4). nvgpu
+/// divides its crystal clock instead; that would not give 160.
 pub const VID_PWM_SOURCE_HZ: u32 = 108_000_000;
 const VID_PWM_COUNT_MAX: u32 = 0xfff;
 
@@ -161,14 +172,14 @@ fn device(index: usize, record: &[u8]) -> Result<Option<VoltageDevice>> {
     if kind == DEVICE_PSV {
         // A positive-slope PWM whose full scale fits the device range and
         // whose period fits the 12-bit VID PWM counter.
-        let period = VID_PWM_SOURCE_HZ
+        VID_PWM_SOURCE_HZ
             .checked_div(device.frequency_hz)
             .filter(|period| (1..=VID_PWM_COUNT_MAX).contains(period))
             .ok_or(bad)?;
         let scale = u32::try_from(device.scale_uv).map_err(|_| bad)?;
         if device.min_uv == 0
             || device.min_uv > device.base_uv
-            || scale < period
+            || scale == 0
             || device.base_uv.checked_add(scale).is_none_or(|top| top > device.max_uv)
         {
             return Err(bad);
@@ -179,18 +190,18 @@ fn device(index: usize, record: &[u8]) -> Result<Option<VoltageDevice>> {
     Ok(Some(device))
 }
 
-/// A voltage rail record (nvgpu `vbios_voltage_rail_table_1x_entry` plus
-/// one trailing byte that nvgpu does not name).
+/// A voltage rail record: nvgpu `vbios_voltage_rail_table_1x_entry` at the
+/// eleven-byte size (`NV_VBIOS_VOLTAGE_RAIL_1X_ENTRY_SIZE_0B`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoltageRail {
     pub index: u8,
     pub boot_uv: u32,
     /// VFE equation indices (0xff = none): reliability limit, alternate
     /// reliability limit, over-voltage limit, boot voltage, Vmin limit and
-    /// voltage margin limit, in nvgpu order.
+    /// voltage margin limit (bytes 4, 5, 6, 8, 9, 10).
     pub vfe_equations: [u8; 6],
-    /// Byte 10, unnamed in nvgpu. 0xff on both P100 images.
-    pub byte10: u8,
+    /// Byte 7: power equation index (a power-equation table, not VFE).
+    pub power_equation: u8,
 }
 
 /// A voltage policy record (nvgpu `vbios_voltage_policy_table_1x_entry`,
@@ -232,18 +243,27 @@ impl VoltageTables {
             index: 0,
             boot_uv: 0,
             vfe_equations: [0; 6],
-            byte10: 0,
+            power_equation: 0,
         }; 2];
         for (index, (record, rail)) in body.chunks_exact(RAIL_BYTES).zip(&mut rails).enumerate() {
             let boot_uv = u32_at(record, 0);
-            if boot_uv == 0 || boot_uv > 0xff_ffff || record[10] != 0xff {
+            // Both images: no alternate reliability limit and no margin
+            // limit, every other index present.
+            if boot_uv == 0
+                || boot_uv > 0xff_ffff
+                || record[5] != 0xff
+                || record[10] != 0xff
+                || [4, 6, 7, 8, 9].iter().any(|&at| record[at] == 0xff)
+            {
                 return Err(Error::Record(Table::VoltRail, index as u8));
             }
             *rail = VoltageRail {
                 index: index as u8,
                 boot_uv,
-                vfe_equations: record[4..10].try_into().unwrap_or([0; 6]),
-                byte10: record[10],
+                vfe_equations: [
+                    record[4], record[5], record[6], record[8], record[9], record[10],
+                ],
+                power_equation: record[7],
             };
         }
         // One device per domain, and each rail has its device.
@@ -360,6 +380,9 @@ pub(super) mod tests {
             r[..4].copy_from_slice(&boot.to_le_bytes());
             r[4] = first;
             r[6] = first + 1;
+            r[7] = first / 2;
+            r[8] = first;
+            r[9] = first + 1;
             r
         };
         let rails = table(&[0x10, 5, 11, 2, 1], &[&rail(800_000, 0), &rail(800_000, 2)]);
@@ -393,11 +416,12 @@ pub(super) mod tests {
         let logic = tables.device_for_domain(DOMAIN_LOGIC).unwrap();
         assert_eq!((logic.kind, logic.pwm_period()), (DEVICE_TYPE_1, None));
         assert_eq!(tables.rails()[1].boot_uv, 800_000);
+        assert_eq!(tables.rails()[1].power_equation, 1);
         assert_eq!(tables.policy.slave_domain, DOMAIN_SRAM);
         assert_eq!(tables.policy.settle_time_intermediate_us, 0x80);
         assert_eq!(
             tables.vfe_equations().collect::<std::vec::Vec<_>>(),
-            [0, 1, 2, 3, 0, 1]
+            [0, 1, 0, 1, 2, 3, 2, 3, 0, 1]
         );
         let gpio = gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).unwrap();
         assert_eq!((gpio.vid_mask, gpio.vid_lines()), (0b11, 2));
@@ -416,9 +440,11 @@ pub(super) mod tests {
         let rail_at = |image: &Image| {
             u32::from_le_bytes(image.rom[0x140 + 0x68..0x140 + 0x6c].try_into().unwrap()) as usize
         };
-        let cases: [(&dyn Fn(&mut Image), Error); 6] = [
+        let cases: [(&dyn Fn(&mut Image), Error); 7] = [
             // GP107-style single-rail HAL.
             (&|i| i.rom[rail_at(i) + 4] = 0, Error::Header(Table::VoltRail)),
+            // An alternate reliability limit equation.
+            (&|i| i.rom[rail_at(i) + 5 + 5] = 3, Error::Record(Table::VoltRail, 0)),
             // An operation-type-1 (LPWR) device.
             (
                 &|i| i.rom[device_at(i) + 4 + 24 + 11] = 1,

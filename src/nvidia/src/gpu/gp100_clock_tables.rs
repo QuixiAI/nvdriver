@@ -3,9 +3,11 @@
 //! controllers (+0x18).
 //!
 //! Field layouts are nvgpu's 1.x tables. What differs from GP107:
-//! - The clocks table uses HAL 1 with ten domains. nvgpu knows HAL 2
-//!   (GP10x, nine domains) and HAL 3 (GV100); the HAL 1 domain identities
-//!   are not public, so domains are reported by index and usage only.
+//! - The clocks table uses HAL 1 with ten domains. GP107 uses HAL 2 with
+//!   nine (nvgpu's GP10x table has the same nine); the HAL 1 domain
+//!   identities are not public, so domains are reported by index and usage
+//!   only. The frequency controllers name GPC0..5 on domain 0, XBAR on 1,
+//!   LTC on 2 and SYS on 4 (nvgpu `PARAM0_ID`), which is the best hint.
 //! - Clock programs carry two VF entries (GP107: one).
 //! - Six GPC FLLs share domain 0; FLLs also clock domains 1, 2 and 4.
 //! - Frequency controllers have 34-byte (86.00.41) or 42-byte (86.00.4d)
@@ -20,6 +22,15 @@ const MAX_PROGRAMS: usize = 64;
 const MAX_FLLS: usize = 32;
 const MAX_VINS: usize = 32;
 const MAX_CONTROLLERS: usize = 32;
+
+/// An unused clock program on both images: no flags or frequency, PLL
+/// index 0xff, no slaves, no VF entries.
+const BLANK_PROGRAM: [u8; PROGRAM_BYTES] = [
+    0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0,
+    0xff, 0xff, 0xff, 0xff,
+];
+/// An unused FLL descriptor on both images.
+const BLANK_FLL: [u8; 15] = [0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
 
 /// nvgpu clocks table entry usage (`FLAGS0_USAGE`).
 pub const FIXED: u8 = 0;
@@ -246,8 +257,8 @@ impl ClockPrograms {
                 vf: [vf(0), vf(1)],
             };
             let Some(owner) = domains.owner(index) else {
-                // Unreferenced trailing programs are blank headers.
-                if record[0] != 0 || out.max_mhz != 0 {
+                // Programs no domain owns are blank.
+                if record != BLANK_PROGRAM {
                     return Err(bad);
                 }
                 continue;
@@ -362,11 +373,14 @@ impl FllTable {
         let mut flls = [None; MAX_FLLS];
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
-            if record[0] == 0 {
-                continue;
-            }
             let index = index as u8;
             let bad = Error::Record(table, index);
+            if record[0] == 0 {
+                if record != BLANK_FLL {
+                    return Err(bad);
+                }
+                continue;
+            }
             let reference = Error::Reference(table, index);
             let fll = Fll {
                 index,
@@ -396,11 +410,17 @@ impl FllTable {
             if programs.domain_source(domain) != Some(SOURCE_FLL) {
                 return Err(reference);
             }
-            if !vins.is_active(fll.vin_logic) || !vins.is_active(fll.vin_sram) {
+            // The logic VIN senses VBIOS volt domain 0, the SRAM VIN domain 1.
+            if vins.get(fll.vin_logic).is_none_or(|v| v.volt_domain != 0)
+                || vins.get(fll.vin_sram).is_none_or(|v| v.volt_domain != 1)
+            {
                 return Err(reference);
             }
-            if fll.freq_controller != u8::MAX
-                && controllers.get(fll.freq_controller).is_none_or(|c| c.domain != fll.domain)
+            // On both images every FLL has a controller on its domain whose
+            // nvgpu controller ID equals the FLL device ID.
+            if controllers
+                .get(fll.freq_controller)
+                .is_none_or(|c| c.domain != fll.domain || c.id != fll.device_id)
             {
                 return Err(reference);
             }
@@ -495,7 +515,11 @@ impl VinTable {
     }
 
     pub fn is_active(&self, index: u8) -> bool {
-        self.vins.get(usize::from(index)).is_some_and(Option::is_some)
+        self.get(index).is_some()
+    }
+
+    pub fn get(&self, index: u8) -> Option<&Vin> {
+        self.vins.get(usize::from(index))?.as_ref()
     }
 
     pub fn vins(&self) -> impl Iterator<Item = &Vin> {
@@ -693,8 +717,8 @@ pub(super) mod tests {
             program(0x22, 1700, &[], [0xff; 4]),
             program(0x22, 1600, &[], [0xff; 4]),
             program(0x22, 1500, &[], [0xff; 4]),
-            [0; PROGRAM_BYTES],
-            [0; PROGRAM_BYTES],
+            BLANK_PROGRAM,
+            BLANK_PROGRAM,
         ];
         let refs: Vec<&[u8]> = programs.iter().map(|r| &r[..]).collect();
         let at = image.put(&table(&[0x10, 8, 13, 11, 3, 4, 2, 2], &refs));
@@ -705,7 +729,7 @@ pub(super) mod tests {
         let fll = |domain: u8, id: u8, vin: u8, ctrl: u8| {
             [1, domain, id, 0x00, 0x06, vin, 3, 0x10, 0, 3, ctrl, 0x95, 0x01, 0, 0]
         };
-        let flls = [fll(0, 3, 0, 0), fll(0, 4, 1, 1), fll(1, 2, 2, 2), [0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0]];
+        let flls = [fll(0, 3, 0, 0), fll(0, 4, 1, 1), fll(1, 2, 2, 2), BLANK_FLL];
         let refs: Vec<&[u8]> = flls.iter().map(|r| &r[..]).collect();
         let at = image.put(&table(&[0x10, 6, 15, 4, 0x40, 0x04], &refs));
         image.clock_pointer(0x10, at);
@@ -771,7 +795,7 @@ pub(super) mod tests {
     #[test]
     fn gp100_clock_tables_reject_other_shapes() {
         type Edit = fn(&mut Image);
-        let cases: [(Edit, Error); 11] = [
+        let cases: [(Edit, Error); 15] = [
             // GP107's HAL 2.
             (|i| { let p = pointer(i, 8); i.rom[p + 4] = 2 }, Error::Header(Table::ClockDomains)),
             // A slave of a slave.
@@ -792,6 +816,14 @@ pub(super) mod tests {
             (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 15 + 2] = 3 }, Error::Record(Table::Fll, 1)),
             // Frequency-controller stride 36.
             (|i| { let p = pointer(i, 0x18); i.rom[p + 2] = 36 }, Error::Header(Table::FreqControllers)),
+            // A logic VIN on volt domain 1.
+            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 5] = 3 }, Error::Reference(Table::Fll, 0)),
+            // An FLL whose controller has another ID.
+            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 10] = 1 }, Error::Reference(Table::Fll, 0)),
+            // A non-blank disabled FLL.
+            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 3 * 15 + 2] = 0 }, Error::Record(Table::Fll, 3)),
+            // A non-blank unowned program.
+            (|i| { let p = pointer(i, 0x0c); i.rom[p + 8 + 9 * 29 + 3] = 0 }, Error::Record(Table::ClockPrograms, 9)),
             // VIN calibration type V20.
             (|i| { let p = pointer(i, 0x14); i.rom[p + 4] = 0x1a }, Error::Header(Table::Vin)),
         ];
