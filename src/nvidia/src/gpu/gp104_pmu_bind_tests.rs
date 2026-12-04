@@ -635,7 +635,16 @@ fn reset_free_gp104_bounds_waits_and_acknowledges_at_most_once() {
         )
         .unwrap_err();
         assert_eq!((error.stage, error.status), (expected, pmu::TIMEOUT));
-        assert_eq!(delays, POLLS);
+        // Request readiness and completion now have separate budgets. A request that is never
+        // accepted exhausts the readiness budget exactly; an accepted one spends that budget
+        // and then enters its own completion wait, which stops early when the PMU reports a
+        // phase this bind refuses.
+        if acks == 0 {
+            assert_eq!(delays, POLLS);
+        } else {
+            assert!(delays > POLLS);
+            assert!(delays <= POLLS + COMPLETION_POLLS);
+        }
         assert_eq!(
             io.writes
                 .iter()
