@@ -848,6 +848,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
         kthread_stop(task);
+        put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
     } else {
         smp_store_release(&owner->runtime_started, true);
@@ -891,6 +892,7 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         if (stopped) {
             if (task) {
                 kthread_stop(task);
+                put_task_struct(task);
                 WRITE_ONCE(owner->runtime_task, NULL);
             }
         } else {
