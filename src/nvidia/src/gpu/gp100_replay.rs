@@ -31,7 +31,11 @@
 //!   high-priority queue, #12 with request flag 2 (stock answers it with status 1);
 //! - 7: #15, unit 0x11 (PMU_UNIT_PERFMON_T18X) function 0 (NV_PMU_RPC_ID_PERFMON_T18X_INIT),
 //!   flag 2, the perfmon parameters built here (`PERFMON_*`);
-//! - 8: all four groups together, in stock order.
+//! - 8: all four groups together, in stock order;
+//! - 9: step 3.3 with #16 in its stock place (step 4 showed #16 is VOLT_LOAD's prerequisite).
+//!
+//! The groups also combine with any step 1..9 through `STEP_EXTRA_SHIFT`: bit 5 #16, bit 6
+//! unit 0x0c, bit 7 unit 0x06, bit 8 perfmon (`EXTRA_*` << 5). For example 3 | 0x20 is step 9.
 //!
 //! Never sent: #14 (unit 0x04), whose body is the PMU address of a 0x19d0-byte system-memory
 //! buffer the stock driver maps at 0x4208000 and we do not map.
@@ -501,12 +505,19 @@ pub struct Steps {
 }
 
 pub const STEP_PMGR: u32 = 0x10;
+/// The `EXTRA_*` groups as parameter bits 5..8, added to the step's own groups.
+pub const STEP_EXTRA_SHIFT: u32 = 5;
+const STEP_EXTRA_MASK: u32 = (EXTRA_ALL as u32) << STEP_EXTRA_SHIFT;
 
-/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but 0..8 with or
-/// without `STEP_PMGR`.
+/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but steps 0..9 with
+/// or without `STEP_PMGR` and the group bits (`STEP_EXTRA_SHIFT`; not with step 0).
 #[inline(never)]
 pub fn steps(parameter: u32) -> Option<Steps> {
-    let value = parameter & !STEP_PMGR;
+    let value = parameter & !(STEP_PMGR | STEP_EXTRA_MASK);
+    let bits = ((parameter & STEP_EXTRA_MASK) >> STEP_EXTRA_SHIFT) as u8;
+    if bits != 0 && value == 0 {
+        return None;
+    }
     let (step, extra) = match value {
         0..=3 => (value as u8, 0),
         4 => (2, EXTRA_GPIO),
@@ -514,12 +525,13 @@ pub fn steps(parameter: u32) -> Option<Steps> {
         6 => (2, EXTRA_PG),
         7 => (2, EXTRA_PERFMON),
         8 => (2, EXTRA_ALL),
+        9 => (3, EXTRA_GPIO),
         _ => return None,
     };
     Some(Steps {
         step,
         pmgr: parameter & STEP_PMGR != 0,
-        extra,
+        extra: extra | bits,
     })
 }
 
@@ -1117,9 +1129,10 @@ mod tests {
                 extra: 0
             })
         );
-        assert_eq!(steps(9), None);
+        assert_eq!(steps(10), None);
         assert_eq!(steps(0x20), None);
         assert_eq!(steps(0xf), None);
+        assert_eq!(steps(0x200 | 3), None);
         // Steps 4..8: step 3.2 plus one group (8: all), PMGR still optional.
         let sent = |parameter: u32| -> Vec<u8> {
             let steps = steps(parameter).unwrap();
@@ -1142,6 +1155,24 @@ mod tests {
         assert_eq!(sent(7), with(&[15]));
         assert_eq!(sent(8), with(&[10, 11, 12, 13, 15, 16]));
         assert_eq!(sent(4 | STEP_PMGR).len(), 16);
+        // Step 9: step 3.3 with #16 before #17; the same as 3 with the #16 bit.
+        let mut nine: Vec<u8> = sent(3);
+        nine.push(16);
+        nine.sort();
+        assert_eq!(sent(9), nine);
+        assert_eq!(steps(9), steps(3 | 0x20));
+        assert_eq!(sent(9).len(), 31);
+        assert_eq!(sent(9 | STEP_PMGR).len(), 36);
+        // Groups combine: step 9 plus unit 0x0c and perfmon; step 4 plus PG equals 2 + both bits.
+        let mut combined = sent(9);
+        combined.extend_from_slice(&[10, 11, 15]);
+        combined.sort();
+        assert_eq!(
+            sent(9 | (u32::from(EXTRA_0C | EXTRA_PERFMON) << STEP_EXTRA_SHIFT)),
+            combined
+        );
+        assert_eq!(steps(4 | 0x80), steps(2 | 0x20 | 0x80));
+        assert_eq!(steps(8), steps(2 | 0x1e0));
         // Steps 1..3 never send an extra request.
         for parameter in [1, 2, 3, 1 | STEP_PMGR, 3 | STEP_PMGR] {
             assert!(sent(parameter)
