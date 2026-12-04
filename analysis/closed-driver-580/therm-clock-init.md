@@ -139,6 +139,16 @@ diagnostic run on the raw ROM resolved most slots to the sentinels
 the THERM/CLK entries needs that captured image or the stock request
 bytes, not this file.
 
+## THERM class-0x25 source (breadcrumb)
+
+`_nv059442rm` reads a **0x60-byte policy record** (object table id
+`0x12`; `_nv059439rm` -> `_nv018074rm`/`_nv058931rm`), stores a value at
+`obj+0x7730`, and registers the 0x20-slot / 0x20-stride group at
+`0x3c8c0` (`0x220` bytes). The 0x20-byte group entry is filled by the
+generic `_nv017931rm` writer from that policy object; decoding the
+0x60-byte record's fields is the next step for a full THERM group
+builder.
+
 ## Missing payloads
 
 The trace gives the class IDs but not the bytes for:
