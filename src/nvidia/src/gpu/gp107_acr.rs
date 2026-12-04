@@ -214,6 +214,11 @@ impl<'a> AcrFirmware<'a> {
         self.image.len()
     }
 
+    /// Image offset where the selected 16-byte HS signature is installed (the patch location).
+    pub fn signature_offset(&self) -> usize {
+        self.signature_offset
+    }
+
     /// Prepares the ACR *load* image with the actual GPU addresses. The region
     /// descriptor belongs to writable firmware data. No payload is executed
     /// until a hardware backend binds and starts the bootloader.

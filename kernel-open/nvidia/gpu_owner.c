@@ -100,6 +100,10 @@ static bool gp100_cold_post;
 module_param(gp100_cold_post, bool, 0400);
 MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load; default: 0)");
 bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
+static bool gp100_pmu_rtos;
+module_param(gp100_pmu_rtos, bool, 0400);
+MODULE_PARM_DESC(gp100_pmu_rtos, "Opt-in, Tesla P100 (GP100) only: run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), then start the 580 PMU RTOS and read its first message without sending any command; a PWM watchdog stops the PMU and restores the voltage PWM on any change (default: 0)");
+bool nv_rs_gp100_pmu_rtos(void) { return gp100_pmu_rtos; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");

@@ -1,0 +1,791 @@
+//! GP100 PMU RTOS, stage 1 (opt-in module parameter `gp100_pmu_rtos`, default off): NVIDIA's
+//! 580 HS ACR from gp100.fw runs on the PMU with a version-1 WPR that holds the 580 GPCCS, FECS
+//! and PMU images, none lazy; when it halts the PMU is left light-secure with its boot loader,
+//! and the host starts it as Nouveau gm20b_pmu_init does (no reset, argument block at the end
+//! of DMEM, CPU start), here with the 580 argument layout and a surface for framebuffer queues.
+//! The first message is read and classified; no command is ever sent. A watchdog compares the
+//! voltage PWM with a snapshot taken before the ACR and stops the PMU and restores the PWM on
+//! any change. Teardown stops the RTOS before the ACR unload.
+//!
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_037f (`note`).
+use core::ffi::c_void;
+
+use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::{
+    firmware_pack::Pack,
+    firmware_unpack::Workspace,
+    gp100_rtos::{self, Framing, Pwm, Trip, PWM},
+    gp107_acr::AcrFirmware,
+    gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
+    pmu_fbq, pmu_level,
+    registers::RegisterIo,
+    wpr_blob::{self, Composed, Gp100Inputs},
+};
+
+use super::super::{
+    decode_firmware_record, gp100_file, nv_rs_bringup_note, nv_rs_os_busy_us,
+    nv_rs_os_schedule_tick, nv_rs_rom_buffer_alloc, nv_rs_rom_buffer_free, start_falcon,
+    validate_acr_dma, Aperture, ImageBuffer, LoadUcode, PreparedFirmware, ACR_CODE_BYTES, CODE_VA,
+    PAGE, PMU,
+};
+use super::{bind_pmu_instance, reset_pmu};
+use crate::{
+    clock::LinuxClock,
+    firmware_pack::{FirmwareBytes, LoadedPack},
+    gpu::LockedGpuRegisters,
+};
+
+unsafe extern "C" {
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
+}
+
+/// Bring-up notes of the GP100 PMU RTOS path.
+pub(crate) mod note {
+    /// Highest phase reached: 1 firmware composed, 2 armed (PWM snapshot, cap, no-op write, surface
+    /// cleared), 3 HS ACR halted with MAILBOX0 0 and WPR1 as requested, 4 PMU light-secure and
+    /// halted after the ACR, 5 instance bound, 6 argument block written, 7 BOOTVEC set and CPU
+    /// started, 8 FBQ INIT with status 0, 9 two-second watch clean, 10 no-op write after the boot
+    /// held, 11 FECS/GPCCS and the context self-test passed with the RTOS running, 12 RTOS
+    /// stopped at teardown, 13 PWM equal to the snapshot after the ACR unload.
+    pub const PHASE: u32 = 0x4c47_0360;
+    /// On failure: the phase that failed, then the errno.
+    pub const FAILED_PHASE: u32 = 0x4c47_0361;
+    pub const ERROR: u32 = 0x4c47_0362;
+    /// Firmware preparation step that failed (see `prepare`), then the errno.
+    pub const PREPARE_STEP: u32 = 0x4c47_0363;
+    pub const PREPARE_ERROR: u32 = 0x4c47_0364;
+    /// ACR descriptor gate: the image's signature patch location minus its DMEM start
+    /// (0x200 = version-1 descriptor, the only form this path writes).
+    pub const ACR_SIGNATURE_SLOT: u32 = 0x4c47_0365;
+    /// Composed WPR image bytes, then the number of clients.
+    pub const WPR_TOTAL: u32 = 0x4c47_0366;
+    /// PWM snapshot before the ACR: four notes, 0x20340, 0x20344, 0x20348, 0x2034c.
+    pub const PWM_SNAPSHOT: u32 = 0x4c47_0367;
+    /// The 0x2034c duty cap in force for this card.
+    pub const DUTY_CAP: u32 = 0x4c47_0368;
+    /// No-op write proof before the ACR / after the RTOS boot: mask of registers whose readback
+    /// differed (bit n = PWM[n]); 0x100 = refused, the duty is above the cap.
+    pub const NOOP_BEFORE: u32 = 0x4c47_0369;
+    pub const NOOP_AFTER: u32 = 0x4c47_036a;
+    /// PMU SCTL and CPUCTL after the HS ACR halted.
+    pub const SCTL_AFTER_ACR: u32 = 0x4c47_036b;
+    pub const CPUCTL_AFTER_ACR: u32 = 0x4c47_036c;
+    /// PMU instance register 0x10a480 after the ACR.
+    pub const INSTANCE_AFTER_ACR: u32 = 0x4c47_036d;
+    /// Bind action: bit 0 rebound (0x480 differed), bit 1 transfer indices rewritten.
+    pub const BIND_ACTION: u32 = 0x4c47_036e;
+    /// BOOTVEC as the ACR left it, then the value written (the PMU layout's bootloader offset).
+    pub const BOOTVEC_BEFORE: u32 = 0x4c47_036f;
+    pub const BOOTVEC_WRITTEN: u32 = 0x4c47_0370;
+    /// PMU clock for the argument block: raw 0x137190, then the decoded kHz (0 = undecodable).
+    pub const CLOCK: u32 = 0x4c47_0371;
+    /// DMEM offset of the argument block, then the words whose readback differed (0xffffffff
+    /// when DMEM did not read back at all).
+    pub const ARGUMENTS: u32 = 0x4c47_0372;
+    pub const ARGUMENT_READBACK: u32 = 0x4c47_0373;
+    /// After the watch: PMU CPUCTL, MAILBOX0, MAILBOX1, IRQSTAT.
+    pub const AFTER_START: u32 = 0x4c47_0374;
+    /// First-message framing: 1 FBQ, 2 DMEM queues, 3 none within 2 s, 4 unknown.
+    pub const FRAMING: u32 = 0x4c47_0375;
+    /// Message queue head (0x10a4c8), then tail (0x10a4cc), when the framing was decided.
+    pub const QUEUE: u32 = 0x4c47_0376;
+    /// FBQ INIT: firmware status | falcon value << 16, then memory offset << 16 | bytes.
+    pub const INIT: u32 = 0x4c47_0377;
+    pub const INIT_MEMORY: u32 = 0x4c47_0378;
+    /// Dump words in order: the 0x40-byte message (surface slot or DMEM at the tail), then for
+    /// FBQ the two 16-byte build fields.
+    pub const DUMP: u32 = 0x4c47_0379;
+    /// Milliseconds from the CPU start to the first message (0xffffffff: none).
+    pub const INIT_MS: u32 = 0x4c47_037a;
+    /// Watch: PWM checks made, then the longest gap between two checks in microseconds.
+    pub const WATCH: u32 = 0x4c47_037b;
+    /// Watchdog trip: phase << 8 | trip code (1 period 0x20340, 3 period 0x20348, 2 0x20344
+    /// changed, 4 duty rose, 5 above the cap), then the four PWM words read.
+    pub const TRIP: u32 = 0x4c47_037c;
+    /// PWM restore: 1 written and read back equal, 2 written but differs, 3 refused (cap).
+    pub const RESTORE: u32 = 0x4c47_037d;
+    /// Teardown: PMU CPUCTL before the stop, then 1 once the PMU is reset.
+    pub const STOP: u32 = 0x4c47_037e;
+    /// End: 1 PWM equals the snapshot after the ACR unload, 0 not (a restore follows).
+    pub const END_PWM: u32 = 0x4c47_037f;
+}
+
+/// The signed ACR records of gp100.fw, in `stock_load` order: image (tag 0x23), layout (0x18),
+/// production (0x3d) and debug (0x39) signatures, patch location (0x3b) and index (0x3a).
+pub(crate) const ACR_RECORDS: [(u32, usize); 6] = [
+    (0x114fb60, 0x3000),
+    (0x114fb78, 0x24),
+    (0x114fc50, 0x10),
+    (0x114fc68, 0x10),
+    (0x114fc80, 0x04),
+    (0x114fc98, 0x04),
+];
+/// Total bytes of `ACR_RECORDS` (GP107's set is 0x434c bytes).
+pub(crate) const ACR_BYTES: usize = 0x304c;
+const _: () = assert!(
+    ACR_RECORDS[0].1
+        + ACR_RECORDS[1].1
+        + ACR_RECORDS[2].1
+        + ACR_RECORDS[3].1
+        + ACR_RECORDS[4].1
+        + ACR_RECORDS[5].1
+        == ACR_BYTES
+);
+const PACK: &[u8] = b"nvidia-rs/580.178.04/gp100.fw\0";
+const REGION_BYTES: u32 = gp100_rtos::REGION_BYTES;
+/// Pages of the PMU instance block (instance, root, 3 directories, 1 code leaf, 2 surface leaves).
+pub(crate) const INSTANCE_PAGES: usize = 8;
+const WATCH_NS: u64 = 2_000_000_000;
+const MSGQ_HEAD: u32 = 0x10_a4c8;
+const MSGQ_TAIL: u32 = 0x10_a4cc;
+const SURFACE_ADDRESS_OFFSET: u64 = 0x1_0600;
+const FUSE_C04: u32 = 0x2_1c04;
+const IRQSTAT: u32 = PMU + 0x008;
+const IRQ_SWGEN0: u32 = 0x40;
+
+fn note(pci: *mut c_void, code: u32, value: u32) {
+    unsafe { nv_rs_bringup_note(pci, code, value) };
+}
+
+/// The PMU instance block for the ACR and the RTOS: the ACR code at `CODE_VA` and the surface at
+/// `SURFACE_VA`.
+pub(crate) fn instance_tables(
+    instance: u64,
+    code: u64,
+    code_bytes: usize,
+    surface: u64,
+    image: &mut [u8],
+) -> Result<(), i32> {
+    gp100_rtos::instance_tables(
+        instance,
+        &[
+            (CODE_VA, code, code_bytes as u64),
+            (SURFACE_VA, surface, u64::from(SURFACE_BYTES)),
+        ],
+        image,
+    )
+    .map_err(|_| -22)
+}
+
+/// The composer's heap state (the kernel's code generation rules forbid moving it by value).
+struct Composer {
+    workspace: ImageBuffer,
+    composed: ImageBuffer,
+    scratch: ImageBuffer,
+}
+
+#[inline(never)]
+fn compose(pack: &Pack<'_>, inputs: &Gp100Inputs) -> Result<ImageBuffer, (u32, i32)> {
+    let scratch_bytes = wpr_blob::gp100_scratch_bytes(pack).map_err(|_| (3, -22))?;
+    let mut parts = Composer {
+        workspace: ImageBuffer::allocate(core::mem::size_of::<Workspace>()).map_err(|e| (4, e))?,
+        composed: ImageBuffer::allocate(core::mem::size_of::<Composed>()).map_err(|e| (4, e))?,
+        scratch: ImageBuffer::allocate(scratch_bytes).map_err(|e| (4, e))?,
+    };
+    let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize).map_err(|e| (4, e))?;
+    let loader_out = &mut None;
+    // Zeroed storage is a valid workspace; the description is written field by field.
+    let (workspace, composed) = unsafe {
+        let composed = parts.composed.ptr.cast::<Composed>().as_ptr();
+        (&raw mut (*composed).total_bytes).write(0);
+        (&raw mut (*composed).count).write(0);
+        (&raw mut (*composed).request.logical_bytes).write(0);
+        (&raw mut (*composed).request.allocation_bytes).write(0);
+        (&raw mut (*composed).request.alignment).write(0);
+        (&raw mut (*composed).request.attributes).write([0, 0]);
+        for index in 0..wpr_blob::MAX_CLIENTS {
+            (&raw mut (*composed).clients[index]).write(core::hint::black_box(None));
+        }
+        (
+            &mut *parts.workspace.ptr.cast::<Workspace>().as_ptr(),
+            &mut *composed,
+        )
+    };
+    wpr_blob::compose_gp100_into(
+        pack,
+        inputs,
+        workspace,
+        parts.scratch.bytes_mut(),
+        shadow.bytes_mut(),
+        composed,
+        loader_out,
+    )
+    .map_err(|_| (5, -22))?;
+    let loader = loader_out.ok_or((5, -22))?;
+    if composed.count != 3 || composed.total_bytes > REGION_BYTES {
+        return Err((6, -27));
+    }
+    // BOOTVEC is read back from the composed image's PMU header at the start.
+    if gp100_rtos::pmu_boot_vector(shadow.bytes()) != Some(loader.bootloader_imem_offset) {
+        return Err((6, -22));
+    }
+    Ok(shadow)
+}
+
+/// The six ACR records decoded and concatenated.
+#[inline(never)]
+fn acr_records(pack: &Pack<'_>) -> Result<ImageBuffer, i32> {
+    let mut records = ImageBuffer::allocate(ACR_RECORDS.iter().map(|entry| entry.1).sum())?;
+    let mut output = records.bytes_mut();
+    for (key, size) in ACR_RECORDS {
+        let record = decode_firmware_record(pack, key)?;
+        let record = record
+            .bytes()
+            .filter(|bytes| bytes.len() == size)
+            .ok_or(-22)?;
+        let (target, tail) = output.split_at_mut(size);
+        for (byte, source) in target.iter_mut().zip(record) {
+            *byte = core::hint::black_box(*source);
+        }
+        output = tail;
+    }
+    Ok(records)
+}
+
+/// GP100 PMU RTOS firmware: the v1 WPR image for the protected region at `shadow + REGION_BYTES`
+/// (written to both the shadow and the protected region by the stage), the 580 ACR load with the
+/// version-1 descriptor (region and shadow fields), and the linux-firmware gm200 unload as today.
+/// Steps noted on failure: 1 pack request, 2 pack format, 3 scratch size, 4 allocation, 5 compose,
+/// 6 image larger than the region, 7 ACR records, 8 acr/bl, 9 ACR parse or DMA bounds, 10 not a
+/// version-1 descriptor, 11 load image, 12 unload firmware, 13 unload parse, 14 code window.
+#[inline(never)]
+pub(crate) unsafe fn prepare(
+    pci: *mut c_void,
+    shadow: u64,
+    debug_device: bool,
+    pmu_hwcfg: u32,
+) -> Result<PreparedFirmware, i32> {
+    let step = |step: u32, error: i32| {
+        note(pci, note::PREPARE_STEP, step);
+        note(pci, note::PREPARE_ERROR, error as u32);
+        error
+    };
+    let protected = shadow.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
+    let loaded = unsafe { LoadedPack::request_named(pci, PACK) }.map_err(|error| match error {
+        crate::firmware_pack::Error::Request(errno) => step(1, errno),
+        crate::firmware_pack::Error::Format(_) => step(2, -22),
+    })?;
+    let pack = loaded.pack().map_err(|_| step(2, -22))?;
+    let inputs = Gp100Inputs {
+        region_base: protected,
+        pmu_debug_word: if debug_device { 0x10_0000 } else { 0 },
+        pmu_hwcfg,
+    };
+    let image = compose(&pack, &inputs).map_err(|(s, e)| step(s, e))?;
+    note(pci, note::WPR_TOTAL, image.size as u32);
+    let load_ucode = LoadUcode::Nvidia(acr_records(&pack).map_err(|e| step(7, e))?);
+    unsafe {
+        let load_boot =
+            FirmwareBytes::request(pci, gp100_file!("acr/bl")).map_err(|e| step(8, e))?;
+        let acr = load_ucode.parse(&load_boot).map_err(|e| step(9, e))?;
+        validate_acr_dma(&acr).map_err(|e| step(9, e))?;
+        let slot = acr.signature_offset().wrapping_sub(acr.dmem().start as usize);
+        note(pci, note::ACR_SIGNATURE_SLOT, slot as u32);
+        if !gp100_rtos::v1_descriptor(acr.signature_offset(), acr.dmem().start) {
+            return Err(step(10, -22));
+        }
+        let mut load = ImageBuffer::allocate(acr.image_size()).map_err(|e| step(11, e))?;
+        acr.prepare_load(shadow, protected, REGION_BYTES, debug_device, load.bytes_mut())
+            .map_err(|_| step(11, -22))?;
+        let unload =
+            FirmwareBytes::request(pci, gp100_file!("acr/ucode_unload")).map_err(|e| step(12, e))?;
+        let unload_boot =
+            FirmwareBytes::request(pci, gp100_file!("acr/bl")).map_err(|e| step(12, e))?;
+        let recovery =
+            AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| step(13, -22))?;
+        validate_acr_dma(&recovery).map_err(|e| step(13, e))?;
+        if acr.image_size() > ACR_CODE_BYTES || recovery.image_size() > ACR_CODE_BYTES {
+            return Err(step(14, -27));
+        }
+        drop(acr);
+        note(pci, note::PHASE, 1);
+        Ok(PreparedFirmware {
+            load_ucode,
+            load_boot,
+            shadow: image,
+            load,
+            unload,
+            unload_boot,
+        })
+    }
+}
+
+/// Register reads for `pmu_level::clock_domain_13_khz`; writes are refused.
+struct ReadOnly<'g>(&'g mut LockedGpuRegisters);
+
+impl RegisterIo for ReadOnly<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read(offset).map_err(|_| NvStatus(0xffff))
+    }
+    fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+}
+
+fn read_pwm(guard: &mut LockedGpuRegisters) -> Result<Pwm, i32> {
+    let mut words = [0; 4];
+    for (word, register) in words.iter_mut().zip(PWM) {
+        *word = guard.read(register)?;
+    }
+    Ok(Pwm(words))
+}
+
+/// The RTOS of one runtime cycle: the watchdog snapshot and cap, the surface and the state.
+pub(crate) struct Rtos {
+    pci: *mut c_void,
+    boot_vector: u32,
+    surface: u64,
+    cap: u32,
+    snapshot: Option<Pwm>,
+    /// The PMU CPU was started and has not been reset since.
+    running: bool,
+    phase: u32,
+}
+
+/// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
+/// code generation rules forbid moving large values).
+pub(crate) struct RtosStorage(core::ptr::NonNull<Rtos>);
+
+impl Drop for RtosStorage {
+    fn drop(&mut self) {
+        unsafe { nv_rs_rom_buffer_free(self.0.as_ptr().cast()) };
+    }
+}
+
+impl RtosStorage {
+    /// `wpr_image` is the composed image; BOOTVEC is its PMU header's bootloader IMEM offset.
+    #[inline(never)]
+    pub(crate) fn allocate(pci: *mut c_void, wpr_image: &[u8], surface: u64) -> Result<Self, i32> {
+        let boot_vector = gp100_rtos::pmu_boot_vector(wpr_image).ok_or(-22)?;
+        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+        let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
+        let cap = if known {
+            gp100_rtos::duty_cap(domain, bus, dev, func)
+        } else {
+            gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
+        };
+        let storage = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Rtos>()) };
+        let storage = core::ptr::NonNull::new(storage.cast::<Rtos>()).ok_or(-12)?;
+        // Field by field into the zeroed allocation (no value of the struct's size is moved).
+        unsafe {
+            let rtos = storage.as_ptr();
+            (&raw mut (*rtos).pci).write(pci);
+            (&raw mut (*rtos).boot_vector).write(boot_vector);
+            (&raw mut (*rtos).surface).write(surface);
+            (&raw mut (*rtos).cap).write(cap);
+            (&raw mut (*rtos).snapshot).write(None);
+            (&raw mut (*rtos).running).write(false);
+            (&raw mut (*rtos).phase).write(1);
+        }
+        Ok(Self(storage))
+    }
+
+    pub(crate) fn get(&mut self) -> &mut Rtos {
+        unsafe { &mut *self.0.as_ptr() }
+    }
+}
+
+impl Rtos {
+
+    fn reached(&mut self, phase: u32) {
+        self.phase = phase;
+        note(self.pci, note::PHASE, phase);
+    }
+
+    fn fail(&self, phase: u32, error: i32) -> i32 {
+        note(self.pci, note::FAILED_PHASE, phase);
+        note(self.pci, note::ERROR, error as u32);
+        error
+    }
+
+    /// Phase 2, before the ACR: snapshot, cap, the no-op write proof, a cleared surface holding
+    /// its own address at +0x10600 (as GP107's start stores it).
+    #[inline(never)]
+    pub(crate) fn arm(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        let pci = self.pci;
+        let snapshot = read_pwm(aperture.guard).map_err(|e| self.fail(2, e))?;
+        for word in snapshot.0 {
+            note(pci, note::PWM_SNAPSHOT, word);
+        }
+        note(pci, note::DUTY_CAP, self.cap);
+        if snapshot.duty1() > self.cap {
+            note(pci, note::NOOP_BEFORE, 0x100);
+            return Err(self.fail(2, -1));
+        }
+        self.snapshot = Some(snapshot);
+        let mask = self.noop(aperture.guard).map_err(|e| self.fail(2, e))?;
+        note(pci, note::NOOP_BEFORE, mask);
+        self.check(aperture.guard, 2)?;
+        let end = self.surface + u64::from(SURFACE_BYTES).div_ceil(PAGE) * PAGE;
+        for address in (self.surface..end).step_by(4) {
+            aperture.write(address, 0).map_err(|e| self.fail(2, e))?;
+        }
+        let at = self.surface + SURFACE_ADDRESS_OFFSET;
+        aperture
+            .write(at, self.surface as u32)
+            .and_then(|()| aperture.write(at + 4, (self.surface >> 32) as u32))
+            .map_err(|e| self.fail(2, e))?;
+        self.reached(2);
+        Ok(())
+    }
+
+    /// Writes each PWM register with the value just read and returns the readback mismatch mask.
+    fn noop(&self, guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+        let before = read_pwm(guard)?;
+        let writes = gp100_rtos::noop_writes(&before, self.cap).ok_or(-1)?;
+        for (register, value) in writes {
+            guard.write(register, value)?;
+        }
+        let after = read_pwm(guard)?;
+        Ok(gp100_rtos::noop_mismatch(&before, &after))
+    }
+
+    /// One watchdog check. On a trip: stop the PMU, put the snapshot back, note, fail.
+    pub(crate) fn check(&mut self, guard: &mut LockedGpuRegisters, phase: u32) -> Result<(), i32> {
+        let Some(snapshot) = self.snapshot else {
+            return Ok(());
+        };
+        let now = read_pwm(guard).map_err(|e| self.fail(phase, e))?;
+        match snapshot.check(&now, self.cap) {
+            Ok(()) => Ok(()),
+            Err(trip) => Err(self.trip(guard, phase, trip, now)),
+        }
+    }
+
+    #[inline(never)]
+    fn trip(&mut self, guard: &mut LockedGpuRegisters, phase: u32, trip: Trip, now: Pwm) -> i32 {
+        let pci = self.pci;
+        note(pci, note::TRIP, phase << 8 | trip.code());
+        for word in now.0 {
+            note(pci, note::TRIP, word);
+        }
+        // Stop the PMU first so nothing drives the PWM while it is restored.
+        let _ = reset_pmu(guard);
+        self.running = false;
+        self.restore_pwm(guard);
+        self.fail(phase, -5)
+    }
+
+    fn restore_pwm(&self, guard: &mut LockedGpuRegisters) {
+        let Some(snapshot) = self.snapshot else {
+            return;
+        };
+        let Some(writes) = snapshot.restore_writes(self.cap) else {
+            note(self.pci, note::RESTORE, 3);
+            return;
+        };
+        let mut written = true;
+        for (register, value) in writes {
+            written &= guard.write(register, value).is_ok();
+        }
+        let equal = written
+            && read_pwm(guard).is_ok_and(|now| gp100_rtos::noop_mismatch(&snapshot, &now) == 0);
+        note(self.pci, note::RESTORE, if equal { 1 } else { 2 });
+    }
+
+    /// Phases 4 to 10, right after the HS ACR halted with MAILBOX0 0 and WPR1 matched (phase 3):
+    /// check the PMU is light-secure, keep or restore the instance binding, write the argument
+    /// block and BOOTVEC, start the CPU, watch the PWM every millisecond for two seconds while
+    /// waiting for the first message, then the no-op write proof again. No command is sent.
+    #[inline(never)]
+    pub(crate) fn start(&mut self, aperture: &mut Aperture<'_>, instance: u64) -> Result<(), i32> {
+        self.reached(3);
+        self.check(aperture.guard, 3)?;
+        self.light_secure(aperture.guard)?;
+        self.bind(aperture.guard, instance)?;
+        self.write_arguments(aperture.guard)?;
+        let pci = self.pci;
+        let guard = &mut *aperture.guard;
+        let before = guard.read(PMU + 0x104).map_err(|e| self.fail(7, e))?;
+        note(pci, note::BOOTVEC_BEFORE, before);
+        guard
+            .write(PMU + 0x104, self.boot_vector)
+            .map_err(|e| self.fail(7, e))?;
+        note(pci, note::BOOTVEC_WRITTEN, self.boot_vector);
+        self.running = true;
+        start_falcon(guard, PMU).map_err(|e| self.fail(7, e))?;
+        self.reached(7);
+        let framing = self.watch(aperture)?;
+        self.first_message(aperture, framing)?;
+        self.reached(9);
+        let mask = self.noop(aperture.guard).map_err(|e| self.fail(10, e))?;
+        note(pci, note::NOOP_AFTER, mask);
+        self.check(aperture.guard, 10)?;
+        self.reached(10);
+        Ok(())
+    }
+
+    fn light_secure(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let sctl = guard.read(PMU + 0x240).map_err(|e| self.fail(4, e))?;
+        let cpuctl = guard.read(PMU + 0x100).map_err(|e| self.fail(4, e))?;
+        note(self.pci, note::SCTL_AFTER_ACR, sctl);
+        note(self.pci, note::CPUCTL_AFTER_ACR, cpuctl);
+        // Light-secure (SCTL[1:0] = 1, the test GP107 applies to SEC2) and halted.
+        if sctl & 3 != 1 || cpuctl & 0x10 == 0 {
+            return Err(self.fail(4, -5));
+        }
+        self.reached(4);
+        Ok(())
+    }
+
+    /// The PMU was bound before the ACR to the instance that also maps the surface. Keep that
+    /// binding when 0x10a480 still names it; otherwise bind again (Nouveau gm200 sequence). The
+    /// transfer indices (physical framebuffer, virtual, three system-memory forms) are rewritten
+    /// only when they no longer hold 4, 0, 4, 5, 6.
+    fn bind(&mut self, guard: &mut LockedGpuRegisters, instance: u64) -> Result<(), i32> {
+        let pci = self.pci;
+        let word = guard.read(PMU + 0x480).map_err(|e| self.fail(5, e))?;
+        note(pci, note::INSTANCE_AFTER_ACR, word);
+        let mut action = 0;
+        let expected = (1 << 30) | (instance >> 12) as u32;
+        if word & 0x4fff_ffff != expected {
+            bind_pmu_instance(guard, instance).map_err(|e| self.fail(5, e))?;
+            action |= 1;
+        }
+        let indices = [4, 0, 4, 5, 6];
+        let mut held = true;
+        for (index, value) in indices.iter().enumerate() {
+            held &= guard.read(PMU + 0xe00 + 4 * index as u32).map_err(|e| self.fail(5, e))?
+                == *value;
+        }
+        if !held {
+            for (index, value) in indices.iter().enumerate() {
+                guard
+                    .write(PMU + 0xe00 + 4 * index as u32, *value)
+                    .map_err(|e| self.fail(5, e))?;
+            }
+            action |= 2;
+        }
+        note(pci, note::BIND_ACTION, action);
+        self.reached(5);
+        Ok(())
+    }
+
+    /// The 0x30-byte 580 argument block at the end of DMEM, through DMEMC with the protected
+    /// bit when it lies above the DMEM boundary (0x10a268), as `pmu_ls_start` writes it.
+    fn write_arguments(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let pci = self.pci;
+        let mux = guard.read(pmu_level::CLOCK_MUX).map_err(|e| self.fail(6, e))?;
+        note(pci, note::CLOCK, mux);
+        let khz = match pmu_level::clock_domain_13_khz(&mut ReadOnly(guard), false, false) {
+            Ok(Ok(khz)) => khz,
+            _ => 0,
+        };
+        note(pci, note::CLOCK, khz);
+        if khz == 0 {
+            return Err(self.fail(6, -5));
+        }
+        let fuse = guard.read(FUSE_C04).map_err(|e| self.fail(6, e))?;
+        let hwcfg = guard.read(PMU + 0x108).map_err(|e| self.fail(6, e))?;
+        let offset = gp100_rtos::argument_offset(hwcfg);
+        note(pci, note::ARGUMENTS, offset);
+        let bytes = gp100_rtos::arguments(khz, SURFACE_VA, SURFACE_BYTES, fuse);
+        let boundary = guard.read(PMU + 0x268).map_err(|e| self.fail(6, e))? << 8;
+        let protected = offset.wrapping_add(bytes.len() as u32) > boundary;
+        let mode = if protected { 1 << 28 } else { 0 };
+        let result = (|| {
+            guard.write(PMU + 0x1c0, (offset & 0xffff) | (1 << 24) | mode)?;
+            for word in bytes.as_chunks::<4>().0 {
+                guard.write(PMU + 0x1c4, u32::from_le_bytes(*word))?;
+                if protected {
+                    guard.read(PMU + 0x1c0)?;
+                }
+            }
+            guard.write(PMU + 0x1c0, (offset & 0xffff) | (1 << 25))?;
+            let mut differ = 0u32;
+            let mut all_ones = true;
+            for word in bytes.as_chunks::<4>().0 {
+                let value = guard.read(PMU + 0x1c4)?;
+                all_ones &= value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000;
+                differ += u32::from(value != u32::from_le_bytes(*word));
+            }
+            Ok(if all_ones { u32::MAX } else { differ })
+        })();
+        let differ = result.map_err(|e| self.fail(6, e))?;
+        note(pci, note::ARGUMENT_READBACK, differ);
+        self.reached(6);
+        Ok(())
+    }
+
+    /// Two seconds from the CPU start: the PWM checked about every millisecond, the message queue
+    /// positions and the surface's first message slot polled until something arrives.
+    #[inline(never)]
+    fn watch(&mut self, aperture: &mut Aperture<'_>) -> Result<Framing, i32> {
+        let pci = self.pci;
+        let mut clock = LinuxClock;
+        let start = clock.monotonic_ns();
+        let mut last = start;
+        let mut gap = 0u64;
+        let mut checks = 0u32;
+        let mut framing = None;
+        let mut slot = [0u8; pmu_fbq::INIT_MESSAGE_BYTES];
+        loop {
+            let now = clock.monotonic_ns();
+            gap = gap.max(now.wrapping_sub(last));
+            last = now;
+            checks += 1;
+            if let Err(error) = self.check(aperture.guard, 8) {
+                note(pci, note::WATCH, checks);
+                note(pci, note::WATCH, (gap / 1000) as u32);
+                return Err(error);
+            }
+            if framing.is_none() {
+                let head = aperture.guard.read(MSGQ_HEAD).map_err(|e| self.fail(8, e))?;
+                let tail = aperture.guard.read(MSGQ_TAIL).map_err(|e| self.fail(8, e))?;
+                let first = aperture
+                    .read(self.surface + u64::from(pmu_fbq::MSGQ_OFFSET))
+                    .map_err(|e| self.fail(8, e))?;
+                if head != tail || first != 0 {
+                    self.read_slot(aperture, &mut slot)?;
+                    let decided = gp100_rtos::classify(head, tail, &slot);
+                    note(pci, note::INIT_MS, (now.wrapping_sub(start) / 1_000_000) as u32);
+                    note(pci, note::FRAMING, decided.code());
+                    note(pci, note::QUEUE, head);
+                    note(pci, note::QUEUE, tail);
+                    framing = Some(decided);
+                }
+            }
+            if now.wrapping_sub(start) >= WATCH_NS {
+                break;
+            }
+            unsafe {
+                nv_rs_os_busy_us(1000);
+                nv_rs_os_schedule_tick();
+            }
+        }
+        note(pci, note::WATCH, checks);
+        note(pci, note::WATCH, (gap / 1000) as u32);
+        let guard = &mut *aperture.guard;
+        for register in [PMU + 0x100, PMU + 0x040, PMU + 0x044, IRQSTAT] {
+            note(pci, note::AFTER_START, guard.read(register).unwrap_or(u32::MAX));
+        }
+        Ok(framing.unwrap_or_else(|| {
+            note(pci, note::INIT_MS, u32::MAX);
+            note(pci, note::FRAMING, Framing::None.code());
+            Framing::None
+        }))
+    }
+
+    fn read_slot(
+        &self,
+        aperture: &mut Aperture<'_>,
+        slot: &mut [u8; pmu_fbq::INIT_MESSAGE_BYTES],
+    ) -> Result<(), i32> {
+        let base = self.surface + u64::from(pmu_fbq::MSGQ_OFFSET);
+        for (index, chunk) in slot.chunks_exact_mut(4).enumerate() {
+            let word = aperture.read(base + 4 * index as u64)?;
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Phase 8: an FBQ INIT with firmware status 0 passes. Every other outcome is dumped and
+    /// fails the load (the RTOS is stopped by the rollback).
+    #[inline(never)]
+    fn first_message(&mut self, aperture: &mut Aperture<'_>, framing: Framing) -> Result<(), i32> {
+        let pci = self.pci;
+        match framing {
+            Framing::Fbq(message) => {
+                note(
+                    pci,
+                    note::INIT,
+                    u32::from(message.status) | u32::from(message.falcon_value) << 16,
+                );
+                note(
+                    pci,
+                    note::INIT_MEMORY,
+                    u32::from(message.memory_offset) << 16 | u32::from(message.memory_bytes),
+                );
+                let base = self.surface + u64::from(pmu_fbq::MSGQ_OFFSET);
+                for index in 0..16 {
+                    let word = aperture.read(base + 4 * index).unwrap_or(u32::MAX);
+                    note(pci, note::DUMP, word);
+                }
+                for field in pmu_fbq::BUILD_FIELDS {
+                    for index in 0..4 {
+                        let address = self.surface + u64::from(field) + 4 * index;
+                        note(pci, note::DUMP, aperture.read(address).unwrap_or(u32::MAX));
+                    }
+                }
+                // Acknowledge the message interrupt (Nouveau gt215_pmu_intr clears 0x40 the same
+                // way); the queue tail is left where the PMU put it.
+                let guard = &mut *aperture.guard;
+                if guard.read(IRQSTAT).map_err(|e| self.fail(8, e))? & IRQ_SWGEN0 != 0 {
+                    guard
+                        .write(PMU + 0x004, IRQ_SWGEN0)
+                        .map_err(|e| self.fail(8, e))?;
+                }
+                if message.status != 0 {
+                    return Err(self.fail(8, -5));
+                }
+                self.reached(8);
+                Ok(())
+            }
+            Framing::Dmem { tail, .. } => {
+                let guard = &mut *aperture.guard;
+                let _ = guard.write(PMU + 0x1c0, (tail & 0xfffc) | (1 << 25));
+                for _ in 0..16 {
+                    note(pci, note::DUMP, guard.read(PMU + 0x1c4).unwrap_or(u32::MAX));
+                }
+                Err(self.fail(8, -71))
+            }
+            Framing::Unknown { .. } => {
+                let base = self.surface + u64::from(pmu_fbq::MSGQ_OFFSET);
+                for index in 0..16 {
+                    note(pci, note::DUMP, aperture.read(base + 4 * index).unwrap_or(u32::MAX));
+                }
+                Err(self.fail(8, -71))
+            }
+            Framing::None => Err(self.fail(8, -110)),
+        }
+    }
+
+    /// Phase 11: the graphics falcons and the context self-test passed with the RTOS running.
+    pub(crate) fn graphics_up(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        self.check(guard, 11)?;
+        self.reached(11);
+        Ok(())
+    }
+
+    /// Teardown and rollback, before the ACR unload: a last check (a trip restores the PWM but
+    /// does not fail the teardown), then the PMU reset that stops the RTOS. Idempotent.
+    #[inline(never)]
+    pub(crate) fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        if !self.running {
+            return Ok(());
+        }
+        let _ = self.check(guard, 12);
+        note(self.pci, note::STOP, guard.read(PMU + 0x100).unwrap_or(u32::MAX));
+        if self.running {
+            reset_pmu(guard)?;
+            self.running = false;
+        }
+        note(self.pci, note::STOP, 1);
+        let _ = self.check(guard, 12);
+        self.reached(12);
+        Ok(())
+    }
+
+    /// After the ACR unload: the PWM must equal the snapshot; otherwise it is put back.
+    #[inline(never)]
+    pub(crate) fn finish(&mut self, guard: &mut LockedGpuRegisters) {
+        let Some(snapshot) = self.snapshot else {
+            return;
+        };
+        let equal =
+            read_pwm(guard).is_ok_and(|now| gp100_rtos::noop_mismatch(&snapshot, &now) == 0);
+        note(self.pci, note::END_PWM, u32::from(equal));
+        if equal {
+            self.reached(13);
+        } else {
+            self.restore_pwm(guard);
+        }
+        self.snapshot = None;
+    }
+}
