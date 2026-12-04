@@ -60,9 +60,12 @@ pub(crate) mod note {
     /// Firmware preparation step that failed (see `prepare`), then the errno.
     pub const PREPARE_STEP: u32 = 0x4c47_0363;
     pub const PREPARE_ERROR: u32 = 0x4c47_0364;
-    /// ACR descriptor gate: the image's signature patch location minus its DMEM start
-    /// (0x200 = version-1 descriptor, the only form this path writes).
-    pub const ACR_SIGNATURE_SLOT: u32 = 0x4c47_0365;
+    /// ACR header, ten notes before the descriptor gate (`note_acr_header`): non-secure code
+    /// offset, size; data offset, size; secure code offset, size; patch location; descriptor
+    /// offset; patch location minus data offset; version-1 descriptor bytes (0x278). The gate
+    /// (prepare step 10) wants the descriptor inside the data section and the 16-byte signature
+    /// inside it too, past the descriptor.
+    pub const ACR_HEADER: u32 = 0x4c47_0365;
     /// Composed WPR image bytes, then the number of clients.
     pub const WPR_TOTAL: u32 = 0x4c47_0366;
     /// PWM snapshot before the ACR: four notes, 0x20340, 0x20344, 0x20348, 0x2034c.
@@ -114,6 +117,33 @@ pub(crate) mod note {
     pub const STOP: u32 = 0x4c47_037e;
     /// End: 1 PWM equals the snapshot after the ACR unload, 0 not (a restore follows).
     pub const END_PWM: u32 = 0x4c47_037f;
+}
+
+/// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
+/// non-secure code offset and size, data offset and size, secure code offset and size (the
+/// tagged layout record's words 0/1, 2/3, 5/6), the patch location (signature bundle tag 0x3b,
+/// an image offset), the descriptor offset (= the data offset), the patch location minus the
+/// data offset, and the version-1 descriptor bytes the gate keeps clear.
+#[inline(never)]
+fn note_acr_header(pci: *mut c_void, acr: &AcrFirmware<'_>) {
+    let code = acr.non_secure_code();
+    let data = acr.dmem();
+    let secure = acr.secure_code();
+    let signature = acr.signature_offset() as u32;
+    for value in [
+        code.start,
+        code.end - code.start,
+        data.start,
+        data.end - data.start,
+        secure.start,
+        secure.end - secure.start,
+        signature,
+        data.start,
+        signature.wrapping_sub(data.start),
+        gp100_rtos::V1_DESCRIPTOR_BYTES,
+    ] {
+        note(pci, note::ACR_HEADER, value);
+    }
 }
 
 /// The signed ACR records of gp100.fw, in `stock_load` order: image (tag 0x23), layout (0x18),
@@ -252,8 +282,9 @@ fn acr_records(pack: &Pack<'_>) -> Result<ImageBuffer, i32> {
 /// (written to both the shadow and the protected region by the stage), the 580 ACR load with the
 /// version-1 descriptor (region and shadow fields), and the linux-firmware gm200 unload as today.
 /// Steps noted on failure: 1 pack request, 2 pack format, 3 scratch size, 4 allocation, 5 compose,
-/// 6 image larger than the region, 7 ACR records, 8 acr/bl, 9 ACR parse or DMA bounds, 10 not a
-/// version-1 descriptor, 11 load image, 12 unload firmware, 13 unload parse, 14 code window.
+/// 6 image larger than the region, 7 ACR records, 8 acr/bl, 9 ACR parse or DMA bounds, 10 the
+/// v1 descriptor does not fit before the signature in the data section (`note::ACR_HEADER`),
+/// 11 load image, 12 unload firmware, 13 unload parse, 14 code window.
 #[inline(never)]
 pub(crate) unsafe fn prepare(
     pci: *mut c_void,
@@ -285,9 +316,8 @@ pub(crate) unsafe fn prepare(
             FirmwareBytes::request(pci, gp100_file!("acr/bl")).map_err(|e| step(8, e))?;
         let acr = load_ucode.parse(&load_boot).map_err(|e| step(9, e))?;
         validate_acr_dma(&acr).map_err(|e| step(9, e))?;
-        let slot = acr.signature_offset().wrapping_sub(acr.dmem().start as usize);
-        note(pci, note::ACR_SIGNATURE_SLOT, slot as u32);
-        if !gp100_rtos::v1_descriptor(acr.signature_offset(), acr.dmem().start) {
+        note_acr_header(pci, &acr);
+        if !gp100_rtos::descriptor_clear_of_signature(acr.signature_offset(), acr.dmem()) {
             return Err(step(10, -22));
         }
         let mut load = ImageBuffer::allocate(acr.image_size()).map_err(|e| step(11, e))?;

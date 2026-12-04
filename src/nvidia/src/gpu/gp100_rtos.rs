@@ -128,14 +128,30 @@ pub fn noop_mismatch(written: &Pwm, read: &Pwm) -> u32 {
     mask
 }
 
-/// The 580 ACR descriptor gate. The stock load path (`gp107_acr::prepare_load`) writes the
-/// version-1 `flcn_acr_desc_v1` region fields (0x210..0x23c) whose signature slot `signatures[4]`
-/// lies at 0x200 after the 0x200 reserved bytes; the version-0 descriptor (gm200) keeps the
-/// signatures in a union at 0. The image's own patch location tells which one this ACR reads.
-pub const V1_SIGNATURE_SLOT: usize = 0x200;
+/// Bytes of the version-1 ACR DMEM descriptor at the start of the ACR's data section: Nouveau
+/// `struct flcn_acr_desc_v1` (include/nvfw/acr.h) and NVIDIA's only `RM_FLCN_ACR_DESC`
+/// (open-gpu-kernel-modules rmlsfm.h): 0x200 reserved bytes, `signatures[4]` at 0x200,
+/// wpr_region_id 0x210, wpr_offset 0x214, mmu_memory_range 0x218, no_regions 0x21c, two region
+/// props of 7 words (with shadow_mem_start_addr) from 0x220, ucode_blob_size 0x258,
+/// ucode_blob_base 0x260, vpr_desc 0x268..0x278. `gp107_acr::prepare_load` writes 0x210..0x23c.
+pub const V1_DESCRIPTOR_BYTES: u32 = 0x278;
 
-pub fn v1_descriptor(signature_offset: usize, dmem_start: u32) -> bool {
-    signature_offset.checked_sub(dmem_start as usize) == Some(V1_SIGNATURE_SLOT)
+/// The 580 ACR descriptor gate. The descriptor sits at the data section's image offset
+/// (Nouveau `nvkm_falcon_fw` sets `dmem_base_img` to the load header's `os_data_offset`; the
+/// tagged layout record's word 2), and the HS signature is installed at the signature bundle's
+/// patch location, an absolute image offset (master's `run_legacy_acr_hs_falcon` writes it at
+/// `image[patch_loc]`). The patch location does not encode the descriptor version: it only
+/// has to lie inside the data section and clear of the whole version-1 descriptor, which in
+/// turn has to fit in the data section.
+pub fn descriptor_clear_of_signature(signature_offset: usize, dmem: core::ops::Range<u32>) -> bool {
+    let start = dmem.start as usize;
+    let end = dmem.end as usize;
+    let descriptor_end = start + V1_DESCRIPTOR_BYTES as usize;
+    descriptor_end <= end
+        && signature_offset >= descriptor_end
+        && signature_offset
+            .checked_add(16)
+            .is_some_and(|sig_end| sig_end <= end)
 }
 
 /// How the first message looked.
@@ -373,10 +389,17 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_gate_wants_the_v1_signature_slot() {
-        assert!(v1_descriptor(0x1200, 0x1000));
-        assert!(!v1_descriptor(0x1000, 0x1000));
-        assert!(!v1_descriptor(0x100, 0x1000));
+    fn descriptor_gate_keeps_the_signature_clear_of_the_v1_descriptor() {
+        // The first card run: patch location 0xf20 bytes into the data section.
+        assert!(descriptor_clear_of_signature(0x1f20, 0x1000..0x2000));
+        assert!(descriptor_clear_of_signature(0x1278, 0x1000..0x1288));
+        // Inside the descriptor (the old 0x200 assumption) or before the data section.
+        assert!(!descriptor_clear_of_signature(0x1200, 0x1000..0x2000));
+        assert!(!descriptor_clear_of_signature(0x1277, 0x1000..0x2000));
+        assert!(!descriptor_clear_of_signature(0x800, 0x1000..0x2000));
+        // Past the data section, or a data section too small for the descriptor.
+        assert!(!descriptor_clear_of_signature(0x1ff8, 0x1000..0x2000));
+        assert!(!descriptor_clear_of_signature(0x1270, 0x1000..0x1270));
     }
 
     #[test]
