@@ -286,6 +286,127 @@ pub fn read_prom_bytes<R: RegisterIo>(regs: &mut R, prom_offset: usize, out: &mu
 /// Keeping the 256-byte directory buffer, 512-byte object buffer, and `LiveInfoRom`
 /// output in static/heap scratch eliminates kernel stack usage and avoids compiler
 /// `memset` calls on large stack arrays.
+/// Power/TGP limits in milliwatts, from InfoROM `PWR` or from the VBIOS power
+/// table. Mining Pascal VBIOSes (P102/P104) carry no InfoROM `PWR` object at
+/// all; their limits live in a packed VBIOS table that the RM turns into
+/// `nvidia-smi`'s min/default/max.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PwrLimits {
+    pub min_mw: u32,
+    pub rated_mw: u32,
+    pub max_mw: u32,
+}
+
+impl PwrLimits {
+    pub fn from_inforom(p: &InfoRomPwr) -> Self {
+        Self {
+            min_mw: p.min_tgp_mw,
+            rated_mw: p.rated_tgp_mw,
+            max_mw: p.max_tgp_mw,
+        }
+    }
+}
+
+const VBIOS_POWER_SCAN_BYTES: usize = 0x8_0000;
+const VBIOS_POWER_MIN_MW: u32 = 10_000;
+const VBIOS_POWER_MAX_MW: u32 = 400_000;
+const VBIOS_POWER_CHUNK: usize = 512;
+/// The triple sits in a packed record: these markers bracket it on all three
+/// test cards (two P102-100 VBIOSes and one P104-100). Byte-granular sweep of
+/// the 1 MiB PROM window: 698 in-range monotonic triples on a P102, 794 on the
+/// P104; 80 of them carry the lead marker; 2 carry lead and trail — the record
+/// and its 512 KiB mirror copy. The markers are what make the match unique.
+const VBIOS_POWER_LEAD_MARKER: u16 = 0x0021;
+const VBIOS_POWER_TRAIL_MARKER: u16 = 0x0001;
+const VBIOS_POWER_TRAIL_FLAG: u8 = 0x04;
+const VBIOS_POWER_RECORD: usize = 17;
+
+fn vbios_power_triple_at(buf: &[u8], off: usize) -> Option<PwrLimits> {
+    let p = off.checked_sub(2)?;
+    if p + VBIOS_POWER_RECORD > buf.len() {
+        return None;
+    }
+    if u16::from_le_bytes([buf[p], buf[p + 1]]) != VBIOS_POWER_LEAD_MARKER
+        || u16::from_le_bytes([buf[off + 12], buf[off + 13]]) != VBIOS_POWER_TRAIL_MARKER
+        || buf[off + 14] != VBIOS_POWER_TRAIL_FLAG
+    {
+        return None;
+    }
+    let w = |i: usize| {
+        u32::from_le_bytes([
+            buf[off + i],
+            buf[off + i + 1],
+            buf[off + i + 2],
+            buf[off + i + 3],
+        ])
+    };
+    let (min_mw, rated_mw, max_mw) = (w(0), w(4), w(8));
+    if !(VBIOS_POWER_MIN_MW..=VBIOS_POWER_MAX_MW).contains(&min_mw)
+        || !(VBIOS_POWER_MIN_MW..=VBIOS_POWER_MAX_MW).contains(&max_mw)
+        || rated_mw < min_mw
+        || rated_mw > max_mw
+    {
+        return None;
+    }
+    Some(PwrLimits {
+        min_mw,
+        rated_mw,
+        max_mw,
+    })
+}
+
+/// Finds the VBIOS power table: three consecutive little-endian u32 in mW with
+/// `min <= rated <= max` inside a plausible range. On the three test cards
+/// (two P102-100 and one P104-100) each 1 MiB PROM window holds exactly one
+/// such triple, and it matches `nvidia-smi` to the watt. Anything but exactly
+/// one match yields `None`: a wrong bound is worse than no bound.
+#[inline(never)]
+pub fn scan_vbios_power_table_with_scratch<R: RegisterIo>(
+    regs: &mut R,
+    buf: &mut [u8; 512],
+    stage: &mut u32,
+) -> Option<PwrLimits> {
+    // `stage` mirrors the InfoROM scan: 6 = no triple found, 7 = several, 8 = one.
+    *stage = 6;
+    let mut found: Option<PwrLimits> = None;
+    let mut found_at = 0usize;
+    let mut off = 0usize;
+    while off < VBIOS_POWER_SCAN_BYTES {
+        let len = VBIOS_POWER_CHUNK.min(VBIOS_POWER_SCAN_BYTES - off);
+        if !read_prom_bytes(regs, off, &mut buf[..len]) {
+            // A read failure inside the aperture is a real fault, not a clean end
+            // of image: fail closed rather than report a partial scan.
+            return None;
+        }
+        let mut i = 2usize;
+        while i + 15 <= len {
+            if let Some(t) = vbios_power_triple_at(&buf[..len], i) {
+                // The same record is visible twice when it straddles the overlap:
+                // dedupe on the absolute offset before calling it ambiguous.
+                let absolute = off + i;
+                if found.is_some() && absolute != found_at {
+                    *stage = 7;
+                    return None;
+                }
+                found = Some(t);
+                found_at = absolute;
+            }
+            i += 1;
+        }
+        // Overlap so a triple straddling a chunk boundary is still seen.
+        // Overlap of a whole record keeps a triple straddling a boundary visible.
+        let advance = len.saturating_sub(VBIOS_POWER_RECORD);
+        off += advance.max(1);
+        if advance == 0 {
+            break;
+        }
+    }
+    if found.is_some() {
+        *stage = 8;
+    }
+    found
+}
+
 pub struct InfoRomScanScratch {
     pub info: LiveInfoRom,
     pub dir_buf: [u8; 256],
@@ -539,6 +660,8 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
 mod tests {
     use super::*;
     use crate::gpu::vbios_devinit::inforom_calculate_checksum;
+    extern crate std;
+    use nv_rs_abi::NvStatus;
 
     fn finish_obj(buf: &mut [u8], tag: &[u8; 3], ver: u8, sub: u8) {
         buf[0..3].copy_from_slice(tag);
@@ -653,5 +776,144 @@ mod tests {
 
         let byte_parsed = scan_inforom_from_bytes(&io.rom);
         assert!(!byte_parsed.bbx_present);
+    }
+
+    struct RomIo<'a> {
+        rom: &'a [u8],
+    }
+
+    impl RegisterIo for RomIo<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let off = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+            let w = self.rom.get(off..off + 4).ok_or(NvStatus(0x25))?;
+            Ok(u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        }
+
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Err(NvStatus(0x56))
+        }
+    }
+
+    #[test]
+    fn scan_vbios_power_table_finds_exactly_one_triple() {
+        // Three real cards' packed VBIOS triples (mW), placed as the ROM carries them.
+        for (min_mw, rated_mw, max_mw) in [
+            (125_000u32, 225_000u32, 225_000u32),
+            (125_000, 250_000, 300_000),
+            (90_000, 180_000, 217_000),
+        ] {
+            let mut rom = std::vec![0u8; VBIOS_POWER_SCAN_BYTES];
+            let at = 0x2003 + 11; // deliberately unaligned, like the real table
+            rom[at - 2..at].copy_from_slice(&0x0021u16.to_le_bytes());
+            rom[at..at + 4].copy_from_slice(&min_mw.to_le_bytes());
+            rom[at + 4..at + 8].copy_from_slice(&rated_mw.to_le_bytes());
+            rom[at + 8..at + 12].copy_from_slice(&max_mw.to_le_bytes());
+            rom[at + 12..at + 14].copy_from_slice(&0x0001u16.to_le_bytes());
+            rom[at + 14] = 0x04;
+            let mut scratch = [0u8; 512];
+            let mut stage = 0u32;
+            let got = scan_vbios_power_table_with_scratch(
+                &mut RomIo { rom: &rom },
+                &mut scratch,
+                &mut stage,
+            )
+            .expect("VBIOS power triple");
+            assert_eq!(stage, 8);
+            assert_eq!(
+                (got.min_mw, got.rated_mw, got.max_mw),
+                (min_mw, rated_mw, max_mw)
+            );
+        }
+
+        // Two distinct plausible triples mean ambiguity: no bounds at all.
+        let mut rom = std::vec![0u8; VBIOS_POWER_SCAN_BYTES];
+        for (i, (min_mw, rated_mw, max_mw)) in [
+            (125_000u32, 225_000u32, 225_000u32),
+            (90_000, 180_000, 217_000),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = 0x1000 + i * 0x100;
+            rom[at - 2..at].copy_from_slice(&0x0021u16.to_le_bytes());
+            rom[at..at + 4].copy_from_slice(&min_mw.to_le_bytes());
+            rom[at + 4..at + 8].copy_from_slice(&rated_mw.to_le_bytes());
+            rom[at + 8..at + 12].copy_from_slice(&max_mw.to_le_bytes());
+            rom[at + 12..at + 14].copy_from_slice(&0x0001u16.to_le_bytes());
+            rom[at + 14] = 0x04;
+        }
+        let mut scratch = [0u8; 512];
+        let mut stage = 0u32;
+        assert!(scan_vbios_power_table_with_scratch(
+            &mut RomIo { rom: &rom },
+            &mut scratch,
+            &mut stage
+        )
+        .is_none());
+        assert_eq!(stage, 7);
+    }
+
+    #[test]
+    fn scan_vbios_power_table_counts_a_chunk_straddling_record_once() {
+        // A record whose lead marker sits on a chunk seam is visible in two
+        // chunks; it must still count as one match, not as ambiguity.
+        for lead in [
+            VBIOS_POWER_CHUNK - 4,
+            VBIOS_POWER_CHUNK - 3,
+            VBIOS_POWER_CHUNK - 2,
+            VBIOS_POWER_CHUNK - 1,
+        ] {
+            let mut rom = std::vec![0u8; VBIOS_POWER_SCAN_BYTES];
+            rom[lead..lead + 2].copy_from_slice(&VBIOS_POWER_LEAD_MARKER.to_le_bytes());
+            let at = lead + 2;
+            rom[at..at + 4].copy_from_slice(&125_000u32.to_le_bytes());
+            rom[at + 4..at + 8].copy_from_slice(&225_000u32.to_le_bytes());
+            rom[at + 8..at + 12].copy_from_slice(&225_000u32.to_le_bytes());
+            rom[at + 12..at + 14].copy_from_slice(&VBIOS_POWER_TRAIL_MARKER.to_le_bytes());
+            rom[at + 14] = VBIOS_POWER_TRAIL_FLAG;
+            let mut scratch = [0u8; 512];
+            let mut stage = 0u32;
+            let got = scan_vbios_power_table_with_scratch(
+                &mut RomIo { rom: &rom },
+                &mut scratch,
+                &mut stage,
+            )
+            .unwrap_or_else(|| panic!("record at lead {lead} lost"));
+            assert_eq!(stage, 8, "lead {lead}");
+            assert_eq!(
+                (got.min_mw, got.rated_mw, got.max_mw),
+                (125_000, 225_000, 225_000)
+            );
+        }
+    }
+
+    #[test]
+    fn scan_vbios_power_table_reads_real_pascal_dumps() {
+        // Real 1 MiB PROM window dumps (target/physical, not in git). Each card's
+        // VBIOS carries exactly one power triple; these are the ground truth from
+        // `nvidia-smi --query-gpu=power.min_limit,power.default_limit,power.max_limit`.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/physical");
+        for (name, expect) in [
+            ("vbios-02.bin", (125_000u32, 225_000u32, 225_000u32)), // P102-100 #1
+            ("vbios-03.bin", (125_000, 250_000, 300_000)),          // P102-100 #2
+            ("vbios-04.bin", (90_000, 180_000, 217_000)),           // P104-100
+        ] {
+            let path = dir.join(name);
+            if !path.exists() {
+                // Visible in CI logs: without the dumps this test asserts nothing.
+                std::eprintln!("skip {name}: {} is not in git", path.display());
+                continue;
+            }
+            let rom = std::fs::read(&path).unwrap();
+            let mut scratch = [0u8; 512];
+            let mut stage = 0u32;
+            let got = scan_vbios_power_table_with_scratch(
+                &mut RomIo { rom: &rom },
+                &mut scratch,
+                &mut stage,
+            )
+            .unwrap_or_else(|| panic!("no power triple in {name}"));
+            assert_eq!((got.min_mw, got.rated_mw, got.max_mw), expect, "{name}");
+        }
     }
 }

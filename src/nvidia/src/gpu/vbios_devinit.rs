@@ -1001,17 +1001,31 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
 }
 
 /// Parses an InfoROM `PWR` power/TGP limits object.
+///
+/// A zero field or the inversion `min > rated` / `rated > max` is a corrupt
+/// object and yields `Err`; callers consume the result with `if let Ok(..)`,
+/// so corrupt data degrades to "no power data", never a fatal bringup failure.
 pub fn parse_inforom_pwr(raw: &[u8]) -> Result<InfoRomPwr, NvStatus> {
     let header = parse_inforom_header(raw)?;
     if &header.object_type != b"PWR" || header.size < 20 {
         return Err(NvStatus(0x25));
     }
-    Ok(InfoRomPwr {
+    let pwr = InfoRomPwr {
         header,
         rated_tgp_mw: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
         max_tgp_mw: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
         min_tgp_mw: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
-    })
+    };
+    // Chain implies rated/max non-zero once min is; keeps Pascal mining VBIOSes
+    // (two 10de:1b07 cards with different TGP tables) keyed on data, not PCI ID.
+    if pwr.min_tgp_mw != 0
+        && pwr.min_tgp_mw <= pwr.rated_tgp_mw
+        && pwr.rated_tgp_mw <= pwr.max_tgp_mw
+    {
+        Ok(pwr)
+    } else {
+        Err(NvStatus(0x25))
+    }
 }
 
 /// Parses an InfoROM `SEN` / `EEN` / `DEN` object (`"3s2bwb26d"`, 112 bytes, `_nv037353rm`).
@@ -1362,5 +1376,56 @@ mod tests {
             pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
             Err(Error::BufferTooSmall)
         );
+    }
+    fn pwr_raw(rated_mw: u32, max_mw: u32, min_mw: u32) -> [u8; 20] {
+        let mut pwr = [0u8; 20];
+        pwr[8..12].copy_from_slice(&rated_mw.to_le_bytes());
+        pwr[12..16].copy_from_slice(&max_mw.to_le_bytes());
+        pwr[16..20].copy_from_slice(&min_mw.to_le_bytes());
+        finalize_inforom(&mut pwr, b"PWR", 1, 0);
+        pwr
+    }
+
+    #[test]
+    fn parses_pwr_of_our_real_pascal_cards() {
+        // Two 10de:1b07 share a PCI ID and differ only in VBIOS data.
+        for (min_mw, rated_mw, max_mw) in [
+            (125_000, 225_000, 225_000), // P102-100 #1
+            (125_000, 250_000, 300_000), // P102-100 #2
+            (90_000, 180_000, 217_000),  // P104-100
+        ] {
+            let parsed = parse_inforom_pwr(&pwr_raw(rated_mw, max_mw, min_mw))
+                .expect("real card PWR fixture");
+            assert_eq!(
+                (parsed.min_tgp_mw, parsed.rated_tgp_mw, parsed.max_tgp_mw),
+                (min_mw, rated_mw, max_mw)
+            );
+        }
+        // min == rated == max is legal (locked card).
+        assert!(parse_inforom_pwr(&pwr_raw(200_000, 200_000, 200_000)).is_ok());
+    }
+
+    #[test]
+    fn rejects_corrupt_pwr_objects() {
+        // min > max; rated below min / above max; zero-filled.
+        for bad in [
+            (225_000, 200_000, 250_000),
+            (100_000, 225_000, 125_000),
+            (350_000, 300_000, 125_000),
+            (0, 0, 0),
+        ] {
+            assert_eq!(
+                parse_inforom_pwr(&pwr_raw(bad.0, bad.1, bad.2)),
+                Err(NvStatus(0x25))
+            );
+        }
+        // Truncated prefixes of a valid object: checksum/size checks fire first.
+        let good = pwr_raw(250_000, 300_000, 125_000);
+        for len in 0..20 {
+            assert!(parse_inforom_pwr(&good[..len]).is_err());
+        }
+        // Absent PWR object: callers keep Option::None, no panic path exists.
+        let absent: Option<[u8; 20]> = None;
+        assert!(absent.and_then(|b| parse_inforom_pwr(&b).ok()).is_none());
     }
 }

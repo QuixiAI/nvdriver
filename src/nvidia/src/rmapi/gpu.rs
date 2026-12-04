@@ -2590,6 +2590,12 @@ pub struct GpuProps {
     pub inforom_marketing: [u8; 24],
     pub inforom_serial: [u8; 16],
     pub inforom_part: [u8; 20],
+    /// TGP limits in mW; `None` until a source validates them. The only legal
+    /// source of power bounds — the two P102-100 cards share PCI ID `10de:1b07`
+    /// with different TGP tables.
+    pub pwr_limits: Option<crate::gpu::inforom_spi::PwrLimits>,
+    /// Set once the PROM scan ran for this GPU, so the 1 Hz path never re-scans.
+    pub pwr_probed: bool,
     /// Per-GPU L2 persisting way reservation (`l2_cache`), CILP/GFXP preemption (`cilp_preempt`),
     /// Fan 2.0/3.0 PWM cooler (`fan_cooler`), and PCIe BIF/ASPM (`pcie_bif`).
     pub l2_cache: crate::gpu::l2_cache::L2CachePartition,
@@ -2632,6 +2638,8 @@ impl GpuProps {
             inforom_marketing: [0; 24],
             inforom_serial: [0; 16],
             inforom_part: [0; 20],
+            pwr_limits: None,
+            pwr_probed: false,
             l2_cache: crate::gpu::l2_cache::L2CachePartition::gv100(),
             preempt: crate::gpu::cilp_preempt::PreemptController::gv100(),
             fan: crate::gpu::fan_cooler::FanCoolerState::new(),
@@ -2664,6 +2672,22 @@ impl GpuProps {
             self.inforom_marketing = obd.marketing_name;
             self.inforom_serial = obd.serial_number;
             self.inforom_part = obd.part_number;
+        }
+        self.pwr_limits = ir
+            .pwr
+            .as_ref()
+            .map(crate::gpu::inforom_spi::PwrLimits::from_inforom);
+    }
+
+    /// Checks a requested power limit in mW against this GPU's VBIOS `PWR`
+    /// range. `NV_ERR_NOT_SUPPORTED` when the object is absent,
+    /// `NV_ERR_INVALID_ARGUMENT` outside `[min, max]`. No clamping, no PCI-ID
+    /// fallback — the caller gets the value it asked for or an error.
+    pub fn checked_power_limit_mw(&self, desired_mw: u32) -> Result<u32, NvStatus> {
+        match self.pwr_limits {
+            None => Err(NvStatus(0x56)),
+            Some(p) if p.min_mw <= desired_mw && desired_mw <= p.max_mw => Ok(desired_mw),
+            Some(_) => Err(NvStatus(0x1f)),
         }
     }
 
@@ -8933,5 +8957,38 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .or_else(|| ctrl_ext10::dispatch(method.id, params))
                 .unwrap_or(status::NOT_SUPPORTED),
         }
+    }
+}
+
+#[cfg(test)]
+mod power_limit_tests {
+    use super::GpuProps;
+    use crate::gpu::vbios_devinit::{inforom_calculate_checksum, parse_inforom_pwr};
+    use nv_rs_abi::NvStatus;
+
+    // P102-100 #2 (10de:1b07, VBIOS 86.02.46.00.0A): 125-300 W, rated 250 W.
+    fn p102_pwr() -> crate::gpu::inforom_spi::PwrLimits {
+        let mut raw = [0u8; 20];
+        raw[0..3].copy_from_slice(b"PWR");
+        raw[5..7].copy_from_slice(&20u16.to_le_bytes());
+        raw[8..12].copy_from_slice(&250_000u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&300_000u32.to_le_bytes());
+        raw[16..20].copy_from_slice(&125_000u32.to_le_bytes());
+        raw[7] = inforom_calculate_checksum(&raw);
+        crate::gpu::inforom_spi::PwrLimits::from_inforom(
+            &parse_inforom_pwr(&raw).expect("P102 #2 PWR fixture"),
+        )
+    }
+
+    #[test]
+    fn checked_power_limit_mw_bounds() {
+        let mut props = GpuProps::default();
+        assert_eq!(props.checked_power_limit_mw(200_000), Err(NvStatus(0x56)));
+        props.pwr_limits = Some(p102_pwr());
+        assert_eq!(props.checked_power_limit_mw(125_000), Ok(125_000));
+        assert_eq!(props.checked_power_limit_mw(250_000), Ok(250_000));
+        assert_eq!(props.checked_power_limit_mw(300_000), Ok(300_000));
+        assert_eq!(props.checked_power_limit_mw(124_999), Err(NvStatus(0x1f)));
+        assert_eq!(props.checked_power_limit_mw(300_001), Err(NvStatus(0x1f)));
     }
 }
