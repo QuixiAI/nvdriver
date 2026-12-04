@@ -20,10 +20,12 @@
 //! refused when absent). Steps 0..9 send no voltage or clock request; steps 10..12 then send
 //! step 3.4's sub-steps (`gp100_operating_point`): the first operating point at today's
 //! voltages with stock's first-point clocks, and in 12 one 6.25 mV step up and back, every point
-//! checked against the hard limits first. The guard window is one step above the voltage at arm
-//! (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
+//! checked against the hard limits first. Steps 13 and 14 (step 3.5a, 3.5c) are 11 with
+//! read-only clock-area snapshots and a 4 s counter watch, and in 14 stock's point with the GPC
+//! at 1037000 kHz and back, all at the read-back voltages. The guard window is one step above
+//! the voltage at arm (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03c0 (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03c3 (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -353,6 +355,17 @@ pub(crate) mod note {
     /// `gp100_operating_point::RESAMPLED` (0x1000, then 0x8000), the domain, then the kHz it
     /// reports. The sample's request, body CRC and status are noted as `REPLAY_*` (stock 154).
     pub const POINT_RESAMPLE: u32 = 0x4c47_03c0;
+    /// Step 3.5's watch after a point (information only): per `RESAMPLED` counter, at its first
+    /// sample and at every change of value, the domain, the ms since the point's last request
+    /// was answered, then the kHz. Samples are not noted as `REPLAY_*` unless a status is not 0.
+    pub const POINT_WATCH: u32 = 0x4c47_03c1;
+    /// At the end of each watch, per `RESAMPLED` counter: the domain, the ms since the point,
+    /// the kHz of the last sample, then the samples taken.
+    pub const POINT_WATCH_END: u32 = 0x4c47_03c2;
+    /// Step 3.5's read-only clock-area snapshot: the moment (1 before #128, then 2, 3, ... at
+    /// each snapshot after it), the 22 values in `gp100_operating_point::CLOCK_SNAPSHOT` order,
+    /// then the mask of those that differ from stock's (bit n = value n).
+    pub const POINT_SNAPSHOT: u32 = 0x4c47_03c3;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -2004,6 +2017,7 @@ impl Rtos {
         let _ = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
         let mut limits = Limits {
             minimum_uv: point::first_point_uv(domain, bus, dev, func),
+            second_minimum_uv: point::second_point_uv(domain, bus, dev, func),
             readback_uv: readback,
             cap_uv: point::window_caps(
                 self.window.vid_floor(),
@@ -2019,7 +2033,13 @@ impl Rtos {
         let mut summary = Summary::default();
         let mut expected = true;
         let mut done = 0u32;
-        for (index, &action) in actions.iter().enumerate() {
+        // Away from the first point at the read-backs (c's raised point, 3.5c's second point):
+        // a later failure still sends the point back down.
+        let mut away = false;
+        let mut point_ns = LinuxClock.monotonic_ns();
+        let mut moment = 0u32;
+        let mut index = 0usize;
+        while let Some(&action) = actions.get(index) {
             let ok = match action {
                 Action::Sample => {
                     self.point_samples(aperture, transport, buffer, &mut limits, &mut summary)?
@@ -2036,17 +2056,25 @@ impl Rtos {
                 Action::Point {
                     raise_uv,
                     direction,
+                    clocks,
                 } => {
-                    let target = point::point_at(&limits, raise_uv);
-                    match point::check(&target, &limits) {
-                        Ok(()) => self.point_triplet(
-                            aperture,
-                            transport,
-                            buffer,
-                            &target,
-                            direction,
-                            &mut summary,
-                        )?,
+                    let target = point::point_with(&limits, raise_uv, clocks);
+                    match point::check_point(&target, &limits, clocks, sub.exact()) {
+                        Ok(()) => {
+                            let sent = self.point_triplet(
+                                aperture,
+                                transport,
+                                buffer,
+                                &target,
+                                direction,
+                                &mut summary,
+                            )?;
+                            point_ns = LinuxClock.monotonic_ns();
+                            if sent {
+                                away = raise_uv > 0 || clocks != point::Clocks::First;
+                            }
+                            sent
+                        }
                         Err(refused) => {
                             note(pci, note::POINT_REFUSED, refused.code());
                             note(pci, note::POINT_REFUSED, index as u32);
@@ -2061,15 +2089,43 @@ impl Rtos {
                 Action::Resample => {
                     self.point_resample(aperture, transport, buffer, &mut summary)?
                 }
+                Action::Snapshot => {
+                    moment += 1;
+                    self.point_snapshot(aperture, moment)?;
+                    true
+                }
+                Action::Watch => {
+                    self.point_watch(aperture, transport, buffer, point_ns, &mut summary)?
+                }
             };
             done += 1;
             note(pci, note::POINT_ACTION, (index as u32) << 8 | u32::from(ok));
+            index += 1;
             if !ok {
                 expected = false;
-                // Raised (c, after the step up): the rail read differs, still go back down.
-                let raised = point::expected_rails(sub, index, readback) != readback;
-                if !(raised && matches!(action, Action::Rails) && !summary.stopped) {
-                    break;
+                // A point that failed ends the sub-step; anything else after a point that left
+                // the first point jumps to the point back down, unless the transport stopped.
+                let back = actions[index..]
+                    .iter()
+                    .position(|action| {
+                        matches!(
+                            action,
+                            Action::Point {
+                                direction: point::Direction::Down,
+                                ..
+                            }
+                        )
+                    })
+                    .map(|offset| index + offset);
+                match back {
+                    Some(down)
+                        if away
+                            && !summary.stopped
+                            && !matches!(action, Action::Point { .. }) =>
+                    {
+                        index = down;
+                    }
+                    _ => break,
                 }
             }
         }
@@ -2174,6 +2230,71 @@ impl Rtos {
             note(pci, note::POINT_RESAMPLE, point::sample_khz(&buffer[..bytes], domain));
         }
         Ok(true)
+    }
+
+    /// Step 3.5's clock-area snapshot (`POINT_SNAPSHOT`): one 32-bit read of each
+    /// `CLOCK_SNAPSHOT` register, nothing written; then the guard.
+    #[inline(never)]
+    fn point_snapshot(&mut self, aperture: &mut Aperture<'_>, moment: u32) -> Result<(), i32> {
+        let pci = self.pci;
+        note(pci, note::POINT_SNAPSHOT, moment);
+        let mut mismatch = 0;
+        for (index, &(register, _)) in point::CLOCK_SNAPSHOT.iter().enumerate() {
+            let value = aperture.guard.read(register).map_err(|e| self.fail(15, e))?;
+            note(pci, note::POINT_SNAPSHOT, value);
+            mismatch |= point::snapshot_bit(index, value);
+        }
+        note(pci, note::POINT_SNAPSHOT, mismatch);
+        self.check(aperture.guard, 15)
+    }
+
+    /// Step 3.5's watch: `WATCH_MS`, each `RESAMPLED` counter every `WATCH_GAP_MS` with the
+    /// guard checked on every pass (`dwell`); first samples and changes as `POINT_WATCH`, the
+    /// last as `POINT_WATCH_END`. True when every sample answered status 0.
+    #[inline(never)]
+    fn point_watch(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        point_ns: u64,
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let started = LinuxClock.monotonic_ns();
+        let mut last = [None::<u32>; point::RESAMPLED.len()];
+        let mut samples = 0u32;
+        let mut ok = true;
+        'watch: loop {
+            for (slot, &domain) in point::RESAMPLED.iter().enumerate() {
+                let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+                let request = &mut buffer[..bytes];
+                if self.point_send(aperture, transport, request, 154, false, summary)? != 0 {
+                    ok = false;
+                    break 'watch;
+                }
+                let khz = point::sample_khz(&buffer[..bytes], domain);
+                if last[slot] != Some(khz) {
+                    note(pci, note::POINT_WATCH, domain);
+                    note(pci, note::POINT_WATCH, elapsed_ms(point_ns));
+                    note(pci, note::POINT_WATCH, khz);
+                    last[slot] = Some(khz);
+                }
+            }
+            samples += 1;
+            if elapsed_ms(started) >= point::WATCH_MS {
+                break;
+            }
+            self.dwell(aperture, point::WATCH_GAP_MS)?;
+        }
+        let at = elapsed_ms(point_ns);
+        for (&domain, khz) in point::RESAMPLED.iter().zip(last) {
+            note(pci, note::POINT_WATCH_END, domain);
+            note(pci, note::POINT_WATCH_END, at);
+            note(pci, note::POINT_WATCH_END, khz.unwrap_or(0));
+            note(pci, note::POINT_WATCH_END, samples);
+        }
+        Ok(ok)
     }
 
     /// Both rails as the firmware reports them and as the host reads the regulators. True when

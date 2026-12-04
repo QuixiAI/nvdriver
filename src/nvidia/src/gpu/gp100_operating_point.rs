@@ -38,6 +38,18 @@
 //! (`first_point_uv`), never zero, never below its floor; every clock exactly
 //! `FIRST_POINT_KHZ`, never above `CLOCK_CEILING_KHZ`; every counter non-zero, not above the
 //! ceiling, and near the clock it is about to be given (`counter_fits`).
+//!
+//! Step 3.5 (report 18i/18j), from step 9 as well:
+//! - 3.5a (step 13, `SubStep::Watch`): b with a read-only clock-area snapshot (`CLOCK_SNAPSHOT`,
+//!   only the registers stock's host reads around its own first point) before #128, right after
+//!   the point and after a 4 s watch that samples the 0x1000 and 0x8000 counters every 100 ms;
+//! - 3.5c (step 14, `SubStep::Second`): 3.5a, then stock's own point with 0x1000 at 1037000
+//!   (`SECOND_POINT_KHZ`) at the read-back voltages in ascending order, watched the same way,
+//!   then back to `FIRST_POINT_KHZ` in descending order, watched the same way.
+//!
+//! Every 3.5 point targets exactly the read-back (floors = targets), its clocks exactly the
+//! constant of that point, its targets at or above the voltage stock used with those clocks on
+//! that card (`first_point_uv`, `second_point_uv`). The counters are information only.
 
 use super::gp100_guard;
 
@@ -93,11 +105,50 @@ pub fn first_point_uv(domain: u16, bus: u8, device: u8, function: u8) -> [u32; R
     }
 }
 
-/// The counter of domain `index` fits the clock the point gives it: 0x1000 at or below 1.001
-/// times the clock (it may be far below, the GPC clock our bring-up leaves), the others within
-/// 0.1 % of it on either side.
+/// Stock's own point with the GPC at 1037000 (`DOMAINS` order), the lowest 0x1000 above the
+/// first point that stock sent on both cards, with the other three domains at the first point:
+/// card 0a start 3 #232..#234, card 09 start 2 #183..#185 and start 3 #210..#212 (report 18j).
+pub const SECOND_POINT_KHZ: [u32; 4] = [1_037_000, 1_544_000, 1_544_000, 1_670_000];
+
+/// The rail voltages stock set with `SECOND_POINT_KHZ` on the card at this PCI address, rail 0
+/// then rail 1, µV: card 0a 681.25 / 681.25 mV (one point), card 09 712.5 / 718.75 mV (both of
+/// its two points). Any other address gets card 09's pair, the higher on both rails.
+pub fn second_point_uv(domain: u16, bus: u8, device: u8, function: u8) -> [u32; RAILS] {
+    match (domain, bus, device, function) {
+        (0, 0x0a, 0, 0) => [681_250, 681_250],
+        (0, 0x09, 0, 0) => [712_500, 718_750],
+        _ => [712_500, 718_750],
+    }
+}
+
+/// Which constant clocks a point carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clocks {
+    /// `FIRST_POINT_KHZ`.
+    First,
+    /// `SECOND_POINT_KHZ` (step 14 only).
+    Second,
+}
+
+impl Clocks {
+    pub const fn khz(self) -> [u32; 4] {
+        match self {
+            Self::First => FIRST_POINT_KHZ,
+            Self::Second => SECOND_POINT_KHZ,
+        }
+    }
+}
+
+/// The counter of domain `index` fits the clock the first point gives it (`counter_fits_clock`).
 pub fn counter_fits(index: usize, counter: u32) -> bool {
-    let clock = u64::from(FIRST_POINT_KHZ[index]);
+    counter_fits_clock(index, counter, FIRST_POINT_KHZ[index])
+}
+
+/// The counter of domain `index` fits `clock`: 0x1000 at or below 1.001 times the clock (it may
+/// be far below, the GPC clock our bring-up leaves), the others within 0.1 % of it on either
+/// side.
+pub fn counter_fits_clock(index: usize, counter: u32, clock: u32) -> bool {
+    let clock = u64::from(clock);
     let counter = u64::from(counter);
     if index == 0 {
         counter * 1000 <= clock * 1001
@@ -156,6 +207,8 @@ pub struct Limits {
     pub reported_khz: [u32; 4],
     /// Stock's first-point voltage per rail on this card (`first_point_uv`), µV.
     pub minimum_uv: [u32; RAILS],
+    /// Stock's voltage per rail with `SECOND_POINT_KHZ` on this card (`second_point_uv`), µV.
+    pub second_minimum_uv: [u32; RAILS],
 }
 
 /// Why `check` refuses a point (note value: reason << 8 | rail or domain index).
@@ -176,12 +229,15 @@ pub enum Refusal {
     // 7 (a clock not equal to the counter) is retired with the constant clocks.
     /// A clock or a counter above `CLOCK_CEILING_KHZ`.
     AboveCeiling = 8,
-    /// A clock not equal to `FIRST_POINT_KHZ`.
+    /// A clock not equal to the constant of its point (`FIRST_POINT_KHZ`, or in step 14's
+    /// second point `SECOND_POINT_KHZ`).
     ClockNotFirstPoint = 9,
     /// A counter that does not fit its clock (`counter_fits`).
     CounterOff = 10,
-    /// A target below stock's first-point voltage on this card.
+    /// A target below the voltage stock used with this point's clocks on this card.
     BelowFirstPoint = 11,
+    /// Step 3.5: a target or floor not exactly the read-back.
+    NotReadback = 12,
 }
 
 /// A refusal and the rail (0, 1) or domain (0..3, `DOMAINS` order) it concerns.
@@ -197,9 +253,24 @@ impl Refused {
     }
 }
 
-/// The hard limits of step 3.4. Every voltage request goes through this first; a point that
-/// fails is not sent and the step ends.
+/// The hard limits of step 3.4 (`check_point` with the first-point clocks, one step allowed).
 pub fn check(point: &Point, limits: &Limits) -> Result<(), Refused> {
+    check_point(point, limits, Clocks::First, false)
+}
+
+/// The hard limits of steps 3.4 and 3.5. Every voltage request goes through this first; a point
+/// that fails is not sent and the step ends. `exact` (3.5): every target and floor equals the
+/// read-back.
+pub fn check_point(
+    point: &Point,
+    limits: &Limits,
+    clocks: Clocks,
+    exact: bool,
+) -> Result<(), Refused> {
+    let (allowed, minimum) = match clocks {
+        Clocks::First => (FIRST_POINT_KHZ, limits.minimum_uv),
+        Clocks::Second => (SECOND_POINT_KHZ, limits.second_minimum_uv),
+    };
     for (index, (rail, (&readback, &cap))) in point
         .rails
         .iter()
@@ -227,8 +298,11 @@ pub fn check(point: &Point, limits: &Limits) -> Result<(), Refused> {
         if rail.floor_uv > rail.target_uv {
             return refuse(Refusal::FloorAboveTarget);
         }
-        if rail.target_uv < limits.minimum_uv[index] {
+        if rail.target_uv < minimum[index] {
             return refuse(Refusal::BelowFirstPoint);
+        }
+        if exact && (rail.target_uv != readback || rail.floor_uv != readback) {
+            return refuse(Refusal::NotReadback);
         }
     }
     for (index, (&clock, &reported)) in point.clocks.iter().zip(&limits.reported_khz).enumerate() {
@@ -244,10 +318,10 @@ pub fn check(point: &Point, limits: &Limits) -> Result<(), Refused> {
         if clock > CLOCK_CEILING_KHZ[index] || reported > CLOCK_CEILING_KHZ[index] {
             return refuse(Refusal::AboveCeiling);
         }
-        if clock != FIRST_POINT_KHZ[index] {
+        if clock != allowed[index] {
             return refuse(Refusal::ClockNotFirstPoint);
         }
-        if !counter_fits(index, reported) {
+        if !counter_fits_clock(index, reported, allowed[index]) {
             return refuse(Refusal::CounterOff);
         }
     }
@@ -266,8 +340,13 @@ pub fn window_caps(vid_floor: u32, pwm_cap: u32, pwm_period: u32) -> [u32; RAILS
 /// The point at the read-back voltages (target = floor) and stock's first-point clocks, with
 /// both targets `raise_uv` higher (floors unchanged).
 pub fn point_at(limits: &Limits, raise_uv: u32) -> Point {
+    point_with(limits, raise_uv, Clocks::First)
+}
+
+/// `point_at` with the clocks of `clocks`.
+pub fn point_with(limits: &Limits, raise_uv: u32, clocks: Clocks) -> Point {
     let mut point = Point {
-        clocks: FIRST_POINT_KHZ,
+        clocks: clocks.khz(),
         ..Point::default()
     };
     for (rail, &readback) in point.rails.iter_mut().zip(&limits.readback_uv) {
@@ -383,12 +462,16 @@ pub fn rail_uv(reply: &[u8]) -> u32 {
     word(reply, 0x10)
 }
 
-/// Step 3.4's sub-steps (`gp100_pmu_step` 10, 11, 12).
+/// Step 3.4's sub-steps (`gp100_pmu_step` 10, 11, 12) and step 3.5's (13, 14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubStep {
     A = 1,
     B = 2,
     C = 3,
+    /// 3.5a: b with the clock-area snapshots and the 4 s watch.
+    Watch = 4,
+    /// 3.5c: 3.5a, then `SECOND_POINT_KHZ` and back.
+    Second = 5,
 }
 
 impl SubStep {
@@ -397,27 +480,35 @@ impl SubStep {
             1 => Some(Self::A),
             2 => Some(Self::B),
             3 => Some(Self::C),
+            4 => Some(Self::Watch),
+            5 => Some(Self::Second),
             _ => None,
         }
     }
 
     /// The actions in order.
     pub fn actions(self) -> &'static [Action] {
-        let end = match self {
-            Self::A => 4,
-            Self::B => 8,
-            Self::C => 16,
-        };
-        &PLAN[..end]
+        match self {
+            Self::A => &PLAN[..4],
+            Self::B => &PLAN[..8],
+            Self::C => &PLAN,
+            Self::Watch => &WATCH_PLAN[..10],
+            Self::Second => &WATCH_PLAN,
+        }
     }
 
     /// PWM duty steps the guard allows above the snapshot (the GPIO-VID side follows the
     /// `gp100_pmu_vid_floor` parameter, see report 18f).
     pub const fn duty_rise(self) -> u32 {
         match self {
-            Self::A | Self::B => 0,
+            Self::A | Self::B | Self::Watch | Self::Second => 0,
             Self::C => 1,
         }
+    }
+
+    /// Step 3.5: every target and floor exactly the read-back (`check_point`'s `exact`).
+    pub const fn exact(self) -> bool {
+        matches!(self, Self::Watch | Self::Second)
     }
 }
 
@@ -430,13 +521,22 @@ pub enum Action {
     Rails,
     /// CLK_LOAD feature 3 action 0.
     ControllersOff,
-    /// The triplet: `raise_uv` above the read-back, in `direction` order.
-    Point { raise_uv: u32, direction: Direction },
+    /// The triplet: `raise_uv` above the read-back, the constant `clocks`, in `direction` order.
+    Point {
+        raise_uv: u32,
+        direction: Direction,
+        clocks: Clocks,
+    },
     /// `DWELL_MS` with the guard checked every pass, nothing sent.
     Dwell,
     /// One sample of each `RESAMPLED` counter, noted only (a status other than 0 still ends the
     /// sub-step).
     Resample,
+    /// The `CLOCK_SNAPSHOT` registers, one 32-bit read each, noted only.
+    Snapshot,
+    /// `WATCH_MS` sampling each `RESAMPLED` counter every `WATCH_GAP_MS` (guard checked on every
+    /// pass); noted only (a status other than 0 still ends the sub-step).
+    Watch,
 }
 
 /// The counters sampled again after each point's dwell.
@@ -450,34 +550,121 @@ pub const SAMPLE_GAP_MS: u32 = 100;
 /// The watch after a point: the firmware's own steps came 100 to 282 ms after an action 2 in
 /// the recording.
 pub const DWELL_MS: u32 = 400;
+/// Step 3.5's watch: the counter updates about once a second (report 18i), so 4 s covers at
+/// least three updates after the point.
+pub const WATCH_MS: u32 = 4000;
+pub const WATCH_GAP_MS: u32 = 100;
+const _: () = assert!(WATCH_MS >= 4000 && WATCH_GAP_MS == SAMPLE_GAP_MS);
+
+const fn up(raise_uv: u32) -> Action {
+    Action::Point {
+        raise_uv,
+        direction: Direction::Up,
+        clocks: Clocks::First,
+    }
+}
 
 const PLAN: [Action; 16] = [
     Action::Sample,
     Action::Rails,
     Action::ControllersOff,
     Action::Rails,
-    Action::Point {
-        raise_uv: 0,
-        direction: Direction::Up,
-    },
+    up(0),
     Action::Dwell,
     Action::Resample,
     Action::Rails,
-    Action::Point {
-        raise_uv: STEP_UV,
-        direction: Direction::Up,
-    },
+    up(STEP_UV),
     Action::Dwell,
     Action::Resample,
     Action::Rails,
     Action::Point {
         raise_uv: 0,
         direction: Direction::Down,
+        clocks: Clocks::First,
     },
     Action::Dwell,
     Action::Resample,
     Action::Rails,
 ];
+
+const WATCH_PLAN: [Action; 20] = [
+    Action::Sample,
+    Action::Rails,
+    Action::Snapshot,
+    Action::ControllersOff,
+    Action::Rails,
+    up(0),
+    Action::Snapshot,
+    Action::Watch,
+    Action::Snapshot,
+    Action::Rails,
+    Action::Point {
+        raise_uv: 0,
+        direction: Direction::Up,
+        clocks: Clocks::Second,
+    },
+    Action::Snapshot,
+    Action::Watch,
+    Action::Snapshot,
+    Action::Rails,
+    Action::Point {
+        raise_uv: 0,
+        direction: Direction::Down,
+        clocks: Clocks::First,
+    },
+    Action::Snapshot,
+    Action::Watch,
+    Action::Snapshot,
+    Action::Rails,
+];
+
+/// The clock-area registers step 3.5 reads, in the order stock's host reads them in its first
+/// point (both cards, every start: 0x132810 .. 0x13713c between #129 and #131, 0x137f2c,
+/// 0x137180 and 0x137270 right after #131), then 0x137198 and 0x1373a0, which stock's host
+/// polls thousands of times while the RTOS runs (0x137198 2418 times, 0x1373a0 814 times on 0a).
+/// Each with the value stock read (the same on both cards, except 0x1371d0/d4/d8: card 0a read
+/// 0x87100002 / 0x87100000 / 0x87100000 and wrote 0x87100202 before #131; card 09 read
+/// 0x87100202, the value given here). Nothing else is read; nothing is written.
+pub const CLOCK_SNAPSHOT: [(u32, u32); 22] = [
+    (0x13_2810, 9),
+    (0x13_7050, 9),
+    (0x13_7030, 9),
+    (0x13_70f0, 9),
+    (0x13_2844, 1),
+    (0x13_7120, 3),
+    (0x13_7160, 0),
+    (0x13_71d0, 0x8710_0202),
+    (0x13_7100, 6),
+    (0x13_7128, 3),
+    (0x13_7168, 0),
+    (0x13_71d8, 0x8710_0202),
+    (0x13_7124, 3),
+    (0x13_7164, 0),
+    (0x13_71d4, 0x8710_0202),
+    (0x13_717c, 0x4300_0103),
+    (0x13_713c, 3),
+    (0x13_7f2c, 0x3_0000),
+    (0x13_7180, 0x2000_0003),
+    (0x13_7270, 0x8710_0006),
+    (0x13_7198, 0x0800_0003),
+    (0x13_73a0, 0xa),
+];
+
+/// Bit n set when snapshot value n differs from stock's (`CLOCK_SNAPSHOT`).
+pub fn snapshot_mismatch(values: &[u32; CLOCK_SNAPSHOT.len()]) -> u32 {
+    values
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, &value)| mask | snapshot_bit(index, value))
+}
+
+/// `snapshot_mismatch`'s bit for value `index` alone (0 when it equals stock's).
+pub fn snapshot_bit(index: usize, value: u32) -> u32 {
+    match CLOCK_SNAPSHOT.get(index) {
+        Some(&(_, stock)) if stock == value => 0,
+        _ => 1 << index,
+    }
+}
 
 /// The firmware requests of a point, in order: (unit, function) and the stock index noted.
 pub const fn triplet(direction: Direction) -> [(u8, u8, u16); 3] {
@@ -524,6 +711,7 @@ mod tests {
             // Sub-step a on card 0a.
             reported_khz: [499_573, 1_544_062, 1_544_062, 1_670_624],
             minimum_uv: first_point_uv(0, 0x0a, 0, 0),
+            second_minimum_uv: second_point_uv(0, 0x0a, 0, 0),
         }
     }
 
@@ -647,6 +835,7 @@ mod tests {
             cap_uv: window_caps(76, 69, 160),
             reported_khz: [480_527, 1_544_062, 1_544_062, 1_670_624],
             minimum_uv: first_point_uv(0, 0x09, 0, 0),
+            second_minimum_uv: second_point_uv(0, 0x09, 0, 0),
         };
         assert_eq!(check(&point_at(&card09, 0), &card09), Ok(()));
         assert_eq!(check(&point_at(&card09, STEP_UV), &card09), Ok(()));
@@ -830,6 +1019,7 @@ mod tests {
                 Action::Point {
                     raise_uv,
                     direction,
+                    ..
                 } => Some((raise_uv, direction)),
                 _ => None,
             })
@@ -864,5 +1054,266 @@ mod tests {
         assert_eq!(expected_rails(SubStep::C, 11, readback), [693_750, 700_000]);
         assert_eq!(expected_rails(SubStep::C, 15, readback), readback);
         assert_eq!((a.len(), b.len(), c.len()), (4, 8, 16));
+    }
+
+    /// A 216-byte point of the given rails (target = floor) and clocks.
+    fn stock_at(rails: [u32; RAILS], clocks: [u32; 4]) -> Point {
+        Point {
+            rails: rails.map(|uv| Rail {
+                target_uv: uv,
+                floor_uv: uv,
+            }),
+            clocks,
+        }
+    }
+
+    #[test]
+    fn second_point_requests_match_stock() {
+        let mut out = [0u8; 0x214];
+        // Card 0a start 3 #232..#234 (681.25 / 681.25 mV).
+        let point = stock_at([681_250, 681_250], SECOND_POINT_KHZ);
+        volt_request(&point, VOLT_SANITY, &mut out).unwrap();
+        assert_eq!(body(&out[..POINT_BYTES]), 0x8174_857b);
+        clock_request(&point, Direction::Up, &mut out).unwrap();
+        assert_eq!(body(&out[..POINT_BYTES]), 0xb1ee_efb8);
+        volt_request(&point, VOLT_SET, &mut out).unwrap();
+        assert_eq!(body(&out[..POINT_BYTES]), 0x8174_857b);
+        // Card 09 start 2 #183..#185 and start 3 #210..#212 (712.5 / 718.75 mV).
+        let point = stock_at([712_500, 718_750], SECOND_POINT_KHZ);
+        volt_request(&point, VOLT_SET, &mut out).unwrap();
+        assert_eq!(body(&out[..POINT_BYTES]), 0x74e2_4bfa);
+        clock_request(&point, Direction::Up, &mut out).unwrap();
+        assert_eq!(body(&out[..POINT_BYTES]), 0x0c15_8392);
+        // Our builder at the read-backs: the stock layout with only the voltages changed.
+        let ours = point_with(&limits_0a(), 0, Clocks::Second);
+        assert_eq!(ours, stock_at([687_500, 693_750], SECOND_POINT_KHZ));
+        clock_request(&ours, Direction::Up, &mut out).unwrap();
+        assert_eq!(word(&out, 0x18), 1_037_000);
+        assert_eq!(word(&out, 0xac), 687_500);
+        assert_eq!(word(&out, 0xc8), 693_750);
+    }
+
+    #[test]
+    fn step_3_5_limits() {
+        let limits = limits_0a();
+        let code =
+            |point: &Point, clocks| check_point(point, &limits, clocks, true).map_err(|r| r.code());
+        // Both 3.5 points at the read-backs pass.
+        assert_eq!(
+            code(&point_with(&limits, 0, Clocks::First), Clocks::First),
+            Ok(())
+        );
+        assert_eq!(
+            code(&point_with(&limits, 0, Clocks::Second), Clocks::Second),
+            Ok(())
+        );
+        // Exact read-back: one µV either side of target or floor refuses (0xc00 | rail).
+        for rail in 0..RAILS {
+            let mut point = point_with(&limits, 0, Clocks::Second);
+            point.rails[rail].target_uv -= 1;
+            point.rails[rail].floor_uv -= 1;
+            assert_eq!(code(&point, Clocks::Second), Err(0xc00 | rail as u32));
+            let mut point = point_with(&limits, 0, Clocks::Second);
+            point.rails[rail].floor_uv -= 1;
+            assert_eq!(code(&point, Clocks::Second), Err(0xc00 | rail as u32));
+        }
+        // A raised point is refused in 3.5 (above the window first if the window is tight).
+        let wide = Limits {
+            cap_uv: [1_000_000, 1_000_000],
+            ..limits
+        };
+        assert_eq!(
+            check_point(
+                &point_with(&wide, STEP_UV, Clocks::Second),
+                &wide,
+                Clocks::Second,
+                true
+            )
+            .map_err(|r| r.code()),
+            Err(0xc00)
+        );
+        // Each clock exactly its point's constant: one kHz either side refuses, and each
+        // point's clocks under the other's rule refuse at 0x1000.
+        for index in 0..4 {
+            for delta in [1i64, -1] {
+                let mut point = point_with(&limits, 0, Clocks::Second);
+                point.clocks[index] = (i64::from(point.clocks[index]) + delta) as u32;
+                assert_eq!(code(&point, Clocks::Second), Err(0x900 | index as u32));
+            }
+        }
+        assert_eq!(
+            code(&point_with(&limits, 0, Clocks::Second), Clocks::First),
+            Err(0x900)
+        );
+        assert_eq!(
+            code(&point_with(&limits, 0, Clocks::First), Clocks::Second),
+            Err(0x900)
+        );
+        // 0x1000's counter may be at most 1037000 x 1.001 before the second point.
+        let mut high = limits;
+        high.reported_khz[0] = 1_038_037;
+        assert_eq!(
+            check_point(
+                &point_with(&high, 0, Clocks::Second),
+                &high,
+                Clocks::Second,
+                true
+            ),
+            Ok(())
+        );
+        high.reported_khz[0] += 1;
+        assert_eq!(
+            check_point(
+                &point_with(&high, 0, Clocks::Second),
+                &high,
+                Clocks::Second,
+                true
+            )
+            .map_err(|r| r.code()),
+            Err(0xa00)
+        );
+        // Stock's voltage with the second point's clocks per card, at or above it only.
+        assert_eq!(second_point_uv(0, 0x0a, 0, 0), [681_250, 681_250]);
+        assert_eq!(second_point_uv(0, 0x09, 0, 0), [712_500, 718_750]);
+        assert_eq!(second_point_uv(0, 0x41, 0, 0), [712_500, 718_750]);
+        for rail in 0..RAILS {
+            let mut at = wide;
+            at.readback_uv[rail] = at.second_minimum_uv[rail].max(at.minimum_uv[rail]);
+            assert_eq!(
+                check_point(
+                    &point_with(&at, 0, Clocks::Second),
+                    &at,
+                    Clocks::Second,
+                    true
+                ),
+                Ok(())
+            );
+            at.readback_uv[rail] = at.second_minimum_uv[rail] - 1;
+            assert_eq!(
+                check_point(
+                    &point_with(&at, 0, Clocks::Second),
+                    &at,
+                    Clocks::Second,
+                    true
+                )
+                .map_err(|r| r.code()),
+                Err(0xb00 | rail as u32)
+            );
+        }
+        // Card 0a's read-backs on an unknown address are refused (card 09's pair is higher).
+        let unknown = Limits {
+            second_minimum_uv: second_point_uv(0, 0x41, 0, 0),
+            ..limits
+        };
+        assert_eq!(
+            check_point(
+                &point_with(&unknown, 0, Clocks::Second),
+                &unknown,
+                Clocks::Second,
+                true
+            )
+            .map_err(|r| r.code()),
+            Err(0xb00)
+        );
+        // Ceilings unchanged.
+        assert!(SECOND_POINT_KHZ
+            .iter()
+            .zip(&CLOCK_CEILING_KHZ)
+            .all(|(clock, ceiling)| clock < ceiling));
+        // 3.4's rule is unchanged: one step allowed there.
+        assert_eq!(check(&point_at(&wide, STEP_UV), &wide), Ok(()));
+    }
+
+    #[test]
+    fn step_3_5_plans() {
+        let b = SubStep::B.actions();
+        let watch = SubStep::Watch.actions();
+        let second = SubStep::Second.actions();
+        assert_eq!((watch.len(), second.len()), (10, 20));
+        assert_eq!(&second[..watch.len()], watch);
+        assert!(SubStep::Watch.exact() && SubStep::Second.exact() && !SubStep::C.exact());
+        assert_eq!(
+            (SubStep::Watch.duty_rise(), SubStep::Second.duty_rise()),
+            (0, 0)
+        );
+        assert_eq!(SubStep::from_u8(4), Some(SubStep::Watch));
+        assert_eq!(SubStep::from_u8(5), Some(SubStep::Second));
+        assert_eq!(SubStep::from_u8(6), None);
+        // 3.5a is b with the snapshots and the watch: b's actions without Dwell and Resample.
+        let skeleton: std::vec::Vec<_> = watch
+            .iter()
+            .filter(|action| !matches!(action, Action::Snapshot | Action::Watch))
+            .copied()
+            .collect();
+        let b_skeleton: std::vec::Vec<_> = b
+            .iter()
+            .filter(|action| !matches!(action, Action::Dwell | Action::Resample))
+            .copied()
+            .collect();
+        assert_eq!(skeleton, b_skeleton);
+        // The snapshot before #128, and after every point: snapshot, watch, snapshot, rails.
+        assert_eq!(watch[2], Action::Snapshot);
+        assert_eq!(watch[3], Action::ControllersOff);
+        let points: std::vec::Vec<_> = second
+            .iter()
+            .enumerate()
+            .filter_map(|(index, action)| match *action {
+                Action::Point {
+                    raise_uv,
+                    direction,
+                    clocks,
+                } => Some((index, raise_uv, direction, clocks)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            points,
+            [
+                (5, 0, Direction::Up, Clocks::First),
+                (10, 0, Direction::Up, Clocks::Second),
+                (15, 0, Direction::Down, Clocks::First)
+            ]
+        );
+        for &(index, ..) in &points {
+            assert_eq!(
+                second[index + 1..index + 5],
+                [
+                    Action::Snapshot,
+                    Action::Watch,
+                    Action::Snapshot,
+                    Action::Rails
+                ]
+            );
+        }
+        // No raise anywhere, so every read-back must equal the step 9 read-back.
+        let readback = [687_500, 693_750];
+        for index in 0..second.len() {
+            assert_eq!(expected_rails(SubStep::Second, index, readback), readback);
+        }
+    }
+
+    #[test]
+    fn snapshot_reads_only_stock_registers() {
+        let addresses: std::vec::Vec<u32> = CLOCK_SNAPSHOT.iter().map(|&(a, _)| a).collect();
+        // The clock area only, 32-bit aligned, each once, nothing in 0x9a02f0..0x9a0318.
+        for (index, &address) in addresses.iter().enumerate() {
+            assert!((0x13_2000..0x13_8000).contains(&address));
+            assert_eq!(address % 4, 0);
+            assert!(!(0x9a_02f0..=0x9a_0318).contains(&address));
+            assert!(!addresses[..index].contains(&address));
+        }
+        // Not GP107's NAFLL registers, which stock's host never reads on GP100.
+        for nafll in [
+            0x1e_0200, 0x1e_0258, 0x1e_0600, 0x1e_0658, 0x13_6400, 0x13_6458, 0x13_6e00,
+        ] {
+            assert!(!addresses.contains(&nafll));
+        }
+        let mut values = CLOCK_SNAPSHOT.map(|(_, stock)| stock);
+        assert_eq!(snapshot_mismatch(&values), 0);
+        // Card 0a's LDIVs as read before stock's own write.
+        values[7] = 0x8710_0002;
+        values[11] = 0x8710_0000;
+        values[14] = 0x8710_0000;
+        assert_eq!(snapshot_mismatch(&values), 1 << 7 | 1 << 11 | 1 << 14);
     }
 }
