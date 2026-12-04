@@ -149,6 +149,7 @@ pub mod pmu_fbq;
 pub mod pmu_init;
 pub mod pmu_init_graph;
 pub mod pmu_init_groups;
+pub mod pmu_init_tail;
 pub mod pmu_irq;
 pub mod pmu_irq_service;
 pub mod pmu_level;

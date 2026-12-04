@@ -49,6 +49,8 @@ pub const FUNC_CLK_0A: u8 = 0x0a;
 pub const RPC_SIZE_THERM_BYTE: usize = 0x14;
 /// THERM func 6 carries two copies of a u32 at `+0x14`/`+0x18`.
 pub const RPC_SIZE_THERM_6: usize = 0x1c;
+/// THERM func 3: the trace's `#23`, `+0x10..0x12 = 6c 18 04`.
+pub const RPC_SIZE_THERM_3: usize = 0x14;
 /// CLK func 0xa.
 pub const RPC_SIZE_CLK_0A: usize = 0x20;
 
@@ -101,6 +103,73 @@ pub fn init_clk_0a_rpc(rpc: &mut [u8; RPC_SIZE_CLK_0A], domain: u8) {
     rpc[2] = FUNC_CLK_0A;
     rpc[0x10] = domain;
 }
+
+/// THERM func 3 (`#23` in the stock trace): three payload bytes at
+/// `+0x10..+0x12` = `6c 18 04`.
+pub fn init_therm_3_rpc(rpc: &mut [u8]) {
+    if rpc.len() < RPC_SIZE_THERM_3 {
+        return;
+    }
+    let zero = core::hint::black_box(0u8);
+    for byte in &mut rpc[..RPC_SIZE_THERM_3] {
+        *byte = core::hint::black_box(zero);
+    }
+    rpc[1] = UNIT_THERM;
+    rpc[2] = 3;
+    rpc[0x10] = 0x6c;
+    rpc[0x11] = 0x18;
+    rpc[0x12] = 0x04;
+}
+
+/// One CLK (`unit 0x0d`) primary SET group. Copy-outs are not part of the
+/// SET path; the stock capture resolves them separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClkGroup {
+    pub class: u8,
+    pub surface: u32,
+    pub region: u32,
+    pub slots: u16,
+}
+
+/// The six stock CLK primary groups in INIT order (`therm-clock-init.md`).
+pub const CLK_CLASSES: [ClkGroup; 6] = [
+    ClkGroup {
+        class: 1,
+        surface: 0x79d30,
+        region: 0x3270,
+        slots: 0x190,
+    },
+    ClkGroup {
+        class: 2,
+        surface: 0x7f3f0,
+        region: 0xaf80,
+        slots: 0xb0,
+    },
+    ClkGroup {
+        class: 3,
+        surface: 0x79500,
+        region: 0x830,
+        slots: 0x40,
+    },
+    ClkGroup {
+        class: 4,
+        surface: 0x7ebc0,
+        region: 0x830,
+        slots: 0x40,
+    },
+    ClkGroup {
+        class: 5,
+        surface: 0x8a370,
+        region: 0x20220,
+        slots: 0x20,
+    },
+    ClkGroup {
+        class: 6,
+        surface: 0x7cfa0,
+        region: 0x1c20,
+        slots: 0xe0,
+    },
+];
 
 /// One THERM (`unit 0x14`) class registration: the primary SET surface and
 /// its copy-out, from the 580.178.04 constructors.
@@ -349,5 +418,40 @@ mod tests {
         assert!(!deps_satisfied(copy_plain, completed));
         completed |= cmd_bit(CMD_THERM_CLASS25_COPY);
         assert!(deps_satisfied(copy_plain, completed));
+    }
+
+    #[test]
+    fn therm_func_three_matches_the_trace() {
+        let mut rpc = [0xa5u8; RPC_SIZE_THERM_3];
+        init_therm_3_rpc(&mut rpc);
+        assert_eq!(rpc[0], 0);
+        assert_eq!(rpc[1], UNIT_THERM);
+        assert_eq!(rpc[2], 3);
+        assert_eq!(&rpc[0x10..0x13], &[0x6c, 0x18, 0x04]);
+        for (index, &byte) in rpc.iter().enumerate() {
+            if !matches!(index, 1 | 2 | 0x10..=0x12) {
+                assert_eq!(byte, 0, "unexpected byte at {index:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn clk_classes_match_the_registrations() {
+        assert_eq!(CLK_CLASSES.map(|g| g.class), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(CLK_CLASSES[0].surface, 0x79d30);
+        assert_eq!(CLK_CLASSES[0].region, 0x3270);
+        assert_eq!(CLK_CLASSES[0].slots, 0x190);
+        assert_eq!(CLK_CLASSES[1].surface, 0x7f3f0);
+        assert_eq!(CLK_CLASSES[1].region, 0xaf80);
+        assert_eq!(CLK_CLASSES[2].surface, 0x79500);
+        assert_eq!(CLK_CLASSES[3].surface, 0x7ebc0);
+        assert_eq!(CLK_CLASSES[4].surface, 0x8a370);
+        assert_eq!(CLK_CLASSES[4].region, 0x20220);
+        assert_eq!(CLK_CLASSES[5].surface, 0x7cfa0);
+        assert_eq!(CLK_CLASSES[5].region, 0x1c20);
+        for group in &CLK_CLASSES {
+            assert_eq!(group.surface & 0xf, 0, "surface alignment");
+            assert_eq!(group.region & 0xf, 0, "region alignment");
+        }
     }
 }
