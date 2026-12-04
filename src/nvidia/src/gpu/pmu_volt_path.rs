@@ -151,41 +151,47 @@ pub fn build_step(
     clk_entries: &[pmu_therm_clk::Clk0bEntry],
     out: &mut [u8; MAX_CHANGE_RPC],
 ) -> Option<usize> {
-    let zero = core::hint::black_box(0u8);
-    for byte in out.iter_mut() {
-        *byte = core::hint::black_box(zero);
-    }
     match step {
         ChangeStep::ClkOff => {
-            let mut rpc = [0u8; pmu_therm_clk::RPC_SIZE_CLK_0A];
-            pmu_therm_clk::init_clk_0a_off_rpc(&mut rpc);
-            out[..rpc.len()].copy_from_slice(&rpc);
+            let rpc: &mut [u8; pmu_therm_clk::RPC_SIZE_CLK_0A] = (&mut out
+                [..pmu_therm_clk::RPC_SIZE_CLK_0A])
+                .try_into()
+                .ok()?;
+            pmu_therm_clk::init_clk_0a_off_rpc(rpc);
             Some(rpc.len())
         }
         ChangeStep::VoltSanity => {
-            let mut rpc = [0u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SANITY_CHECK];
-            crate::gpu::pmu_volt::init_volt_sanity_rpc_floor(
-                &mut rpc, client_id, target_uv, floor_uv,
-            );
-            out[..rpc.len()].copy_from_slice(&rpc);
+            let rpc: &mut [u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SANITY_CHECK] = (&mut out
+                [..crate::gpu::pmu_volt::RPC_SIZE_VOLT_SANITY_CHECK])
+                .try_into()
+                .ok()?;
+            crate::gpu::pmu_volt::init_volt_sanity_rpc_floor(rpc, client_id, target_uv, floor_uv);
             Some(rpc.len())
         }
         ChangeStep::ClkDomains => {
-            let mut rpc = [0u8; pmu_therm_clk::RPC_SIZE_CLK_0B];
-            pmu_therm_clk::init_clk_0b_rpc(&mut rpc, clk_entries)?;
-            out[..rpc.len()].copy_from_slice(&rpc);
+            let rpc: &mut [u8; pmu_therm_clk::RPC_SIZE_CLK_0B] = (&mut out
+                [..pmu_therm_clk::RPC_SIZE_CLK_0B])
+                .try_into()
+                .ok()?;
+            pmu_therm_clk::init_clk_0b_rpc_rail(rpc, clk_entries, target_uv, floor_uv)?;
             Some(rpc.len())
         }
         ChangeStep::VoltSet => {
-            let mut rpc = [0u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE];
-            crate::gpu::pmu_volt::init_volt_set_voltage_rpc(&mut rpc, client_id, 0, target_uv);
-            out[..rpc.len()].copy_from_slice(&rpc);
+            let rpc: &mut [u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE] = (&mut out
+                [..crate::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE])
+                .try_into()
+                .ok()?;
+            crate::gpu::pmu_volt::init_volt_set_voltage_rpc_floor(
+                rpc, client_id, 0, target_uv, floor_uv,
+            );
             Some(rpc.len())
         }
         ChangeStep::ClkOn => {
-            let mut rpc = [0u8; pmu_therm_clk::RPC_SIZE_CLK_0A];
-            pmu_therm_clk::init_clk_0a_on_rpc(&mut rpc);
-            out[..rpc.len()].copy_from_slice(&rpc);
+            let rpc: &mut [u8; pmu_therm_clk::RPC_SIZE_CLK_0A] = (&mut out
+                [..pmu_therm_clk::RPC_SIZE_CLK_0A])
+                .try_into()
+                .ok()?;
+            pmu_therm_clk::init_clk_0a_on_rpc(rpc);
             Some(rpc.len())
         }
     }
@@ -358,6 +364,69 @@ mod tests {
             &mut buf
         )
         .is_none());
+    }
+
+    #[test]
+    fn change_requests_carry_the_live_floor_and_clk_tail() {
+        let entries = [
+            pmu_therm_clk::Clk0bEntry {
+                a: 1,
+                b: 1_237_000,
+                c: 0,
+            },
+            pmu_therm_clk::Clk0bEntry {
+                a: 2,
+                b: 1_125_000,
+                c: 0,
+            },
+            pmu_therm_clk::Clk0bEntry {
+                a: 4,
+                b: 1_102_000,
+                c: 0,
+            },
+            pmu_therm_clk::Clk0bEntry {
+                a: 0x0010_0000,
+                b: 1_065_000,
+                c: 0,
+            },
+        ];
+        let mut buf = [0u8; MAX_CHANGE_RPC];
+        let set_len =
+            build_step(ChangeStep::VoltSet, 1, 737_500, 693_750, &entries, &mut buf).unwrap();
+        assert_eq!(set_len, 0xd8);
+        assert_eq!(
+            u32::from_le_bytes(buf[0x1c..0x20].try_into().unwrap()),
+            737_500
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[0x20..0x24].try_into().unwrap()),
+            693_750
+        );
+        for index in 1..8 {
+            let at = 0x18 + index * 0x18;
+            assert_eq!(
+                u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()),
+                0xffff_ffff
+            );
+        }
+        let clk_len = build_step(
+            ChangeStep::ClkDomains,
+            1,
+            737_500,
+            693_750,
+            &entries,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(clk_len, 0xd8);
+        assert_eq!(
+            u32::from_le_bytes(buf[0xac..0xb0].try_into().unwrap()),
+            737_500
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[0xb0..0xb4].try_into().unwrap()),
+            693_750
+        );
     }
 
     #[test]

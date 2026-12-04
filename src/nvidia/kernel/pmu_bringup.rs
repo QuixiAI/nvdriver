@@ -102,6 +102,9 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
+    fn nv_rs_v100_volt_test_vector() -> bool;
+    fn nv_rs_v100_volt_live_vector() -> bool;
+    fn nv_rs_v100_volt_noop() -> bool;
     fn nv_rs_volt_groups() -> bool;
     fn nv_rs_volt_auto() -> bool;
     fn nv_rs_volt_init() -> bool;
@@ -4988,80 +4991,167 @@ fn runtime_pmu_volt_set_only(
     target_uv: u32,
     start_uv: u32,
 ) -> (bool, u32) {
+    use nv_rs_core::gpu::pmu_therm_clk;
+    use nv_rs_core::gpu::pmu_volt_path::{build_step, ChangeStep};
+
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
-    if target_uv <= pmu_volt::BOOT_VOLT_UV || !unsafe { nv_rs_volt_groups() } {
+    let test_vector = unsafe { nv_rs_v100_volt_test_vector() };
+    let noop = unsafe { nv_rs_v100_volt_noop() };
+    if target_uv < pmu_volt::BOOT_VOLT_UV
+        || (target_uv == pmu_volt::BOOT_VOLT_UV && !noop)
+        || !unsafe { nv_rs_volt_groups() }
+    {
         return (false, start_uv);
     }
-    // W2 (2026-12-04): a bare func-2 SET halted the PMU at PC15 0x2455c.
-    // Stock gates the SET with CLK 0x0a/0x0b; the 0x0b entry values are not
-    // sourced yet, so refuse the change instead of posting a bare SET.
-    let clk_entries: &[nv_rs_core::gpu::pmu_therm_clk::Clk0bEntry] = &[];
+
+    // Boot-time vector from the fresh-INIT capture: the four 555,000 kHz
+    // domains and the 718,750 uV rail pair. This is the no-op vector.
+    const BOOT_CLK_0B: [pmu_therm_clk::Clk0bEntry; 4] = [
+        pmu_therm_clk::Clk0bEntry {
+            a: 1,
+            b: 555_000,
+            c: 0,
+        },
+        pmu_therm_clk::Clk0bEntry {
+            a: 2,
+            b: 555_000,
+            c: 0,
+        },
+        pmu_therm_clk::Clk0bEntry {
+            a: 4,
+            b: 555_000,
+            c: 0,
+        },
+        pmu_therm_clk::Clk0bEntry {
+            a: 0x0010_0000,
+            b: 555_000,
+            c: 0,
+        },
+    ];
+    // Live late-calibration vector from the 2026-12-04 BAR3 capture.
+    const LIVE_CLK_0B: [pmu_therm_clk::Clk0bEntry; 4] = [
+        pmu_therm_clk::Clk0bEntry {
+            a: 1,
+            b: 1_237_000,
+            c: 0,
+        },
+        pmu_therm_clk::Clk0bEntry {
+            a: 2,
+            b: 1_125_000,
+            c: 0,
+        },
+        pmu_therm_clk::Clk0bEntry {
+            a: 4,
+            b: 1_102_000,
+            c: 0,
+        },
+        pmu_therm_clk::Clk0bEntry {
+            a: 0x0010_0000,
+            b: 1_065_000,
+            c: 0,
+        },
+    ];
+    let live_vector = unsafe { nv_rs_v100_volt_live_vector() };
+    let (clk_entries, floor_uv): (&[pmu_therm_clk::Clk0bEntry], u32) = if live_vector {
+        (&LIVE_CLK_0B, 693_750)
+    } else if test_vector {
+        (&BOOT_CLK_0B, 718_750)
+    } else {
+        (&[], start_uv)
+    };
     if clk_entries.is_empty() {
         unsafe {
-            nv_rs_cmd_step_log(
-                gpu_id,
-                u32::from(pmu_volt::UNIT_VOLT),
-                0,
-                0x63,
-                target_uv,
-            );
+            nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x63, target_uv);
         }
         return (false, start_uv);
     }
+
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
     let pwm_before = io.registers.read32(0x0002_0344).unwrap_or(0);
     let raw_period = io.registers.read32(0x0002_0340).unwrap_or(0xa0) & 0x0fff;
     let raw_period = if raw_period == 0 { 0xa0 } else { raw_period };
-
-    // #257: func 5 is the SET payload's sibling and precedes the *first*
-    // SET, so it carries the first ramp step (737,500 uV on this board),
-    // not the final target. A failure keeps SET closed.
     let first_uv = pmu_volt::next_volt_step_uv(start_uv, target_uv);
-    let sanity_st = if unsafe { nv_rs_volt_sanity() } {
+    // floor_uv is selected with the captured vector above.
+    let client = pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ;
+    let mut step_status = [0xffffu32; 5];
+
+    // Stock order for a raise: CLK 0x0a off, VOLT 5 sanity, CLK 0x0b, SET.
+    let first_steps = [
+        (ChangeStep::ClkOff, 0x60u32),
+        (ChangeStep::VoltSanity, 0x50),
+        (ChangeStep::ClkDomains, 0x61),
+        (ChangeStep::VoltSet, 0x62),
+    ];
+    for (index, (step, code)) in first_steps.iter().enumerate() {
         let rpc = field!(io, volt_rpc_buf);
-        pmu_volt::init_volt_sanity_rpc(rpc, pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, first_uv);
+        let Some(len) = build_step(*step, client, first_uv, floor_uv, clk_entries, rpc) else {
+            step_status[index] = 0xffff;
+            break;
+        };
         let st = match {
-            transport.execute(io, rpc)
+            transport.execute(io, &mut rpc[..len])
         } {
             Ok(st) => st.0,
             Err(st) => 0x80 | (st.0 & 0x7f),
         };
+        step_status[index] = st;
+        let (unit, func) = match step {
+            ChangeStep::ClkOff | ChangeStep::ClkOn => {
+                (pmu_therm_clk::UNIT_CLK, pmu_therm_clk::FUNC_CLK_0A)
+            }
+            ChangeStep::ClkDomains => {
+                (pmu_therm_clk::UNIT_CLK, pmu_therm_clk::FUNC_CLK_0B)
+            }
+            ChangeStep::VoltSanity => {
+                (pmu_volt::UNIT_VOLT, pmu_volt::FUNC_VOLT_SANITY_CHECK)
+            }
+            ChangeStep::VoltSet => (pmu_volt::UNIT_VOLT, pmu_volt::FUNC_VOLT_SET_VOLTAGE),
+        };
         unsafe {
-            nv_rs_cmd_step_log(
-                gpu_id,
-                u32::from(pmu_volt::UNIT_VOLT),
-                u32::from(pmu_volt::FUNC_VOLT_SANITY_CHECK),
-                0x50,
-                st,
-            );
+            nv_rs_cmd_step_log(gpu_id, u32::from(unit), u32::from(func), *code, st);
         }
-        st
-    } else {
-        0
-    };
+        if st != 0 {
+            break;
+        }
+    }
 
-    let mut cur_uv = start_uv;
-    let mut set_st = 0xffffu32;
-    if sanity_st == 0 {
+    let mut cur_uv = first_uv;
+    let mut set_st = step_status[3];
+    if set_st == 0 {
         let mut steps = 0u32;
         while cur_uv != target_uv && steps < 16 {
             let next_uv = pmu_volt::next_volt_step_uv(cur_uv, target_uv);
             let rpc = field!(io, volt_rpc_buf);
-            pmu_volt::init_volt_set_voltage_rpc(
-                rpc,
-                pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
-                0,
+            let Some(len) = build_step(
+                ChangeStep::VoltSet,
+                client,
                 next_uv,
-            );
-            set_st = match {
-                transport.execute(io, rpc)
+                floor_uv,
+                clk_entries,
+                rpc,
+            ) else {
+                set_st = 0xffff;
+                break;
+            };
+            let st = match {
+                transport.execute(io, &mut rpc[..len])
             } {
                 Ok(st) => st.0,
                 Err(st) => 0x80 | (st.0 & 0x7f),
             };
-            if set_st != 0 {
+            unsafe {
+                nv_rs_cmd_step_log(
+                    gpu_id,
+                    u32::from(pmu_volt::UNIT_VOLT),
+                    u32::from(pmu_volt::FUNC_VOLT_SET_VOLTAGE),
+                    0x62,
+                    st,
+                );
+            }
+            if st != 0 {
+                set_st = st;
                 break;
             }
             cur_uv = next_uv;
@@ -5070,6 +5160,30 @@ fn runtime_pmu_volt_set_only(
             }
             steps += 1;
         }
+    }
+
+    // Always turn the CLK controller back on after CLK 0x0a off, even if an
+    // earlier step failed.
+    let rpc = field!(io, volt_rpc_buf);
+    let clk_on_st =
+        match build_step(ChangeStep::ClkOn, client, first_uv, floor_uv, clk_entries, rpc) {
+            Some(len) => match {
+                transport.execute(io, &mut rpc[..len])
+            } {
+                Ok(st) => st.0,
+                Err(st) => 0x80 | (st.0 & 0x7f),
+            },
+            None => 0xffff,
+        };
+    step_status[4] = clk_on_st;
+    unsafe {
+        nv_rs_cmd_step_log(
+            gpu_id,
+            u32::from(pmu_therm_clk::UNIT_CLK),
+            u32::from(pmu_therm_clk::FUNC_CLK_0A),
+            0x64,
+            clk_on_st,
+        );
     }
 
     *field!(io, budget) = saved_budget;
@@ -5087,8 +5201,10 @@ fn runtime_pmu_volt_set_only(
             raw_period,
         );
     }
-    let raised = sanity_st == 0 && set_st == 0 && (pwm_after & 0x0fff) > (pwm_before & 0x0fff);
-    (raised, if raised { cur_uv } else { start_uv })
+    let all_ok = step_status.iter().all(|&st| st == 0) && set_st == 0;
+    let raised = all_ok && (pwm_after & 0x0fff) > (pwm_before & 0x0fff);
+    let live_uv = if step_status[3] == 0 { cur_uv } else { start_uv };
+    (raised, live_uv)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

@@ -264,6 +264,25 @@ u32 nv_rs_v100_p0_volt_uv(void) {
         return 1050000u;
     return v100_p0_volt_uv;
 }
+/* Test-only: use the captured 2026-12-04 CLK 0x0b vector and live floor.
+ * Default 0 keeps the production path fail-closed until G6 sources the live
+ * clock objects. */
+static bool v100_volt_test_vector = 0;
+module_param(v100_volt_test_vector, bool, 0444);
+MODULE_PARM_DESC(v100_volt_test_vector, "Test-only: use the boot-time CLK 0x0b vector and 718750 uV floor (default: 0)");
+bool nv_rs_v100_volt_test_vector(void) { return v100_volt_test_vector; }
+/* Test-only: use the live late-calibration CLK 0x0b vector and 693750 uV
+ * floor captured from the stock driver on 2026-12-04. */
+static bool v100_volt_live_vector = 0;
+module_param(v100_volt_live_vector, bool, 0444);
+MODULE_PARM_DESC(v100_volt_live_vector, "Test-only: use the live late CLK 0x0b vector and 693750 uV floor (default: 0)");
+bool nv_rs_v100_volt_live_vector(void) { return v100_volt_live_vector; }
+/* Test-only: allow an explicit 718750 uV no-op so W3 can validate the
+ * payload/framing/order without changing the rail. */
+static bool v100_volt_noop = 0;
+module_param(v100_volt_noop, bool, 0444);
+MODULE_PARM_DESC(v100_volt_noop, "Test-only: allow an explicit 718750 uV no-op change (default: 0)");
+bool nv_rs_v100_volt_noop(void) { return v100_volt_noop; }
 /* Opt-in for the experimental R1 VOLT BOARDOBJ_GRP_CMD upload. The OEM posts
  * these groups inside the INIT client loop after the OBJVOLT object exists
  * (five constructors, +0x152). Posting them from the post-FECS path halts the

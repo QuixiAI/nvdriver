@@ -196,6 +196,24 @@ pub fn init_clk_0b_rpc(rpc: &mut [u8; RPC_SIZE_CLK_0B], entries: &[Clk0bEntry]) 
     Some(())
 }
 
+/// CLK `0x0b` with the live rail tail.
+///
+/// The 2026-12-04 BAR3 capture shows `+0xa4 = 1`, `+0xa8 = 0` (rail),
+/// `+0xac = target uV`, `+0xb0 = floor uV`. The tail pair matches the VOLT
+/// SET that follows the domain change.
+pub fn init_clk_0b_rpc_rail(
+    rpc: &mut [u8; RPC_SIZE_CLK_0B],
+    entries: &[Clk0bEntry],
+    target_uv: u32,
+    floor_uv: u32,
+) -> Option<()> {
+    init_clk_0b_rpc(rpc, entries)?;
+    rpc[0xa4..0xa8].copy_from_slice(&1u32.to_le_bytes());
+    rpc[0xac..0xb0].copy_from_slice(&target_uv.to_le_bytes());
+    rpc[0xb0..0xb4].copy_from_slice(&floor_uv.to_le_bytes());
+    Some(())
+}
+
 /// One CLK (`unit 0x0d`) primary SET group. Copy-outs are not part of the
 /// SET path; the stock capture resolves them separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -566,6 +584,50 @@ mod tests {
         let many = [Clk0bEntry { a: 0, b: 0, c: 0 }; CLK_0B_MAX_ENTRIES + 1];
         assert!(init_clk_0b_rpc(&mut rpc, &many).is_none());
         assert!(init_clk_0b_rpc(&mut rpc, &[]).is_none());
+    }
+
+    #[test]
+    fn clk_0b_tail_matches_the_live_rail_pair() {
+        let entries = [
+            Clk0bEntry {
+                a: 1,
+                b: 1_237_000,
+                c: 0,
+            },
+            Clk0bEntry {
+                a: 2,
+                b: 1_125_000,
+                c: 0,
+            },
+            Clk0bEntry {
+                a: 4,
+                b: 1_102_000,
+                c: 0,
+            },
+            Clk0bEntry {
+                a: 0x0010_0000,
+                b: 1_065_000,
+                c: 0,
+            },
+        ];
+        let mut rpc = [0xa5u8; RPC_SIZE_CLK_0B];
+        init_clk_0b_rpc_rail(&mut rpc, &entries, 737_500, 693_750).unwrap();
+        assert_eq!(rpc[0x10], 4);
+        assert_eq!(u32::from_le_bytes(rpc[0x14..0x18].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
+            1_237_000
+        );
+        assert_eq!(u32::from_le_bytes(rpc[0xa4..0xa8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(rpc[0xa8..0xac].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(rpc[0xac..0xb0].try_into().unwrap()),
+            737_500
+        );
+        assert_eq!(
+            u32::from_le_bytes(rpc[0xb0..0xb4].try_into().unwrap()),
+            693_750
+        );
     }
 
     #[test]
