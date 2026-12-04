@@ -2351,7 +2351,14 @@ fn serve_gp107_runtime(
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+        let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
+        if gp100 {
+            crate::gp100_events::start(pci);
+        }
         let stopped = park_legacy_runtime(pci, clock);
+        if gp100 {
+            crate::gp100_events::stop(pci);
+        }
         crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
             .map_err(Gp107RuntimeError::Uncertain)
     }
