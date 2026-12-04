@@ -204,8 +204,8 @@ pub const EQU_MINMAX: u8 = 2;
 pub const EQU_COMPARE: u8 = 3;
 pub const EQU_QUADRATIC_FXP: u8 = 4;
 
-type Variable = [u8; VARIABLE_BYTES];
-type Equation = [u8; EQUATION_BYTES];
+pub type Variable = [u8; VARIABLE_BYTES];
+pub type Equation = [u8; EQUATION_BYTES];
 
 /// VFE variables and equations with the BIT `V` fuse field tables.
 pub struct Vfe<'a> {
@@ -419,6 +419,33 @@ impl<'a> Vfe<'a> {
             }
         }
         Ok(())
+    }
+
+    /// A raw VFE 3.x variable record (nvgpu `vbios_vfe_3x_var_entry_struct`).
+    pub fn variable(&self, index: u8) -> Option<&'a Variable> {
+        self.variables.get(usize::from(index))
+    }
+
+    /// A raw VFE 3.x equation record (nvgpu `vbios_vfe_3x_equ_entry_struct`).
+    pub fn equation(&self, index: u8) -> Option<&'a Equation> {
+        self.equations.get(usize::from(index))
+    }
+
+    /// A VFIELD entry by strap id: (register table index, start bit, stop
+    /// bit) as nvgpu `VFIELD_BIT_REG/START/STOP`.
+    pub fn field(&self, id: u8) -> Option<(u8, u8, u8)> {
+        let field = self.fields.iter().find(|field| field[0] == id)?;
+        let desc = u16_at(field, 1);
+        Some((
+            ((desc >> 10) & 0xf) as u8,
+            (desc & 0x1f) as u8,
+            ((desc >> 5) & 0x1f) as u8,
+        ))
+    }
+
+    /// The BAR0 address of a VFIELD register entry (nvgpu `vfield_reg_entry.reg`).
+    pub fn field_register(&self, index: u8) -> Option<u32> {
+        Some(u32_at(self.field_registers.get(usize::from(index))?, 1))
     }
 
     pub fn variable_count(&self) -> usize {
