@@ -370,17 +370,16 @@ fn p_slots_above_the_legacy_image_use_the_expansion() {
     rom[p + 0x48..p + 0x4c].copy_from_slice(&0x150u32.to_le_bytes());
     rom[p + 0x4c..p + 0x50].copy_from_slice(&0x100u32.to_le_bytes());
     let vb = Vbios::new(&rom, 0, 0x100, 0x200).expect("P token");
-    assert_eq!(vb.therm_table(), Some(0x350));
+    assert_eq!(vb.p_fan_mgmt_table(), Some(0x350));
     assert_eq!(vb.table(0x4c), Some(0x100));
     assert_eq!(vb.table(0xa0), None);
 }
 
-/// Real 88.00.48.00.02 image: the class-0x25 constructors read VBIOS table `0x12`
-/// (BIT 'P' slot `0x48`) through `dev->0x198`. With the descriptor-expanded image
-/// (`base=0xe400`, `expansion=0x11800`) it is the 32 x 5-byte thermal table at
-/// `0x330f4`, tag `0x10`, header 9, entry 5, count 32.
+/// Real 88.00.48.00.02 image: BIT 'P' slot `0x48` is the fan-management table
+/// at `0x330f4` (tag `0x10`, header 9, entry 5, count 32), not the class-0x25
+/// table `0x12` (that is the captured `0x1a5e0` pointer).
 #[test]
-fn real_rom_table_0x12_is_the_32_entry_thermal_table_when_present() {
+fn real_rom_p_slot_0x48_is_fan_management_when_present() {
     let Ok(path) = std::env::var("NV_RS_VBIOS_ROM") else {
         return;
     };
@@ -398,7 +397,38 @@ fn real_rom_table_0x12_is_the_32_entry_thermal_table_when_present() {
             .map(|e| (e.relative_offset, e.bytes, e.code_type)),
     );
     let vb = Vbios::new(&rom, bit, base, expansion).expect("P token");
-    let at = vb.therm_table().expect("table 0x12");
+    let at = vb.p_fan_mgmt_table().expect("table 0x12");
     assert_eq!(at, 0x330f4);
     assert_eq!(&rom[at..at + 4], &[0x10, 0x09, 0x05, 0x20]);
+}
+
+/// The class-0x25 THERM group captured from the stock INIT is a single-entry
+/// header with VBIOS table 0x12 = 0x1a5e0; both 0x220/0x410 regions are zero
+/// apart from that header.
+#[test]
+fn class25_group_matches_the_stock_capture() {
+    let mut primary = [0xffu8; CLASS25_REGION as usize];
+    let mut copy = [0xffu8; CLASS25_COPY_REGION as usize];
+    emit_class25(&mut primary, &mut copy).expect("class25 regions");
+    assert_eq!(&primary[..CLASS25_HEADER.len()], &CLASS25_HEADER);
+    assert!(primary[CLASS25_HEADER.len()..].iter().all(|&b| b == 0));
+    assert!(copy.iter().all(|&b| b == 0));
+    assert_eq!(
+        u32::from_le_bytes(primary[12..16].try_into().expect("table pointer")),
+        CLASS25_TABLE_12
+    );
+    assert_eq!(CLASS25_TABLE_12, 0x1a5e0);
+    assert_eq!(
+        CLASS25_HEADER,
+        [
+            0x01, 0xff, 0x25, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xe0, 0xa5,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+    );
+}
+
+#[test]
+fn class25_short_buffers_are_refused() {
+    assert_eq!(emit_class25(&mut [0u8; 0x21f], &mut [0u8; 0x410]), None);
+    assert_eq!(emit_class25(&mut [0u8; 0x220], &mut [0u8; 0x40f]), None);
 }

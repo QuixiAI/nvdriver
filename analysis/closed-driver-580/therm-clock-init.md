@@ -141,7 +141,8 @@ descriptor chain (`base=0xE400`, first code-0xE0 image `0x1FC00`) gives
 `expansion=0x11800`: pointers above `0xE400` are extended-image offsets
 and get `+0x11800`. The remapped slots include `0x20` -> `0x3160E` (VFE),
 `0x28` -> `0x3259C` (P[10]), `0x50` -> `0x33040` (P[20]), and `0x48`
-(table `0x12`) -> `0x330F4` (32 x 5-byte thermal table, tag `0x10`).
+-> `0x330F4` (fan management, tag `0x10`). The class-0x25 table `0x12`
+is a different, raw pointer: `0x1A5E0` (stock capture), not P slot `0x48`.
 `BitPerfTables`/`clk_*` still must not read raw slots as clock tables; the
 'P' directory is the power/thermal table set, not the clock programs.
 Evidence: `reports/live-vbios-capture-20261204.md`.
@@ -234,8 +235,11 @@ the VBIOS tables and the user approves a window.
   group constructor; the 0x18-byte source-record fields remain the open decode.
 
 The earlier "packed" reading was the container header at raw `0x2BE`;
-the live image's 'P' table is at image `0x2BE`, and table `0x12` is slot
-`0x48`: raw `0x218F4`, remapped `0x330F4`. The table is the 32 x 5-byte
-thermal table (tag `0x10`, header 9, entry 5, count 32), matching the
-class-0x25 primary group's 0x20 entries. The remaining blocker is the
-0x18-byte source-record/entry field mapping, not the table offset.
+the live image's 'P' table is at image `0x2BE`. P slot `0x48` is the
+fan-management table (`0x330F4`), **not** the class-0x25 table. The
+stock INIT capture shows the class-0x25 group is a single-entry header
+(`0x0025FF01`, count 1) whose `+0x0C` field is the raw VBIOS
+reader-ID-0x12 pointer `0x1A5E0`; the 0x220 primary and 0x410 copy-out
+are otherwise zero. `gv100_pmu_tables::CLASS25_*` / `emit_class25` hold
+the captured bytes. The remaining blocker for the INIT client loop is
+the group's request/client callback, not the class-0x25 bytes.

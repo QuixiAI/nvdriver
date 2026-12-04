@@ -74,10 +74,39 @@ pub const GROUPS: [Group; 9] = [
     },
 ];
 
-/// BIT 'P' slot (byte offset) that carries VBIOS table `0x12`: the 32-entry
-/// thermal table the class-0x25 THERM client reads (`0x330f4` on
-/// 88.00.48.00.02: tag `0x10`, header 9, entry 5, count 32).
-pub const THERM_TABLE_SLOT: usize = 0x48;
+/// BIT 'P' slot (byte offset) 0x48: the fan-management table (`0x330f4` on
+/// 88.00.48.00.02: tag `0x10`, header 9, entry 5, count 32). This is **not**
+/// the class-0x25 table 0x12; that is the separate `0x1a5e0` pointer captured
+/// from the stock INIT (see `CLASS25_TABLE_12`).
+pub const P_FAN_MGMT_SLOT: usize = 0x48;
+
+/// The stock class-0x25 THERM group (580.178.04, 88.00.48.00.02
+/// V100-PCIE-32GB, captured at super-surface base `0x8000` in a host
+/// stock-INIT window). It is a single-entry header: E32 `0x0025ff01`, count 1,
+/// mask 1, the VBIOS table `0x12` pointer `0x1a5e0` at `+0x0c`; the 0x220
+/// primary and the 0x410 copy-out are otherwise zero. The pointer is the raw
+/// reader-ID-0x12 value, not P-slot 0x48 (`0x330f4`).
+pub const CLASS25_SURFACE: u32 = 0x3c8c0;
+pub const CLASS25_REGION: u32 = 0x220;
+pub const CLASS25_COPY_SURFACE: u32 = 0x41d20;
+pub const CLASS25_COPY_REGION: u32 = 0x410;
+pub const CLASS25_TABLE_12: u32 = 0x1a5e0;
+pub const CLASS25_HEADER: [u8; 20] = [
+    0x01, 0xff, 0x25, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xe0, 0xa5, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+];
+
+/// Fills the class-0x25 primary and copy-out regions with the captured stock
+/// bytes (zero-filled except the 20-byte header). `None` if a buffer is short.
+pub fn emit_class25(primary: &mut [u8], copy: &mut [u8]) -> Option<()> {
+    if primary.len() < CLASS25_REGION as usize || copy.len() < CLASS25_COPY_REGION as usize {
+        return None;
+    }
+    primary[..CLASS25_REGION as usize].fill(0);
+    copy[..CLASS25_COPY_REGION as usize].fill(0);
+    primary[..CLASS25_HEADER.len()].copy_from_slice(&CLASS25_HEADER);
+    Some(())
+}
 
 /// A VBIOS image with its BIT 'P' (v2) data located.
 #[derive(Clone, Copy)]
@@ -153,10 +182,10 @@ impl<'a> Vbios<'a> {
         }
         self.remap(self.u32(self.p + slot)?)
     }
-    /// Offset of VBIOS table `0x12` (BIT 'P' slot `0x48`), the class-0x25 THERM
-    /// client's 32 x 5-byte table. `0x330f4` on the 88.00.48.00.02 image.
-    pub fn therm_table(&self) -> Option<usize> {
-        self.table(THERM_TABLE_SLOT)
+    /// Offset of the BIT 'P' slot `0x48` table (`0x330f4` on the
+    /// 88.00.48.00.02 image): fan management, not the class-0x25 table.
+    pub fn p_fan_mgmt_table(&self) -> Option<usize> {
+        self.table(P_FAN_MGMT_SLOT)
     }
     fn dcb_i2c_devices(&self) -> Option<usize> {
         let dcb = usize::from(self.u16(0x36)?);
