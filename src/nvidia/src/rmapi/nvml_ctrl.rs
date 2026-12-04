@@ -194,7 +194,28 @@ fn prom_bit_token(
 ///
 /// Both P100 cards store 2657, which gives 1328.5 MHz; NVIDIA's driver prints "Max Clocks:
 /// Graphics 1328 MHz" on both.
-pub fn read_prom_gp100_gpc_max_khz(mut rd32: impl FnMut(u64) -> u32) -> Option<u32> {
+pub fn read_prom_gp100_gpc_max_khz(rd32: impl FnMut(u64) -> u32) -> Option<u32> {
+    read_prom_gp100_p0_max_khz(rd32, GP100_GPC_DOMAIN)
+}
+
+/// GP100 VBIOS clock domain of the GPC clock (see [`read_prom_gp100_gpc_max_khz`]).
+pub const GP100_GPC_DOMAIN: u32 = 0;
+/// GP100 VBIOS clock domain of the video clock.
+///
+/// Tied down from the recordings of NVIDIA's driver on both cards (report 18):
+/// - `nvidia-smi -q` reads the PMU clock counter for PMU domain 0x1000 twice and 0x8000 once,
+///   and prints Graphics, SM and Video (Memory is not a PMU counter). So Video is 0x8000.
+/// - The operating points name 0x1000, 0x4000, 0x2000, 0x8000. Their idle point,
+///   810/1544/1544/1670 MHz (GPC2CLK-style, twice the clock), is the P0 nominal of VBIOS
+///   domains 0, 1, 2 and 4; 1670 is domain 4's alone. So 0x8000 is domain 4.
+/// - Check: the top operating point asks 2379000 kHz of 0x8000, and NVIDIA's driver printed
+///   "Clocks: Video 1189 MHz" under load. Domain 4's P0 maximum, 2657, gives the 1328 MHz
+///   NVIDIA prints for "Max Clocks: Video".
+pub const GP100_VIDEO_DOMAIN: u32 = 4;
+
+/// GP100: the P0 maximum of VBIOS clock domain `domain` in kHz, for the domains that count
+/// twice the clock (0, 1, 2 and 4; see [`read_prom_gp100_gpc_max_khz`] for the table).
+pub fn read_prom_gp100_p0_max_khz(mut rd32: impl FnMut(u64) -> u32, domain: u32) -> Option<u32> {
     let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
     let (data, size) = prom_bit_token(&mut rd_u8, b'P', 2)?;
     if size < 4 || data == 0 {
@@ -218,7 +239,7 @@ pub fn read_prom_gp100_gpc_max_khz(mut rd32: impl FnMut(u64) -> u32) -> Option<u
         return None;
     }
     let count = u32::from(head[3]);
-    if count == 0 || count > 16 || clocks == 0 || clocks > 16 {
+    if count == 0 || count > 16 || clocks == 0 || clocks > 16 || domain >= clocks {
         return None;
     }
     let record = 3 + 6 * clocks;
@@ -228,7 +249,7 @@ pub fn read_prom_gp100_gpc_max_khz(mut rd32: impl FnMut(u64) -> u32) -> Option<u
         if level != 15 {
             continue;
         }
-        let param1 = u32_at(at + 5)?;
+        let param1 = u32_at(at + 5 + 6 * domain)?;
         let max_mhz = (param1 >> 14) & 0x3fff;
         if param1 >> 28 != 0 || max_mhz == 0 {
             return None;
@@ -1558,46 +1579,49 @@ pub fn perf_pstates_status_with_mclk(mclk_khz: Option<u32>, params: &mut [u8]) -
 
 /// GPC max words of the P0 entry in [`perf_pstates_info`] (1530 MHz in the GV100 table).
 pub const PSTATES_INFO_GPC_MAX_WORDS: [usize; 2] = [0x5a8, 0x5ac];
-/// Video (NVDCLK) words of the P0 entry in [`perf_pstates_info`] (555/1372/555 MHz, GV100).
-pub const PSTATES_INFO_VIDEO_WORDS: [usize; 6] = [0x62c, 0x630, 0x634, 0x638, 0x63c, 0x640];
+/// Video (NVDCLK) max words of the P0 entry in [`perf_pstates_info`] (1372 MHz, GV100).
+pub const PSTATES_INFO_VIDEO_MAX_WORDS: [usize; 2] = [0x634, 0x638];
 /// GPC max words of the P0 entry in [`perf_pstates_status`].
 pub const PSTATES_STATUS_GPC_MAX_WORDS: [usize; 2] = [0x758, 0x75c];
-/// Video words of the P0 entry in [`perf_pstates_status`].
-pub const PSTATES_STATUS_VIDEO_WORDS: [usize; 6] = [0x7dc, 0x7e0, 0x7e4, 0x7e8, 0x7ec, 0x7f0];
+/// Video max words of the P0 entry in [`perf_pstates_status`].
+pub const PSTATES_STATUS_VIDEO_MAX_WORDS: [usize; 2] = [0x7e4, 0x7e8];
+
+/// The GP100 P0 maxima from the VBIOS P-state table, in kHz; `None` while unread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gp100MaxClocks {
+    /// Domain [`GP100_GPC_DOMAIN`]: "Max Clocks" Graphics and SM.
+    pub gpc_khz: Option<u32>,
+    /// Domain [`GP100_VIDEO_DOMAIN`]: "Max Clocks" Video.
+    pub video_khz: Option<u32>,
+}
 
 /// GP100 P-state words over the GV100 table: the live memory clock (see
-/// [`perf_pstates_info_with_mclk`]), the GPC maximum from the VBIOS P-state table
-/// ([`read_prom_gp100_gpc_max_khz`]; 0 when it could not be read), and no video clock: the
-/// GP100 VBIOS does not say which of its clock domains is the video clock, so its words are 0
-/// rather than GV100's 1372 MHz.
+/// [`perf_pstates_info_with_mclk`]) and the GPC and video maxima from the VBIOS
+/// ([`Gp100MaxClocks`]). A maximum that could not be read is 0, never GV100's 1530/1372 MHz.
 fn gp100_pstate_words(
     params: &mut [u8],
-    gpc_max_khz: Option<u32>,
+    max: Gp100MaxClocks,
     gpc_words: [usize; 2],
-    video_words: [usize; 6],
+    video_words: [usize; 2],
 ) {
     for off in gpc_words {
-        put(params, off, gpc_max_khz.unwrap_or(0));
+        put(params, off, max.gpc_khz.unwrap_or(0));
     }
     for off in video_words {
-        put(params, off, 0);
+        put(params, off, max.video_khz.unwrap_or(0));
     }
 }
 
 /// `0x2080a0a7` on GP100 (see [`gp100_pstate_words`]).
 #[inline(never)]
-pub fn perf_pstates_info_gp100(
-    mclk_khz: u32,
-    gpc_max_khz: Option<u32>,
-    params: &mut [u8],
-) -> NvStatus {
+pub fn perf_pstates_info_gp100(mclk_khz: u32, max: Gp100MaxClocks, params: &mut [u8]) -> NvStatus {
     let st = perf_pstates_info_with_mclk(Some(mclk_khz), params);
     if st == status::OK {
         gp100_pstate_words(
             params,
-            gpc_max_khz,
+            max,
             PSTATES_INFO_GPC_MAX_WORDS,
-            PSTATES_INFO_VIDEO_WORDS,
+            PSTATES_INFO_VIDEO_MAX_WORDS,
         );
     }
     st
@@ -1607,16 +1631,16 @@ pub fn perf_pstates_info_gp100(
 #[inline(never)]
 pub fn perf_pstates_status_gp100(
     mclk_khz: u32,
-    gpc_max_khz: Option<u32>,
+    max: Gp100MaxClocks,
     params: &mut [u8],
 ) -> NvStatus {
     let st = perf_pstates_status_with_mclk(Some(mclk_khz), params);
     if st == status::OK {
         gp100_pstate_words(
             params,
-            gpc_max_khz,
+            max,
             PSTATES_STATUS_GPC_MAX_WORDS,
-            PSTATES_STATUS_VIDEO_WORDS,
+            PSTATES_STATUS_VIDEO_MAX_WORDS,
         );
     }
     st
@@ -1987,6 +2011,19 @@ mod tests {
         );
         // The 'i' token is still found through the shared BIT lookup (it points at zeros).
         assert_eq!(read_prom_chip_sku(pstate_reader(&prom)), None);
+        // Domain 4 (video) of the fixture's P0 record is blank; domain 10 does not exist.
+        assert_eq!(
+            read_prom_gp100_p0_max_khz(pstate_reader(&prom), GP100_VIDEO_DOMAIN),
+            None
+        );
+        assert_eq!(read_prom_gp100_p0_max_khz(pstate_reader(&prom), 10), None);
+        let mut video = prom.clone();
+        let at = 0x40a + 63 + 3 + 6 * 4;
+        video[at + 2..at + 6].copy_from_slice(&(1670 | (2657u32 << 14)).to_le_bytes());
+        assert_eq!(
+            read_prom_gp100_p0_max_khz(pstate_reader(&video), GP100_VIDEO_DOMAIN),
+            Some(1_328_500)
+        );
         // No P0 record, a wrong header, a zero maximum, or PRI errors: unknown.
         let mut no_p0 = prom.clone();
         no_p0[0x40a + 63] = 14;

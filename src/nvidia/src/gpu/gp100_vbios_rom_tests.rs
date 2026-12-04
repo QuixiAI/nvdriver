@@ -244,12 +244,27 @@ fn gp100_rom_p0_gpc_max_is_1328_mhz() {
         let tables = Gp100Tables::from_rom(&image).unwrap();
         let p0 = tables.pstates.by_level(15).expect("P0");
         assert_eq!(p0.clocks[0].max_mhz, 2657, "{card}");
+        // Video is domain 4 (P0 nominal 1670, the idle point NVIDIA's driver asks of PMU
+        // domain 0x8000), also 2657: "Max Clocks: Video 1328 MHz".
+        assert_eq!(
+            (p0.clocks[4].nominal_mhz, p0.clocks[4].max_mhz),
+            (1670, 2657),
+            "{card}"
+        );
         let prom = |addr: u64| {
             let at = (addr - 0x30_0000) as usize;
             u32::from_le_bytes(rom[at..at + 4].try_into().unwrap())
         };
         assert_eq!(
             crate::rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz(prom),
+            Some(1_328_500),
+            "{card}"
+        );
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::read_prom_gp100_p0_max_khz(
+                prom,
+                crate::rmapi::nvml_ctrl::GP100_VIDEO_DOMAIN
+            ),
             Some(1_328_500),
             "{card}"
         );

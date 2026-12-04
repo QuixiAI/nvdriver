@@ -2217,8 +2217,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 facts.gp100_pdi =
                     nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses(rd(0x2_1344), rd(0x2_1358));
-                facts.gp100_gpc_max_khz =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz(&rd);
+                {
+                    use nv_rs_core::rmapi::nvml_ctrl as nvml;
+                    facts.gp100_max_clocks = nvml::Gp100MaxClocks {
+                        gpc_khz: nvml::read_prom_gp100_gpc_max_khz(&rd),
+                        video_khz: nvml::read_prom_gp100_p0_max_khz(&rd, nvml::GP100_VIDEO_DOMAIN),
+                    };
+                }
             }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
