@@ -321,13 +321,16 @@ pub enum HoldEnd {
 
 /// CRC32 of every value of `LADDER_0A` then `LADDER_09` (clocks, stock, target, recorded; u32
 /// little endian), pinned by the tests.
-pub const LADDERS_CRC: u32 = 0x7d8b_9995;
+pub const LADDERS_CRC: u32 = 0x66c6_013a;
 
 /// Card 0a (PCI 0000:0a:00.0).
 #[rustfmt::skip]
-pub const LADDER_0A: [Rung; 51] = [
+// Stock's 987000 kHz point (recorded once, at 681.25 / 681.25 mV) is left out: it sits at the
+// bottom of the clock generator's range. At 681.25 / 687.5 mV the counter wanders around 987.9
+// MHz, and one step higher (687.5 / 693.75 mV, `gp100_pmu_margin=1`) the clock does not go
+// below 998.9 MHz, so the rung never arrives there.
+pub const LADDER_0A: [Rung; 50] = [
     rung([810_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 8),
-    rung([987_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
     rung([1_037_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
     rung([1_063_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
     rung([1_088_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
@@ -464,8 +467,8 @@ mod tests {
 
     #[test]
     fn ladders_are_stock_points_in_ascending_order() {
-        assert_eq!((LADDER_0A.len(), LADDER_09.len()), (51, 47));
-        assert_eq!(ladder(0, 0x0a, 0, 0).map(<[Rung]>::len), Some(51));
+        assert_eq!((LADDER_0A.len(), LADDER_09.len()), (50, 47));
+        assert_eq!(ladder(0, 0x0a, 0, 0).map(<[Rung]>::len), Some(50));
         assert_eq!(ladder(0, 0x09, 0, 0).map(<[Rung]>::len), Some(47));
         assert_eq!(ladder(0, 0x0b, 0, 0), None);
         assert_eq!(ladder(1, 0x0a, 0, 0), None);
@@ -491,13 +494,13 @@ mod tests {
                 }
             }
         }
-        // The second point (step 14) is rung 2 on card 0a (987000 comes first) and rung 1 on 09.
-        assert_eq!(LADDER_0A[2].clocks, SECOND_POINT_KHZ);
+        // The second point (step 14) is rung 1 on both cards.
+        assert_eq!(LADDER_0A[1].clocks, SECOND_POINT_KHZ);
         assert_eq!(LADDER_09[1].clocks, SECOND_POINT_KHZ);
         // The top rungs: stock's highest point, 793.75 mV on 0a and 831.25 mV on 09.
-        assert_eq!(LADDER_0A[50].target_uv, [793_750, 793_750]);
+        assert_eq!(LADDER_0A[49].target_uv, [793_750, 793_750]);
         assert_eq!(LADDER_09[46].target_uv, [831_250, 831_250]);
-        assert_eq!(LADDER_0A[50].clocks, STOCK_MAX_KHZ);
+        assert_eq!(LADDER_0A[49].clocks, STOCK_MAX_KHZ);
         // Rung 0 is one step below the read-backs on both rails of both cards.
         assert_eq!(LADDER_0A[0].target_uv, BOOT_0A.map(|uv| uv - STEP_UV));
         assert_eq!(LADDER_09[0].target_uv, BOOT_09.map(|uv| uv - STEP_UV));
@@ -549,8 +552,8 @@ mod tests {
     fn guard_parameters_per_card() {
         // (pwm_cap, vid_floor): the higher of the rung and boot per rail.
         assert_eq!(guard_parameters(&LADDER_0A[0], BOOT_0A), (63, 82));
-        assert_eq!(guard_parameters(&LADDER_0A[2], BOOT_0A), (63, 82));
-        assert_eq!(guard_parameters(&LADDER_0A[50], BOOT_0A), (79, 65));
+        assert_eq!(guard_parameters(&LADDER_0A[1], BOOT_0A), (63, 82));
+        assert_eq!(guard_parameters(&LADDER_0A[49], BOOT_0A), (79, 65));
         assert_eq!(guard_parameters(&LADDER_09[1], BOOT_09), (68, 77));
         assert_eq!(guard_parameters(&LADDER_09[46], BOOT_09), (85, 59));
         // Within the caps the coordinator gave: 0a duty 80 / code 64, 09 duty 88 / code 56.
@@ -574,15 +577,15 @@ mod tests {
     #[test]
     fn every_refusal() {
         let start = boot(BOOT_0A);
-        let cap = caps(&LADDER_0A[50], BOOT_0A);
+        let cap = caps(&LADDER_0A[49], BOOT_0A);
         let at = |rung: usize| LADDER_0A[rung].point();
         let check =
             |from, to, current: &Point, cap| code(check_move(&LADDER_0A, from, to, current, cap));
         assert_eq!(check(None, 0, &start, cap), 0);
         // Past the end.
-        assert_eq!(check(Some(50), 51, &at(50), cap), 0x200);
+        assert_eq!(check(Some(49), 50, &at(49), cap), 0x200);
         assert_eq!(
-            check_plan(&LADDER_0A, 51, &start, cap).unwrap_err().code(),
+            check_plan(&LADDER_0A, 50, &start, cap).unwrap_err().code(),
             0x200
         );
         // Not the next rung: the first move must go to rung 0, then one rung at a time.
@@ -590,19 +593,19 @@ mod tests {
         assert_eq!(check(Some(0), 2, &at(0), cap), 0x300);
         assert_eq!(check(Some(3), 1, &at(3), cap), 0x300);
         assert_eq!(check(Some(2), 2, &at(2), cap), 0x300);
-        // A rail above the guard window: rung 50 needs duty 79 and code 65.
-        let low_cap = caps(&LADDER_0A[49], BOOT_0A);
-        assert_eq!(check(Some(49), 50, &at(49), low_cap), 0x700);
+        // A rail above the guard window: the top rung needs duty 79 and code 65.
+        let low_cap = caps(&LADDER_0A[48], BOOT_0A);
+        assert_eq!(check(Some(48), 49, &at(48), low_cap), 0x700);
         assert_eq!(
-            check_plan(&LADDER_0A, 50, &start, low_cap)
+            check_plan(&LADDER_0A, 49, &start, low_cap)
                 .unwrap_err()
                 .code(),
             0x700
         );
         let rail1_cap = [cap[0], low_cap[1]];
-        assert_eq!(check(Some(49), 50, &at(49), rail1_cap), 0x701);
+        assert_eq!(check(Some(48), 49, &at(48), rail1_cap), 0x701);
         // Wrong direction: a move up that would lower a target, a move down that would raise one.
-        assert_eq!(check(Some(1), 2, &at(50), cap), 0x800);
+        assert_eq!(check(Some(1), 2, &at(49), cap), 0x800);
         assert_eq!(check(Some(3), 2, &at(0), cap), 0);
         let mut below = at(0);
         below.rails[1].target_uv -= STEP_UV;
