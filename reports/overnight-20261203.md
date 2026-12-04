@@ -90,7 +90,10 @@ Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
 2. `window17.sh` (same + `volt_sanity=1`) only if 16 is clean.
 3. If 16 AERs, the THERM/CLK prefix is implicated; wait for
    Cool3reeze's #39-258 fields and build the THERM group entries.
-4. Copy-out stays off until a four-device stock span exists.
+4. Copy-out stays **off**: the reference shape and ours differ only in
+   the header slots/mask, and the ucode's 8-slot status path cannot
+   represent the four-device (16-slot) mask. The power read is out of
+   scope for the voltage goal.
 5. CLK class 5 is resolved to `0x20220` (`_nv020035rm` is dead); CLK
    func 3 is `_nv012608rm` (unit `0x0d`, len `0x24`).
 6. Use the local ucode to decode the VOLT func-2 handler if window16
