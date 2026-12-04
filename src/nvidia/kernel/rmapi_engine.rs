@@ -2831,7 +2831,7 @@ impl LiveEngine {
         self.clear_and_free();
         self.clear_pfifo_pbdma_intrs();
         if let Err(error) = self.restore_pascal_userd_bar1() {
-            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0069, error as u32) };
         }
         self.active = false;
         self.gr_ctx_vram = 0;
@@ -3486,18 +3486,25 @@ impl LiveEngine {
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
-        if vram_probed {
-            if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
-                // On an uncertain rollback, abort before publishing the engine.
-                if self.has_pascal_userd_bar1() {
-                    let _ = self.restore_pascal_userd_bar1();
-                    self.pci = core::ptr::null_mut();
-                    if self.pascal_userd_bar1.is_none() {
-                        self.gpu_id = 0;
-                    }
-                    return Err(error);
+        // The BAR1-visible USERD pool is `num_channels * USERD_BYTES` (32 KiB for 64
+        // channels), so it fits in the bottom of the VRAM window whenever the window itself
+        // is usable. `probed_vram_bytes` gates the *window size*, not the pool: a cold GP100
+        // or GP104 can return a zero LOCAL_MEMORY_RANGE before Devinit has run, and tying the
+        // pool to that read left `pascal_userd_slot` without a slot, so every 0xc06f channel
+        // allocation failed with 0x56. Attempt the pool either way and record why it failed.
+        if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0076, u32::from(vram_probed))
+            };
+            // On an uncertain rollback, abort before publishing the engine.
+            if self.has_pascal_userd_bar1() {
+                let _ = self.restore_pascal_userd_bar1();
+                self.pci = core::ptr::null_mut();
+                if self.pascal_userd_bar1.is_none() {
+                    self.gpu_id = 0;
                 }
+                return Err(error);
             }
         }
         self.reset_mig_and_pmu_defaults(true);
@@ -4104,6 +4111,16 @@ impl Engine for LiveEngine {
         }
     }
 
+    /// GP100/Pascal channels take the word map captured from stock 580 on this silicon;
+    /// the Volta table at `image::ramfc_words` makes PFIFO reject the bind.
+    fn ramfc_flavor(&mut self, _gpu: u32) -> u8 {
+        if self.arch_mode.is_pascal() {
+            1
+        } else {
+            0
+        }
+    }
+
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);
@@ -4389,7 +4406,15 @@ impl Engine for LiveEngine {
         if !self.runlist_pending[rl][0] && !self.runlist_pending[rl][1] {
             return status::OK;
         }
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
+        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
+        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
+        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
+        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
+            0x2350u64 + 8 * u64::from(runlist)
+        } else {
+            0x2284u64 + 8 * u64::from(runlist)
+        };
         let cleared = runlist_wait_loop(
             || self.read_runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
@@ -4408,7 +4433,15 @@ impl Engine for LiveEngine {
         }
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
-            let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+            // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
+        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
+        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
+        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
+        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
+            0x2350u64 + 8 * u64::from(runlist)
+        } else {
+            0x2284u64 + 8 * u64::from(runlist)
+        };
             let v = self.read_runlist_status(eng_rl_reg);
             if v == u32::MAX || (v & (1 << 20)) != 0 {
                 return NvStatus(0x65);
@@ -4565,7 +4598,15 @@ impl Engine for LiveEngine {
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
+        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
+        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
+        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
+        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
+            0x2350u64 + 8 * u64::from(runlist)
+        } else {
+            0x2284u64 + 8 * u64::from(runlist)
+        };
         let cleared = runlist_wait_loop(
             || self.read_runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
@@ -5859,6 +5900,10 @@ impl Engine for LiveEnginePool {
 
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
+    }
+
+    fn ramfc_flavor(&mut self, gpu: u32) -> u8 {
+        self.by_gpu_mut(gpu).map_or(0, |e| e.ramfc_flavor(gpu))
     }
 
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
