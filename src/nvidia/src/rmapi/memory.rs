@@ -1877,6 +1877,12 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// Where in BAR1 the video memory `[phys, phys + length)` can be reached, for a kernel mapping. BAR1 can be shorter than
+    /// video memory: then this points a part of it there, until `give_video_window`.
+    fn take_video_window(&mut self, _gpu: u32, phys: u64, _length: u64) -> Result<u64, NvStatus> {
+        Ok(phys)
+    }
+    fn give_video_window(&mut self, _gpu: u32, _window: u64, _length: u64) {}
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR1 video memory: `ioremap_wc` and return kernel VA.
     fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
@@ -2057,6 +2063,8 @@ pub struct Mapping {
     pub phys_only: bool,
     /// GPU file's unique USERD VMA key; zero for other mappings.
     pub userd_cookie: u64,
+    /// What `take_video_window` gave a kernel mapping, and its length; zero for other mappings.
+    pub window: (u64, u64),
 }
 
 /// One dynamic GPU VA mapping created by `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on an
