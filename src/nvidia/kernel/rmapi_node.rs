@@ -2195,11 +2195,18 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
             return;
         }
-        if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return;
-        }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        let _ = flush_one_gpu_tlb(gpu_id, pdb_phys);
     }
+}
+
+/// A peer DMA mapping can be released only once this requester's invalidation completes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_one_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
+    crate::gsp_route::ga10x_flush(gpu_id).unwrap_or_else(|| unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .is_some_and(|engine| engine.flush_tlb(pdb_phys))
+    })
 }
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
