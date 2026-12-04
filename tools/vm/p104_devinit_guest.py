@@ -123,7 +123,13 @@ def round_trip(action, attr, mark, write, read_log):
     ]
     if (
         write_error or (error, io, consumed, phase, fb) != ("0", "0", "1", "17", "00000208")
-        or last_write == "000000" or len(after) != 1 or after[0][0] != "00000002"
+        or last_write == "000000" or len(after) != 1
+        or after[0][0] in ("ffffffff", "bad0fb0d", "bad0fb0e", "bad0fb0f")
+        or after[0][0].startswith("bad")
+        # A fresh POST reads 0x00000003 with the POST bit set, and the Rust provider accepts
+        # that. Comparing the whole word rejected it after DEVINIT had already consumed the
+        # attempt, so a valid run reported no verdict. Reject invalid MMIO, then test bit 1.
+        or not int(after[0][0], 16) & 0x2
         or after[0][1] == "ffffffff" or after[0][1].startswith("bad")
         or not int(after[0][1], 16) & 0x2000
     ):
