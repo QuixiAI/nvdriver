@@ -100,6 +100,10 @@ static bool gp100_cold_post;
 module_param(gp100_cold_post, bool, 0400);
 MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load; default: 0)");
 bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
+static unsigned int gp100_events = 3;
+module_param(gp100_events, uint, 0444);
+MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");
+unsigned int nv_rs_gp100_events(void) { return gp100_events; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
