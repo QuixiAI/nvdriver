@@ -963,8 +963,11 @@ impl LiveEngine {
 
     /// Window reserved for the BAR1 USERD pool at the bottom of the arena.
     pub(crate) const USERD_POOL_BASE: u64 = 0x0400_0000;
-    /// `num_channels * 512`, rounded to a page: 32 KiB at 64 channels.
-    pub(crate) const USERD_POOL_BYTES: u64 = 0x8000;
+    /// `max_channels * 512`: 2 MiB for the 0x1000 channels every GP102-GP108 profile
+    /// declares. It has to match the largest binding or `pascal_userd_slot` rejects channels
+    /// past the smaller pool with INVALID_ADDRESS, and the reservation below has to cover it
+    /// or the binding runs into the RM heap.
+    pub(crate) const USERD_POOL_BYTES: u64 = 0x1000 * 512;
     /// Page tables plus the instance block live immediately below the pool.
     pub(crate) const USERD_TABLE_BYTES: u64 = 6 * 0x1000;
 
@@ -3680,8 +3683,9 @@ impl LiveEngine {
         // heap the allocator hands out (0x0400_8000 and up). Cap it at the reserved pool.
         let pool_bytes = Self::USERD_POOL_BYTES.next_multiple_of(Span::PAGE);
         let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
-            .next_multiple_of(Span::PAGE)
-            .min(pool_bytes);
+            .next_multiple_of(Span::PAGE);
+        // Clamping here would bind a pool that cannot hold every channel the profile allows,
+        // and the slot lookup would then refuse channels the profile advertises.
         if bytes == 0 || bytes > Span::VA || bytes > pool_bytes {
             return Err(-22);
         }
