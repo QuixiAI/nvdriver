@@ -424,7 +424,11 @@ pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Option<u8> {
     unsafe {
-        if local_gpu == 0 || remote_gpu == 0 || local_gpu == remote_gpu {
+        if local_gpu == 0
+            || remote_gpu == 0
+            || local_gpu == remote_gpu
+            || pcie_peer_denied(local_gpu, remote_gpu)
+        {
             return None;
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
@@ -466,6 +470,19 @@ pub(crate) unsafe fn p2p_peer_ids(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8)> 
     None
 }
 
+pub(crate) fn pcie_peer_denied(local: u32, remote: u32) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pcie_peers_forced_off() -> bool;
+    }
+    unsafe {
+        local != 0
+            && remote != 0
+            && local != remote
+            && nv_rs_pcie_peers_forced_off()
+            && nvlink_link_count(local, remote) == 0
+    }
+}
+
 /// Returns the number of ACTIVE NVLink 2.0 links from `gpu_a` to `gpu_b` (0 if PCIe-only).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn nvlink_link_count(gpu_a: u32, gpu_b: u32) -> u32 {
@@ -489,7 +506,7 @@ pub(crate) unsafe fn nvlink_link_count(_gpu_a: u32, _gpu_b: u32) -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
     unsafe {
-        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || pcie_peer_denied(gpu_a, gpu_b) {
             return None;
         }
         let ptr = RMAPI_NODE_PTR;

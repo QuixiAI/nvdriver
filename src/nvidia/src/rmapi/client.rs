@@ -29,7 +29,7 @@ pub const INVALID_ID: u32 = 0xffff_ffff;
 pub const ATTACH_ALL_PROBED: u32 = 0xffff;
 /// Default `force_p2p` override bitmask (`0x11` = PCIe BAR1 P2P Read + Write unlocked).
 pub const FORCE_P2P_DEFAULT: u32 = 0x11;
-/// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
+/// Legacy nvdriver bit that advertises PCIe atomics for nonzero overrides.
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
@@ -646,6 +646,9 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    fn pcie_peer_denied(&self, local: u32, remote: u32) -> bool {
+        self.force_p2p() == 0 && local != remote && self.nvlink_link_mask(local, remote) == 0
+    }
     /// 6-bit mask of active NVLink links from `local_gpu` to `remote_gpu` (0 if PCIe-only).
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
@@ -891,6 +894,13 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for (i, &b) in NVLINK_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
+        } else if system.force_p2p() == 0 {
+            put(params, 0x84, 0);
+            // R615/R620 reports reads and writes disabled by registry, with no supported transport.
+            const DISABLED_STATUS: [u8; 12] = [4, 4, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0];
+            for (i, &b) in DISABLED_STATUS.iter().enumerate() {
+                params[0x90 + i] = core::hint::black_box(b);
+            }
         } else {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
@@ -920,7 +930,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 let id_a = get(params, 4 * a);
                 for b in 0..raw_count {
                     let id_b = get(params, 4 * b);
-                    if id_a != id_b {
+                    if id_a != id_b && !system.pcie_peer_denied(id_a, id_b) {
                         put(params, 0x9c + 4 * (a * MAX_GPUS + b), 0);
                     }
                 }
@@ -1120,7 +1130,7 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100).
+/// and reverse read/write CE masks (+840/+1096). Self-entries report loopback caps (`0x67` on GV100).
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
     if params.len() < 1352 {
         return status::INVALID_PARAM_STRUCT;
@@ -1176,7 +1186,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     put(params, 72 + 4 * idx, 0x1b);
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else {
+                } else if system.force_p2p() != 0 {
                     let peer_caps = 0x47
                         | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
                             P2P_CAPS_ATOMICS_SUPPORTED
