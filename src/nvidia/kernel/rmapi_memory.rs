@@ -1250,19 +1250,21 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached(
     }
 }
 
+/// Drain a bounded batch of initialized output records under the existing
+/// UVM DMA mutex. No allocation or DMA unmapping occurs in this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_dma_pop_any(out: *mut UvmCpuDmaRecord) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
+    out: *mut UvmCpuDmaRecord,
+    capacity: u32,
+) -> u32 {
+    if out.is_null() || capacity == 0 || capacity > 16 {
+        return 0;
+    }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
-    match ledger.pop_any(slots.as_mut_slice()) {
-        Some(rec) => {
-            if !out.is_null() {
-                unsafe { *out = rec };
-            }
-            true
-        }
-        None => false,
-    }
+    // SAFETY: the C caller supplies capacity initialized, exclusive records.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, capacity as usize) };
+    ledger.pop_batch(slots.as_mut_slice(), out) as u32
 }
 
 #[unsafe(no_mangle)]

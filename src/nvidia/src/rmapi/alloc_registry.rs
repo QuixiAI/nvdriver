@@ -633,6 +633,76 @@ mod tests {
     }
 
     #[test]
+    fn uvm_batch_drain_matches_single_drain_with_detached_records_and_reuse() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        let mut single = UvmCpuDmaLedger::new();
+        let mut batch = UvmCpuDmaLedger::new();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let insert = |l: &mut UvmCpuDmaLedger, slots: &mut Vec<UvmCpuDmaSlot>, r| match l
+            .insert_reusing(slots, r)
+        {
+            Ok(()) => {}
+            Err(None) => {
+                let idx = slots.len();
+                slots.push(UvmCpuDmaSlot::new_pending(r));
+                assert!(l.link_appended(slots, idx));
+            }
+            Err(Some(_)) => panic!("unexpected duplicate"),
+        };
+        for i in 1..=1031usize {
+            let r = UvmCpuDmaRecord {
+                cpu_ptr: i * 4096,
+                page: i,
+                gpu_id: (i % 3) as u32,
+                dev: i % 3 + 1,
+                dma: (i as u64) * 4096,
+            };
+            insert(&mut single, &mut a, r);
+            insert(&mut batch, &mut b, r);
+        }
+        let mut dead_a = single.detach_for_dev(&mut a, 2);
+        let mut dead_b = batch.detach_for_dev(&mut b, 2);
+        assert_eq!(batch.pop_batch(&mut b, &mut []), 0);
+        let mut out = [UvmCpuDmaRecord::default(); 16];
+        for pass in 0.. {
+            let count = batch.pop_batch(&mut b, &mut out);
+            if count == 0 {
+                assert_eq!(single.pop_any(&mut a), None);
+                break;
+            }
+            for r in &out[..count] {
+                assert_eq!(single.pop_any(&mut a), Some(*r));
+                assert_ne!(r.dev, 2);
+            }
+            assert_eq!(single.live_count(), batch.live_count());
+            if pass == 0 {
+                // An insertion between batches can land in an earlier bucket.
+                let r = UvmCpuDmaRecord {
+                    cpu_ptr: 0x9000_0000,
+                    page: 0x9000,
+                    gpu_id: 4,
+                    dev: 4,
+                    dma: 0x9000_0000,
+                };
+                insert(&mut single, &mut a, r);
+                insert(&mut batch, &mut b, r);
+            }
+        }
+        assert_eq!(batch.live_count(), 0);
+        loop {
+            let x = single.pop_detached(&mut a, &mut dead_a);
+            let y = batch.pop_detached(&mut b, &mut dead_b);
+            assert_eq!(x, y);
+            if x.is_none() {
+                break;
+            }
+        }
+        assert_eq!(dead_b, 0);
+    }
+
+    #[test]
     fn uvm_cpu_dma_ledger_handles_races_page_free_hot_unplug_and_drain() {
         extern crate alloc;
         use alloc::vec::Vec;
@@ -2115,6 +2185,36 @@ impl UvmCpuDmaLedger {
             }
         }
         None
+    }
+
+    /// Removes up to out.len() live mappings in the same bucket order as pop_any.
+    /// The caller owns each returned record and releases its DMA/page/device
+    /// references outside the ledger lock. Restart from bucket zero on every
+    /// call so insertions between batches cannot hide behind a persistent cursor.
+    pub fn pop_batch(&mut self, slots: &mut [UvmCpuDmaSlot], out: &mut [UvmCpuDmaRecord]) -> usize {
+        if self.live_count == 0 || out.is_empty() {
+            return 0;
+        }
+        let mut count = 0;
+        for bucket in 0..UVM_DMA_BUCKETS {
+            while self.buckets[bucket] != 0 {
+                let idx = (self.buckets[bucket] - 1) as usize;
+                let Some(slot) = slots.get(idx).copied() else {
+                    self.buckets[bucket] = 0;
+                    break;
+                };
+                self.buckets[bucket] = slot.next;
+                self.push_free(slots, idx);
+                if slot.occupied {
+                    out[count] = slot.rec;
+                    count += 1;
+                    if count == out.len() || self.live_count == 0 {
+                        return count;
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// Resets the hash index and free list when the backing slot slab is freed.
