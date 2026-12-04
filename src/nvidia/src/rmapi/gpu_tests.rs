@@ -8500,3 +8500,19 @@ fn gp100_gpc_clock_and_vpstates_are_na_other_chips_unchanged() {
         );
     }
 }
+
+#[test]
+fn gp100_clock_samples_are_na_gv100_keeps_invalid_state() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut params = std::vec![0u8; 4808];
+    assert_eq!(
+        p100.control(0x2080_9040, &mut params),
+        status::NOT_SUPPORTED.0
+    );
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut params = std::vec![0u8; 4808];
+    assert_eq!(
+        v100.control(0x2080_9040, &mut params),
+        status::INVALID_STATE.0
+    );
+}

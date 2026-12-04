@@ -9078,6 +9078,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // 0x20809040: the clock-sample control behind nvidia-smi's "SM Clock Samples". The
+            // generic answer is GV100's INVALID_STATE, which NVML prints as "Unknown Error".
+            // GP100 samples no clock, so it answers NOT_SUPPORTED (N/A).
+            ctrl_ext7::CMD_SUBDEV_9040 if gpu.is_gp100() => status::NOT_SUPPORTED,
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))
                 .or_else(|| ctrl_ext3::dispatch(method.id, params))
