@@ -452,13 +452,8 @@ enum TlbInvalidateError {
     NoAck,
 }
 
-pub(crate) enum UvmPageMapError {
-    Unavailable,
-    NoMemory,
-    GpuLost,
-    BackingMayBeMapped(NvStatus),
-    Rejected(NvStatus),
-}
+/// Re-export so the kernel module and the EDU fixture both name the same type.
+pub(crate) use nv_rs_core::rmapi::channel::UvmPageMapError;
 
 pub struct LiveEngine {
     pub active: bool,
@@ -888,9 +883,21 @@ impl LiveEngine {
     }
 
     /// Window reserved for the BAR1 USERD pool at the bottom of the arena.
-    const USERD_POOL_BASE: u64 = 0x0400_0000;
+    pub(crate) const USERD_POOL_BASE: u64 = 0x0400_0000;
     /// `num_channels * 512`, rounded to a page: 32 KiB at 64 channels.
-    const USERD_POOL_BYTES: u64 = 0x8000;
+    pub(crate) const USERD_POOL_BYTES: u64 = 0x8000;
+    /// Page tables plus the instance block live immediately below the pool.
+    pub(crate) const USERD_TABLE_BYTES: u64 = 6 * 0x1000;
+
+    /// The whole fixed span this engine owns below `vram_floor`: instance tables, then the
+    /// user-visible pool. The RM allocator must treat it as occupied, otherwise a contiguous
+    /// allocation on an empty heap can be handed this range and both writers corrupt each
+    /// other.
+    pub(crate) const fn userd_reserved_span() -> (u64, u64) {
+        let start = Self::USERD_POOL_BASE - Self::USERD_TABLE_BYTES;
+        let end = Self::USERD_POOL_BASE + Self::USERD_POOL_BYTES;
+        (start, end)
+    }
 
     /// Allocate the USERD pool from its fixed low window.
     ///
@@ -1359,12 +1366,16 @@ impl LiveEngine {
 
     /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
     /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
+    ///
+    /// Returns whether the removal is confirmed: nothing needed clearing, or the TLB
+    /// invalidation was acknowledged. `false` means translation may still reach the old
+    /// backing, so the caller must not treat the range as free.
     #[inline(never)]
-    pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
+    pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) -> bool {
         if self.uvm_page_map_poisoned.is_some()
             || !self.active || self.pci.is_null() || self.rm_default_pdb == 0 || size == 0
         {
-            return;
+            return false;
         }
         let pde3 = self.rm_default_pdb;
         let page_count = size.div_ceil(0x1000);
@@ -1381,7 +1392,7 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        let _ = self.flush_tlb(pde3);
+        self.flush_tlb(pde3)
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
@@ -1413,8 +1424,9 @@ impl LiveEngine {
         while idx < page_count {
             let va = va_base + idx * 0x1000;
             let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) else {
-                if idx > 0 {
-                    self.unmap_rm_default_vram(va_base, idx * 0x1000);
+                if idx > 0 && !self.unmap_rm_default_vram(va_base, idx * 0x1000) {
+                    // Translation may still reach the partially written range.
+                    self.uvm_page_map_poisoned = Some(status::INVALID_STATE);
                 }
                 return None;
             };
@@ -1431,7 +1443,11 @@ impl LiveEngine {
         }
         self.flush_bus();
         if !self.flush_tlb(pde3) {
-            self.unmap_rm_default_vram(va_base, page_count * 0x1000);
+            // The PTEs are written but the invalidation was not acknowledged. Clearing them
+            // would be another unverified store, so keep the mapping and poison the space.
+            if !self.unmap_rm_default_vram(va_base, page_count * 0x1000) {
+                self.uvm_page_map_poisoned = Some(status::INVALID_STATE);
+            }
             return None;
         }
         Some(())
@@ -3360,42 +3376,6 @@ impl LiveEngine {
             // The window register and the slot are only meaningful while the window still
             // points at `data`; a probe after `pramin_write32` returns restores the caller's
             // window and reads an unrelated address. Select the window explicitly here.
-            let window = (data >> 16) as u32;
-            let _ = self.write_pascal_register(PRAMIN_WIN_REG, window);
-            nv_rs_bringup_note(
-                self.pci,
-                0x4c47_0066,
-                self.read_pci_checked(PRAMIN_WIN_REG).unwrap_or(0xeeee_eeee),
-            );
-            self.write_pascal_register(PRAMIN_BASE + 0x400, 0xabcd_abcd).ok();
-            nv_rs_bringup_note(
-                self.pci,
-                0x4c47_0067,
-                self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee),
-            );
-            // A second, independent slot 64 KiB away: if the whole window aliases one
-            // location, both reads return the same word.
-            self.write_pascal_register(PRAMIN_BASE + 0x8000, 0x1234_5678).ok();
-            nv_rs_bringup_note(
-                self.pci,
-                0x4c47_0068,
-                self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee),
-            );
-            nv_rs_bringup_note(
-                self.pci,
-                0x4c47_005b,
-                self.read_pci_checked(PRAMIN_BASE + 0x8000).unwrap_or(0xeeee_eeee),
-            );
-            nv_rs_bringup_note(
-                self.pci,
-                0x4c47_0064,
-                self.pramin_read32_checked(data + samples[0].0).unwrap_or(0xeeee_eeee),
-            );
-            nv_rs_bringup_note(
-                self.pci,
-                0x4c47_0065,
-                self.pramin_read32_checked(data + samples[1].0).unwrap_or(0xeeee_eeee),
-            );
         }
         let mapped = if valid {
             unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
@@ -4281,7 +4261,11 @@ impl Engine for LiveEngine {
     }
 
     fn unmap_default_vram(&mut self, _gpu: u32, va: u64, size: u64) {
-        self.unmap_rm_default_vram(va, size);
+        // The trait has no status channel, so a refused removal is surfaced by poisoning the
+        // address space: the next map here fails instead of aliasing stale translations.
+        if !self.unmap_rm_default_vram(va, size) {
+            self.uvm_page_map_poisoned = Some(status::INVALID_STATE);
+        }
     }
 
     fn method_buffers_alloc(
@@ -4512,15 +4496,14 @@ impl Engine for LiveEngine {
         if !self.runlist_pending[rl][0] && !self.runlist_pending[rl][1] {
             return status::OK;
         }
-        // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
-        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
-        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
-        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
-        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
-            0x2350u64 + 8 * u64::from(runlist)
-        } else {
-            0x2284u64 + 8 * u64::from(runlist)
-        };
+        // Runlist PENDING lives at 0x2284 + 8*runlist bit 20: that is what nouveau polls
+        // for this generation (`gk104_runl_pending`, fifo/gk104.c:439) and what the live
+        // stock 580 snapshot on a P100 shows while channels are parked on a runlist
+        // (0x00100008 / 0x00100006 with bit 20 set). An earlier change moved Pascal to the
+        // 0x2350 bank on one GP100-ES sample; an independent P100 measurement reports
+        // 0x10000010 there with bit 20 never set, which would hide a real pending runlist
+        // and let a submit finish early. Keep the documented bank for every legacy part.
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let cleared = runlist_wait_loop(
             || self.read_runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
@@ -4539,15 +4522,14 @@ impl Engine for LiveEngine {
         }
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
-            // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
-        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
-        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
-        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
-        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
-            0x2350u64 + 8 * u64::from(runlist)
-        } else {
-            0x2284u64 + 8 * u64::from(runlist)
-        };
+            // Runlist PENDING lives at 0x2284 + 8*runlist bit 20: that is what nouveau polls
+        // for this generation (`gk104_runl_pending`, fifo/gk104.c:439) and what the live
+        // stock 580 snapshot on a P100 shows while channels are parked on a runlist
+        // (0x00100008 / 0x00100006 with bit 20 set). An earlier change moved Pascal to the
+        // 0x2350 bank on one GP100-ES sample; an independent P100 measurement reports
+        // 0x10000010 there with bit 20 never set, which would hide a real pending runlist
+        // and let a submit finish early. Keep the documented bank for every legacy part.
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
             let v = self.read_runlist_status(eng_rl_reg);
             if v == u32::MAX || (v & (1 << 20)) != 0 {
                 return NvStatus(0x65);
@@ -4704,15 +4686,14 @@ impl Engine for LiveEngine {
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
-        // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
-        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
-        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
-        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
-        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
-            0x2350u64 + 8 * u64::from(runlist)
-        } else {
-            0x2284u64 + 8 * u64::from(runlist)
-        };
+        // Runlist PENDING lives at 0x2284 + 8*runlist bit 20: that is what nouveau polls
+        // for this generation (`gk104_runl_pending`, fifo/gk104.c:439) and what the live
+        // stock 580 snapshot on a P100 shows while channels are parked on a runlist
+        // (0x00100008 / 0x00100006 with bit 20 set). An earlier change moved Pascal to the
+        // 0x2350 bank on one GP100-ES sample; an independent P100 measurement reports
+        // 0x10000010 there with bit 20 never set, which would hide a real pending runlist
+        // and let a submit finish early. Keep the documented bank for every legacy part.
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let cleared = runlist_wait_loop(
             || self.read_runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },

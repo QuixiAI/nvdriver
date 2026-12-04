@@ -2126,8 +2126,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 Some(v)
             };
+            // The BAR1 USERD pool and its instance tables sit at a fixed low window inside
+            // this region and must never be handed out as general video memory. Trim the
+            // published base to the end of that span; anything else in [0, base) is still
+            // reachable through the pool's own BAR1 mapping, not through the RM heap.
+            let video_base = if profile.id.is_pascal() {
+                let (_, span_end) = crate::rmapi_engine::LiveEngine::userd_reserved_span();
+                span_end.min(legacy_video_last.saturating_sub(0x1000))
+            } else {
+                0
+            };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
+                base: video_base,
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
@@ -2295,6 +2305,21 @@ pub(crate) unsafe fn uvm_hw_map_range(
     _is_video: bool,
 ) -> Option<()> {
     None
+}
+
+/// EDU guest build: there is no live engine, so a hardware page map is unavailable. The
+/// non-EDU body returns the same variant when no engine exists for the GPU, but this
+/// fixture crate does not carry the engine module at all, so the type is named through the
+/// core crate.
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_map_pages(
+    _gpu_id: u32,
+    _pde3: u64,
+    _pde0: u64,
+    _va_base: u64,
+    _page_phys: &[u64],
+) -> Result<(), nv_rs_core::rmapi::channel::UvmPageMapError> {
+    Err(nv_rs_core::rmapi::channel::UvmPageMapError::Unavailable)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
