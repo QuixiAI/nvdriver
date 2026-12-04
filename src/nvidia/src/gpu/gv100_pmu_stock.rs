@@ -104,7 +104,6 @@ pub const VF_POINTS: u32 = 132;
 /// Bytes of one status entry that carry type, time, frequency and voltage.
 pub const VF_ENTRY_BYTES: usize = 0x14;
 pub const VF_CLASS: u8 = 0x05;
-const VF_GROUP: usize = 20;
 
 /// One step of the original's start sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,11 +328,9 @@ pub fn parse_limits(reply: &[u8]) -> Option<Limits> {
     };
     // The observed ceiling is 1,068,750 uV; anything outside the device's own
     // 300..1300 mV range is not a reply.
-    (limits.ceiling_uv >= 800_000
-        && limits.ceiling_uv <= 1_300_000
-        && limits.minimum_uv >= 300_000
-        && limits.minimum_uv < limits.ceiling_uv)
-        .then_some(limits)
+    ((800_000..=1_300_000).contains(&limits.ceiling_uv)
+        && (300_000..limits.ceiling_uv).contains(&limits.minimum_uv))
+    .then_some(limits)
 }
 
 /// Streaming selection over the 132 CLK class 5 status entries, so the curve
@@ -412,7 +409,7 @@ impl VfSelect {
             }
         } else if kind == KIND_FIXED && (mhz == 877 || mhz == 810) {
             // The two fixed domains that run at their table frequency.
-            if uv < 300_000 || uv > 1_300_000 {
+            if !(300_000..=1_300_000).contains(&uv) {
                 self.order = false;
             }
             self.fixed_uv = self.fixed_uv.max(uv);
