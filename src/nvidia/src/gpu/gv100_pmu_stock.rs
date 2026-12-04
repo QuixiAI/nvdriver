@@ -118,7 +118,8 @@ pub enum Step {
 /// Sequence numbers 0x01..0x26 of the original, without the commands of other
 /// units interleaved there (I2C/InfoROM 0x0c, 0x04, 0x06, PERFMON 0x11) and
 /// without the two PMGR function requests, which do not set up V/F state.
-pub const START: [Step; 32] = [
+/// Then sequence numbers 0x28..0x2a: the monitored equations and the two reads.
+pub const START: [Step; 33] = [
     Step::Group(0),
     Step::Group(1),
     Step::Group(2),
@@ -154,6 +155,22 @@ pub const START: [Step; 32] = [
     Step::Function(UNIT_CLK, 0x0a, 0x20, &[(0x10, 0x04), (0x14, 0x04)]),
     Step::Group(21),
     Step::Function(UNIT_PERF, 0x02, 0x14, &[(0x10, 0x01)]),
+    // The three voltage equations the limits read returns (mask 7): the rail's
+    // reliability ceiling, its minimum and its over-voltage limit. The PMU
+    // exits in the limits handler when this set was not defined first.
+    Step::Function(
+        UNIT_PERF,
+        0x0d,
+        0x214,
+        &[
+            (0x10, 0x07),
+            (0x17, 0x02),
+            (0x34, 0x03),
+            (0x37, 0x02),
+            (0x54, 0x02),
+            (0x57, 0x02),
+        ],
+    ),
     // The two reads the original makes before its first change; their replies
     // are the inputs of `VfSelect` and `Limits`.
     Step::Function(UNIT_PERF, 0x0e, LIMITS_BYTES as u16, &[(0x50, 0x07)]),

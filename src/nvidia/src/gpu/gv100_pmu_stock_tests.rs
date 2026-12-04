@@ -41,16 +41,32 @@ fn group_and_function_requests_match_the_captured_ones() {
         [(1, 0x0d), (2, 0x0a), (4, 0x1b), (0x10, 2), (0x14, 0x18)]
     );
     // The V/F curve read: CLK class 5, copy-out.
-    assert_eq!(step_request(START[31], &mut out), Some(0x124));
+    assert_eq!(step_request(START[32], &mut out), Some(0x124));
     assert_eq!(
         nonzero(&out[..0x124]),
         [(1, 0x0d), (4, 0x1b), (0x10, 5), (0x11, 1)]
     );
     // The limits read keeps its one input byte.
-    assert_eq!(step_request(START[30], &mut out), Some(0x54));
+    assert_eq!(step_request(START[31], &mut out), Some(0x54));
     assert_eq!(
         nonzero(&out[..0x54]),
         [(1, 0x13), (2, 0x0e), (4, 0x1b), (0x50, 7)]
+    );
+    // The monitored equations: mask 7, then equation 0, 3 and 2 with type 2.
+    assert_eq!(step_request(START[30], &mut out), Some(0x214));
+    assert_eq!(
+        nonzero(&out[..0x214]),
+        [
+            (1, 0x13),
+            (2, 0x0d),
+            (4, 0x1b),
+            (0x10, 7),
+            (0x17, 2),
+            (0x34, 3),
+            (0x37, 2),
+            (0x54, 2),
+            (0x57, 2)
+        ]
     );
     assert_eq!(step_request(START[0], &mut out[..0x433]), None);
 }
