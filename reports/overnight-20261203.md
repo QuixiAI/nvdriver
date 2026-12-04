@@ -90,6 +90,16 @@ files, **1,668,356,806 bytes, 0 SHA256 mismatches**; manifest HEAD
 `7f1601ca`, module `c9c4b584…` inside the worktree. The mid-night
 snapshot `20261203-2109` was also verified earlier (0 mismatches).
 
+## How close to a full driver (context)
+
+- 580.178.04 closed-world ledger: **2540 ported / 76 partial / 0
+  missing** (97.1%). The 76 partials are display (66 NVKMS + 10 DRM).
+- V100 compute is effectively full: 77/77 CUDA parity, 0 diffs on
+  PyTorch/NCCL/llama.cpp, NVML/video/P2P/NVLink, 184/192 first-open
+  engines.
+- Functional gaps: display/3D (~quarter), V/F above 1290 (this work),
+  multi-arch silicon validation.
+
 ## Next
 
 1. `window16.sh`: late SET with sanity off, the one variable against
