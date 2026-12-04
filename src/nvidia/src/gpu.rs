@@ -74,6 +74,8 @@ pub mod gmmu_fault_buffer_size;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
 pub mod gp100_cold_post;
+#[cfg(test)]
+mod gp100_survey_tmp;
 pub mod gp100_rtos;
 pub mod gp100_vbios_devinit;
 pub mod gp106_acr;
