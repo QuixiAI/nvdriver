@@ -34,7 +34,7 @@ use nv_rs_core::gpu::{
     firmware_unpack::Workspace,
     gp100_guard::{self, Breach, Window},
     gp100_halt,
-    gp100_ladder::{self as ladder, HoldEnd, Rung},
+    gp100_ladder::{self as ladder, HoldEnd, Perf, Plan, Rung},
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
@@ -69,6 +69,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_point() -> u32;
     fn nv_rs_gp100_pmu_hold_s() -> u32;
     fn nv_rs_gp100_pmu_margin() -> u32;
+    fn nv_rs_gp100_pmu_perf() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
@@ -109,7 +110,9 @@ pub(crate) mod note {
     pub const WPR_TOTAL: u32 = 0x4c47_0366;
     /// PWM snapshot before the ACR: four notes, 0x20340, 0x20344, 0x20348, 0x2034c.
     pub const PWM_SNAPSHOT: u32 = 0x4c47_0367;
-    /// The 0x2034c duty cap in force for this card.
+    /// The 0x2034c duty cap in force for this card (after the VID line notes since stage 3.7):
+    /// the table or `gp100_pmu_pwm_cap`, or the plan's window (`gp100_pmu_perf`), never past
+    /// the card's outer limit (`gp100_ladder::outer_limit_uv`).
     pub const DUTY_CAP: u32 = 0x4c47_0368;
     /// No-op write proof before the ACR / after the RTOS boot: mask of registers whose readback
     /// differed (bit n = PWM[n]); 0x100 = refused, the duty is above the cap.
@@ -257,8 +260,9 @@ pub(crate) mod note {
     /// At arm, with the PWM snapshot: the seven VID line registers (0xd610, 0xd614, 0xd618,
     /// 0xd628, 0xd62c, 0xd638, 0xd67c), then the GPIO-VID code (0xffffffff: a line not driven).
     pub const VID_SNAPSHOT: u32 = 0x4c47_03a0;
-    /// The GPIO-VID code floor in force (snapshot code - 3, or `gp100_pmu_vid_floor`; never
-    /// below 32 = 1.0 V), then the parameter.
+    /// The GPIO-VID code floor in force (snapshot code - 3, or `gp100_pmu_vid_floor`, or the
+    /// plan's window; never below 32 = 1.0 V nor past the card's outer limit), then the
+    /// parameter.
     pub const VID_FLOOR: u32 = 0x4c47_03a1;
     /// The snapshot is outside the window (`gp100_guard::Refusal`: 1 PWM duty above the cap,
     /// 2 a VID line not a driven output, 3 code below the floor); the bring-up fails at phase 2.
@@ -370,11 +374,12 @@ pub(crate) mod note {
     /// each snapshot after it), the 22 values in `gp100_operating_point::CLOCK_SNAPSHOT` order,
     /// then the mask of those that differ from stock's (bit n = value n).
     pub const POINT_SNAPSHOT: u32 = 0x4c47_03c3;
-    /// Stage 3.6 (step 15), after step 10's actions: the rung asked for (`gp100_pmu_point`), the
-    /// ladder's length, the guard window's voltage on rail 0 and rail 1 (µV), the hold limit
-    /// (s), then 0 when every move of the climb and the way back passed the hard limits
-    /// (`gp100_ladder::check_plan`; otherwise its refusal code, and nothing is sent), then the
-    /// margin added to every target (`gp100_pmu_margin`, µV).
+    /// Stage 3.6 (step 15), after step 10's actions: the rung asked for (`gp100_pmu_point`, or
+    /// the plan's top rung), the ladder's length, the guard window's voltage on rail 0 and rail
+    /// 1 (µV), the hold limit (s; u32::MAX: until teardown), then 0 when every move of the climb
+    /// and the way back passed the hard limits (`gp100_ladder::check_plan`, for the plan
+    /// `check_jump_plan`; otherwise its refusal code, and nothing is sent), then the margin
+    /// added to every target (`gp100_pmu_margin` or the plan's, µV).
     pub const LADDER_PLAN: u32 = 0x4c47_03c4;
     /// Before each move: rung << 8 | 1 going down (0 up), rail 0 and rail 1 target (µV; floor
     /// equal), the GPC clock (kHz), the order (0 voltage first, 1 clocks first). Then
@@ -397,6 +402,13 @@ pub(crate) mod note {
     /// The hold ends: the reason (`gp100_ladder::HoldEnd`), the rung held, ms held, the rung
     /// after the walk down (u32::MAX: not known), 1 if the walk down reached rung 0.
     pub const HOLD_END: u32 = 0x4c47_03ca;
+    /// Stage 3.7 (`gp100_pmu_perf`), right after `LADDER_PLAN` (alone when the card has no
+    /// plan or the value is refused): the parameter, 0 when the plan can
+    /// run (otherwise a `gp100_ladder::Refused` code, and nothing is sent), the top rung, its
+    /// GPC clock (kHz), the margin (µV), the guard window's voltage on rail 0 and rail 1 (µV,
+    /// computed from the top target), the card's outer limit (µV), then the hold limit (s;
+    /// u32::MAX: until teardown).
+    pub const PERF_PLAN: u32 = 0x4c47_03cb;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -835,6 +847,17 @@ pub(crate) struct Rtos {
     /// A walk down that did not reach rung 0: `finish` leaves both regulators where they are
     /// (at or above the voltage of the clocks last asked for) instead of the boot voltages.
     stuck: bool,
+    /// `gp100_pmu_pwm_cap` as given (0: not given), for the plan's window, which it can only
+    /// tighten.
+    pwm_cap_parameter: u32,
+    /// `gp100_pmu_perf` (None: a value that is refused).
+    perf: Option<Perf>,
+    /// The card's built-in plan when `perf` asks for one (None otherwise, or for a card without
+    /// one). With it the climb and every way down are one move each (`check_jump`).
+    plan: Option<Plan>,
+    /// The card's outer limit (µV; 0: a card without one), applied to the guard window at arm
+    /// in every mode.
+    outer_uv: u32,
 }
 
 /// `Rtos::rung` before the ladder.
@@ -874,6 +897,27 @@ impl RtosStorage {
         } else {
             gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
         };
+        let perf = Perf::from_parameter(unsafe { nv_rs_gp100_pmu_perf() });
+        let plan = match perf {
+            Some(Perf::UntilTeardown | Perf::TimeLimit) if known => {
+                ladder::plan(domain, bus, dev, func)
+            }
+            _ => None,
+        };
+        let outer_uv = if known {
+            ladder::outer_limit_uv(domain, bus, dev, func).unwrap_or(0)
+        } else {
+            0
+        };
+        let hold_parameter = unsafe { nv_rs_gp100_pmu_hold_s() };
+        let hold_limit_s = perf.map_or(ladder::hold_limit_s(hold_parameter), |perf| {
+            perf.hold_limit_s(hold_parameter)
+        });
+        // The plan's margin is built in; `gp100_pmu_margin` is for the ladder.
+        let margin_uv = plan.map_or_else(
+            || unsafe { nv_rs_gp100_pmu_margin() }.saturating_mul(point::STEP_UV),
+            |plan| plan.margin_uv,
+        );
         // `gp100_pmu_pwm_cap` (0: the table), never above duty 112 (1.0 V).
         let cap = gp100_guard::pwm_cap(unsafe { nv_rs_gp100_pmu_pwm_cap() }, table);
         let storage = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Rtos>()) };
@@ -904,14 +948,17 @@ impl RtosStorage {
             (&raw mut (*rtos).replay).write(copy);
             (&raw mut (*rtos).replay_bytes).write(copy_bytes);
             (&raw mut (*rtos).point_parameter).write(nv_rs_gp100_pmu_point());
-            (&raw mut (*rtos).hold_limit_s).write(ladder::hold_limit_s(nv_rs_gp100_pmu_hold_s()));
-            (&raw mut (*rtos).margin_uv)
-                .write(nv_rs_gp100_pmu_margin().saturating_mul(point::STEP_UV));
+            (&raw mut (*rtos).hold_limit_s).write(hold_limit_s);
+            (&raw mut (*rtos).margin_uv).write(margin_uv);
             (&raw mut (*rtos).rung).write(NO_RUNG);
             (&raw mut (*rtos).holding).write(false);
             (&raw mut (*rtos).hold_ns).write(0);
             (&raw mut (*rtos).ladder_cap_uv).write([0; point::RAILS]);
             (&raw mut (*rtos).stuck).write(false);
+            (&raw mut (*rtos).pwm_cap_parameter).write(nv_rs_gp100_pmu_pwm_cap());
+            (&raw mut (*rtos).perf).write(perf);
+            (&raw mut (*rtos).plan).write(plan);
+            (&raw mut (*rtos).outer_uv).write(outer_uv);
         }
         Ok(Self(storage))
     }
@@ -943,11 +990,6 @@ impl Rtos {
         for word in snapshot.0 {
             note(pci, note::PWM_SNAPSHOT, word);
         }
-        note(pci, note::DUTY_CAP, self.cap);
-        if snapshot.duty1() > self.cap {
-            note(pci, note::NOOP_BEFORE, 0x100);
-            return Err(self.fail(2, -1));
-        }
         // The GPIO-VID regulator: the seven line registers, read only.
         let mut lines = [0u32; 7];
         for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
@@ -955,16 +997,40 @@ impl Rtos {
             note(pci, note::VID_SNAPSHOT, *line);
         }
         let code = gp100_guard::vid_code(&lines);
+        let mut floor = gp100_guard::vid_floor(self.vid_floor_parameter, code.unwrap_or(0));
+        let ladder_step = gp100_replay::steps(self.step)
+            .is_some_and(|steps| steps.point == gp100_replay::LADDER_POINT);
+        let period = snapshot.0[2];
+        if let (4, true, Some(plan)) = (self.mode, ladder_step, self.plan) {
+            // Stage 3.7: the window from the plan's top target (the parameters only tighten).
+            let boot_uv = [
+                code.map_or(0, gp100_guard::vid_microvolts),
+                gp100_guard::pwm_microvolts(snapshot.duty1(), period),
+            ];
+            (self.cap, floor) = ladder::plan_window(
+                &plan,
+                boot_uv,
+                period,
+                self.pwm_cap_parameter,
+                self.vid_floor_parameter,
+            );
+        }
+        if self.outer_uv != 0 {
+            // Every mode: never past NVIDIA's own regulator maximum on this card.
+            (self.cap, floor) = ladder::within_outer(self.cap, floor, self.outer_uv, period, 0, 0);
+        }
+        note(pci, note::DUTY_CAP, self.cap);
+        if snapshot.duty1() > self.cap {
+            note(pci, note::NOOP_BEFORE, 0x100);
+            return Err(self.fail(2, -1));
+        }
         note(pci, note::VID_SNAPSHOT, code.unwrap_or(u32::MAX));
-        let floor = gp100_guard::vid_floor(self.vid_floor_parameter, code.unwrap_or(0));
         note(pci, note::VID_FLOOR, floor);
         note(pci, note::VID_FLOOR, self.vid_floor_parameter);
         if let Err(refusal) = self.window.rails(&snapshot, self.cap, &lines, floor) {
             note(pci, note::RAILS_REFUSED, refusal as u32);
             return Err(self.fail(2, -1));
         }
-        let ladder_step = gp100_replay::steps(self.step)
-            .is_some_and(|steps| steps.point == gp100_replay::LADDER_POINT);
         if self.mode == 4 && ladder_step {
             // Stage 3.6: the window is the caps in force as given (`gp100_pmu_pwm_cap` and
             // `gp100_pmu_vid_floor`: the top rung's targets), not tightened, and the PWM duty
@@ -2501,6 +2567,11 @@ impl Rtos {
     /// the card stays (`holding`) until `release` (teardown) or `hold_tick` (time limit, guard
     /// trip); with `gp100_pmu_hold_s` 0 it walks down at once. Ok(true) when the rung asked for
     /// was reached.
+    ///
+    /// Stage 3.7 (`gp100_pmu_perf`): the card's built-in plan instead (`gp100_ladder::plan`):
+    /// rung 0, then its top rung in one move (`check_jump`; voltage first), held until teardown
+    /// (or `gp100_pmu_hold_s` with `gp100_pmu_perf=2`), and back to rung 0 in one move (clocks
+    /// first). A top that does not arrive goes back to rung 0 in one move at once.
     #[inline(never)]
     fn climb(
         &mut self,
@@ -2513,8 +2584,18 @@ impl Rtos {
         let Some(snapshot) = self.snapshot else {
             return Ok(false);
         };
-        let top = self.point_parameter as usize;
-        let Some(rungs) = self.card_ladder() else {
+        // Stage 3.7: the plan replaces `gp100_pmu_point` and the rung-by-rung moves.
+        let plan = self.plan;
+        if plan.is_none() && self.perf != Some(Perf::Off) {
+            let refused = ladder::Refused {
+                reason: ladder::Reason::NoPlan,
+                index: 0,
+            };
+            self.note_perf(refused.code(), 0, 0, [0; point::RAILS]);
+            return Ok(false);
+        }
+        let top = plan.map_or(self.point_parameter as usize, |plan| plan.top);
+        let Some(rungs) = plan.map(|plan| plan.rungs).or_else(|| self.card_ladder()) else {
             let refused = ladder::Refused {
                 reason: ladder::Reason::NoLadder,
                 index: 0,
@@ -2550,7 +2631,13 @@ impl Rtos {
             }),
             clocks: limits.reported_khz,
         };
-        let plan = ladder::check_plan_with(rungs, top, &current, cap_uv, self.margin_uv);
+        let checked = if plan.is_some() {
+            ladder::check_jump_plan(rungs, top, &current, cap_uv, self.margin_uv)
+        } else {
+            ladder::check_plan_with(rungs, top, &current, cap_uv, self.margin_uv)
+        };
+        let perf_code = plan.is_some().then(|| checked.err().map_or(0, ladder::Refused::code));
+        let plan = checked;
         for value in [
             top as u32,
             rungs.len() as u32,
@@ -2562,6 +2649,9 @@ impl Rtos {
         ] {
             note(pci, note::LADDER_PLAN, value);
         }
+        if let Some(code) = perf_code {
+            self.note_perf(code, top, rungs[top].clocks[0], cap_uv);
+        }
         if !ready || plan.is_err() {
             note(pci, note::LADDER_SUMMARY, top as u32);
             note(pci, note::LADDER_SUMMARY, NO_RUNG);
@@ -2570,24 +2660,43 @@ impl Rtos {
             note(pci, note::LADDER_SUMMARY, 0);
             return Ok(false);
         }
+        let jump = self.plan.is_some();
         let mut at = current;
         let mut from: Option<usize> = None;
         let mut reached: Option<usize> = None;
-        for to in 0..=top {
-            match self.rung_move(aperture, transport, buffer, rungs, from, to, &at, &mut summary)? {
+        // The ladder: rung 0, 1, ... top; the plan: rung 0, then top in one move.
+        let mut next = Some(0);
+        while let Some(to) = next {
+            let moved = self.rung_move(
+                aperture,
+                transport,
+                buffer,
+                rungs,
+                from,
+                to,
+                &at,
+                jump,
+                &mut summary,
+            )?;
+            match moved {
                 Moved::Arrived(point) => {
                     at = point;
                     from = Some(to);
                     reached = Some(to);
                 }
                 Moved::Sent(point) => {
-                    // Not arrived or not at its targets: walk down from this rung.
+                    // Not arrived or not at its targets: back down from this rung.
                     at = point;
                     from = Some(to);
                     break;
                 }
                 Moved::NotSent => break,
             }
+            next = match (to == top, jump) {
+                (true, _) => None,
+                (false, true) => Some(top),
+                (false, false) => Some(to + 1),
+            };
         }
         let completed = reached == Some(top);
         self.rung = from.map_or(NO_RUNG, |rung| rung as u32);
@@ -2610,15 +2719,16 @@ impl Rtos {
                 HoldEnd::Failure
             };
             let started = LinuxClock.monotonic_ns();
-            let (after, down) = self.walk_down(aperture, transport, buffer, rungs, rung, at)?;
+            let (after, down) = self.descend(aperture, transport, buffer, rungs, rung, at)?;
             self.end_hold(reason, rung, started, after, down);
         }
         Ok(completed)
     }
 
     /// One move of the ladder, from rung `from` (None: the state step 9 left) to rung `to`,
-    /// `at` the point the card is at: `check_move`, the three requests in its order, the
-    /// arrival watch after the clock request (`point_triplet`), the rails.
+    /// `at` the point the card is at: `check_move` (`check_jump` for the plan's one move,
+    /// `jump`), the three requests in its order, the arrival watch after the clock request
+    /// (`point_triplet`), the rails.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn rung_move(
@@ -2630,11 +2740,16 @@ impl Rtos {
         from: Option<usize>,
         to: usize,
         at: &point::Point,
+        jump: bool,
         summary: &mut Summary,
     ) -> Result<Moved, i32> {
         let pci = self.pci;
-        let checked =
-            ladder::check_move_with(rungs, from, to, at, self.ladder_cap_uv, self.margin_uv);
+        let (cap_uv, margin_uv) = (self.ladder_cap_uv, self.margin_uv);
+        let checked = if jump {
+            ladder::check_jump(rungs, from, to, at, cap_uv, margin_uv)
+        } else {
+            ladder::check_move_with(rungs, from, to, at, cap_uv, margin_uv)
+        };
         let (target, order) = match checked {
             Ok(checked) => checked,
             Err(refused) => {
@@ -2740,6 +2855,7 @@ impl Rtos {
                 Some(rung),
                 to,
                 &at,
+                false,
                 &mut summary,
             )?;
             match moved {
@@ -2753,6 +2869,65 @@ impl Rtos {
         }
         self.rung = rung as u32;
         Ok((rung, clean && rung == 0))
+    }
+
+    /// Back to rung 0 from `rung` (the card at `at`): with the plan in one move, clocks first
+    /// (`check_jump`), otherwise rung by rung (`walk_down`). Returns as `walk_down`.
+    #[inline(never)]
+    fn descend(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rungs: &'static [Rung],
+        rung: usize,
+        at: point::Point,
+    ) -> Result<(usize, bool), i32> {
+        if self.plan.is_none() || rung == 0 {
+            return self.walk_down(aperture, transport, buffer, rungs, rung, at);
+        }
+        let mut summary = Summary::default();
+        let moved = self.rung_move(
+            aperture,
+            transport,
+            buffer,
+            rungs,
+            Some(rung),
+            0,
+            &at,
+            true,
+            &mut summary,
+        )?;
+        let (after, clean) = match moved {
+            Moved::Arrived(_) => (0, true),
+            Moved::Sent(_) => (0, false),
+            Moved::NotSent => (rung, false),
+        };
+        self.rung = after as u32;
+        Ok((after, clean))
+    }
+
+    /// `PERF_PLAN` (see there).
+    fn note_perf(&self, code: u32, top: usize, top_khz: u32, cap_uv: [u32; point::RAILS]) {
+        let perf = match self.perf {
+            Some(Perf::Off) => 0,
+            Some(Perf::UntilTeardown) => 1,
+            Some(Perf::TimeLimit) => 2,
+            None => u32::MAX,
+        };
+        for value in [
+            perf,
+            code,
+            top as u32,
+            top_khz,
+            self.plan.map_or(0, |plan| plan.margin_uv),
+            cap_uv[0],
+            cap_uv[1],
+            self.outer_uv,
+            self.hold_limit_s,
+        ] {
+            note(self.pci, note::PERF_PLAN, value);
+        }
     }
 
     /// `HOLD_END`; a walk down that did not reach rung 0 cleanly (`down` false) marks the
@@ -2849,7 +3024,7 @@ impl Rtos {
         let at = rungs
             .get(held)
             .map_or_else(point::Point::default, |rung| rung.point_with(margin_uv));
-        let walked = self.walk_down(aperture, transport, buffer, rungs, held, at);
+        let walked = self.descend(aperture, transport, buffer, rungs, held, at);
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         transport.shut_down();
         match walked {
