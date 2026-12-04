@@ -800,26 +800,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot].as_mut() else {
             return status::OBJECT_NOT_FOUND;
         };
-        // RS_SHARE_ACTION_FLAG_SHARE = 1, RS_SHARE_ACTION_FLAG_REVOKE = 2.
-        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 5 (target = non-zero PID).
-        match action {
-            2 => {
-                res.shared_all = false;
-                res.shared_pid = 0;
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
+        // _COMPOSE = NVBIT(2); action 0 = plain share (what CUDA IPC sends).
+        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 4 (target = non-zero PID).
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        if action & 0x1 != 0 {
+            res.shared_all = false;
+            res.shared_pid = 0;
+            return status::OK;
+        }
+        match share_type {
+            4 => {
+                if target == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                res.shared_pid = target;
             }
-            1 => match share_type {
-                5 => {
-                    if target == 0 {
-                        return status::INVALID_ARGUMENT;
-                    }
-                    res.shared_pid = target;
-                }
-                1 => {
-                    res.shared_all = true;
-                }
-                _ => return status::NOT_SUPPORTED,
-            },
-            _ => return status::INVALID_ARGUMENT,
+            1 => {
+                res.shared_all = true;
+            }
+            _ => return status::NOT_SUPPORTED,
         }
         status::OK
     }
