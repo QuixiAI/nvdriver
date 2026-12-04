@@ -212,3 +212,26 @@ Implement the confirmed THERM groups first (classes 0x25,0x22,0x23,0x24
 with the primary surfaces) behind a default-off switch. CLK classes 1-4
 and 6 are usable if their entries can be built; class 5 uses `0x20220`. No hardware until the off-line headers are validated against
 the VBIOS tables and the user approves a window.
+
+## 2026-12-04 disassembly confirmation (class 0x25)
+
+`objdump` on the unstripped object confirms the constructor and callbacks:
+
+- `_nv059442rm` (`0xa66f10`): calls the VBIOS table reader with `edx=0x12`
+  through `[dev+0x198]`, takes the returned u32 at `[rbp+0x14]`, and stores it
+  at `[obj+0x7730]` when nonzero. It sets `obj+0xa0 = 0x14` (THERM), the class
+  byte `[container+3] = 0x25`, and registers the two descriptors
+  (`0x20/0x10/0x220/0x3c8c0` and `0x10/0x20/0x410/0x41d20`).
+- `_nv016246rm` (`0xa66a40`): source-record getter, returns
+  `obj + 8 + 0x18*idx` (`lea rax,[rdx+rdx*2]; lea rax,[rdi+rax*8+0x8]`).
+- `_nv016250rm` (`0xa66a80`): primary filler, `entry[8] = obj[0x7730]` after
+  `_nv017920rm`.
+- `_nv016243rm` (`0xa66af0`): copy-out filler, `entry[0xc] = obj[0x7730]`,
+  `entry[0x10] = obj[0x7734]`, gated on `dev+0x2120` byte `+0x97b`.
+- `_nv059439rm` (`0xa672c0`): copies a 0x60-byte source record and calls the
+  group constructor; the 0x18-byte source-record fields remain the open decode.
+
+The raw ROM's BIT `'P'` v2 data is packed (`0x2be`, first u32
+`0x9c9e0002`): slot `0x12` is not a u32 table pointer there. Table 0x12 must
+come from the kernel's captured VBIOS image (or the stock request bytes), not
+from the raw ROM. That is the remaining blocker for the class-0x25 builder.
