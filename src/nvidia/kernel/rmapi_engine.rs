@@ -3373,6 +3373,19 @@ impl LiveEngine {
                 0x4c47_0067,
                 self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee),
             );
+            // A second, independent slot 64 KiB away: if the whole window aliases one
+            // location, both reads return the same word.
+            self.write_pascal_register(PRAMIN_BASE + 0x8000, 0x1234_5678).ok();
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0068,
+                self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee),
+            );
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_005b,
+                self.read_pci_checked(PRAMIN_BASE + 0x8000).unwrap_or(0xeeee_eeee),
+            );
             nv_rs_bringup_note(
                 self.pci,
                 0x4c47_0064,
