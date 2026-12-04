@@ -68,10 +68,29 @@ The same region independently confirms the super-surface offsets used
 by the driver: `0x1e4b50` (VOLT_DEVICE) at `0x25efa` and `0x1e5770`
 (VOLT_RAIL) at `0x25e26`.
 
+## The shape difference is only the header count/mask
+
+The reference span (#405 tests) and our builder are byte-identical
+except for two fields:
+
+| field | reference (mask 0x83) | our board (mask 0x83ff) |
+|---|---|---|
+| `+0x04` slots | 8 | 16 |
+| `+0x08` mask | 0x83 | 0x83ff |
+
+The `0xc10` sub-group (`01 ff ff 00`, count 7, mask 0) is the same.
+History: count 8 + mask 0x83ff -> `0x56 NOT_SUPPORTED`; count 16 +
+mask 0x83ff -> the `D[0x10e4]` fault. The status path appears to support
+only the reference's 8 device slots; the 16-device mask is not
+representable.
+
 ## Consequence
 
-- The copy-out failure is a **ucode shape/state** problem. Keep
-  `v100_pmu_copyout=0` until a stock four-device span exists.
+- The copy-out failure is a **ucode shape/state** problem, and the
+  four-device status read is not usable on this board with the reference
+  shape. Keep `v100_pmu_copyout=0`. The power read is not needed for the
+  voltage/1380 goal; do not spend more windows on it until a native
+  four-device stock span exists.
 - A useful ask for #136: a V100-PCIE-32GB (mask `0x83ff`) stock
   copy-out region read-back, or the ucode's expected list layout at
   `D[0x10e4]`.

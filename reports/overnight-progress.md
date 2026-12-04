@@ -107,6 +107,15 @@ Done today:
   the surface entry. The stock surface entry byte 0 is 3, matching our
   writer; do not change it to 2.
 
+## 00:20 UTC — copy-out conclusion
+
+- Reference span vs our builder differs only at `+0x04` (8 vs 16) and
+  `+0x08` (0x83 vs 0x83ff); the `0xc10` sub-group is identical.
+- Count 8 -> 0x56; count 16 -> the `D[0x10e4]` fault. The ucode's
+  status path only supports the 8-slot reference shape. Keep
+  `v100_pmu_copyout=0`; the power read is not needed for the voltage
+  goal.
+
 ## Next
 
 1. Read `volt-region.txt` for the func-2 handler.
