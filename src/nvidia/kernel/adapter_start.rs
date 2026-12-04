@@ -1689,6 +1689,8 @@ const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
 const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
+/// PMC_ENABLE bit 8: PFIFO. Enabled by the OBJMC state load on every other path.
+const PMC_ENABLE_PFIFO: u32 = 1 << 8;
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
@@ -2619,6 +2621,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+
+    // The OBJMC state load (`_nv043630rm`) that the GSP-era stage path runs enables every
+    // engine bit in PMC_ENABLE (`enable | 0xffff_fffe`). The Maxwell/Pascal pre-GSP path has
+    // no such stage, so PFIFO (bit 8) stayed clear here while the engine was taken over:
+    // the BAR1 USERD pool refused to build (-95), `pascal_userd_slot` had no slot, and every
+    // 0xc06f channel allocation answered 0x56. Enable PFIFO explicitly and record both the
+    // observed and the programmed value, as `_nv028145rm` does for the FIFO engine.
+    let pmc_before = guard.read(nv_rs_core::gpu::mc_load::PMC_ENABLE).ok();
+    if let Some(pmc) = pmc_before {
+        if pmc & PMC_ENABLE_PFIFO == 0 {
+            let _ = guard.write(nv_rs_core::gpu::mc_load::PMC_ENABLE, pmc | PMC_ENABLE_PFIFO);
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_006a, pmc);
+                nv_rs_bringup_note(pci, 0x4c47_006b, pmc | PMC_ENABLE_PFIFO);
+            }
+        }
+    }
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.

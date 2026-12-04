@@ -3237,9 +3237,27 @@ impl LiveEngine {
         use nv_rs_core::mmu::{bar1_setup::BAR1_BLOCK, ramin};
 
         let reg = u64::from(BAR1_BLOCK);
-        let previous = self.read_pascal_register(BAR1_BLOCK).ok_or(-5)?;
+        let previous = match self.read_pascal_register(BAR1_BLOCK) {
+            Some(v) => v,
+            None => {
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        0x4c47_006d,
+                        0x10 | (self.read_pci_checked(u64::from(BAR1_BLOCK)).unwrap_or(0xeeee_eeee) & 0xf),
+                    )
+                };
+                return Err(-5);
+            }
+        };
         let userd_reg = u64::from(nv_rs_core::fifo::load::BAR1_USERD_BASE);
-        let previous_userd = self.read_pascal_register(userd_reg as u32).ok_or(-5)?;
+        let previous_userd = match self.read_pascal_register(userd_reg as u32) {
+            Some(v) => v,
+            None => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 0x20) };
+                return Err(-5);
+            }
+        };
         if self.pascal_userd_bar1.is_some()
             || previous & (1 << 31) != 0
             || previous_userd & (1 << 28) != 0
@@ -3289,17 +3307,49 @@ impl LiveEngine {
             self.pramin_write32(data + off, value);
         }
         let flushed = self.flush_pascal_bar1();
-        let valid = flushed.is_ok()
-            && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
-                == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
-            && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
-            && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
-            && self.pascal_bar1_tables_match(&layout, table, bytes)
-            && samples
-                .iter()
-                .all(|&(off, expected)| self.pramin_read32_checked(data + off) == Some(expected));
-        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid)) };
+        // Each sub-check is one bit of 0x4c47_006e so a failing PRAMIN round trip names
+        // the step that broke instead of only reporting "invalid".
+        let mut mask = 0u32;
+        if flushed.is_ok() {
+            mask |= 1;
+        }
+        let mut bit = 1u32;
+        let mut check = |ok: bool| {
+            if ok {
+                mask |= 1 << bit;
+            }
+            bit += 1;
+        };
+        check(self.pramin_read32_checked(instance + u64::from(pdb.low.offset)) == Some(pdb.low.value));
+        check(self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value));
+        check(self.pramin_read32_checked(instance + 0x208) == Some(limit as u32));
+        check(self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32));
+        check(self.pascal_bar1_tables_match(&layout, table, bytes));
+        check(self.pramin_read32_checked(data + samples[0].0) == Some(samples[0].1));
+        check(self.pramin_read32_checked(data + samples[1].0) == Some(samples[1].1));
+        let valid = mask == 0x7f;
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid));
+            nv_rs_bringup_note(self.pci, 0x4c47_006e, mask);
+            nv_rs_bringup_note(self.pci, 0x4c47_006f, (data >> 16) as u32);
+            // Probe the window the way the original does: write a known word through
+            // PRAMIN, then read the window register and the data slot straight back.
+            self.pramin_write32(data + 0x400, 0xabcd_abcd);
+            let win_back = self.read_pci_checked(PRAMIN_WIN_REG).unwrap_or(0xeeee_eeee);
+            let slot_back = self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee);
+            nv_rs_bringup_note(self.pci, 0x4c47_0066, win_back);
+            nv_rs_bringup_note(self.pci, 0x4c47_0067, slot_back);
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0064,
+                self.pramin_read32_checked(data + samples[0].0).unwrap_or(0xeeee_eeee),
+            );
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0065,
+                self.pramin_read32_checked(data + samples[1].0).unwrap_or(0xeeee_eeee),
+            );
+        }
         let mapped = if valid {
             unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
         } else {
@@ -3442,8 +3492,19 @@ impl LiveEngine {
         if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
             return Ok(());
         }
-        let pmc = self.read_pascal_register(PMC_ENABLE).ok_or(-5)?;
-        if pmc & PMC_ENABLE_PFIFO == 0 || self.read_pascal_register(PFIFO_INTR).is_none() {
+        let pmc = match self.read_pascal_register(PMC_ENABLE) {
+            Some(v) => v,
+            None => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 1) };
+                return Err(-5);
+            }
+        };
+        if pmc & PMC_ENABLE_PFIFO == 0 {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 2) };
+            return Err(-95);
+        }
+        if self.read_pascal_register(PFIFO_INTR).is_none() {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 3) };
             return Err(-95);
         }
         let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
@@ -3492,6 +3553,9 @@ impl LiveEngine {
         // or GP104 can return a zero LOCAL_MEMORY_RANGE before Devinit has run, and tying the
         // pool to that read left `pascal_userd_slot` without a slot, so every 0xc06f channel
         // allocation failed with 0x56. Attempt the pool either way and record why it failed.
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_006c, self.read_pascal_register(0x200).unwrap_or(u32::MAX))
+        };
         if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
             unsafe {
