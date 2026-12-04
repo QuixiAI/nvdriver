@@ -1440,55 +1440,6 @@ pub(crate) fn pre(
             wr(top, 28, status(r));
             return Some(0);
         }
-        // R620 userspace (588 B, up to 73 entries) -> 580 GSP-RM (564 B, up to 70 entries) (#504).
-        0x2080_0102 if params.len() == 588 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 73 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let mut off = 0usize;
-            while off < n {
-                let chunk = (n - off).min(0x46);
-                let v2 = scratch(564);
-                wr(v2, 0, chunk as u32);
-                for i in 0..chunk {
-                    wr(v2, 4 + i * 8, rd(params, 4 + (off + i) * 8));
-                }
-                let r = g.rm_control(client, object, 0x2080_0102, v2);
-                if r != Ok(0) {
-                    wr(top, 28, status(r));
-                    return Some(0);
-                }
-                for i in 0..chunk {
-                    wr(params, 4 + (off + i) * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-                off += chunk;
-            }
-            wr(top, 28, 0);
-            return Some(0);
-        }
-        // R620 userspace (68 B) -> 580 GSP-RM (132 B) for GPU_GET_NAME_STRING (#504).
-        0x2080_0110 if params.len() == 68 => {
-            let flags = rd(params, 0);
-            let v2 = scratch(132);
-            wr(v2, 0, flags);
-            let r = g.rm_control(client, object, 0x2080_0110, v2);
-            if r == Ok(0) {
-                copy_gpu_name_580_to_620(flags, v2, params);
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // R620 userspace (10,264 B, stride 20) -> 580 GSP-RM (9,240 B, stride 18) for GR_GET_GLOBAL_SM_ORDER.
-        0x2080_121b if params.len() == 10_264 => {
-            let r = g.rm_control(client, object, 0x2080_121b, &mut params[..9240]);
-            if r == Ok(0) {
-                expand_sm_order_580_to_620(params);
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
         // NV2080_CTRL_CMD_GPU_GET_ENGINES (0x20800123): embedded user pointer `engineList` (u32[]).
         // Translate to inline V2 (`0x20800170`, 340 bytes) + kernel_view().
         // When `engineList == 0`, userspace is querying `engineCount` only.
@@ -1667,16 +1618,6 @@ pub(crate) fn pre(
             0,
         );
         return None; // other controls with user pointers: nvdriver's own
-    }
-    if is_untranslated_r620_control(cmd, params.len()) {
-        trace(
-            b"control R620 size -> native fallback (object, command, size)\0",
-            object,
-            cmd,
-            params.len() as u32,
-            0,
-        );
-        return None;
     }
     let r = g.rm_control_with_copyback(client, object, cmd, params);
     trace(
@@ -6213,104 +6154,11 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
-/// Copies a 580-format `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` reply (132 B) into a
-/// 620-format buffer (68 B), preserving NUL termination for ASCII (`flags == 0`) and
-/// UTF-16LE (`flags == 1`).
-fn copy_gpu_name_580_to_620(flags: u32, src_580: &[u8], dst_620: &mut [u8]) {
-    if src_580.len() < 68 || dst_620.len() < 68 {
-        return;
-    }
-    fw::copy(&mut dst_620[4..68], &src_580[4..68]);
-    if flags == 1 {
-        dst_620[66] = 0;
-        dst_620[67] = 0;
-    } else {
-        dst_620[67] = 0;
-    }
-}
-
-/// Expands an in-place 580-format `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` reply
-/// (9,240 B: 512 × 18 B + 24 B tail at `0x2400`) into R620 format
-/// (10,264 B: 512 × 20 B + 24 B tail at `0x2800`).
-fn expand_sm_order_580_to_620(params: &mut [u8]) {
-    if params.len() < 10_264 {
-        return;
-    }
-    for b in 0..24usize {
-        params[0x2800 + b] = params[0x2400 + b];
-    }
-    for i in (0..512usize).rev() {
-        let src = i * 18;
-        let dst = i * 20;
-        for b in (0..18usize).rev() {
-            params[dst + b] = params[src + b];
-        }
-        params[dst + 18] = 0;
-        params[dst + 19] = 0;
-    }
-}
-
-/// Returns `true` when `cmd` arrived with an R620-resized parameter buffer whose size
-/// differs from the 580.178.04 GSP-RM table size, so `ga10x_gsp` does not forward a
-/// guaranteed-`NV_ERR_INVALID_ARGUMENT` payload to 580 GSP-RM (#504).
-fn is_untranslated_r620_control(cmd: u32, len: usize) -> bool {
-    let len_u32 = len as u32;
-    nv_rs_core::rmapi::server::r620_resized_control(cmd) == Some(len_u32)
-        && nv_rs_core::rmapi::server::control_info(cmd).map(|m| m.param_size) != Some(len_u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
-
-    #[test]
-    fn r620_to_580_control_helpers_preserve_layouts_and_detect_resized_fallbacks() {
-        // 0x2080_0110 ASCII + UTF-16LE truncation with guaranteed NUL terminator.
-        let mut src = [b'A'; 132];
-        src[0..4].copy_from_slice(&0u32.to_le_bytes());
-        src[4..18].copy_from_slice(b"NVIDIA RTX A45");
-        let mut dst = [0x55u8; 68];
-        copy_gpu_name_580_to_620(0, &src, &mut dst);
-        assert_eq!(&dst[4..18], b"NVIDIA RTX A45");
-        assert_eq!(dst[67], 0);
-
-        let mut dst_u16 = [0x55u8; 68];
-        copy_gpu_name_580_to_620(1, &src, &mut dst_u16);
-        assert_eq!(dst_u16[66], 0);
-        assert_eq!(dst_u16[67], 0);
-
-        // 0x2080_121b in-place 580 (9,240 B) -> R620 (10,264 B) expansion.
-        let mut sm = [0u8; 10_264];
-        // Entry 0: gpc=1, tpc=2, sm_in_tpc=3
-        sm[0..2].copy_from_slice(&1u16.to_le_bytes());
-        sm[2..4].copy_from_slice(&2u16.to_le_bytes());
-        sm[4..6].copy_from_slice(&3u16.to_le_bytes());
-        // Entry 511 at 511*18 = 9198: gpc=7, tpc=8
-        sm[511 * 18..511 * 18 + 2].copy_from_slice(&7u16.to_le_bytes());
-        sm[511 * 18 + 2..511 * 18 + 4].copy_from_slice(&8u16.to_le_bytes());
-        // Tail at 0x2400: numSm=56, numTpc=28
-        sm[0x2400..0x2402].copy_from_slice(&56u16.to_le_bytes());
-        sm[0x2402..0x2404].copy_from_slice(&28u16.to_le_bytes());
-
-        expand_sm_order_580_to_620(&mut sm);
-        assert_eq!(u16::from_le_bytes([sm[0], sm[1]]), 1);
-        assert_eq!(u16::from_le_bytes([sm[2], sm[3]]), 2);
-        assert_eq!(u16::from_le_bytes([sm[4], sm[5]]), 3);
-        assert_eq!(&sm[18..20], &[0, 0]);
-        assert_eq!(u16::from_le_bytes([sm[511 * 20], sm[511 * 20 + 1]]), 7);
-        assert_eq!(u16::from_le_bytes([sm[511 * 20 + 2], sm[511 * 20 + 3]]), 8);
-        assert_eq!(&sm[511 * 20 + 18..511 * 20 + 20], &[0, 0]);
-        assert_eq!(u16::from_le_bytes([sm[0x2800], sm[0x2801]]), 56);
-        assert_eq!(u16::from_le_bytes([sm[0x2802], sm[0x2803]]), 28);
-
-        // Untranslated R620-resized controls fall back to native RM instead of 580 GSP-RM 0x1f.
-        assert!(is_untranslated_r620_control(0x2080_852e, 1_432));
-        assert!(!is_untranslated_r620_control(0x2080_852e, 528));
-        assert!(is_untranslated_r620_control(0x2081_0108, 1_376));
-        assert!(!is_untranslated_r620_control(0x2081_0108, 992));
-    }
 
     #[test]
     fn staged_error_distinguishes_stopped_transport_from_post_publish_enodev() {
