@@ -91,7 +91,9 @@ impl ClockDomains {
             ordering: 0,
         }; DOMAIN_COUNT];
         for (index, (record, out)) in body
-            .chunks_exact(DOMAIN_BYTES)
+            .as_chunks::<DOMAIN_BYTES>()
+            .0
+            .iter()
             .zip(&mut domains)
             .enumerate()
         {
@@ -240,7 +242,9 @@ impl ClockPrograms {
         };
         let mut programs = [empty; MAX_PROGRAMS];
         for (index, (record, out)) in body
-            .chunks_exact(PROGRAM_BYTES)
+            .as_chunks::<PROGRAM_BYTES>()
+            .0
+            .iter()
             .zip(&mut programs)
             .enumerate()
         {
@@ -268,7 +272,7 @@ impl ClockPrograms {
             };
             let Some(owner) = domains.owner(index) else {
                 // Programs no domain owns are blank.
-                if record != BLANK_PROGRAM {
+                if *record != BLANK_PROGRAM {
                     return Err(bad);
                 }
                 continue;

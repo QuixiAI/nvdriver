@@ -83,7 +83,7 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
     };
     let rows = records(Table::Gpio, table, 6, 5, usize::from(count))?;
     let mut vid_mask = 0u8;
-    for (index, row) in rows.chunks_exact(5).enumerate() {
+    for (index, row) in rows.as_chunks::<5>().0.iter().enumerate() {
         if row[1] == GPIO_VID_PWM {
             return Err(Error::Record(Table::Gpio, index as u8));
         }
@@ -248,7 +248,13 @@ impl VoltageTables {
             vfe_equations: [0; 6],
             power_equation: 0,
         }; 2];
-        for (index, (record, rail)) in body.chunks_exact(RAIL_BYTES).zip(&mut rails).enumerate() {
+        for (index, (record, rail)) in body
+            .as_chunks::<RAIL_BYTES>()
+            .0
+            .iter()
+            .zip(&mut rails)
+            .enumerate()
+        {
             let boot_uv = u32_at(record, 0);
             // Both images: no alternate reliability limit and no margin
             // limit, every other index present.
@@ -317,7 +323,7 @@ impl VoltageTables {
             MAX_DEVICES as u8,
         )?;
         let mut devices = [None; MAX_DEVICES];
-        for (index, record) in body.chunks_exact(DEVICE_BYTES).enumerate() {
+        for (index, record) in body.as_chunks::<DEVICE_BYTES>().0.iter().enumerate() {
             devices[index] = device(index, record)?;
         }
         Ok(devices)
@@ -461,7 +467,8 @@ pub(super) mod tests {
         let rail_at = |image: &Image| {
             u32::from_le_bytes(image.rom[0x140 + 0x68..0x140 + 0x6c].try_into().unwrap()) as usize
         };
-        let cases: [(&dyn Fn(&mut Image), Error); 7] = [
+        type Edit<'a> = &'a dyn Fn(&mut Image);
+        let cases: [(Edit, Error); 7] = [
             // GP107-style single-rail HAL.
             (
                 &|i| {

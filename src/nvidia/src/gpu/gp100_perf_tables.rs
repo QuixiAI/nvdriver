@@ -64,7 +64,7 @@ impl Pstates {
         let body = records(table, data, 10, PSTATE_BYTES, usize::from(count))?;
         let mut pstates = [None; MAX_PSTATES];
         let mut levels = 0u16;
-        for (index, record) in body.chunks_exact(PSTATE_BYTES).enumerate() {
+        for (index, record) in body.as_chunks::<PSTATE_BYTES>().0.iter().enumerate() {
             let bad = Error::Record(table, index as u8);
             if record[0] == SKIP {
                 continue;
@@ -160,7 +160,7 @@ impl<'a> BaseClocks<'a> {
             BASE_CLOCK_BYTES,
             usize::from(count),
         )?;
-        for (index, row) in rows.chunks_exact(BASE_CLOCK_BYTES).enumerate() {
+        for (index, row) in rows.as_chunks::<BASE_CLOCK_BYTES>().0.iter().enumerate() {
             if row[0] != SKIP && pstates.by_level(row[0]).is_none() {
                 return Err(Error::Reference(table, index as u8));
             }
