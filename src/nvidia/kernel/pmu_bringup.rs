@@ -103,6 +103,7 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_volt_groups() -> bool;
+    fn nv_rs_volt_auto() -> bool;
     fn nv_rs_volt_init() -> bool;
     fn nv_rs_volt_set_late() -> bool;
     fn nv_rs_volt_sanity() -> bool;
@@ -1445,7 +1446,7 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
                 if unsafe { nv_rs_v100_pmu_power() } {
                     runtime_pmu_power_bringup(self);
                 }
-                let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                let req_volt_uv = auto_volt_target_uv(self, override_uv);
                 let saved_wait = *field!(self, wait_us_override);
                 let wait_us = unsafe { nv_rs_volt_wait_us() };
                 *field!(self, wait_us_override) =
@@ -2867,22 +2868,27 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                 // commands, posted before SEC2/FECS. This early fallback
                 // remains for volt_early only.
                 #[cfg(not(nv_rs_edu_guest))]
-                if override_uv != 0
-                    && !volt_attempted
+                if !volt_attempted
                     && !init_groups_failed
                     && unsafe { nv_rs_runtime_engines() }
                     && unsafe { nv_rs_volt_groups() }
                     && unsafe { nv_rs_volt_early() }
                 {
-                    let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
-                    let transport = field!(io, transport);
-                    let late_set = unsafe { nv_rs_volt_set_late() };
-                    let (raised, live, init_ok) =
-                        runtime_pmu_volt_init_and_scale(&mut io, transport, req_volt_uv, !late_set);
-                    volt_raised = raised;
-                    live_volt_uv = live;
-                    if !late_set || !init_ok {
-                        volt_attempted = true;
+                    let req_volt_uv = auto_volt_target_uv(&mut io, override_uv);
+                    if req_volt_uv != 0 {
+                        let transport = field!(io, transport);
+                        let late_set = unsafe { nv_rs_volt_set_late() };
+                        let (raised, live, init_ok) = runtime_pmu_volt_init_and_scale(
+                            &mut io,
+                            transport,
+                            req_volt_uv,
+                            !late_set,
+                        );
+                        volt_raised = raised;
+                        live_volt_uv = live;
+                        if !late_set || !init_ok {
+                            volt_attempted = true;
+                        }
                     }
                 }
                 if io.budget_left(STEP_SEC2) {
@@ -2898,33 +2904,34 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                             // pre-SEC2 placement is a candidate for the
                             // `414300ff dead0007` ACR-region alarm.
                             #[cfg(not(nv_rs_edu_guest))]
-                            if override_uv != 0
-                                && !volt_attempted
+                            if !volt_attempted
                                 && !init_groups_failed
                                 && unsafe { nv_rs_runtime_engines() }
                             {
-                                let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
-                                let transport = field!(io, transport);
-                                let late_set = unsafe { nv_rs_volt_set_late() };
-                                let (raised, live) = if late_set {
-                                    runtime_pmu_volt_set_only(
-                                        &mut io,
-                                        transport,
-                                        req_volt_uv,
-                                        live_volt_uv,
-                                    )
-                                } else {
-                                    let (r, l, _) = runtime_pmu_volt_init_and_scale(
-                                        &mut io,
-                                        transport,
-                                        req_volt_uv,
-                                        true,
-                                    );
-                                    (r, l)
-                                };
-                                volt_raised = raised;
-                                live_volt_uv = live;
-                                volt_attempted = true;
+                                let req_volt_uv = auto_volt_target_uv(&mut io, override_uv);
+                                if req_volt_uv != 0 {
+                                    let transport = field!(io, transport);
+                                    let late_set = unsafe { nv_rs_volt_set_late() };
+                                    let (raised, live) = if late_set {
+                                        runtime_pmu_volt_set_only(
+                                            &mut io,
+                                            transport,
+                                            req_volt_uv,
+                                            live_volt_uv,
+                                        )
+                                    } else {
+                                        let (r, l, _) = runtime_pmu_volt_init_and_scale(
+                                            &mut io,
+                                            transport,
+                                            req_volt_uv,
+                                            true,
+                                        );
+                                        (r, l)
+                                    };
+                                    volt_raised = raised;
+                                    live_volt_uv = live;
+                                    volt_attempted = true;
+                                }
                             }
                             #[cfg(not(nv_rs_edu_guest))]
                             if unsafe { nv_rs_runtime_engines() } {
@@ -4552,6 +4559,87 @@ fn runtime_pmu_init_groups(
         }
     }
     0
+}
+
+/// Read this card's class-5 V/F curve and pick the first NAFLL point whose
+/// frequency reaches `target_mhz` (stock's rule: the lowest voltage that
+/// covers the target). The curve at `0xb8c50` is per-part PMU data; the four
+/// fixed domains (type 2) are skipped. Bytes come from the mapped
+/// super-surface, one `0xa0` entry at a time (no 21 KiB frame).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_curve_pick(
+    io: &mut PmuIo<'_, '_>,
+    target_mhz: u32,
+) -> Option<(u16, nv_rs_core::gpu::pmu_volt_path::CurvePoint)> {
+    use nv_rs_core::gpu::pmu_volt_path as path;
+    // `array::from_fn` keeps the fill opaque so the module carries no memset.
+    let mut header: [u8; path::CLASS5_HEADER_BYTES] =
+        core::array::from_fn(|_| core::hint::black_box(0u8));
+    let header_at = io.surface_at(path::CLASS5_COPY_OFFSET, header.len()).ok()?;
+    io.bar2_read_bytes(header_at, &mut header).ok()?;
+    if header[2] != 5 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([header[4], header[5]]))
+        .min(path::CLASS5_ENTRIES);
+    let mut entry: [u8; path::CLASS5_ENTRY_BYTES] =
+        core::array::from_fn(|_| core::hint::black_box(0u8));
+    for index in 0..count {
+        let offset = path::CLASS5_COPY_OFFSET
+            + path::CLASS5_HEADER_BYTES as u32
+            + (index as u32) * path::CLASS5_ENTRY_BYTES as u32;
+        let at = io.surface_at(offset, entry.len()).ok()?;
+        io.bar2_read_bytes(at, &mut entry).ok()?;
+        let point = match path::decode_curve_entry(&entry) {
+            Some(point) => point,
+            None => continue,
+        };
+        if point.kind != 2 && point.mhz >= target_mhz {
+            return Some((index as u16, point));
+        }
+    }
+    None
+}
+
+/// The rail for a VOLT run: an explicit `v100_p0_volt_uv` override, or the
+/// stock class-5 pick for the requested P0 GPC clock. `0` keeps the path
+/// closed, so an unreadable curve cannot raise voltage or clock.
+#[cfg(not(nv_rs_edu_guest))]
+fn auto_volt_target_uv(io: &mut PmuIo<'_, '_>, override_uv: u32) -> u32 {
+    if override_uv != 0 {
+        return pmu_volt::clamp_safe_volt_uv(override_uv);
+    }
+    if !unsafe { nv_rs_volt_auto() } {
+        return 0;
+    }
+    let ndiv = effective_v100_p0_gpc_ndiv(io.registers.pci_token());
+    if ndiv <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV {
+        return 0;
+    }
+    let target_mhz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(ndiv) / 1_000;
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    match runtime_pmu_curve_pick(io, target_mhz) {
+        Some((index, point)) => {
+            let uv = pmu_volt::clamp_safe_volt_uv(point.uv);
+            unsafe {
+                nv_rs_cmd_step_log(
+                    gpu_id,
+                    u32::from(pmu_volt::UNIT_VOLT),
+                    0,
+                    0x60,
+                    (u32::from(index) << 16) | point.mhz,
+                );
+                nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x61, uv);
+            }
+            uv
+        }
+        None => {
+            // 0x62: auto requested, curve unreadable or no point covers it.
+            unsafe { nv_rs_cmd_step_log(gpu_id, u32::from(pmu_volt::UNIT_VOLT), 0, 0x62, target_mhz) };
+            0
+        }
+    }
 }
 
 /// Diagnostic-only: issue `VOLT_RAIL_GET_VOLTAGE` (`_nv060955rm`, unit

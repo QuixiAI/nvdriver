@@ -87,6 +87,22 @@ impl Class5Curve {
     }
 }
 
+/// Decode one `0xa0`-byte class-5 entry: `kind` at `+0`, frequency MHz at
+/// `+0x0c`, voltage uV at `+0x10` (super-surface capture, 2026-12-04).
+pub fn decode_curve_entry(entry: &[u8]) -> Option<CurvePoint> {
+    if entry.len() < 0x14 {
+        return None;
+    }
+    let rd32 = |off: usize| -> u32 {
+        u32::from_le_bytes([entry[off], entry[off + 1], entry[off + 2], entry[off + 3]])
+    };
+    Some(CurvePoint {
+        kind: entry[0],
+        mhz: rd32(0x0c),
+        uv: rd32(0x10),
+    })
+}
+
 /// Parse the class-5 copy-out region. `buf` starts at the group header.
 pub fn parse_class5(buf: &[u8]) -> Option<Class5Curve> {
     if buf.len() < CLASS5_HEADER_BYTES || buf[2] != 5 {
@@ -101,19 +117,7 @@ pub fn parse_class5(buf: &[u8]) -> Option<Class5Curve> {
     let mut curve = Class5Curve::empty();
     for (index, point) in curve.points.iter_mut().enumerate().take(count) {
         let at = CLASS5_HEADER_BYTES + index * CLASS5_ENTRY_BYTES;
-        let rd32 = |off: usize| -> u32 {
-            u32::from_le_bytes([
-                buf[at + off],
-                buf[at + off + 1],
-                buf[at + off + 2],
-                buf[at + off + 3],
-            ])
-        };
-        *point = CurvePoint {
-            kind: buf[at],
-            mhz: rd32(0x0c),
-            uv: rd32(0x10),
-        };
+        *point = decode_curve_entry(&buf[at..at + CLASS5_ENTRY_BYTES])?;
     }
     curve.len = count;
     Some(curve)
@@ -282,6 +286,26 @@ mod tests {
         let mut wrong = buf;
         wrong[2] = 4;
         assert!(parse_class5(&wrong).is_none());
+    }
+
+    #[test]
+    fn curve_entry_decodes_one_entry_and_refuses_short_slices() {
+        let mut entry = [0u8; CLASS5_ENTRY_BYTES];
+        entry[0] = 3;
+        entry[0x0c..0x10].copy_from_slice(&1387u32.to_le_bytes());
+        entry[0x10..0x14].copy_from_slice(&775_000u32.to_le_bytes());
+        assert_eq!(
+            decode_curve_entry(&entry),
+            Some(CurvePoint {
+                kind: 3,
+                mhz: 1387,
+                uv: 775_000,
+            })
+        );
+        assert!(decode_curve_entry(&entry[..0x13]).is_none());
+        let mut fixed = entry;
+        fixed[0] = 2;
+        assert_eq!(decode_curve_entry(&fixed).map(|p| p.kind), Some(2));
     }
 
     #[test]

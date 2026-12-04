@@ -45,8 +45,10 @@ All gates are binary.
 
 ### C — Silicon proof (owner windows, route down)
 
-- [ ] Cold boot; groups + LOAD + GET; `volt_groups=1`, copy-out off.
-- [ ] Late SET (`volt_set_late=1`, `volt_sanity=1`), rail read, then `v100_p0_gpc_ndiv=184`.
+- [ ] Cold boot; groups + LOAD + GET; `volt_groups=1 volt_auto=0`, copy-out off.
+- [ ] Late SET (`volt_set_late=1`, `volt_sanity=1`), rail read, then `volt_auto=1` and
+  `v100_p0_gpc_ndiv=184` (the driver picks the card's own curve point; CMDSTEP
+  `0x60`/`0x61` name the entry and microvolts, `0x62` means no pick).
 - [ ] Load test and rail sample; cold power off on any halt, park on `414300ff dead0007`, no warm rebind.
 
 ### D — Publish

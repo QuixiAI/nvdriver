@@ -254,7 +254,7 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
 }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [718750, 1050000] uV)");
+MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve when volt_auto=1, clamped to [718750, 1050000] uV)");
 u32 nv_rs_v100_p0_volt_uv(void) {
     if (v100_p0_volt_uv == 0)
         return 0;
@@ -273,6 +273,13 @@ static bool volt_groups = 0;
 module_param(volt_groups, bool, 0444);
 MODULE_PARM_DESC(volt_groups, "Opt-in: post the R1 VOLT BOARDOBJ_GRP_CMD groups from the post-FECS path (default: 0). The OEM posts them inside the INIT client loop after the OBJVOLT object exists; posting them early halts the PMU.");
 bool nv_rs_volt_groups(void) { return volt_groups; }
+/* Opt-in: with v100_p0_volt_uv=0, derive the rail from the card's own
+ * class-5 V/F curve for the requested P0 clock. Without it, 0 keeps the
+ * VOLT path closed so a window can post the groups and LOAD alone. */
+static bool volt_auto = 0;
+module_param(volt_auto, bool, 0444);
+MODULE_PARM_DESC(volt_auto, "Opt-in: with v100_p0_volt_uv=0, pick the rail from the card's class-5 V/F curve at the requested P0 clock (default: 0)");
+bool nv_rs_volt_auto(void) { return volt_auto; }
 /* Opt-in: post the Perf/Pmgr INIT group surfaces (commands 1-9) in OEM order
  * before the OBJVOLT groups. The entry writers are not ported yet; the
  * scaffold establishes the ordering. Default 0. */
