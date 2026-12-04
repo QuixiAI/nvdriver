@@ -243,3 +243,13 @@ reader-ID-0x12 pointer `0x1A5E0`; the 0x220 primary and 0x410 copy-out
 are otherwise zero. `gv100_pmu_tables::CLASS25_*` / `emit_class25` hold
 the captured bytes. The remaining blocker for the INIT client loop is
 the group's request/client callback, not the class-0x25 bytes.
+
+## Client node dependencies (2026-12-04)
+
+The class constructors do not post straight to the PMU: they register nodes
+in the INIT dependency graph (`_nv052999rm`), keyed by a 64-bit command
+bitmap. The class-0x25 primary waits on `{3, 34}`; its callback
+(`_nv016254rm`) runs the clock method `[clock+0x2f8]` and then marks command
+`35`, which releases the class-0x25 copy-out. The class-0x24 node waits on
+`{21, 35}`. See `init-client-loop.md` for the helper identities and the exact
+completion rule.

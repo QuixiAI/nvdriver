@@ -104,3 +104,31 @@ the surface tables. The VOLT poster `_nv060700rm` is one of those clients
 the same list. `_nv053004rm`'s callback indirection also explains why a bare
 unit command can be accepted while the same command from the OEM queue is
 framed differently.
+
+## Dependency bits (2026-12-04)
+
+The node payload is a **64-bit command-dependency bitmap**, not a delay
+counter. `_nv017901rm(buf, 0x40, bit)` tests bit `bit`; `_nv052999rm` stores
+`popcount(mask)` at `+0x08`; `_nv053004rm(container, N)` sets bit `N` in the
+container's completed bitmap (`+0x48`) and walks the node list: for each
+active node, if bit `N` is set in the node mask it increments `+0x0c`, and
+when `+0x0c == +0x08` (all dependency bits seen) it calls `[+0x18]`.
+
+Helper identities (580.178.04): `_nv017883rm` clear, `_nv017897rm` set,
+`_nv017901rm` test, `_nv017889rm` popcount, `_nv017882rm` AND. `_nv052999rm`'s
+first argument is the container, `rsi` the callback, `rdx` the dependency
+bitmap, `rcx` the optional out-node.
+
+THERM client node masks:
+
+| node | mask | registered by |
+|---|---|---|
+| class-0x25 primary `_nv016254rm` | `{3, 34}` (`0x3`, `0x22`) | `_nv059142rm` |
+| class-0x25 copy `_nv016255rm` | `{35}` (`0x23`) + `{17}` when the gate is true + caller bits | `_nv059142rm` |
+| class-0x24 post (`.text+0xa7dc00`) | `{21, 35}` (`0x15`, `0x23`) | `_nv059214rm` |
+
+So the primary fires when Perf-3 and CLK-34 complete; its callback calls
+`[clock+0x2f8]` and then `_nv053004rm(container, 0x23)`, which marks 35 and
+releases the copy-out node. Command 35 is the CLK func-0x0a entry, not an
+arbitrary delay. `THERM_CLASSES` in `pmu_therm_clk.rs` pins the four class
+geometries and `class25_*_deps()` the masks.
