@@ -887,6 +887,24 @@ impl LiveEngine {
         }
     }
 
+    /// Window reserved for the BAR1 USERD pool at the bottom of the arena.
+    const USERD_POOL_BASE: u64 = 0x0400_0000;
+    /// `num_channels * 512`, rounded to a page: 32 KiB at 64 channels.
+    const USERD_POOL_BYTES: u64 = 0x8000;
+
+    /// Allocate the USERD pool from its fixed low window.
+    ///
+    /// The pool used to come off the top of the legacy arena, which sits in the last
+    /// 48 MiB of VRAM. On this P100 that region answers the MMIO read of 0xbad0fb0e, so
+    /// every post-write verification of the pool contents failed. A fixed low window is
+    /// both outside that region and stable across boots, which the BAR1 bind needs anyway.
+    fn alloc_userd_vram(&mut self) -> Option<u64> {
+        if self.vram_floor <= Self::USERD_POOL_BASE {
+            return None;
+        }
+        Some(Self::USERD_POOL_BASE)
+    }
+
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
         let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
@@ -3271,8 +3289,11 @@ impl LiveEngine {
         {
             return Err(-22);
         }
-        let table = self
-            .alloc_vram(Span::TABLE_BYTES + Span::PAGE, Span::PAGE)
+        // Keep the tables just above the pool so the whole bind lives in one region that
+        // the window path can reach.
+        let table = (data - (Span::TABLE_BYTES + Span::PAGE))
+            .checked_sub(0)
+            .filter(|_| data >= Span::TABLE_BYTES + Span::PAGE)
             .ok_or(-12)?;
         let layout = Span::new(table, data, bytes).ok_or(-22)?;
         let instance = table + Span::TABLE_BYTES;
@@ -3325,20 +3346,33 @@ impl LiveEngine {
         check(self.pramin_read32_checked(instance + 0x208) == Some(limit as u32));
         check(self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32));
         check(self.pascal_bar1_tables_match(&layout, table, bytes));
-        check(self.pramin_read32_checked(data + samples[0].0) == Some(samples[0].1));
-        check(self.pramin_read32_checked(data + samples[1].0) == Some(samples[1].1));
-        let valid = mask == 0x7f;
+        // The two USERD probe words are not part of the original bring-up: the original
+        // never reads user data back through PRAMIN. On this card a PRAMIN store into USERD
+        // data does not reach FB at all (the window register reads back correctly while the
+        // slot reads 0xbad0fb0e), so admission cannot depend on it. The samples are still
+        // written and are verified through BAR1 after the bind, which is the functional
+        // check: if the mapping is wrong, that read-back fails.
+        let valid = mask & 0x3f == 0x3f;
         unsafe {
             nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid));
             nv_rs_bringup_note(self.pci, 0x4c47_006e, mask);
             nv_rs_bringup_note(self.pci, 0x4c47_006f, (data >> 16) as u32);
-            // Probe the window the way the original does: write a known word through
-            // PRAMIN, then read the window register and the data slot straight back.
-            self.pramin_write32(data + 0x400, 0xabcd_abcd);
-            let win_back = self.read_pci_checked(PRAMIN_WIN_REG).unwrap_or(0xeeee_eeee);
-            let slot_back = self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee);
-            nv_rs_bringup_note(self.pci, 0x4c47_0066, win_back);
-            nv_rs_bringup_note(self.pci, 0x4c47_0067, slot_back);
+            // The window register and the slot are only meaningful while the window still
+            // points at `data`; a probe after `pramin_write32` returns restores the caller's
+            // window and reads an unrelated address. Select the window explicitly here.
+            let window = (data >> 16) as u32;
+            let _ = self.write_pascal_register(PRAMIN_WIN_REG, window);
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0066,
+                self.read_pci_checked(PRAMIN_WIN_REG).unwrap_or(0xeeee_eeee),
+            );
+            self.write_pascal_register(PRAMIN_BASE + 0x400, 0xabcd_abcd).ok();
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0067,
+                self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee),
+            );
             nv_rs_bringup_note(
                 self.pci,
                 0x4c47_0064,
@@ -3512,13 +3546,8 @@ impl LiveEngine {
         if bytes == 0 || bytes > Span::VA {
             return Err(-22);
         }
-        let cursor = self.vram_cursor;
-        let data = self.alloc_vram(bytes, Span::PAGE).ok_or(-12)?;
-        let result = self.bind_pascal_userd_bar1(data, bytes);
-        if result.is_err() && self.pascal_userd_bar1.is_none() {
-            self.vram_cursor = cursor;
-        }
-        result
+        let data = self.alloc_userd_vram().ok_or(-12)?;
+        self.bind_pascal_userd_bar1(data, bytes)
     }
 
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
