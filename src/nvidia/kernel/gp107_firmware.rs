@@ -2867,7 +2867,21 @@ fn restore_acr_transaction(
     }
 
     let pci = aperture.guard.pci_token();
-    if wpr_bounds(aperture.guard)? != before {
+    let after = wpr_bounds(aperture.guard)?;
+    if gm200 {
+        // WPR1 before the load and after the unload, in 64 KiB units: lo and hi of before
+        // (0x4c470344/345) and after (0x4c470346/347).
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0344, (before[0].0 >> 16) as u32);
+            nv_rs_bringup_note(pci, 0x4c47_0345, (before[0].1 >> 16) as u32);
+            nv_rs_bringup_note(pci, 0x4c47_0346, (after[0].0 >> 16) as u32);
+            nv_rs_bringup_note(pci, 0x4c47_0347, (after[0].1 >> 16) as u32);
+        }
+    }
+    // A card no driver has used yet starts with its power-on WPR registers, which the gm200 ACR
+    // unload does not put back: there, accept a released WPR1 (WPR2 untouched).
+    let released = gm200 && after[1] == before[1] && gm200::wpr_released(after[0]);
+    if after != before && !released {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
         return Err(-5);
     }

@@ -2542,6 +2542,44 @@ impl LiveEngine {
         self.gp107_graphics.is_some()
     }
 
+    /// GP100 runtime teardown only: pulse PFIFO, PGRAPH and the copy engines through
+    /// `NV_PMC_ENABLE` (as the gk104 FIFO recovery resets a stuck engine) so a channel a killed
+    /// client left hung cannot keep the teardown from reaching the ACR restore, which holds GR and
+    /// FIFO in reset anyway. `reason`: 1 drain timed out, 2 unbind failed, 4 GR not idle. Note
+    /// 0x4c470343 = reason | 0x100 when `NV_PMC_ENABLE` read back with every bit set again.
+    #[inline(never)]
+    fn reset_gp100_channel_hardware(&mut self, reason: u32) -> bool {
+        const PMC_ENABLE: u32 = 0x200;
+        const PMC_ENABLE_PFIFO: u32 = 1 << 8;
+        const PMC_ENABLE_PGRAPH: u32 = 1 << 12;
+        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+            | (1 << 7)
+            | (1 << 9)
+            | (1 << 10)
+            | (1 << 11)
+            | (1 << 21)
+            | (1 << 22)
+            | (1 << 23)
+            | (1 << 24);
+        let mask = PMC_ENABLE_PFIFO | PMC_ENABLE_PGRAPH | PMC_ENABLE_ALL_CE;
+        let restored = (|| {
+            let pmc = self.read_pascal_register(PMC_ENABLE)?;
+            self.write_pascal_register(u64::from(PMC_ENABLE), pmc & !mask).ok()?;
+            let _ = self.read_pascal_register(PMC_ENABLE)?;
+            unsafe { nv_rs_os_busy_us(20) };
+            self.write_pascal_register(u64::from(PMC_ENABLE), pmc | mask).ok()?;
+            let after = self.read_pascal_register(PMC_ENABLE)?;
+            unsafe { nv_rs_os_busy_us(20) };
+            (after & (pmc | PMC_ENABLE_PFIFO) == (pmc | PMC_ENABLE_PFIFO)).then_some(())
+        })()
+        .is_some();
+        if restored {
+            self.clear_pfifo_pbdma_intrs();
+        }
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0343, reason | (u32::from(restored) << 8)) };
+        restored
+    }
+
     /// GP100 PCIe copy engines that may be handed out (`kernel_ce::GP100_PCIE_PRESENT` at most),
     /// from the live PCE crossbar; a failed BAR0 read counts as unreadable.
     #[inline(never)]
@@ -2800,15 +2838,26 @@ impl LiveEngine {
                     drained = false;
                 }
             }
+            // GP100: a channel left hung by a killed client (or a PBDMA stuck on a method)
+            // keeps the preempt and runlist updates pending forever. The runtime is being torn
+            // down and the ACR restore holds GR/FIFO in reset next, so reset the channel
+            // hardware here instead of quarantining the card.
+            let gp100 = verified && self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100);
             if verified && !drained {
-                self.active = false;
-                return Err(-5);
+                if !gp100 || !self.reset_gp100_channel_hardware(1) {
+                    self.active = false;
+                    return Err(-5);
+                }
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
-            for &ch in self.tracked_channels.as_slice() {
-                let reg = CCSR_BASE + 8 * u64::from(ch);
-                let unbound = self.write_pascal_register(reg, 0).is_ok();
-                if verified && (!unbound || self.read_pascal_register(reg as u32) != Some(0)) {
+            for index in 0..self.tracked_channels.as_slice().len() {
+                let reg = CCSR_BASE + 8 * u64::from(self.tracked_channels.as_slice()[index]);
+                let mut unbound = self.write_pascal_register(reg, 0).is_ok()
+                    && (!verified || self.read_pascal_register(reg as u32) == Some(0));
+                if verified && !unbound && gp100 && self.reset_gp100_channel_hardware(2) {
+                    unbound = self.read_pascal_register(reg as u32) == Some(0);
+                }
+                if verified && !unbound {
                     self.active = false;
                     return Err(-5);
                 }
@@ -2873,7 +2922,10 @@ impl LiveEngine {
             }
             let _ = self.rd32(0x2100);
             self.flush_bus();
-            let idle = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+            let mut idle = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+            if verified && idle != status::OK && gp100 && self.reset_gp100_channel_hardware(4) {
+                idle = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+            }
             if verified && idle != status::OK {
                 self.active = false;
                 return Err(-5);

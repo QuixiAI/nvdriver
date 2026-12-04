@@ -401,6 +401,12 @@ pub(super) fn unload_protection(
     result
 }
 
+/// WPR1 holds no protected region: with gm200_acr_wpr_check's limit (hi + 0x20000) the region
+/// [lo, limit) is empty, or both registers read their power-on zero.
+pub(crate) fn wpr_released((lo, hi): (u64, u64)) -> bool {
+    (lo == 0 && hi == 0) || hi.saturating_add(0x20000) <= lo
+}
+
 /// Reads the PMU debug fuse without touching the PMU. The PMU must already be out of reset in
 /// NV_PMC_ENABLE (bit 13, Nouveau gk104_mc_reset); a warm card that NVIDIA's driver released has
 /// it set.
