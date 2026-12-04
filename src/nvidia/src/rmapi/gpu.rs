@@ -7613,6 +7613,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
             }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
+            // GP100: the event thresholds are GV100's (slowdown 87 C, shutdown 90 C); the P100's
+            // own (82/85 C under NVIDIA's driver) are in no table with a public layout (the BIT
+            // `P` thermal table nouveau reads is a null pointer on both P100 ROMs), so N/A.
+            CMD_THERMAL_EVENT_TEMP if gpu.is_gp100() => status::NOT_SUPPORTED,
             CMD_THERMAL_EVENT_TEMP => crate::rmapi::nvml_ctrl::thermal_event_temp(params),
             CMD_CLK_DOMAINS_GET_INFO => crate::rmapi::nvml_ctrl::clk_domains_info(params),
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
