@@ -2914,6 +2914,9 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0069, error as u32) };
         }
         self.active = false;
+        // The card has been told to stop and can be re-opened; release the one-shot DEVINIT
+        // latch so a later replay on the same board is judged on its own merits.
+        crate::pascal_devinit::clear_devinit_epoch(self.pci);
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
