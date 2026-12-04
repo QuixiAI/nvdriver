@@ -27,7 +27,9 @@ mod pmu;
 
 #[path = "gm200_acr.rs"]
 mod gm200;
-pub(crate) use gm200::{pmu_debug_fuse as gm200_pmu_debug_fuse, prepare as prepare_gm200};
+pub(crate) use gm200::{
+    pmu_debug_fuse as gm200_pmu_debug_fuse, prepare as prepare_gm200, reset_pmu as gm200_reset_pmu,
+};
 
 /// The graphics engine setup of the chip the runtime brings up: GP107 (`gp107_gr`) or GP100
 /// (`gp100_gr`). Both run sw_nonctx and the golden context the same way; they differ in topology,

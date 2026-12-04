@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_gp100_cold_post() -> bool;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -2587,6 +2588,12 @@ fn try_gp100_signed_runtime(
     }
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
+        // Opt-in cold POST of a never-started P100 from its own VBIOS (module parameter
+        // gp100_cold_post, default off), before the PMU fuse and VRAM-size reads. Off: no call, no
+        // register access.
+        if unsafe { nv_rs_gp100_cold_post() } {
+            crate::gp100_devinit::post_if_cold(&mut guard)?;
+        }
         // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
         // own debug fuse (Nouveau gm200_pmu_flcn .debug = 0xc08, gm200_flcn_fw_signature).
         let debug = gp107_firmware::gm200_pmu_debug_fuse(&mut guard)?;
