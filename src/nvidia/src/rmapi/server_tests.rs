@@ -675,6 +675,27 @@ fn may_share_follows_the_dup_share_policy() {
         server.share_resource(&CALLER, root, 0x200, 0, 99, 0),
         status::NOT_SUPPORTED
     );
+    // REQUIRE and COMPOSE are refused and leave the grants alone; an unsupported type is
+    // refused before a revoke clears anything.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
+        status::OK
+    );
+    for action in [2u16, 4, 5, 6] {
+        assert_eq!(
+            server.share_resource(&CALLER, root, 0x200, 99, 4, action),
+            status::NOT_SUPPORTED
+        );
+    }
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 99, 1),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        status::OK
+    );
     // RS_SHARE_TYPE_SMC_PARTITION (5) is not a PID share.
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 7, 5, 0),

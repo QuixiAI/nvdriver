@@ -803,25 +803,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
         // _COMPOSE = NVBIT(2); action 0 = plain share (what CUDA IPC sends).
         // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 4 (target = non-zero PID).
+        // The policy here is one ALL flag plus one PID, so REQUIRE (a restriction, never a
+        // grant) and COMPOSE (adds to or removes from a policy list) are refused without
+        // touching the existing grants. Everything is validated before anything changes.
         if action & !0x7 != 0 {
             return status::INVALID_ARGUMENT;
+        }
+        if action & 0x6 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        match share_type {
+            1 => {}
+            4 => {
+                if action == 0 && target == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+            }
+            _ => return status::NOT_SUPPORTED,
         }
         if action & 0x1 != 0 {
             res.shared_all = false;
             res.shared_pid = 0;
-            return status::OK;
-        }
-        match share_type {
-            4 => {
-                if target == 0 {
-                    return status::INVALID_ARGUMENT;
-                }
-                res.shared_pid = target;
-            }
-            1 => {
-                res.shared_all = true;
-            }
-            _ => return status::NOT_SUPPORTED,
+        } else if share_type == 4 {
+            res.shared_pid = target;
+        } else {
+            res.shared_all = true;
         }
         status::OK
     }
