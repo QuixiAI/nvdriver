@@ -341,6 +341,15 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
+static bool v100_pmu_seed = true;
+module_param(v100_pmu_seed, bool, 0444);
+MODULE_PARM_DESC(v100_pmu_seed, "Use a per-card PMU seed (nvidia-rs/pmu-seed/<dddd>-<bb>-<dd>.<f>.bin, captured with tools/gv100_pmu_seed.py) to start the PMU's own voltage/frequency control in the original driver's order; cards without a seed keep the boot rail and its 1290 MHz cap");
+bool nv_rs_v100_pmu_seed(void) { return v100_pmu_seed; }
+void nv_rs_stock_vf_log(u32 gpu_id, u32 gpc_khz, u32 rail_uv, u32 boot_uv)
+{
+    pr_info("nvidia_rs: GV100 PMU V/F active gpu=0x%08x: GPC %u.%u MHz, LOGIC rail %u uV (boot %u uV)\n",
+            gpu_id, gpc_khz / 1000, (gpc_khz % 1000) / 100, rail_uv, boot_uv);
+}
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
 MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve when volt_auto=1, clamped to [718750, 1050000] uV)");

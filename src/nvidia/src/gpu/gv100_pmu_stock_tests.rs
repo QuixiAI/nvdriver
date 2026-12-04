@@ -7,7 +7,12 @@ extern crate std;
 use std::vec::Vec;
 
 fn nonzero(bytes: &[u8]) -> Vec<(usize, u8)> {
-    bytes.iter().copied().enumerate().filter(|&(_, b)| b != 0).collect()
+    bytes
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, b)| b != 0)
+        .collect()
 }
 
 #[test]
@@ -20,17 +25,33 @@ fn group_and_function_requests_match_the_captured_ones() {
     assert_eq!(step_request(START[14], &mut out), Some(0x14));
     assert_eq!(
         nonzero(&out[..0x14]),
-        [(1, 0x14), (2, 3), (4, 0x1b), (0x10, 0x6c), (0x11, 0x18), (0x12, 4)]
+        [
+            (1, 0x14),
+            (2, 3),
+            (4, 0x1b),
+            (0x10, 0x6c),
+            (0x11, 0x18),
+            (0x12, 4)
+        ]
     );
     // CLK load of the ADCs, then of the effective-average feature.
     assert_eq!(step_request(START[26], &mut out), Some(0x20));
-    assert_eq!(nonzero(&out[..0x20]), [(1, 0x0d), (2, 0x0a), (4, 0x1b), (0x10, 2), (0x14, 0x18)]);
+    assert_eq!(
+        nonzero(&out[..0x20]),
+        [(1, 0x0d), (2, 0x0a), (4, 0x1b), (0x10, 2), (0x14, 0x18)]
+    );
     // The V/F curve read: CLK class 5, copy-out.
     assert_eq!(step_request(START[31], &mut out), Some(0x124));
-    assert_eq!(nonzero(&out[..0x124]), [(1, 0x0d), (4, 0x1b), (0x10, 5), (0x11, 1)]);
+    assert_eq!(
+        nonzero(&out[..0x124]),
+        [(1, 0x0d), (4, 0x1b), (0x10, 5), (0x11, 1)]
+    );
     // The limits read keeps its one input byte.
     assert_eq!(step_request(START[30], &mut out), Some(0x54));
-    assert_eq!(nonzero(&out[..0x54]), [(1, 0x13), (2, 0x0e), (4, 0x1b), (0x50, 7)]);
+    assert_eq!(
+        nonzero(&out[..0x54]),
+        [(1, 0x13), (2, 0x0e), (4, 0x1b), (0x50, 7)]
+    );
     assert_eq!(step_request(START[0], &mut out[..0x433]), None);
 }
 
@@ -44,9 +65,11 @@ fn start_sequence_has_every_group_once_in_order() {
         })
         .collect();
     assert_eq!(groups, (0..GROUPS.len()).collect::<Vec<_>>());
-    // Request lengths are the captured heap sizes minus the 0x14-byte element header.
-    let heaps: Vec<u32> =
-        GROUPS.iter().map(|g| (u32::from(g.request) + 0x14 + 0x17) & !3).collect();
+    // Heap sizes as captured: (request + 0x17) & !3.
+    let heaps: Vec<u32> = GROUPS
+        .iter()
+        .map(|g| (u32::from(g.request) + 0x17) & !3)
+        .collect();
     assert_eq!(
         heaps,
         [
@@ -68,7 +91,10 @@ fn change_requests_match_the_first_boost_of_the_original() {
         clocks_khz: [1_290_000, 1_230_000, 1_200_000, 1_162_000],
     };
     let mut out = [0xa5u8; RAIL_LIST_BYTES];
-    assert_eq!(rail_request(&mut out, true, change.voltage_uv, change.floor_uv), Some(0xd8));
+    assert_eq!(
+        rail_request(&mut out, true, change.voltage_uv, change.floor_uv),
+        Some(0xd8)
+    );
     let mut rail = Vec::from([
         (1, 0x0e),
         (2, 0x02),
@@ -84,7 +110,10 @@ fn change_requests_match_the_first_boost_of_the_original() {
     ]);
     rail.extend([0x30, 0x48, 0x60, 0x78, 0x90, 0xa8, 0xc0].map(|at| (at, 0xff)));
     assert_eq!(nonzero(&out), rail);
-    assert_eq!(rail_request(&mut out, false, change.voltage_uv, change.floor_uv), Some(0xd8));
+    assert_eq!(
+        rail_request(&mut out, false, change.voltage_uv, change.floor_uv),
+        Some(0xd8)
+    );
     assert_eq!(out[2], 0x05);
 
     assert_eq!(inject_request(&mut out, &change), Some(0xd8));
@@ -160,9 +189,22 @@ fn change_requests_match_the_first_boost_of_the_original() {
 
     let mut load = [0xa5u8; LOAD_BYTES];
     assert_eq!(controller_request(&mut load, false), Some(0x20));
-    assert_eq!(nonzero(&load), [(1, 0x0d), (2, 0x0a), (4, 0x1b), (0x10, 3), (0x1c, 4)]);
+    assert_eq!(
+        nonzero(&load),
+        [(1, 0x0d), (2, 0x0a), (4, 0x1b), (0x10, 3), (0x1c, 4)]
+    );
     assert_eq!(controller_request(&mut load, true), Some(0x20));
-    assert_eq!(nonzero(&load), [(1, 0x0d), (2, 0x0a), (4, 0x1b), (0x10, 3), (0x14, 2), (0x1c, 4)]);
+    assert_eq!(
+        nonzero(&load),
+        [
+            (1, 0x0d),
+            (2, 0x0a),
+            (4, 0x1b),
+            (0x10, 3),
+            (0x14, 2),
+            (0x1c, 4)
+        ]
+    );
 }
 
 fn entry(kind: u32, mhz: u32, uv: u32) -> [u8; VF_ENTRY_BYTES] {
@@ -266,7 +308,13 @@ fn limits_reply_is_range_checked() {
     let mut reply = [0u8; LIMITS_BYTES];
     reply[0x10..0x14].copy_from_slice(&1_068_750u32.to_le_bytes());
     reply[0x14..0x18].copy_from_slice(&619_977u32.to_le_bytes());
-    assert_eq!(parse_limits(&reply), Some(Limits { ceiling_uv: 1_068_750, minimum_uv: 619_977 }));
+    assert_eq!(
+        parse_limits(&reply),
+        Some(Limits {
+            ceiling_uv: 1_068_750,
+            minimum_uv: 619_977
+        })
+    );
     reply[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(parse_limits(&reply), None);
     assert_eq!(parse_limits(&reply[..0x50]), None);
@@ -329,28 +377,43 @@ fn seed_round_trip_and_refusals() {
     let mut flipped = bytes.clone();
     *flipped.last_mut().unwrap() ^= 1;
     assert_eq!(Seed::parse(&flipped).unwrap_err(), SeedError::Checksum);
-    assert_eq!(Seed::parse(&bytes[..bytes.len() - 4]).unwrap_err(), SeedError::Truncated);
+    assert_eq!(
+        Seed::parse(&bytes[..bytes.len() - 4]).unwrap_err(),
+        SeedError::Truncated
+    );
 
     // A group without its header region.
     let mut missing = complete_regions();
     missing.retain(|r| r.0 != 0x07_9500);
-    assert_eq!(Seed::parse(&build_seed(&missing)).unwrap_err(), SeedError::Missing(0x03));
+    assert_eq!(
+        Seed::parse(&build_seed(&missing)).unwrap_err(),
+        SeedError::Missing(0x03)
+    );
 
     // Bytes outside every group window (the command queues) are refused.
     let mut outside = complete_regions();
     outside.insert(0, (0x8200, Vec::from([1, 2, 3, 4])));
-    assert_eq!(Seed::parse(&build_seed(&outside)).unwrap_err(), SeedError::Region);
+    assert_eq!(
+        Seed::parse(&build_seed(&outside)).unwrap_err(),
+        SeedError::Region
+    );
 
     // A region that runs past its window.
     let mut long = complete_regions();
     let at = long.iter().position(|r| r.0 == 0x1e_4b50).unwrap();
     long[at].1 = std::vec![0x13; 0x811];
     long[at].1[..4].copy_from_slice(&[1, 0xff, 0x13, 0]);
-    assert_eq!(Seed::parse(&build_seed(&long)).unwrap_err(), SeedError::Region);
+    assert_eq!(
+        Seed::parse(&build_seed(&long)).unwrap_err(),
+        SeedError::Region
+    );
 
     // A header of the wrong class at a group's start.
     let mut wrong = complete_regions();
     let at = wrong.iter().position(|r| r.0 == 0x1e_5770).unwrap();
     wrong[at].1[2] = 0x13;
-    assert_eq!(Seed::parse(&build_seed(&wrong)).unwrap_err(), SeedError::Region);
+    assert_eq!(
+        Seed::parse(&build_seed(&wrong)).unwrap_err(),
+        SeedError::Region
+    );
 }

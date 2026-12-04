@@ -56,6 +56,19 @@ pub const RPC_SIZE_VOLT_SET_VOLTAGE: usize = 0xd8;
 /// `_nv060973rm` builds func 5 with the same 0xdc stack frame/0xd8 length.
 pub const RPC_SIZE_VOLT_SANITY_CHECK: usize = 0xd8;
 
+/// Rail 0 is the GV100 LOGIC rail controlled by the P0 V/F sequencer.
+pub const LOGIC_RAIL_INDEX: u8 = 0;
+
+/// A LOGIC rail reply from the PMU must stay inside the observed silicon
+/// range; invalid firmware output is never silently replaced by a nominal.
+pub const MIN_OBSERVED_LOGIC_RAIL_UV: u32 = 500_000;
+pub const MAX_OBSERVED_LOGIC_RAIL_UV: u32 = 1_200_000;
+
+#[inline]
+pub const fn plausible_observed_logic_rail_uv(uv: u32) -> bool {
+    uv >= MIN_OBSERVED_LOGIC_RAIL_UV && uv <= MAX_OBSERVED_LOGIC_RAIL_UV
+}
+
 /// Strict silicon voltage safety limits (microvolts) for Tesla V100 (GV100).
 ///
 /// `NV_THERM_VID0_PWM_1` (`0x20344`) is the only rail truth on a Level-3-locked

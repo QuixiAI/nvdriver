@@ -58,7 +58,13 @@ pub struct Group {
 }
 
 const fn group(unit: u8, class: u8, surface: u32, window: u32, request: u16) -> Group {
-    Group { unit, class, surface, window, request }
+    Group {
+        unit,
+        class,
+        surface,
+        window,
+        request,
+    }
 }
 
 /// In the original's order.
@@ -91,6 +97,8 @@ pub const GROUPS: [Group; 22] = [
 /// it writes the entries, entry stride and count.
 pub const VF_STATUS: u32 = 0x0b_8c50;
 pub const VF_STATUS_HEADER: u32 = 0x110;
+/// The part of that header the driver writes: type, class, count and mask.
+pub const VF_STATUS_SEED: u32 = 0x20;
 pub const VF_STATUS_STRIDE: u32 = 0xa0;
 pub const VF_POINTS: u32 = 132;
 /// Bytes of one status entry that carry type, time, frequency and voltage.
@@ -126,7 +134,12 @@ pub const START: [Step; 32] = [
     Step::Group(11),
     Step::Function(UNIT_VOLT, 0x03, 0x10, &[]),
     Step::Function(UNIT_THERM, 0x06, 0x1c, &[]),
-    Step::Function(UNIT_THERM, 0x03, 0x14, &[(0x10, 0x6c), (0x11, 0x18), (0x12, 0x04)]),
+    Step::Function(
+        UNIT_THERM,
+        0x03,
+        0x14,
+        &[(0x10, 0x6c), (0x11, 0x18), (0x12, 0x04)],
+    ),
     Step::Group(12),
     Step::Group(13),
     Step::Group(14),
@@ -152,8 +165,10 @@ fn header(out: &mut [u8], unit: u8, function: u8) -> bool {
     if out.len() < HEADER_BYTES {
         return false;
     }
+    // Byte stores the compiler must not turn into a memset call (kernel object).
+    let zero = core::hint::black_box(0u8);
     for byte in out.iter_mut() {
-        *byte = 0;
+        *byte = core::hint::black_box(zero);
     }
     out[1] = unit;
     out[2] = function;
@@ -166,7 +181,12 @@ fn put32(out: &mut [u8], offset: usize, value: u32) {
 }
 
 fn get32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
 }
 
 /// Fill `out` with a step's request and return its length.
@@ -281,7 +301,10 @@ pub fn notify_request(out: &mut [u8], change: &Change) -> Option<usize> {
     out[0] = 0x03;
     let c = change.clocks_khz;
     let f = NOTIFY_FIXED_KHZ;
-    for (slot, khz) in [c[0], c[1], f[0], c[2], f[1], c[3], f[2], f[3]].into_iter().enumerate() {
+    for (slot, khz) in [c[0], c[1], f[0], c[2], f[1], c[3], f[2], f[3]]
+        .into_iter()
+        .enumerate()
+    {
         put32(out, 0x14 + slot * 0xc, khz);
     }
     out[0x74] = 0x03;
@@ -300,7 +323,10 @@ pub fn parse_limits(reply: &[u8]) -> Option<Limits> {
     if reply.len() < LIMITS_BYTES {
         return None;
     }
-    let limits = Limits { ceiling_uv: get32(reply, 0x10), minimum_uv: get32(reply, 0x14) };
+    let limits = Limits {
+        ceiling_uv: get32(reply, 0x10),
+        minimum_uv: get32(reply, 0x14),
+    };
     // The observed ceiling is 1,068,750 uV; anything outside the device's own
     // 300..1300 mV range is not a reply.
     (limits.ceiling_uv >= 800_000
@@ -367,7 +393,12 @@ impl VfSelect {
         if index < NAFLL_POINTS {
             let expected = GRID_BASE_UV + index * GRID_STEP_UV;
             // The curve is non-decreasing in frequency along the grid.
-            if kind != KIND_NAFLL || uv != expected || mhz < self.last_mhz || mhz == 0 || mhz > 2_000 {
+            if kind != KIND_NAFLL
+                || uv != expected
+                || mhz < self.last_mhz
+                || mhz == 0
+                || mhz > 2_000
+            {
                 self.order = false;
             }
             self.last_uv = uv;
@@ -408,7 +439,11 @@ impl VfSelect {
             let khz = (steps as u32 * NAFLL_STEP_KHZ) / 1000 * 1000;
             clocks_khz[index + 1] = khz.max(FOLLOWER_FLOOR_KHZ);
         }
-        Ok(Change { voltage_uv: uv, floor_uv: self.fixed_uv, clocks_khz })
+        Ok(Change {
+            voltage_uv: uv,
+            floor_uv: self.fixed_uv,
+            clocks_khz,
+        })
     }
 }
 
@@ -470,10 +505,12 @@ pub fn fnv1a(bytes: &[u8]) -> u32 {
 
 fn window(offset: u32, len: u32) -> Option<usize> {
     let end = offset.checked_add(len)?;
-    if offset >= VF_STATUS && end <= VF_STATUS + VF_STATUS_HEADER {
+    if offset >= VF_STATUS && end <= VF_STATUS + VF_STATUS_SEED {
         return Some(GROUPS.len());
     }
-    GROUPS.iter().position(|g| offset >= g.surface && end <= g.surface + g.window)
+    GROUPS
+        .iter()
+        .position(|g| offset >= g.surface && end <= g.surface + g.window)
 }
 
 impl<'a> Seed<'a> {
@@ -481,8 +518,10 @@ impl<'a> Seed<'a> {
         if bytes.len() < SEED_HEADER {
             return Err(SeedError::Truncated);
         }
-        if bytes[..8] != SEED_MAGIC {
-            return Err(SeedError::Magic);
+        for (index, &expected) in SEED_MAGIC.iter().enumerate() {
+            if core::hint::black_box(bytes[index]) != expected {
+                return Err(SeedError::Magic);
+            }
         }
         if get32(bytes, 8) != SEED_VERSION {
             return Err(SeedError::Version);
@@ -502,7 +541,12 @@ impl<'a> Seed<'a> {
         if data > bytes.len() {
             return Err(SeedError::Truncated);
         }
-        let seed = Self { bytes, fingerprints, regions, data };
+        let seed = Self {
+            bytes,
+            fingerprints,
+            regions,
+            data,
+        };
         for (index, &register) in FINGERPRINT_REGISTERS.iter().enumerate() {
             if get32(bytes, SEED_HEADER + index * 8) != register {
                 return Err(SeedError::Table);
@@ -524,8 +568,16 @@ impl<'a> Seed<'a> {
             }
             // The first region of a group starts at its header: type, 0xff or a
             // revision, class, zero.
-            let starts = if group < GROUPS.len() { GROUPS[group].surface } else { VF_STATUS };
-            let class = if group < GROUPS.len() { GROUPS[group].class } else { VF_CLASS };
+            let starts = if group < GROUPS.len() {
+                GROUPS[group].surface
+            } else {
+                VF_STATUS
+            };
+            let class = if group < GROUPS.len() {
+                GROUPS[group].class
+            } else {
+                VF_CLASS
+            };
             if offset == starts {
                 if len < 4 || bytes[at + 2] != class || bytes[at + 3] != 0 {
                     return Err(SeedError::Region);
