@@ -345,6 +345,14 @@ static bool v100_pmu_seed = true;
 module_param(v100_pmu_seed, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_seed, "Use a per-card PMU seed (nvidia-rs/pmu-seed/<dddd>-<bb>-<dd>.<f>.bin, captured with tools/gv100_pmu_seed.py) to start the PMU's own voltage/frequency control in the original driver's order; cards without a seed keep the boot rail and its 1290 MHz cap");
 bool nv_rs_v100_pmu_seed(void) { return v100_pmu_seed; }
+static unsigned int v100_p0_gpc_max_ndiv = 204;
+module_param(v100_p0_gpc_max_ndiv, uint, 0644);
+MODULE_PARM_DESC(v100_p0_gpc_max_ndiv, "Upper bound for v100_p0_gpc_ndiv on cards with a PMU seed (7.5 MHz per step; 204=1530 MHz, the original's P0; up to 233=1747.5 MHz, the top of the PMU's own V/F curve). The rail follows the curve and never exceeds the PMU's reliability ceiling; power and temperature are the operator's to watch");
+u32 nv_rs_v100_p0_gpc_max_ndiv(void) { return READ_ONCE(v100_p0_gpc_max_ndiv); }
+static unsigned int v100_p0_rail_extra_uv = 0;
+module_param(v100_p0_rail_extra_uv, uint, 0644);
+MODULE_PARM_DESC(v100_p0_rail_extra_uv, "Extra LOGIC rail voltage in uV above the V/F curve point on cards with a PMU seed (0..100000, rounded down to 6250): headroom for the voltage droop under load, which otherwise lowers the NAFLL frequency. Capped two grid steps under the PMU's ceiling");
+u32 nv_rs_v100_p0_rail_extra_uv(void) { return READ_ONCE(v100_p0_rail_extra_uv); }
 void nv_rs_stock_vf_log(u32 gpu_id, u32 gpc_khz, u32 rail_uv, u32 boot_uv)
 {
     pr_info("nvidia_rs: GV100 PMU V/F active gpu=0x%08x: GPC %u.%u MHz, LOGIC rail %u uV (boot %u uV)\n",

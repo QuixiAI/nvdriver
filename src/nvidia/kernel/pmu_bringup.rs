@@ -178,6 +178,8 @@ unsafe extern "C" {
     );
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_stock_vf_log(gpu_id: u32, gpc_khz: u32, rail_uv: u32, boot_uv: u32);
+    fn nv_rs_v100_p0_gpc_max_ndiv() -> u32;
+    fn nv_rs_v100_p0_rail_extra_uv() -> u32;
 }
 
 /// Note codes of this level. tools/run_hardware_first_open.py names them.
@@ -2984,8 +2986,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 {
                                     let saved_budget = *field!(io, budget);
                                     *field!(io, budget) = None;
-                                    let want_khz =
-                                        nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(req_gpc.max(74));
+                                    let want_khz = stock_vf_target_khz(io.registers.pci_token());
                                     match stock_vf_begin(&mut io, seed, want_khz) {
                                         Ok(state) => {
                                             unsafe {
@@ -3206,10 +3207,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 registers: &mut *regs,
                                                 parts: unsafe { &mut *parts_ptr },
                                             };
-                                            state.target_khz =
-                                                nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(
-                                                    new_req_gpc.max(74),
-                                                );
+                                            state.target_khz = stock_vf_target_khz(tick_io.registers.pci_token());
                                             let saved_budget = *field!(tick_io, budget);
                                             *field!(tick_io, budget) = None;
                                             if let Err(status) =
@@ -5377,7 +5375,7 @@ fn runtime_pmu_volt_query_logic_rail(io: &mut PmuIo<'_, '_>) -> Result<u32, NvSt
 }
 
 /// Notes of the stock-order V/F path (`gv100_pmu_stock`): +0x10.. a fuse
-/// fingerprint word that differs, +0x20 voltage ceiling, +0x21/+0x22 the
+/// fingerprint word that differs, +0x21/+0x22 the
 /// planned rail and GPC clock, +0x23/+0x24 the PWM-derived rail and the GPC
 /// NAFLL divider read back after a change, +0xe0/+0xe1/+0xe2 the status of a
 /// failed start, tick and of the return to the boot point.
@@ -5400,6 +5398,33 @@ fn stock_vf_command(io: &mut PmuIo<'_, '_>, len: usize, stage: u32) -> Result<()
         return Err(NvStatus::INVALID_ARGUMENT);
     };
     pmu_voltage_command(io, request, 0, stage)
+}
+
+/// The same for the two reads of every tick: only a failure is noted.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stock_vf_read(io: &mut PmuIo<'_, '_>, len: usize, stage: u32) -> Result<(), NvStatus> {
+    let rpc = field!(io, power_req_buf);
+    let Some(request) = rpc.get_mut(..len) else {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    };
+    let res = field!(io, transport).execute_with_scratch(io, pmu_fbq::Queue::Low, request, 0);
+    match res {
+        Ok(NvStatus::OK) => Ok(()),
+        Ok(status) | Err(status) => {
+            io.parts.notes.note(0x564f_0100 + stage, 0x8000_0000 | status.0);
+            Err(status)
+        }
+    }
+}
+
+/// The GPC target of this card: the per-card or global NDIV request, bounded
+/// by `v100_p0_gpc_max_ndiv` (at most 233, the top of the PMU's own curve).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stock_vf_target_khz(pci: *mut c_void) -> u32 {
+    let max = unsafe { nv_rs_v100_p0_gpc_max_ndiv() }.clamp(74, 233) as u16;
+    nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(effective_v100_p0_gpc_ndiv(pci).clamp(74, max))
 }
 
 /// Fingerprint, then the groups: every window is cleared before the seed's
@@ -5454,26 +5479,31 @@ fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
 fn stock_vf_plan(
     io: &mut PmuIo<'_, '_>,
     target_khz: u32,
+    extra_uv: u32,
 ) -> Result<nv_rs_core::gpu::gv100_pmu_stock::Change, NvStatus> {
     use nv_rs_core::gpu::gv100_pmu_stock as stock;
     let bad = NvStatus::INVALID_ARGUMENT;
     let last = stock::START.len() - 1;
     let len = stock::step_request(stock::START[last - 1], field!(io, power_req_buf)).ok_or(bad)?;
-    stock_vf_command(io, len, 0x2f0)?;
+    stock_vf_read(io, len, 0x2f0)?;
     let limits = stock::parse_limits(&field!(io, power_req_buf)[..len]).ok_or(bad)?;
     let span = stock::VF_STATUS_HEADER + stock::VF_POINTS * stock::VF_STATUS_STRIDE;
     let base = io.surface_at(stock::VF_STATUS, span as usize)? + stock::VF_STATUS_HEADER;
     io.bar2_store(base + 0x10, 0)?;
     let len = stock::step_request(stock::START[last], field!(io, power_req_buf)).ok_or(bad)?;
-    stock_vf_command(io, len, 0x2f1)?;
+    stock_vf_read(io, len, 0x2f1)?;
     let mut select = stock::VfSelect::new(target_khz, limits.ceiling_uv);
     let mut entry = [0u8; stock::VF_ENTRY_BYTES];
     for index in 0..stock::VF_POINTS {
         io.bar2_read_bytes(base + index * stock::VF_STATUS_STRIDE, &mut entry)?;
         select.feed(index, &entry);
     }
-    let change = select.finish().map_err(|_| bad)?;
-    io.parts.notes.note(NOTE_STOCK_VF + 0x20, limits.ceiling_uv);
+    let mut change = select.finish().map_err(|_| bad)?;
+    // Optional headroom above the curve point, in grid steps, kept two steps
+    // under the PMU's ceiling so its frequency controller can still add its own.
+    let extra = extra_uv.min(100_000) / stock::GRID_STEP_UV * stock::GRID_STEP_UV;
+    let top = limits.ceiling_uv.saturating_sub(2 * stock::GRID_STEP_UV);
+    change.voltage_uv = (change.voltage_uv + extra).min(top.max(change.voltage_uv));
     Ok(change)
 }
 
@@ -5562,7 +5592,7 @@ fn stock_vf_begin(
     if runtime_pmu_volt_query_logic_rail(io)? != initial_uv {
         return Err(bad);
     }
-    let change = stock_vf_plan(io, target_khz)?;
+    let change = stock_vf_plan(io, target_khz, unsafe { nv_rs_v100_p0_rail_extra_uv() })?;
     stock_vf_change(io, &change, false)?;
     Ok(StockVf { initial_uv, target_khz, change })
 }
@@ -5571,7 +5601,7 @@ fn stock_vf_begin(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn stock_vf_tick(io: &mut PmuIo<'_, '_>, state: &mut StockVf) -> Result<(), NvStatus> {
-    let change = stock_vf_plan(io, state.target_khz)?;
+    let change = stock_vf_plan(io, state.target_khz, unsafe { nv_rs_v100_p0_rail_extra_uv() })?;
     if change != state.change {
         let lowering = change.clocks_khz[0] < state.change.clocks_khz[0];
         stock_vf_change(io, &change, lowering)?;
@@ -5586,7 +5616,7 @@ fn stock_vf_tick(io: &mut PmuIo<'_, '_>, state: &mut StockVf) -> Result<(), NvSt
 fn stock_vf_end(io: &mut PmuIo<'_, '_>, state: &StockVf) -> Result<(), NvStatus> {
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
-    let result = stock_vf_plan(io, 555_000).and_then(|mut change| {
+    let result = stock_vf_plan(io, 555_000, 0).and_then(|mut change| {
         change.voltage_uv = change.voltage_uv.max(state.initial_uv);
         stock_vf_change(io, &change, true)
     });
