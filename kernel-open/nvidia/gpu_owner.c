@@ -421,6 +421,40 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
 }
+/* Read-only PCIe link words for NV2080_CTRL_BUS_INFO (GP100 reporting): the GPU's Link
+ * Capabilities and Link Control|Status dwords, and the same two of the root port above it
+ * (the port on the root bus, as RM's gpuClData.rootPort). A word that cannot be read is 0,
+ * which is what RM's kbifControlGetPCIEInfo answers on a failed config read. Returns 0 if
+ * the GPU's own link words were read, -ENODEV otherwise. Nothing is written. */
+int nv_rs_pci_link_words(struct nv_rs_pci *pci, u32 *gpu_cap, u32 *gpu_ctl_sta,
+                         u32 *root_cap, u32 *root_ctl_sta)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *port;
+    if (!gpu_cap || !gpu_ctl_sta || !root_cap || !root_ctl_sta)
+        return -EINVAL;
+    *gpu_cap = *gpu_ctl_sta = *root_cap = *root_ctl_sta = 0;
+    if (!device)
+        return -ENODEV;
+    pdev = to_pci_dev(device);
+    if (!pci_is_pcie(pdev))
+        return -ENODEV;
+    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, gpu_cap) != 0 ||
+        pcie_capability_read_dword(pdev, PCI_EXP_LNKCTL, gpu_ctl_sta) != 0) {
+        *gpu_cap = *gpu_ctl_sta = 0;
+        return -ENODEV;
+    }
+    for (port = pci_upstream_bridge(pdev); port; port = pci_upstream_bridge(port)) {
+        if (pci_is_pcie(port) && pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT) {
+            if (pcie_capability_read_dword(port, PCI_EXP_LNKCAP, root_cap) != 0)
+                *root_cap = 0;
+            if (pcie_capability_read_dword(port, PCI_EXP_LNKCTL, root_ctl_sta) != 0)
+                *root_ctl_sta = 0;
+            break;
+        }
+    }
+    return 0;
+}
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");

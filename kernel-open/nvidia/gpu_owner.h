@@ -110,6 +110,8 @@ void nv_rs_xid_like_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u3
 u32 nv_rs_force_pcie_gen(void);
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
+int nv_rs_pci_link_words(struct nv_rs_pci *pci, u32 *gpu_cap, u32 *gpu_ctl_sta,
+                         u32 *root_cap, u32 *root_ctl_sta);
 u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 u32 nv_rs_gddr5x_timing_profile(void);

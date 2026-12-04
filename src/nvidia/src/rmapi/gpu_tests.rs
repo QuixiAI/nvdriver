@@ -2003,7 +2003,7 @@ fn nvml_complete_parity_controls() {
     nested[16..20].copy_from_slice(&0x7u32.to_le_bytes());
     nested[24..28].copy_from_slice(&0x2du32.to_le_bytes());
     assert_eq!(
-        bus_info_v1(0x0000_0100, &bus_params, &mut nested),
+        bus_info_v1(0x0000_0100, None, &bus_params, &mut nested),
         status::OK
     );
     assert_eq!(u32::from_le_bytes(nested[4..8].try_into().unwrap()), 3);
@@ -2024,7 +2024,7 @@ fn nvml_complete_parity_controls() {
     bad_nested[0..4].copy_from_slice(&0x1cu32.to_le_bytes());
     bus_params[0..4].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
-        bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
+        bus_info_v1(0x0000_0100, None, &bus_params, &mut bad_nested),
         status::NOT_SUPPORTED
     );
 
@@ -8515,4 +8515,51 @@ fn gp100_clock_samples_are_na_gv100_keeps_invalid_state() {
         v100.control(0x2080_9040, &mut params),
         status::INVALID_STATE.0
     );
+}
+
+/// BUS_GET_INFO_V2 with the given indices; returns (status, values).
+fn bus_info_v2_query(sub: &mut Gp100Subdevice, indices: &[u32]) -> (u32, Vec<u32>) {
+    let mut params = std::vec![0u8; 420];
+    params[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+    for (i, idx) in indices.iter().enumerate() {
+        params[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    let rc = sub.control(0x2080_1823, &mut params);
+    let values = (0..indices.len())
+        .map(|i| word(&params, 8 + 8 * i))
+        .collect();
+    (rc, values)
+}
+
+#[test]
+fn gp100_bus_info_reports_the_live_link_other_chips_unchanged() {
+    use crate::gpu::pcie_bif::PcieLinkWords;
+    // Gen3 x16 GPU trained at Gen3 x4 under a Gen3 x4 root port (card 0a's slot).
+    let words = PcieLinkWords {
+        gpu_link_cap: (16 << 4) | 3,
+        gpu_link_ctrl_status: (0x1043 << 16) | 0x40,
+        root_link_cap: (4 << 4) | 3,
+        root_link_ctrl_status: (0x3043 << 16) | 0x40,
+    };
+    let indices = [0x3, 0x4, 0x7, 0x2d];
+    let mut p100 = Gp100Subdevice::new();
+    // Before the first telemetry sample: the recorded constants, as before.
+    let (rc, before) = bus_info_v2_query(&mut p100, &[0x3, 0x7, 0x2d]);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(before, [0x0445_4103, 0x1103_0100, 0x0022_2000]);
+    p100.facts().pcie_link = Some(words);
+    let (rc, values) = bus_info_v2_query(&mut p100, &indices);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!((values[2] >> 20) & 0x3f, 4, "current width");
+    assert_eq!((values[0] >> 4) & 0x3f, 16, "max width");
+    assert_eq!(values[1] & 0xf, 3, "host (root port) max speed");
+    assert_eq!(values[3], 0x0022_2000);
+    // Another chip with the same words keeps the constants and still refuses index 4.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().pcie_link = Some(words);
+    let (rc, values) = bus_info_v2_query(&mut v100, &[0x3, 0x7, 0x2d]);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(values, [0x0445_4103, 0x1103_0100, 0x0022_2000]);
+    let (rc, _) = bus_info_v2_query(&mut v100, &indices);
+    assert_eq!(rc, status::INVALID_ARGUMENT.0);
 }

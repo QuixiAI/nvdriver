@@ -1983,6 +1983,36 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_nvd_khz = khz;
             }
         }
+        // GP100: the PCIe link words for BUS_GET_INFO (current width and speed, the root
+        // port's link capabilities) from PCI config space; config reads only. A failed read
+        // keeps the last words.
+        if gp100 {
+            unsafe extern "C" {
+                fn nv_rs_pci_link_words(
+                    pci: *mut core::ffi::c_void,
+                    gpu_cap: *mut u32,
+                    gpu_ctl_sta: *mut u32,
+                    root_cap: *mut u32,
+                    root_ctl_sta: *mut u32,
+                ) -> i32;
+            }
+            let mut w = nv_rs_core::gpu::pcie_bif::PcieLinkWords {
+                gpu_link_cap: 0,
+                gpu_link_ctrl_status: 0,
+                root_link_cap: 0,
+                root_link_ctrl_status: 0,
+            };
+            if nv_rs_pci_link_words(
+                pci,
+                &mut w.gpu_link_cap,
+                &mut w.gpu_link_ctrl_status,
+                &mut w.root_link_cap,
+                &mut w.root_link_ctrl_status,
+            ) == 0
+            {
+                f.pcie_link = Some(w);
+            }
+        }
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
         } else if mclk_khz == 0 {

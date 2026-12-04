@@ -2482,6 +2482,10 @@ pub struct GpuFacts {
     pub vram_total_bytes: u64,
     /// PCI BAR bases and sizes from probe (`0x20801803`).
     pub bars: Option<PciBars>,
+    /// GP100 only: the GPU's and its root port's PCIe link words, read from PCI config space by
+    /// the telemetry tick, for `NV2080_CTRL_CMD_BUS_GET_INFO(_V2)`. `None` elsewhere, where
+    /// the bus-info answers stay the recorded constants.
+    pub pcie_link: Option<crate::gpu::pcie_bif::PcieLinkWords>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
@@ -2734,6 +2738,7 @@ impl GpuFacts {
             video: None,
             vram_total_bytes: 0,
             bars: None,
+            pcie_link: None,
             gr_fs: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
@@ -3211,7 +3216,16 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
+fn bus_info_lookup(
+    gpu_id: u32,
+    link: Option<&crate::gpu::pcie_bif::PcieLinkWords>,
+    idx: u32,
+) -> Option<u32> {
+    // GP100: the PCIe link indices come from the live config-space words (the recorded
+    // constants below say Gen3 x16 whatever slot the card is in).
+    if let Some(value) = link.and_then(|words| words.bus_info(idx)) {
+        return Some(value);
+    }
     let domain = gpu_id >> 16;
     let bus = (gpu_id >> 8) & 0xff;
     let slot = gpu_id & 0xff;
@@ -3231,14 +3245,18 @@ fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
 }
 
 /// 0x20801823 `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`_nv057427rm` -> `_nv029319rm` [D], 420 bytes).
-pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
+pub fn bus_info_v2(
+    gpu_id: u32,
+    link: Option<&crate::gpu::pcie_bif::PcieLinkWords>,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 0x33 {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, idx) else {
+        let Some(val) = bus_info_lookup(gpu_id, link, idx) else {
             return status::INVALID_ARGUMENT;
         };
         put(params, 8 + 8 * i, val);
@@ -3249,7 +3267,12 @@ pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
 /// 0x20801802 `NV2080_CTRL_CMD_BUS_GET_INFO` (v1 converter, 16-byte top params +
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
-pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
+pub fn bus_info_v1(
+    gpu_id: u32,
+    link: Option<&crate::gpu::pcie_bif::PcieLinkWords>,
+    params: &[u8],
+    nested: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3260,7 +3283,7 @@ pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, idx) else {
+        let Some(val) = bus_info_lookup(gpu_id, link, idx) else {
             return status::NOT_SUPPORTED;
         };
         put(nested, 8 * i + 4, val);
@@ -7452,8 +7475,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 };
                 gpu_info_v2_with_pdi(pdi, params)
             }
-            CMD_BUS_INFO => bus_info_v1(entry.gpu_id, params, self.nested),
-            CMD_BUS_INFO_V2 => bus_info_v2(entry.gpu_id, params),
+            CMD_BUS_INFO => bus_info_v1(
+                entry.gpu_id,
+                gpu.pcie_link.as_ref().filter(|_| gpu.is_gp100()),
+                params,
+                self.nested,
+            ),
+            CMD_BUS_INFO_V2 => bus_info_v2(
+                entry.gpu_id,
+                gpu.pcie_link.as_ref().filter(|_| gpu.is_gp100()),
+                params,
+            ),
             CMD_BIOS_INFO => crate::rmapi::nvml_ctrl::bios_info_v1_with_version(
                 gpu.bios_version,
                 gpu.bios_oem_version,
