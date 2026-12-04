@@ -7527,6 +7527,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 clear(params);
                 status::OK
             }
+            // GP100: no ECC error counter is read from hardware (the live counters come from
+            // the GV100 FBPA poll only, and no public source names GP100's HBM2 SEC/DED
+            // registers). N/A, not a count of 0 that reads as "no errors".
+            CMD_ECC_GET_AGGREGATE_ERROR_COUNTS
+            | CMD_ECC_GET_DETAILED_ERROR_COUNTS
+            | CMD_FB_ECC_GET_ERRORS
+            | CMD_GR_ECC_GET_ERRORS
+                if gpu.is_gp100() =>
+            {
+                status::NOT_SUPPORTED
+            }
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
                 crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
                     gpu.ecc_enabled,
@@ -8542,7 +8553,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 2 {
                     return NvStatus(0x3a);
                 }
-                params[0] = 1; // V100 HBM2 ECC enabled
+                // V100 HBM2 ECC enabled; GP100 reports the mode it read at bring-up.
+                params[0] = if gpu.is_gp100() {
+                    u8::from(gpu.ecc_enabled)
+                } else {
+                    1
+                };
                 params[1] = 0; // ECC scrubbing inactive
                 status::OK
             }

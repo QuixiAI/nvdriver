@@ -8390,3 +8390,23 @@ fn gp100_power_limits_accept_125_to_250_w_and_default_to_250_w() {
     assert_eq!(p100.control(0x2080_a61d, &mut out), 0);
     assert_eq!(word(&out, 4), 125_000);
 }
+
+#[test]
+fn gp100_ecc_counters_are_na_and_the_mode_stays_the_read_one() {
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().ecc_enabled = true;
+    let mut agg = std::vec![0u8; 1440];
+    assert_eq!(
+        p100.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg),
+        status::NOT_SUPPORTED.0
+    );
+    let mut detail = std::vec![0u8; 56];
+    detail[0..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        p100.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut detail),
+        status::NOT_SUPPORTED.0
+    );
+    let mut mode = std::vec![0u8; 8];
+    assert_eq!(p100.control(CMD_GPU_QUERY_ECC_CONFIGURATION, &mut mode), 0);
+    assert_eq!((word(&mode, 0), word(&mode, 4)), (1, 1));
+}
