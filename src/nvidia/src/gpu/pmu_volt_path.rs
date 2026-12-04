@@ -97,7 +97,7 @@ pub fn parse_class5(buf: &[u8]) -> Option<Class5Curve> {
         return None;
     }
     let mut curve = Class5Curve::empty();
-    for index in 0..count {
+    for (index, point) in curve.points.iter_mut().enumerate().take(count) {
         let at = CLASS5_HEADER_BYTES + index * CLASS5_ENTRY_BYTES;
         let rd32 = |off: usize| -> u32 {
             u32::from_le_bytes([
@@ -107,7 +107,7 @@ pub fn parse_class5(buf: &[u8]) -> Option<Class5Curve> {
                 buf[at + off + 3],
             ])
         };
-        curve.points[index] = CurvePoint {
+        *point = CurvePoint {
             kind: buf[at],
             mhz: rd32(0x0c),
             uv: rd32(0x10),
