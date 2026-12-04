@@ -179,6 +179,8 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_stock_vf_log(gpu_id: u32, gpc_khz: u32, rail_uv: u32, boot_uv: u32);
     fn nv_rs_v100_p0_gpc_max_ndiv() -> u32;
+    fn nv_rs_v100_vf_period() -> u32;
+    fn nv_rs_v100_vf_settle() -> u32;
     fn nv_rs_v100_p0_rail_extra_uv() -> u32;
 }
 
@@ -5388,6 +5390,11 @@ struct StockVf {
     initial_uv: u32,
     target_khz: u32,
     change: nv_rs_core::gpu::gv100_pmu_stock::Change,
+    /// What `change` was planned for: a different request is followed at once.
+    applied_khz: u32,
+    applied_extra_uv: u32,
+    settle: nv_rs_core::gpu::gv100_pmu_stock::Settle,
+    ticks: u32,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5592,21 +5599,47 @@ fn stock_vf_begin(
     if runtime_pmu_volt_query_logic_rail(io)? != initial_uv {
         return Err(bad);
     }
-    let change = stock_vf_plan(io, target_khz, unsafe { nv_rs_v100_p0_rail_extra_uv() })?;
+    let extra_uv = unsafe { nv_rs_v100_p0_rail_extra_uv() };
+    let change = stock_vf_plan(io, target_khz, extra_uv)?;
     stock_vf_change(io, &change, false)?;
-    Ok(StockVf { initial_uv, target_khz, change })
+    Ok(StockVf {
+        initial_uv,
+        target_khz,
+        change,
+        applied_khz: target_khz,
+        applied_extra_uv: extra_uv,
+        settle: nv_rs_core::gpu::gv100_pmu_stock::Settle::new(),
+        ticks: 0,
+    })
 }
 
 /// Re-evaluate the curve (it moves with die temperature) and follow it.
+///
+/// Reading the curve is two PMU requests and 132 BAR2 reads under the register
+/// lock, and a change stops and restarts the PMU's frequency controller. So
+/// the curve is read every `v100_vf_period` ticks, and a new point is applied
+/// once it has been the plan `v100_vf_settle` evaluations in a row. A request
+/// from the operator (target clock, rail headroom) is evaluated and applied at
+/// once.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn stock_vf_tick(io: &mut PmuIo<'_, '_>, state: &mut StockVf) -> Result<(), NvStatus> {
-    let change = stock_vf_plan(io, state.target_khz, unsafe { nv_rs_v100_p0_rail_extra_uv() })?;
-    if change != state.change {
+    let extra_uv = unsafe { nv_rs_v100_p0_rail_extra_uv() };
+    let asked = state.target_khz != state.applied_khz || extra_uv != state.applied_extra_uv;
+    state.ticks = state.ticks.wrapping_add(1);
+    let period = unsafe { nv_rs_v100_vf_period() }.clamp(1, 60);
+    if !asked && state.ticks % period != 0 {
+        return Ok(());
+    }
+    let change = stock_vf_plan(io, state.target_khz, extra_uv)?;
+    let settle = unsafe { nv_rs_v100_vf_settle() }.clamp(1, 60);
+    if state.settle.follow(&state.change, &change, settle, asked) {
         let lowering = change.clocks_khz[0] < state.change.clocks_khz[0];
         stock_vf_change(io, &change, lowering)?;
         state.change = change;
     }
+    state.applied_khz = state.target_khz;
+    state.applied_extra_uv = extra_uv;
     Ok(())
 }
 

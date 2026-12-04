@@ -353,6 +353,14 @@ static unsigned int v100_p0_rail_extra_uv = 0;
 module_param(v100_p0_rail_extra_uv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_rail_extra_uv, "Extra LOGIC rail voltage in uV above the V/F curve point on cards with a PMU seed (0..100000, rounded down to 6250): headroom for the voltage droop under load, which otherwise lowers the NAFLL frequency. Capped two grid steps under the PMU's ceiling");
 u32 nv_rs_v100_p0_rail_extra_uv(void) { return READ_ONCE(v100_p0_rail_extra_uv); }
+static unsigned int v100_vf_period = 1;
+module_param(v100_vf_period, uint, 0644);
+MODULE_PARM_DESC(v100_vf_period, "On cards with a PMU seed: seconds between two readings of the PMU's V/F curve (1..60). A reading is two PMU requests and 132 register reads per card");
+u32 nv_rs_v100_vf_period(void) { return READ_ONCE(v100_vf_period); }
+static unsigned int v100_vf_settle = 1;
+module_param(v100_vf_settle, uint, 0644);
+MODULE_PARM_DESC(v100_vf_settle, "On cards with a PMU seed: a new curve point is applied once it has been the plan this many readings in a row (1..60). Above 1 a card between two grid points no longer changes rail and clocks at every reading; a new v100_p0_gpc_ndiv is still applied at once");
+u32 nv_rs_v100_vf_settle(void) { return READ_ONCE(v100_vf_settle); }
 void nv_rs_stock_vf_log(u32 gpu_id, u32 gpc_khz, u32 rail_uv, u32 boot_uv)
 {
     pr_info("nvidia_rs: GV100 PMU V/F active gpu=0x%08x: GPC %u.%u MHz, LOGIC rail %u uV (boot %u uV)\n",

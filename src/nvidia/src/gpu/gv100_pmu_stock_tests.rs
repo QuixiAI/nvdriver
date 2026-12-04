@@ -433,3 +433,41 @@ fn seed_round_trip_and_refusals() {
         SeedError::Region
     );
 }
+
+#[test]
+fn a_plan_is_followed_once_it_has_settled() {
+    let point = |uv: u32, khz: u32| Change {
+        voltage_uv: uv,
+        floor_uv: 800_000,
+        clocks_khz: [khz, 1_447_500, 1_372_500, 1_417_500],
+    };
+    let applied = point(1_062_500, 1_725_000);
+    let other = point(1_068_750, 1_732_500);
+    let third = point(1_056_250, 1_717_500);
+
+    // The same point as applied is never a change.
+    let mut settle = Settle::new();
+    assert!(!settle.follow(&applied, &applied, 3, false));
+    assert!(!settle.follow(&applied, &applied, 3, true));
+
+    // Flapping between two neighbours changes nothing, however long it lasts.
+    for _ in 0..20 {
+        assert!(!settle.follow(&applied, &other, 3, false));
+        assert!(!settle.follow(&applied, &applied, 3, false));
+    }
+
+    // Two different plans in turn do not add up either.
+    assert!(!settle.follow(&applied, &other, 3, false));
+    assert!(!settle.follow(&applied, &third, 3, false));
+    assert!(!settle.follow(&applied, &other, 3, false));
+
+    // The same plan three times in a row is followed, and then counts anew.
+    assert!(!settle.follow(&applied, &other, 3, false));
+    assert!(settle.follow(&applied, &other, 3, false));
+    assert!(!settle.follow(&applied, &other, 3, false));
+
+    // What the operator asked for is followed at once; 0 and 1 mean at once too.
+    assert!(Settle::new().follow(&applied, &third, 3, true));
+    assert!(Settle::new().follow(&applied, &third, 1, false));
+    assert!(Settle::new().follow(&applied, &third, 0, false));
+}

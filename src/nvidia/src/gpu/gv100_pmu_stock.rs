@@ -471,6 +471,49 @@ pub fn duty_uv(period: u32, duty: u32) -> Option<u32> {
     (period == 160 && duty <= 160).then(|| 300_000 + duty * GRID_STEP_UV)
 }
 
+/// When a newly planned operating point replaces the applied one.
+///
+/// The curve moves with die temperature, and a card that sits between two
+/// grid points is planned onto one and then the other from one evaluation to
+/// the next: at the voltage ceiling that was a rail and clock change every
+/// second. A plan is followed once it has been the plan `settle` evaluations
+/// in a row. A point the operator asked for is followed at once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Settle {
+    pending: Option<Change>,
+    seen: u32,
+}
+
+impl Settle {
+    pub const fn new() -> Self {
+        Self { pending: None, seen: 0 }
+    }
+
+    /// `true` when `planned` is to be applied now.
+    pub fn follow(&mut self, applied: &Change, planned: &Change, settle: u32, asked: bool) -> bool {
+        if planned == applied {
+            *self = Self::new();
+            return false;
+        }
+        if asked {
+            *self = Self::new();
+            return true;
+        }
+        if self.pending.as_ref() == Some(planned) {
+            self.seen = self.seen.saturating_add(1);
+        } else {
+            self.pending = Some(*planned);
+            self.seen = 1;
+        }
+        if self.seen >= settle.max(1) {
+            *self = Self::new();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub const SEED_MAGIC: [u8; 8] = *b"NVRSPSD1";
 pub const SEED_VERSION: u32 = 1;
 const SEED_HEADER: usize = 28;
