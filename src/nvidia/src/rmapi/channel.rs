@@ -41,6 +41,19 @@ pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
+/// Why a hardware page-table installation or removal did not complete.
+///
+/// `BackingMayBeMapped` is not a plain failure: PTEs may have reached the GPU, so the caller
+/// must keep the backing alive until a verified teardown clears the translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UvmPageMapError {
+    Unavailable,
+    NoMemory,
+    GpuLost,
+    BackingMayBeMapped(nv_rs_abi::NvStatus),
+    Rejected(nv_rs_abi::NvStatus),
+}
+
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
@@ -4470,7 +4483,12 @@ fn gp100_ramfc(
 ) -> NvStatus {
     let chid = u32::from(parameters.channel_id);
     let gp = parameters.gpfifo_va;
-    let gp_page = (gp >> 12) as u32;
+    // GPFIFO words carry the whole address: bits 31:0 in 0x18/0x54 and bits 39:32 in the
+    // sibling word, exactly like word 0x48 of `fifo::initialize_ramfc`. The captured table
+    // held a page number only because that channel was page aligned; keeping the shift here
+    // would silently move an unaligned request onto the page boundary and give two different
+    // bases the same channel image.
+    let gp_page = gp as u32;
     let gp_hi = ((gp >> 32) as u32) & 0xff;
     let userd_enc = (userd >> 9) as u32;
     sink(Op::Write(&[

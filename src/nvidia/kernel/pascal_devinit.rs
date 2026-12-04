@@ -1,22 +1,27 @@
-//! Replay the VBIOS PMU Devinit on the Maxwell/Pascal pre-GSP path.
+//! Replay VBIOS Devinit on the Maxwell/Pascal pre-GSP path.
 //!
 //! On real hardware the system POST runs board Devinit before any driver loads, so a
 //! Pascal driver can assume an initialized framebuffer. A VFIO guest attaches the device
 //! after the host driver released it and no POST happens, so the same driver sees
 //! `DEVINIT_COMPLETED` clear, `LOCAL_MEMORY_RANGE` reading zero and a framebuffer that
-//! answers every store with `0xbad0fbXX`. This module replays the signed Devinit
-//! application from the board's own ROM through the PMU Falcon, using the cold sequence
-//! that `gp104_devinit` already implements and tests, with a minimal I/O adapter over the
-//! caller's register guard.
+//! answers every store with `0xbad0fbXX`.
+//!
+//! The two Pascal families do not share an executor. GP100 (`0x1300_00a1`) has its own
+//! validated cold sequence in `gp100_cold_devinit`, driven through the `Transport` trait;
+//! GP104 (`0x134`) uses the gp104 sequence. Sending GP100 through the GP104 executor fails
+//! its BOOT0 predicate and silently returns to probing an uninitialized framebuffer, so the
+//! dispatch below is explicit and refuses anything it does not implement.
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    gp104_devinit::{self, DevinitError, DevinitIo, Phase},
+    gp100_cold_devinit::{self, PostState},
+    gp100_cold_devinit_pio, gp104_devinit,
+    gp104_devinit::{DevinitError, DevinitIo, Phase},
     legacy_hal::chip::ChipId,
     registers::RegisterIo,
     rom,
-    vbios_devinit::{self, GV100_DEVINIT_PROM_BYTES},
+    vbios_devinit::GV100_DEVINIT_PROM_BYTES,
 };
 
 use crate::gpu::LockedGpuRegisters;
@@ -32,9 +37,8 @@ unsafe extern "C" {
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
 }
 
-/// Owned kernel heap buffer for the ROM image, the same allocator the GV100 devinit stage
-/// uses. The ROM read happens under the register lock, which may not sleep, so the buffer
-/// is allocated and freed outside it.
+/// Owned kernel heap buffer for the ROM image. Allocated and freed outside the register
+/// lock, the same way the GV100 devinit stage does it.
 struct RomBuffer {
     ptr: *mut u8,
     len: usize,
@@ -68,19 +72,67 @@ impl Drop for RomBuffer {
     }
 }
 
-/// The PCI device a Pascal chip id is expected to present in its board ROM.
-const fn device_for(chip: ChipId) -> u16 {
-    match chip {
-        ChipId::Gp100 => 0x15f8,
-        ChipId::Gp104 => 0x1b87,
-        _ => 0,
+/// PCI device id declared by the ROM's own PCIR record. Decoded from the captured bytes,
+/// never by another MMIO read: the PCIR record is 4-byte aligned but `pcir + 6` is not, and
+/// the PCI adapter rejects an unaligned 32-bit access.
+fn rom_device(rom_bytes: &[u8]) -> Option<u16> {
+    let pcir = u16::from_le_bytes([*rom_bytes.get(0x18)?, *rom_bytes.get(0x19)?]) as usize;
+    let at = pcir.checked_add(6)?;
+    if pcir < 0x40 || at + 2 > rom_bytes.len() {
+        return None;
+    }
+    Some(u16::from_le_bytes([
+        *rom_bytes.get(at)?,
+        *rom_bytes.get(at + 1)?,
+    ]))
+}
+
+/// The ROM signature must be present where the reader looked.
+fn rom_signature_ok(rom_bytes: &[u8]) -> bool {
+    rom_bytes.len() >= 4 && rom_bytes[0] == 0x55 && rom_bytes[1] == 0xaa
+}
+
+fn read_board_rom(guard: &mut LockedGpuRegisters, buffer: &mut [u8]) -> Result<(), NvStatus> {
+    for (index, chunk) in buffer.chunks_exact_mut(4).enumerate() {
+        let word = RegisterIo::read32(guard, rom::PROM_BASE + (index as u32) * 4)?;
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Adapter for the GP100 cold executor, which has its own register trait: it carries an
+/// associated error type and a one-millisecond wait. Reads reject the `0xbadxxxxx`
+/// unavailable range the same way the C-side board adapter does, so a dead BAR0 sample is
+/// never fed back into a PMU write.
+struct GuardIo<'a>(&'a mut LockedGpuRegisters);
+
+impl gp100_cold_devinit_pio::RegisterIo for GuardIo<'_> {
+    type Error = NvStatus;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let value = RegisterIo::read32(self.0, offset)?;
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        RegisterIo::write32(self.0, offset, value)
+    }
+
+    fn wait_one_ms(&mut self) -> Result<(), NvStatus> {
+        unsafe { nv_rs_os_busy_us(1000) };
+        Ok(())
     }
 }
 
+/// Adapter for the GP104 cold executor, which takes its own `DevinitIo`.
 struct LegacyIo<'a> {
     guard: &'a mut LockedGpuRegisters,
     pci: *mut c_void,
     device: u16,
+    rom_device: u16,
     verified: bool,
     consumed: bool,
 }
@@ -100,26 +152,23 @@ impl DevinitIo for LegacyIo<'_> {
         unsafe { nv_rs_bringup_note(self.pci, NOTE_PHASE, phase as u32) }
     }
 
-    /// The ROM bytes were read from this device's own PROM window under the same register
-    /// lock, so provenance is the read itself: there is no cached or user-supplied buffer
-    /// that could belong to another board.
+    /// Provenance is the read itself: the bytes came from this device's PROM window under
+    /// the same register lock, so no cached or user-supplied buffer can stand in for them.
+    /// The PCI device the ROM claims must match the device we are bound to.
     fn verify_cold_board_rom(&mut self, rom_bytes: &[u8]) -> Result<(), NvStatus> {
-        let pcir = read_rom_word(self.guard, 0x18)? as usize;
-        let device = read_rom_word(self.guard, pcir as u32 + 6)? as u16;
-        if device != self.device || rom_bytes.len() != GV100_DEVINIT_PROM_BYTES {
-            return Err(NvStatus(0x16));
-        }
-        // The signature must be present where the reader looked, not assumed.
-        let sig = read_rom_word(self.guard, rom::PROM_BASE)?;
-        if sig & 0xffff != 0xaa55 {
+        if !rom_signature_ok(rom_bytes)
+            || rom_bytes.len() != GV100_DEVINIT_PROM_BYTES
+            || self.rom_device != self.device
+        {
             return Err(NvStatus(0x16));
         }
         self.verified = true;
         Ok(())
     }
 
-    /// One-shot: the caller must not repeat a Devinit attempt on the same device without a
-    /// fresh cold state, which is why the flag latches before the first PMU write.
+    /// One-shot per call. `run_on_legacy_path` is invoked at most once per device open, and
+    /// a second attempt without a fresh cold state would write to a PMU a failed run may
+    /// have left partly started.
     fn quarantine_before_pmu_write(&mut self) -> Result<(), NvStatus> {
         if !self.verified || self.consumed {
             return Err(NvStatus(0x16));
@@ -133,24 +182,11 @@ impl DevinitIo for LegacyIo<'_> {
         Ok(())
     }
 
-    /// No board-specific PRE_OS or fan policy is applied here: the original driver leaves
-    /// both to later stages, and inventing one would change hardware state without support.
+    /// No board-specific PRE_OS or fan policy: the original leaves both to later stages, and
+    /// inventing one would change hardware state without support.
     fn finish_devinit(&mut self) -> Result<(), NvStatus> {
         Ok(())
     }
-}
-
-fn read_rom_word(guard: &mut LockedGpuRegisters, offset: u32) -> Result<u32, NvStatus> {
-    RegisterIo::read32(guard, rom::PROM_BASE + offset)
-}
-
-/// Read the board ROM through the PROM window into `buffer`.
-fn read_board_rom(guard: &mut LockedGpuRegisters, buffer: &mut [u8]) -> Result<(), NvStatus> {
-    for (index, chunk) in buffer.chunks_exact_mut(4).enumerate() {
-        let word = read_rom_word(guard, (index as u32) * 4)?;
-        chunk.copy_from_slice(&word.to_le_bytes());
-    }
-    Ok(())
 }
 
 fn outcome_code(error: DevinitError) -> u32 {
@@ -168,30 +204,74 @@ fn outcome_code(error: DevinitError) -> u32 {
 /// Returns 0 on success, otherwise an encoded failure (0x8000_0000 | code).
 pub(crate) fn run_on_legacy_path(guard: &mut LockedGpuRegisters, chip: ChipId) -> u32 {
     let pci = guard.pci_token();
-    let device = device_for(chip);
-    if device == 0 {
-        return 0x8000_0000 | 0x20;
-    }
     let Some(mut rom_buffer) = RomBuffer::alloc(GV100_DEVINIT_PROM_BYTES) else {
         return 0x8000_0000 | 0x21;
     };
-    let rom_bytes = rom_buffer.as_mut_slice();
-    if read_board_rom(guard, rom_bytes).is_err() {
+    if read_board_rom(guard, rom_buffer.as_mut_slice()).is_err() {
         return 0x8000_0000 | 0x22;
     }
-    // Validate the ROM shape before any PMU write, so a wrong board can never consume the
-    // one-shot attempt.
-    if vbios_devinit::parse_board_devinit(rom_bytes, device).is_err() {
+    let Some(declared) = rom_device(rom_buffer.as_slice()) else {
         return 0x8000_0000 | 0x23;
+    };
+    match chip {
+        ChipId::Gp100 if declared == 0x15f8 => run_gp100(guard, pci, rom_buffer.as_slice()),
+        ChipId::Gp104 if declared == 0x1b87 => {
+            run_gp104(guard, pci, rom_buffer.as_slice(), declared)
+        }
+        // A ROM that names another board, or a chip this module has no executor for, is
+        // refused before any PMU write rather than routed through a sibling sequence.
+        _ => 0x8000_0000 | 0x24,
     }
+}
+
+fn run_gp100(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut c_void,
+    rom_bytes: &[u8],
+) -> u32 {
+    // GP100 has its own validated cold sequence. The executor parses and validates the plan
+    // itself, so a malformed ROM is refused before the first PMU write.
+    let mut backend = gp100_cold_devinit_pio::Backend::driver_owned(GuardIo(&mut *guard));
+    let outcome = gp100_cold_devinit::run(rom_bytes, PostState::Required, &mut backend);
+    let mut io = backend.into_inner();
+    match outcome {
+        Ok(()) => {
+            let fb = gp100_cold_devinit_pio::RegisterIo::read32(&mut io, 0x10_0ce0).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, NOTE_FB, fb) };
+            if nv_rs_core::mmu::vram::usable_bytes(fb) == 0 {
+                return 0x8000_0000 | 0x26;
+            }
+            0
+        }
+        Err(error) => {
+            let code = match error {
+                gp100_cold_devinit::RunError::WrongPost => 8,
+                gp100_cold_devinit::RunError::Prom(_) => 1,
+                gp100_cold_devinit::RunError::BadPlan(_) => 5,
+                gp100_cold_devinit::RunError::Transport { .. } => 9,
+                gp100_cold_devinit::RunError::Timeout { .. } => 10,
+            };
+            unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, code) };
+            0x8000_0000 | code
+        }
+    }
+}
+
+fn run_gp104(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut c_void,
+    rom_bytes: &[u8],
+    device: u16,
+) -> u32 {
     let mut io = LegacyIo {
         guard,
         pci,
         device,
+        rom_device: device,
         verified: false,
         consumed: false,
     };
-    match gp104_devinit::run_board_cold_devinit(&mut io, rom_buffer.as_slice(), device) {
+    match gp104_devinit::run_board_cold_devinit(&mut io, rom_bytes, device) {
         Ok(raw) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_FB, raw) };
             0
