@@ -16,6 +16,10 @@ use super::{
 };
 use crate::{firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
 
+/// Opt-in PMU RTOS stage 1 (module parameter `gp100_pmu_rtos`).
+#[path = "gp100_pmu.rs"]
+pub(super) mod rtos;
+
 /// NV_PMC_ENABLE bit of the GP100 PMU (Nouveau gk104_mc_reset: PMU = bit 13).
 pub(super) const PMC_ENABLE_PMU: u32 = 1 << 13;
 /// Bytes between the ACR code address and its instance block.
@@ -302,7 +306,8 @@ fn stage_channel(
 
 /// GP100 graphics bring-up: stages 1-7 (`stage_channel`), 8 non-context GR init, then the PMU ACR
 /// load (9), which loads FECS/GPCCS and therefore runs only after the GR reset, and the FECS/GPCCS
-/// start (10); then the same context save/reuse self-test as GP107.
+/// start (10); then the same context save/reuse self-test as GP107. With the opt-in PMU RTOS the
+/// PWM watchdog is armed before the ACR and the RTOS starts right after it (`rtos::Rtos`).
 #[inline(never)]
 pub(super) fn start_graphics(
     aperture: &mut Aperture<'_>,
@@ -310,6 +315,7 @@ pub(super) fn start_graphics(
     scratch: u64,
     state: &mut AcrState,
     load: &Load<'_>,
+    mut rtos: Option<&mut rtos::Rtos>,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     stage_channel(aperture, scratch, state)?;
@@ -320,19 +326,33 @@ pub(super) fn start_graphics(
             .map_err(failed(pci, 8))?,
     );
     step(pci, 9);
+    if let Some(rtos) = rtos.as_deref_mut() {
+        rtos.arm(aperture).map_err(failed(pci, 9))?;
+    }
     load_acr(aperture.guard, load, &mut state.started).map_err(failed(pci, 9))?;
+    if let Some(rtos) = rtos.as_deref_mut() {
+        rtos.start(aperture, load.instance).map_err(failed(pci, 9))?;
+    }
     step(pci, 10);
+    if let Some(rtos) = rtos.as_deref_mut() {
+        // gp100_pmu_rtos=2 only: the RTOS bootstraps the lazy GPCCS/FECS before they start.
+        rtos.bootstrap_graphics(aperture).map_err(failed(pci, 10))?;
+    }
     let main_bytes = start_falcons(aperture.guard).map_err(failed(pci, 10))?;
     let channel = state.channel.as_ref().ok_or(-5)?;
     verify_context_transfer(aperture, channel, main_bytes, graphics)?;
     state.context_bytes = main_bytes;
+    if let Some(rtos) = rtos {
+        rtos.graphics_up(aperture.guard)?;
+    }
     Ok(())
 }
 
-/// GP100 write of the in-place WPR image, the ACR code and its page tables, then proof that the PMU
-/// can bind and stage the unload boot loader before anything changes protection state. The ACR
-/// itself runs later, after GR has been reset and initialised (`start_graphics`), because it loads
-/// FECS/GPCCS and a GR reset would wipe them (Nouveau runs it from gf100_gr_init_ctxctl_ext).
+/// GP100 write of the in-place WPR image (and its `mirror`), the ACR code and its page tables,
+/// then proof that the PMU can bind and stage the unload boot loader before anything changes
+/// protection state. The ACR itself runs later, after GR has been reset and initialised
+/// (`start_graphics`), because it loads FECS/GPCCS and a GR reset would wipe them (Nouveau runs
+/// it from gf100_gr_init_ctxctl_ext).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn stage(
@@ -345,6 +365,7 @@ pub(super) fn stage(
     page_tables: &ImageBuffer,
     unload: &AcrFirmware<'_>,
     state: &mut AcrState,
+    mirror: Option<u64>,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     state.touched_vram = true;
@@ -355,6 +376,12 @@ pub(super) fn stage(
     ] {
         write_image(aperture, address, image)?;
         check_image(aperture, address, image)?;
+    }
+    // The PMU RTOS image is the 580 v1 WPR with a shadow copy: write it to the protected region
+    // too, so it is in place whether the ACR copies from the shadow or not.
+    if let Some(protected) = mirror {
+        write_image(aperture, protected, wpr_image.bytes())?;
+        check_image(aperture, protected, wpr_image.bytes())?;
     }
     state.touched_pmu = true;
     let staged = (|| {
@@ -472,12 +499,18 @@ unsafe fn compose_wpr(pci: *mut c_void, wpr_address: u64) -> Result<ImageBuffer,
 /// (Nouveau gm200_acr_load: acr/bl + acr/ucode_load, acr/bl + acr/ucode_unload; gm200_gr_load).
 /// No SEC2 image and no separate unload boot loader exist for this chip. The WPR image is
 /// written in place at `wpr_address` (gm200 has no shadow copy).
+/// With `rtos_hwcfg` (the PMU HWCFG word, opt-in `gp100_pmu_rtos`) the 580 RTOS set instead
+/// (`rtos::prepare`).
 #[inline(never)]
 pub(crate) unsafe fn prepare(
     pci: *mut c_void,
     wpr_address: u64,
     debug_device: bool,
+    rtos_hwcfg: Option<u32>,
 ) -> Result<PreparedFirmware, i32> {
+    if let Some(hwcfg) = rtos_hwcfg {
+        return unsafe { rtos::prepare(pci, wpr_address, debug_device, hwcfg) };
+    }
     let step = |step: u32, error: i32| {
         unsafe {
             nv_rs_bringup_note(pci, note::PREPARE_STEP, step);

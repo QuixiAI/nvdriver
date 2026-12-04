@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_gp100_cold_post() -> bool;
+    fn nv_rs_gp100_pmu_rtos() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -2599,7 +2600,7 @@ fn try_gp100_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
-    let (fb_bytes, debug) = {
+    let (fb_bytes, debug, rtos_hwcfg) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         // Opt-in cold POST of a never-started P100 from its own VBIOS (module parameter
         // gp100_cold_post, default off), before the PMU fuse and VRAM-size reads. Off: no call, no
@@ -2610,9 +2611,17 @@ fn try_gp100_signed_runtime(
         // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
         // own debug fuse (Nouveau gm200_pmu_flcn .debug = 0xc08, gm200_flcn_fw_signature).
         let debug = gp107_firmware::gm200_pmu_debug_fuse(&mut guard)?;
+        // Opt-in PMU RTOS (gp100_pmu_rtos 1 or 2, default 0): the PMU configuration word sizes
+        // DMEM. Any other value refuses the start rather than guessing a mode.
+        let rtos_hwcfg = match unsafe { nv_rs_gp100_pmu_rtos() } {
+            0 => None,
+            1 | 2 => Some(guard.read(0x10_a108)?),
+            _ => return Err(-22),
+        };
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
             debug,
+            rtos_hwcfg,
         )
     };
     let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
@@ -2634,9 +2643,11 @@ fn try_gp100_signed_runtime(
         Err(error) => return Err(error),
     };
     let graphics = gp107_firmware::PascalGraphics::Gp100(&graphics);
-    let firmware = match unsafe { gp107_firmware::prepare_gm200(pci, shadow, debug) } {
+    // With gp100_pmu_rtos every failure, a missing gp100.fw included, fails the start instead
+    // of falling back, so one dmesg tells which path ran.
+    let firmware = match unsafe { gp107_firmware::prepare_gm200(pci, shadow, debug, rtos_hwcfg) } {
         Ok(firmware) => firmware,
-        Err(-2) => return Ok(false),
+        Err(-2) if rtos_hwcfg.is_none() => return Ok(false),
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;

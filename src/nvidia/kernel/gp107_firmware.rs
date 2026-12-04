@@ -204,6 +204,9 @@ const SIGNED_ACR_RECORDS: [(u32, usize); 6] = [
 
 enum LoadUcode {
     Linux(FirmwareBytes),
+    /// NVIDIA's signed ACR records: GP107's (`SIGNED_ACR_RECORDS`) or, with the opt-in GP100 PMU
+    /// RTOS, GP100's (`gm200::rtos::ACR_RECORDS`), told apart by their total size. (A third
+    /// variant would grow `PreparedFirmware` past what the kernel may move without memcpy.)
     Nvidia(ImageBuffer),
 }
 
@@ -212,29 +215,42 @@ impl LoadUcode {
     fn parse<'a>(&'a self, boot: &'a FirmwareBytes) -> Result<AcrFirmware<'a>, i32> {
         let acr = match self {
             Self::Linux(image) => AcrFirmware::parse(image.bytes(), boot.bytes()),
-            Self::Nvidia(records) => {
-                let mut rest = records.bytes();
-                let [image, layout, production, debug, patch_location, patch_index] =
-                    SIGNED_ACR_RECORDS.map(|(_, size)| {
-                        let (record, tail) = rest.split_at(size);
-                        rest = tail;
-                        record
-                    });
-                AcrFirmware::parse_stock_load(
-                    &StockLoad {
-                        image,
-                        layout,
-                        production,
-                        debug,
-                        patch_location,
-                        patch_index,
-                    },
-                    boot.bytes(),
-                )
+            Self::Nvidia(records) if records.size == gm200::rtos::ACR_BYTES => {
+                stock_load(records, &gm200::rtos::ACR_RECORDS, boot)
             }
+            Self::Nvidia(records) => stock_load(records, &SIGNED_ACR_RECORDS, boot),
         };
         acr.map_err(|_| -22)
     }
+}
+
+/// The six signed ACR records, concatenated in `sizes` order, as a stock load image.
+fn stock_load<'a>(
+    records: &'a ImageBuffer,
+    sizes: &[(u32, usize); 6],
+    boot: &'a FirmwareBytes,
+) -> Result<AcrFirmware<'a>, gp107_acr::Error> {
+    let mut rest = records.bytes();
+    if rest.len() < sizes.iter().map(|entry| entry.1).sum::<usize>() {
+        return Err(gp107_acr::Error::Firmware);
+    }
+    let [image, layout, production, debug, patch_location, patch_index] =
+        sizes.map(|(_, size)| {
+            let (record, tail) = rest.split_at(size);
+            rest = tail;
+            record
+        });
+    AcrFirmware::parse_stock_load(
+        &StockLoad {
+            image,
+            layout,
+            production,
+            debug,
+            patch_location,
+            patch_index,
+        },
+        boot.bytes(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -262,6 +278,14 @@ fn validate_acr_dma(acr: &AcrFirmware<'_>) -> Result<(), i32> {
 }
 
 impl PreparedFirmware {
+    /// The opt-in GP100 PMU RTOS set: GP100's 580 ACR records (`gm200::rtos::prepare`).
+    fn is_gp100_rtos(&self) -> bool {
+        matches!(
+            &self.load_ucode,
+            LoadUcode::Nvidia(records) if records.size == gm200::rtos::ACR_BYTES
+        )
+    }
+
     pub(crate) fn sizes(&self) -> Result<(u32, u32, u32), i32> {
         let unload =
             AcrFirmware::parse(self.unload.bytes(), self.unload_boot.bytes()).map_err(|_| -22)?;
@@ -2342,6 +2366,8 @@ struct ActiveAcrCycle {
     pmu_baseline: Option<[u32; 10]>,
     /// GP100 (gm200 ACR on the PMU); see `PascalGraphics::gm200`.
     gm200: bool,
+    /// GP100 PMU RTOS (opt-in): watchdog and RTOS state of this cycle.
+    rtos: Option<gm200::rtos::RtosStorage>,
     _owner_lease: GpuLease,
 }
 
@@ -2357,7 +2383,11 @@ impl ActiveAcrCycle {
         gm200: bool,
     ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
-        let region = if with_pmu {
+        // GP100 PMU RTOS: a shadow and a protected region and an RTOS surface (`gm200::rtos`).
+        let with_rtos = firmware.is_gp100_rtos();
+        let region = if with_rtos {
+            nv_rs_core::gpu::gp100_rtos::REGION_BYTES
+        } else if with_pmu {
             PMU_REGION_BYTES
         } else {
             REGION_BYTES
@@ -2365,19 +2395,24 @@ impl ActiveAcrCycle {
         if firmware.shadow.size != region as usize {
             return Err(Gp107ClockRunError::Fatal(-22));
         }
-        if gm200 && with_pmu {
+        if gm200 && with_pmu || with_rtos && !gm200 {
             return Err(Gp107ClockRunError::Fatal(-22));
         }
         // GP100 writes the protected image in place: there is no separate shadow copy.
-        let protected = if gm200 {
+        let protected = if gm200 && !with_rtos {
             shadow
         } else {
             shadow.checked_add(u64::from(region)).ok_or(-22)?
         };
         let code = protected.checked_add(u64::from(region)).ok_or(-22)?;
         let instance = code.checked_add(ACR_CODE_BYTES as u64).ok_or(-22)?;
-        let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
-        let framebuffer = if with_pmu {
+        let table_bytes = if with_rtos {
+            gm200::rtos::INSTANCE_PAGES * PAGE as usize
+        } else {
+            INSTANCE_BYTES
+        };
+        let firmware_end = instance.checked_add(table_bytes as u64).ok_or(-22)?;
+        let framebuffer = if with_pmu || with_rtos {
             Some(Framebuffer::place(firmware_end, fb_bytes).map_err(|_| -28)?)
         } else {
             None
@@ -2415,16 +2450,35 @@ impl ActiveAcrCycle {
         unload
             .prepare_unload(pmu_debug, unload_image.bytes_mut())
             .map_err(|_| -22)?;
-        let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
+        let mut page_tables = ImageBuffer::allocate(table_bytes)?;
         let code_bytes = firmware.load.size.max(unload.image_size());
-        instance_image(
-            instance,
-            code,
-            CODE_VA,
-            code_bytes,
-            0,
-            page_tables.bytes_mut(),
-        )?;
+        let rtos = match framebuffer.as_ref().filter(|_| with_rtos) {
+            Some(placed) => {
+                gm200::rtos::instance_tables(
+                    instance,
+                    code,
+                    code_bytes,
+                    placed.surface,
+                    page_tables.bytes_mut(),
+                )?;
+                Some(gm200::rtos::RtosStorage::allocate(
+                    aperture.guard.pci_token(),
+                    firmware.shadow.bytes(),
+                    placed.surface,
+                )?)
+            }
+            _ => {
+                instance_image(
+                    instance,
+                    code,
+                    CODE_VA,
+                    code_bytes,
+                    0,
+                    page_tables.bytes_mut(),
+                )?;
+                None
+            }
+        };
         let mut original = ImageBuffer::allocate((end - shadow) as usize).map_err(|error| {
             if with_pmu {
                 Gp107ClockRunError::Fallback(error)
@@ -2434,6 +2488,7 @@ impl ActiveAcrCycle {
         })?;
         read_snapshot(aperture, shadow, original.bytes_mut())?;
         let pmu = framebuffer
+            .filter(|_| with_pmu)
             .map(pmu::SessionStorage::allocate)
             .transpose()
             .map_err(Gp107ClockRunError::Fallback)?;
@@ -2457,6 +2512,7 @@ impl ActiveAcrCycle {
             clock: None,
             pmu_baseline,
             gm200,
+            rtos,
             _owner_lease: owner_lease,
         })
     }
@@ -2556,13 +2612,26 @@ impl ActiveAcrCycle {
                 nv_rs_bringup_note(pci, gm200::note::GRAPHICS_FAILED_STAGE, 0);
                 nv_rs_bringup_note(pci, gm200::note::GRAPHICS_ERROR, error as u32);
             })?;
+        // With the RTOS the protected region follows the shadow copy.
+        let wpr_start = if self.rtos.is_some() {
+            self.shadow + self.firmware.shadow.size as u64
+        } else {
+            self.shadow
+        };
         let load = gm200::Load {
             acr: &acr,
             instance: self.instance,
-            wpr_start: self.shadow,
-            wpr_end: self.shadow + self.firmware.shadow.size as u64,
+            wpr_start,
+            wpr_end: wpr_start + self.firmware.shadow.size as u64,
         };
-        gm200::start_graphics(aperture, graphics, self.scratch, &mut self.state, &load)?;
+        gm200::start_graphics(
+            aperture,
+            graphics,
+            self.scratch,
+            &mut self.state,
+            &load,
+            self.rtos.as_mut().map(|rtos| rtos.get()),
+        )?;
         if self.state.context_bytes == 0 || self.state.channel.is_none() {
             return Err(-5);
         }
@@ -2587,6 +2656,9 @@ impl ActiveAcrCycle {
             &self.page_tables,
             &unload,
             &mut self.state,
+            self.rtos
+                .as_ref()
+                .map(|_| self.shadow + self.firmware.shadow.size as u64),
         )
     }
 
@@ -2639,12 +2711,16 @@ impl ActiveAcrCycle {
             self.pmu_running = false;
         }
 
+        // The PMU RTOS stops before the ACR unload; the PWM is compared after it.
+        if let Some(rtos) = self.rtos.as_mut() {
+            rtos.get().stop(aperture.guard)?;
+        }
         let unload = AcrFirmware::parse(
             self.firmware.unload.bytes(),
             self.firmware.unload_boot.bytes(),
         )
         .map_err(|_| -22)?;
-        restore_acr_transaction(
+        let restored = restore_acr_transaction(
             aperture,
             self.shadow,
             self.code,
@@ -2656,7 +2732,11 @@ impl ActiveAcrCycle {
             self.sec2_mask,
             &self.state,
             self.gm200,
-        )?;
+        );
+        if let Some(rtos) = self.rtos.as_mut() {
+            rtos.get().finish(aperture.guard);
+        }
+        restored?;
         self.flush.restore(aperture.guard)?;
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
             aperture.guard.write(PMC_ENABLE, self.sec2_pmc)?;
