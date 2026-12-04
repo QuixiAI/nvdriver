@@ -90,6 +90,12 @@ pub const P0_1380_IDLE_UV: u32 = vid_duty_to_uv(76, BOOT_VID_PERIOD);
 /// VID step above idle. `781250` does not occur anywhere in the VBIOS image,
 /// so the loaded point is the PMU's dynamic step, not a ROM constant.
 pub const P0_1380_LOADED_UV: u32 = vid_duty_to_uv(77, BOOT_VID_PERIOD);
+
+/// Stock VOLT calibration SETs from the 580.178.04 trace: `#247 650000`,
+/// `#259 737500`, `#275 718750` uV, each with a func-5 sanity sibling and a
+/// CLK func-`0x0b` beside it. This is a rail/VID calibration, not a ramp:
+/// it ends back at the boot rail and the PMU takes over the closed loop.
+pub const STOCK_VOLT_CALIBRATION_UV: [u32; 3] = [650_000, 737_500, 718_750];
 /// Never request below the boot point: the rail is already there.
 pub const MIN_SAFE_VOLT_UV: u32 = BOOT_VOLT_UV;
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
@@ -709,6 +715,14 @@ mod tests {
         assert_eq!(stock_vid_duty_for_ndiv(184), 77);
         assert_eq!(target_volt_uv_for_ndiv(184), P0_1380_LOADED_UV);
         assert_eq!(target_volt_uv_for_ndiv(172), BOOT_VOLT_UV);
+    }
+
+    #[test]
+    fn stock_volt_calibration_matches_the_trace() {
+        assert_eq!(STOCK_VOLT_CALIBRATION_UV, [650_000, 737_500, 718_750]);
+        assert_eq!(STOCK_VOLT_CALIBRATION_UV[2], BOOT_VOLT_UV);
+        // Not a monotonic ramp: the last SET returns to the boot rail.
+        assert!(STOCK_VOLT_CALIBRATION_UV[1] > STOCK_VOLT_CALIBRATION_UV[2]);
     }
 
     #[test]
