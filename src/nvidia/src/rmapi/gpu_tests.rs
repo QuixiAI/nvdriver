@@ -8751,3 +8751,32 @@ fn gp100_pdi_comes_from_the_fuse_words_gv100_unchanged() {
     v100.facts().gp100_pdi = Some(0xabcd_1234_5678);
     assert_eq!(pdi(&mut v100), before);
 }
+
+/// GP100's "Max Clocks" come from the VBIOS P0 GPC maximum, and the unknown video clock is 0
+/// instead of GV100's 1372 MHz. GV100 keeps its table (1530 / 1372 MHz).
+#[test]
+fn gp100_max_clocks_come_from_the_vbios_pstate_gv100_unchanged() {
+    let words = |sub: &mut Gp100Subdevice| {
+        let mut info = std::vec![0u8; 14988];
+        assert_eq!(sub.control(0x2080_a0a7, &mut info), status::OK.0);
+        let mut st = std::vec![0u8; 19724];
+        assert_eq!(sub.control(0x2080_a0a8, &mut st), status::OK.0);
+        (
+            word(&info, 0x5a8),
+            word(&info, 0x634),
+            word(&st, 0x758),
+            word(&st, 0x7e4),
+        )
+    };
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().gp100_gpc_max_khz = Some(1_328_500);
+    assert_eq!(words(&mut p100), (1_328_500, 0, 1_328_500, 0));
+    p100.facts().gp100_gpc_max_khz = None;
+    assert_eq!(words(&mut p100), (0, 0, 0, 0));
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().gp100_gpc_max_khz = Some(1_328_500);
+    assert_eq!(
+        words(&mut v100),
+        (1_530_000, 1_372_000, 1_530_000, 1_372_000)
+    );
+}

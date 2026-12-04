@@ -230,3 +230,28 @@ fn gp100_rom_inforom_file_system() {
         println!("{card}: InfoROM read, {} objects", ir.version_count);
     }
 }
+
+/// "Max Clocks: Graphics" is the P0 GPC maximum of the P-state table: domain 0 stores
+/// GPC2CLK 2657 MHz on both cards, half of it is 1328.5 MHz, and NVIDIA's driver prints
+/// 1328 MHz. The PROM-window reader and the table parser agree.
+#[test]
+fn gp100_rom_p0_gpc_max_is_1328_mhz() {
+    for card in ["0a", "09"] {
+        let Some(rom) = read_rom(card) else {
+            continue;
+        };
+        let image = Gp100Rom::new(&rom).unwrap();
+        let tables = Gp100Tables::from_rom(&image).unwrap();
+        let p0 = tables.pstates.by_level(15).expect("P0");
+        assert_eq!(p0.clocks[0].max_mhz, 2657, "{card}");
+        let prom = |addr: u64| {
+            let at = (addr - 0x30_0000) as usize;
+            u32::from_le_bytes(rom[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz(prom),
+            Some(1_328_500),
+            "{card}"
+        );
+    }
+}

@@ -119,14 +119,35 @@ pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
 /// Reads the chip SKU (`chip_sku_from_bit_i`) through the BAR0 PROM window (`0x300000`): BIT
 /// in the first 4 KiB, token `i` version 2 of at least 0x33 bytes.
 pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
+    let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
+    let (data, size) = prom_bit_token(&mut rd_u8, b'i', 2)?;
+    if size < 0x33 || data == 0 {
+        return None;
+    }
+    let mut info = [0u8; 0x33];
+    for (j, byte) in info.iter_mut().enumerate().skip(0x30) {
+        *byte = rd_u8(data + j as u32)?;
+    }
+    chip_sku_from_bit_i(&info)
+}
+
+/// One byte of the VBIOS through the PROM window (BAR0 0x300000); `None` on a PRI error.
+fn prom_byte(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> Option<u8> {
     const PROM_BASE: u64 = 0x30_0000;
-    let mut rd_u8 = |off: u32| -> Option<u8> {
-        let w = rd32(PROM_BASE + u64::from(off & !3));
-        if (w >> 20) == 0xbad {
-            return None;
-        }
-        Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
-    };
+    let w = rd32(PROM_BASE + u64::from(off & !3));
+    if (w >> 20) == 0xbad {
+        return None;
+    }
+    Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
+}
+
+/// The data pointer and size of BIT token `id` with data version `version`, found by scanning
+/// the first 4 KiB of the image for the BIT header. `None` when absent or unreadable.
+fn prom_bit_token(
+    rd_u8: &mut impl FnMut(u32) -> Option<u8>,
+    id: u8,
+    version: u8,
+) -> Option<(u32, u16)> {
     let mut bit = None;
     let mut off = 0u32;
     while off + 12 <= 0x1000 {
@@ -151,19 +172,68 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     }
     for i in 0..count {
         let p = bit + header + i * token;
-        if rd_u8(p)? != b'i' || rd_u8(p + 1)? != 2 {
+        if rd_u8(p)? != id || rd_u8(p + 1)? != version {
             continue;
         }
         let size = u16::from_le_bytes([rd_u8(p + 2)?, rd_u8(p + 3)?]);
         let data = u32::from(u16::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?]));
-        if size < 0x33 || data == 0 {
+        return Some((data, size));
+    }
+    None
+}
+
+/// GP100: the top GPC clock of P0 in the VBIOS, in kHz.
+///
+/// BIT `P` v2, pointer +0x00, is the P-state 5.x table (`gp100_perf_tables::Pstates`): header
+/// `50 0a 03 count 06 clocks ..`, then `count` records of 3 + 6 * clocks bytes. The P0 record
+/// has level 15; its domain-0 bounds sit at +3 (u16 nominal) and +5 (u32: min bits 13:0, max
+/// bits 27:14), in MHz. Domain 0 is the GPC domain (the frequency controllers name GPC0..5
+/// on it) and counts GPC2CLK, twice the GPC clock: NVIDIA's driver asks the PMU for 2379000
+/// kHz to run the GPC at 1189.5 MHz, and its idle request of 810000 kHz is this domain's P0
+/// nominal 810 (report 18). So the GPC maximum is max / 2.
+///
+/// Both P100 cards store 2657, which gives 1328.5 MHz; NVIDIA's driver prints "Max Clocks:
+/// Graphics 1328 MHz" on both.
+pub fn read_prom_gp100_gpc_max_khz(mut rd32: impl FnMut(u64) -> u32) -> Option<u32> {
+    let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
+    let (data, size) = prom_bit_token(&mut rd_u8, b'P', 2)?;
+    if size < 4 || data == 0 {
+        return None;
+    }
+    let mut u32_at = |off: u32| -> Option<u32> {
+        let mut b = [0u8; 4];
+        for (i, byte) in b.iter_mut().enumerate() {
+            *byte = rd_u8(off + i as u32)?;
+        }
+        Some(u32::from_le_bytes(b))
+    };
+    let table = u32_at(data)?;
+    if table == 0 || table >= 0x10_0000 {
+        return None;
+    }
+    let head = u32_at(table)?.to_le_bytes();
+    let per_clock = u32_at(table + 4)? & 0xff;
+    let clocks = (u32_at(table + 4)? >> 8) & 0xff;
+    if head[0] != 0x50 || head[1] != 10 || head[2] != 3 || per_clock != 6 {
+        return None;
+    }
+    let count = u32::from(head[3]);
+    if count == 0 || count > 16 || clocks == 0 || clocks > 16 {
+        return None;
+    }
+    let record = 3 + 6 * clocks;
+    for i in 0..count {
+        let at = table + 10 + i * record;
+        let level = u32_at(at)? & 0xff;
+        if level != 15 {
+            continue;
+        }
+        let param1 = u32_at(at + 5)?;
+        let max_mhz = (param1 >> 14) & 0x3fff;
+        if param1 >> 28 != 0 || max_mhz == 0 {
             return None;
         }
-        let mut info = [0u8; 0x33];
-        for (j, byte) in info.iter_mut().enumerate().skip(0x30) {
-            *byte = rd_u8(data + j as u32)?;
-        }
-        return chip_sku_from_bit_i(&info);
+        return Some(max_mhz * 500);
     }
     None
 }
@@ -1486,6 +1556,72 @@ pub fn perf_pstates_status_with_mclk(mclk_khz: Option<u32>, params: &mut [u8]) -
     st
 }
 
+/// GPC max words of the P0 entry in [`perf_pstates_info`] (1530 MHz in the GV100 table).
+pub const PSTATES_INFO_GPC_MAX_WORDS: [usize; 2] = [0x5a8, 0x5ac];
+/// Video (NVDCLK) words of the P0 entry in [`perf_pstates_info`] (555/1372/555 MHz, GV100).
+pub const PSTATES_INFO_VIDEO_WORDS: [usize; 6] = [0x62c, 0x630, 0x634, 0x638, 0x63c, 0x640];
+/// GPC max words of the P0 entry in [`perf_pstates_status`].
+pub const PSTATES_STATUS_GPC_MAX_WORDS: [usize; 2] = [0x758, 0x75c];
+/// Video words of the P0 entry in [`perf_pstates_status`].
+pub const PSTATES_STATUS_VIDEO_WORDS: [usize; 6] = [0x7dc, 0x7e0, 0x7e4, 0x7e8, 0x7ec, 0x7f0];
+
+/// GP100 P-state words over the GV100 table: the live memory clock (see
+/// [`perf_pstates_info_with_mclk`]), the GPC maximum from the VBIOS P-state table
+/// ([`read_prom_gp100_gpc_max_khz`]; 0 when it could not be read), and no video clock: the
+/// GP100 VBIOS does not say which of its clock domains is the video clock, so its words are 0
+/// rather than GV100's 1372 MHz.
+fn gp100_pstate_words(
+    params: &mut [u8],
+    gpc_max_khz: Option<u32>,
+    gpc_words: [usize; 2],
+    video_words: [usize; 6],
+) {
+    for off in gpc_words {
+        put(params, off, gpc_max_khz.unwrap_or(0));
+    }
+    for off in video_words {
+        put(params, off, 0);
+    }
+}
+
+/// `0x2080a0a7` on GP100 (see [`gp100_pstate_words`]).
+#[inline(never)]
+pub fn perf_pstates_info_gp100(
+    mclk_khz: u32,
+    gpc_max_khz: Option<u32>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_pstates_info_with_mclk(Some(mclk_khz), params);
+    if st == status::OK {
+        gp100_pstate_words(
+            params,
+            gpc_max_khz,
+            PSTATES_INFO_GPC_MAX_WORDS,
+            PSTATES_INFO_VIDEO_WORDS,
+        );
+    }
+    st
+}
+
+/// `0x2080a0a8` on GP100 (see [`gp100_pstate_words`]).
+#[inline(never)]
+pub fn perf_pstates_status_gp100(
+    mclk_khz: u32,
+    gpc_max_khz: Option<u32>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_pstates_status_with_mclk(Some(mclk_khz), params);
+    if st == status::OK {
+        gp100_pstate_words(
+            params,
+            gpc_max_khz,
+            PSTATES_STATUS_GPC_MAX_WORDS,
+            PSTATES_STATUS_VIDEO_WORDS,
+        );
+    }
+    st
+}
+
 /// 0x20809019 `_nv057530rm` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO`, 10800 bytes).
 #[inline(never)]
 pub fn clk_domains_info(params: &mut [u8]) -> NvStatus {
@@ -1811,6 +1947,59 @@ pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
 mod tests {
     extern crate std;
     use super::*;
+
+    /// A PROM image with a BIT `P` v2 token whose +0x00 pointer leads to a P-state 5.x table
+    /// with two records (levels 0 and 15, ten clocks each).
+    fn gp100_pstate_prom(p0_gpc_max_mhz: u32) -> std::vec::Vec<u8> {
+        let mut prom = std::vec![0u8; 0x1000];
+        prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x108] = 12;
+        prom[0x109] = 6;
+        prom[0x10a] = 2;
+        prom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x10, 0, 0x00, 0x02]);
+        prom[0x112..0x118].copy_from_slice(&[b'P', 2, 0x9c, 0, 0x00, 0x03]);
+        prom[0x300..0x304].copy_from_slice(&0x400u32.to_le_bytes());
+        prom[0x400..0x40a].copy_from_slice(&[0x50, 10, 3, 2, 6, 10, 0, 15, 0, 0]);
+        for (i, level) in [0u8, 15].into_iter().enumerate() {
+            let at = 0x40a + i * 63;
+            prom[at] = level;
+            let max = if level == 15 { p0_gpc_max_mhz } else { 810 };
+            prom[at + 3..at + 5].copy_from_slice(&810u16.to_le_bytes());
+            prom[at + 5..at + 9].copy_from_slice(&(810 | (max << 14)).to_le_bytes());
+        }
+        prom
+    }
+
+    fn pstate_reader(prom: &[u8]) -> impl Fn(u64) -> u32 + '_ {
+        |addr| {
+            let at = (addr - 0x30_0000) as usize;
+            prom.get(at..at + 4)
+                .map_or(0xbadf_1100, |b| u32::from_le_bytes(b.try_into().unwrap()))
+        }
+    }
+
+    #[test]
+    fn gp100_gpc_max_is_half_the_p0_domain0_maximum() {
+        let prom = gp100_pstate_prom(2657);
+        assert_eq!(
+            read_prom_gp100_gpc_max_khz(pstate_reader(&prom)),
+            Some(1_328_500)
+        );
+        // The 'i' token is still found through the shared BIT lookup (it points at zeros).
+        assert_eq!(read_prom_chip_sku(pstate_reader(&prom)), None);
+        // No P0 record, a wrong header, a zero maximum, or PRI errors: unknown.
+        let mut no_p0 = prom.clone();
+        no_p0[0x40a + 63] = 14;
+        assert_eq!(read_prom_gp100_gpc_max_khz(pstate_reader(&no_p0)), None);
+        let mut bad = prom.clone();
+        bad[0x402] = 4;
+        assert_eq!(read_prom_gp100_gpc_max_khz(pstate_reader(&bad)), None);
+        assert_eq!(
+            read_prom_gp100_gpc_max_khz(pstate_reader(&gp100_pstate_prom(0))),
+            None
+        );
+        assert_eq!(read_prom_gp100_gpc_max_khz(|_| 0xbadf_1100), None);
+    }
 
     #[test]
     fn read_prom_bios_version_parses_bit_biosdata() {

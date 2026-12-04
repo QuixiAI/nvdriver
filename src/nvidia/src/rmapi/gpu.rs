@@ -2516,6 +2516,9 @@ pub struct GpuFacts {
     /// (fuse words at BAR0 0x21344, low 32 bits, and 0x21358, high 16 bits); `None` while
     /// unread.
     pub gp100_pdi: Option<u64>,
+    /// GP100: the top P0 GPC clock in kHz from the VBIOS P-state table
+    /// (`nvml_ctrl::read_prom_gp100_gpc_max_khz`); `None` while unread.
+    pub gp100_gpc_max_khz: Option<u32>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2769,6 +2772,7 @@ impl GpuFacts {
             vbios_chip_sku: [0; 4],
             gp100_inforom: None,
             gp100_pdi: None,
+            gp100_gpc_max_khz: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: xbar_khz, // 1230 MHz (0 on GP100)
             live_sys_khz: sys_khz,   // 1200 MHz (0 on GP100)
@@ -7705,14 +7709,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
             CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),
-            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info_with_mclk(
-                gpu.is_gp100().then_some(gpu.live_mclk_khz),
-                params,
-            ),
-            CMD_PERF_PSTATES_GET_STATUS => crate::rmapi::nvml_ctrl::perf_pstates_status_with_mclk(
-                gpu.is_gp100().then_some(gpu.live_mclk_khz),
-                params,
-            ),
+            CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(
+                    gpu.live_mclk_khz,
+                    gpu.gp100_gpc_max_khz,
+                    params,
+                )
+            }
+            CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(
+                    gpu.live_mclk_khz,
+                    gpu.gp100_gpc_max_khz,
+                    params,
+                )
+            }
+            CMD_PERF_PSTATES_GET_INFO => {
+                crate::rmapi::nvml_ctrl::perf_pstates_info_with_mclk(None, params)
+            }
+            CMD_PERF_PSTATES_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::perf_pstates_status_with_mclk(None, params)
+            }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
