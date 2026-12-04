@@ -637,6 +637,7 @@ static u32 nv_rs_gem_object_uapi_type_u32(struct drm_gem_object *obj)
 static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
+    struct dma_buf *dmabuf_to_put = NULL;
 
     if (nv_gem->kind == NV_RS_GEM_KIND_USER_MEMORY && nv_gem->pages) {
         unpin_user_pages(nv_gem->pages, nv_gem->pages_count);
@@ -654,10 +655,8 @@ static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
             nv_gem->pages = NULL;
             nv_gem->pages_count = 0;
         }
-        if (nv_gem->backing_dmabuf) {
-            dma_buf_put(nv_gem->backing_dmabuf);
-            nv_gem->backing_dmabuf = NULL;
-        }
+        dmabuf_to_put = nv_gem->backing_dmabuf;
+        nv_gem->backing_dmabuf = NULL;
     } else if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF && nv_gem->sgt) {
         drm_prime_gem_destroy(&nv_gem->base, nv_gem->sgt);
         nv_gem->sgt = NULL;
@@ -687,14 +686,15 @@ static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
         spin_unlock_irqrestore(&nv_gem->prime_lock, flags);
         spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
         nv_rs_prime_finish_fences(&done_prime);
-        if (nv_gem->backing_dmabuf) {
-            dma_buf_put(nv_gem->backing_dmabuf);
-            nv_gem->backing_dmabuf = NULL;
-        }
+        dmabuf_to_put = nv_gem->backing_dmabuf;
+        nv_gem->backing_dmabuf = NULL;
     }
     mutex_destroy(&nv_gem->pages_lock);
     drm_gem_object_release(&nv_gem->base);
     kfree(nv_gem);
+    /* Drop backing dma_buf AFTER drm_gem_object_release() so shared base.resv stays valid. */
+    if (dmabuf_to_put)
+        dma_buf_put(dmabuf_to_put);
 }
 
 static struct sg_table *nv_rs_drm_gem_get_sg_table(struct drm_gem_object *obj)
@@ -766,6 +766,36 @@ static inline void nv_rs_drm_vm_flags_clear(struct vm_area_struct *vma, vm_flags
 #endif
 }
 
+static int nv_rs_drm_mmap_dmabuf(struct drm_gem_object *obj,
+                                 struct dma_buf *dmabuf,
+                                 struct vm_area_struct *vma)
+{
+    const struct vm_operations_struct *old_ops = vma->vm_ops;
+    void *old_priv = vma->vm_private_data;
+    unsigned long old_pgoff = vma->vm_pgoff;
+    int ret;
+
+    /*
+     * Clear the DRM GEM vm_ops / vm_private_data installed by
+     * drm_gem_mmap_obj() before delegating to dma_buf_mmap(). Some exporters
+     * (e.g. system_heap_mmap) leave vma->vm_ops untouched, which would
+     * otherwise cause drm_gem_vm_close() to double-put obj on munmap after we
+     * drop drm_gem_mmap_obj()'s mapping ref on success.
+     */
+    vma->vm_ops = NULL;
+    vma->vm_private_data = NULL;
+    vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+    ret = dma_buf_mmap(dmabuf, vma, vma->vm_pgoff);
+    if (ret == 0) {
+        drm_gem_object_put(obj);
+    } else {
+        vma->vm_ops = old_ops;
+        vma->vm_private_data = old_priv;
+        vma->vm_pgoff = old_pgoff;
+    }
+    return ret;
+}
+
 static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
@@ -794,15 +824,8 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
         return 0;
     }
 
-    if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY && nv_gem->backing_dmabuf) {
-        int ret;
-
-        vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-        ret = dma_buf_mmap(nv_gem->backing_dmabuf, vma, vma->vm_pgoff);
-        if (ret == 0)
-            drm_gem_object_put(obj);
-        return ret;
-    }
+    if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY && nv_gem->backing_dmabuf)
+        return nv_rs_drm_mmap_dmabuf(obj, nv_gem->backing_dmabuf, vma);
 
     if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY) {
         unsigned long npages = req_len >> PAGE_SHIFT;
@@ -838,21 +861,9 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
     }
 
     if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF) {
-        int ret;
-
         if (!obj->import_attach || !obj->import_attach->dmabuf)
             return -EINVAL;
-        vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-        ret = dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
-        if (ret == 0) {
-            /*
-             * dma_buf_mmap() replaces vma->vm_file and vma->vm_ops with the
-             * exporter's file/ops, so drm_gem_vm_close() will not run on
-             * munmap; release the GEM reference acquired by drm_gem_mmap_obj().
-             */
-            drm_gem_object_put(obj);
-        }
-        return ret;
+        return nv_rs_drm_mmap_dmabuf(obj, obj->import_attach->dmabuf, vma);
     }
 
     return -EOPNOTSUPP;
@@ -1836,6 +1847,8 @@ static int nv_rs_drm_gem_import_nvkms_memory(struct drm_device *dev, void *data,
     nv_gem->backing_dmabuf = dmabuf;
     nv_gem->block_linear = (imp.layout == 0u) ? 1u : 0u;
     nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
+    /* Share the imported dma_buf reservation object so attached fences are visible across importers. */
+    nv_gem->base.resv = dmabuf->resv;
     drm_gem_private_object_init(dev, &nv_gem->base, (size_t)aligned_size);
 
     ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
