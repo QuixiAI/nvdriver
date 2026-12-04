@@ -260,6 +260,43 @@ impl VersionStore {
         self.copy_slot(&self.override_buf, &self.override_len, out)
     }
 
+    /// `driver_version=auto` with a pre-GSP GPU (Maxwell..Volta) present: R590+ userspace
+    /// dropped those GPUs, so the only userspace that can drive one is R580. Reports
+    /// [`PRE_GSP_AUTO_DRIVER_VERSION`] instead of the `gsp_abi`-derived default, but only
+    /// while nothing has been negotiated (the reported version still equals the configured
+    /// one). The configured version is left alone because it also selects GSP-RM firmware.
+    /// Returns whether the reported version changed.
+    pub fn prefer_pre_gsp_auto_default(&self) -> bool {
+        if !self.is_auto_mode() {
+            return false;
+        }
+        let mut cur = [0u8; 64];
+        let cur_len = self.copy_version(&mut cur);
+        let mut cfg = [0u8; 64];
+        let cfg_len = self.copy_configured(&mut cfg);
+        // Byte loops, not slice `==`: the kernel module may not call `memcmp`.
+        let same = |a: &[u8], b: &[u8]| -> bool {
+            if a.len() != b.len() {
+                return false;
+            }
+            let mut i = 0usize;
+            while i < a.len() {
+                if core::hint::black_box(a[i]) != b[i] {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        };
+        if !same(&cur[..cur_len], &cfg[..cfg_len])
+            || same(&cur[..cur_len], PRE_GSP_AUTO_DRIVER_VERSION)
+        {
+            return false;
+        }
+        self.set_override(PRE_GSP_AUTO_DRIVER_VERSION);
+        true
+    }
+
     pub fn set_auto_mode(&self, auto: bool) {
         self.auto_mode.store(auto, Ordering::Release);
     }
@@ -443,7 +480,15 @@ impl VersionStore {
     }
 }
 
+/// The userspace release that still supports pre-GSP GPUs (R590+ dropped Maxwell..Volta).
+pub const PRE_GSP_AUTO_DRIVER_VERSION: &[u8] = b"580.178.04";
+
 static GLOBAL_VERSION_STORE: VersionStore = VersionStore::new();
+
+/// See [`VersionStore::prefer_pre_gsp_auto_default`].
+pub fn prefer_pre_gsp_auto_driver_version() -> bool {
+    GLOBAL_VERSION_STORE.prefer_pre_gsp_auto_default()
+}
 
 pub fn global_version_store() -> &'static VersionStore {
     &GLOBAL_VERSION_STORE
@@ -1935,6 +1980,43 @@ pub(crate) mod tests {
         }
         let unterminated = [b'5'; 64];
         assert_eq!(parse_cstr_version(&unterminated), None);
+    }
+
+    #[test]
+    fn pre_gsp_auto_default_reports_580_until_negotiated() {
+        let read = |store: &VersionStore| {
+            let mut out = [0u8; 64];
+            let len = store.copy_version(&mut out);
+            out[..len].to_vec()
+        };
+        let configured = |store: &VersionStore| {
+            let mut out = [0u8; 64];
+            let len = store.copy_configured(&mut out);
+            out[..len].to_vec()
+        };
+        // auto, gsp_abi=620 default, nothing negotiated: switches, configured untouched.
+        let store = VersionStore::new();
+        store.set_auto_mode(true);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"620.73.04");
+        assert!(store.prefer_pre_gsp_auto_default());
+        assert_eq!(read(&store), b"580.178.04");
+        assert_eq!(configured(&store), b"620.73.04");
+        assert!(!store.prefer_pre_gsp_auto_default());
+        // auto, a client already negotiated something else: left alone.
+        let store = VersionStore::new();
+        store.set_auto_mode(true);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"580.196.07");
+        assert!(!store.prefer_pre_gsp_auto_default());
+        assert_eq!(read(&store), b"580.196.07");
+        // explicit driver_version=: never changed.
+        let store = VersionStore::new();
+        store.set_auto_mode(false);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"620.73.04");
+        assert!(!store.prefer_pre_gsp_auto_default());
+        assert_eq!(read(&store), b"620.73.04");
     }
 
     #[test]
