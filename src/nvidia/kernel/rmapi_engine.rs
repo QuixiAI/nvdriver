@@ -929,6 +929,35 @@ impl LiveEngine {
         self.wr32(PRAMIN_WIN_REG, saved);
     }
 
+    /// A store whose status the caller must see. `wr32` discards the PCI write result, so a
+    /// transient failure could leave a page-table entry missing while the mapping reported
+    /// success; the UVM mapping paths use this form and poison on failure instead.
+    fn wr32_checked(&self, offset: u64, val: u32) -> Result<(), i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        let rc = unsafe { nv_rs_pci_write32(self.pci, offset, val) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+
+    fn pramin_write32_checked(&self, phys: u64, val: u32) -> Result<(), i32> {
+        let saved = self.rd32(PRAMIN_WIN_REG);
+        let result = self
+            .wr32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
+            .and_then(|()| self.wr32_checked(PRAMIN_BASE + (phys & 0xffff), val));
+        // The window must go back even when the store failed, so its own status is secondary.
+        let restored = self.wr32_checked(PRAMIN_WIN_REG, saved);
+        result.and(restored)
+    }
+
+    fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), i32> {
+        self.pramin_write32_checked(phys, val as u32)
+            .and_then(|()| self.pramin_write32_checked(phys + 4, (val >> 32) as u32))
+    }
+
     fn pramin_read32(&self, phys: u64) -> u32 {
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
@@ -1221,12 +1250,29 @@ impl LiveEngine {
                     return Err(UvmPageMapError::NoMemory);
                 };
                 self.pramin_zero(page, 0x1000);
-                self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
+                if let Err(rc) = self.pramin_write64_checked(pde0_entry_addr, ((page >> 12) << 8) | 2) {
+                    // The directory entry was never observed to land, so no caller page is
+                    // reachable through it yet; nothing was published for this mapping.
+                    return Err(if mapped == 0 {
+                        UvmPageMapError::Rejected(NvStatus(rc.unsigned_abs() as u32))
+                    } else {
+                        self.uvm_page_map_poisoned = Some(status::INVALID_STATE);
+                        UvmPageMapError::BackingMayBeMapped(status::INVALID_STATE)
+                    });
+                }
                 page
             };
             for i in 0..chunk {
                 let phys = page_phys[(mapped + i) as usize];
-                self.pramin_write64(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | pte_flags);
+                // A dropped PTE store would leave the page unmapped while the caller believed
+                // it mapped, and the later flush/invalidate can still succeed. Report it.
+                if let Err(rc) = self
+                    .pramin_write64_checked(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | pte_flags)
+                {
+                    let _ = rc;
+                    self.uvm_page_map_poisoned = Some(status::INVALID_STATE);
+                    return Err(UvmPageMapError::BackingMayBeMapped(status::INVALID_STATE));
+                }
             }
             mapped += chunk;
         }

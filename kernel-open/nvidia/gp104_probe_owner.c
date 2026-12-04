@@ -8,7 +8,9 @@
 /* Match the existing dedicated diagnostic and this board's stock VFIO readback. */
 #define GP104_P104_BOOT0 0x134000a1u
 #define GP104_P104_POSTED_FB 0x208u
-#define GP104_POSTED 2u
+/* POST is a bit, not a value: a fresh sample reads 0x3 with bit 1 set, and the Rust
+ * provider accepts that. Comparing the whole word quarantined a completed DEVINIT. */
+#define GP104_POSTED_BIT 2u
 #define GP104_DEVINIT_DONE 0x2000u
 
 int nv_rs_gp104_probe_hold(struct nv_rs_gp104_probe_owner *owner,
@@ -69,7 +71,9 @@ static int verify_post(struct nv_rs_gp104_probe_owner *owner,
         return error;
     if (nv_rs_pci_is_removed(owner->pci))
         return -ENODEV;
-    if (sample.boot0 != GP104_P104_BOOT0 || sample.post != GP104_POSTED ||
+    if (sample.boot0 != GP104_P104_BOOT0 ||
+        sample.post == ~0u || (sample.post >> 20) == 0xbad ||
+        !(sample.post & GP104_POSTED_BIT) ||
         sample.cstatus != GP104_P104_POSTED_FB)
         return -EIO;
     if (require_quiet && !sample.pci_quiet)

@@ -95,6 +95,11 @@ struct gp100_cold_device {
     struct nv_rs_gpu_owner *private_gpu;
     bool resources_held;
     bool qualified;
+    /* Set under the device lock once nv_rs_gp100_cold_register confirms the driver owns the
+     * board. Probe publishes the sysfs file before that check, so a store that ran in between
+     * could consume the one-shot epoch and then let registration fail with -ENODEV after the
+     * firmware writes, with no way to retry. */
+    bool registered;
 };
 
 struct gp100_cold_outcome {
@@ -600,6 +605,7 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
     struct gp100_cold ctx = { .pdev = pdev };
     const char *stage = "device-lock";
     ssize_t result;
+    int final_error = 0;
     u8 *rom, *scratch;
 
     if (!capable(CAP_SYS_RAWIO))
@@ -632,7 +638,9 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
             result = -EUCLEAN;
         goto out_unlock;
     }
-    if (!ctx.bar0 || atomic_read(&epoch_consumed)) {
+    if (!ctx.bar0 || !cold || !cold->registered || atomic_read(&epoch_consumed)) {
+        /* `registered` is set under this same device lock, so the epoch cannot be consumed
+         * before the module knows it owns the board; such a store only reports busy. */
         result = -EBUSY;
         goto out_unlock;
     }
@@ -666,10 +674,16 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
              ctx.transport_error, ctx.consumed, ctx.phase, ctx.last_read_reg,
              ctx.last_read_value, ctx.last_write_reg, outcome.post,
              outcome.cstatus, outcome.memory_ready);
-    if (ctx.consumed && !pci_snapshot(pdev))
-        dev_info(dev, "cold DEVINIT after: boot0=%08x post=%08x mailbox=%08x pfb=%08x\n",
-                 readl(ctx.bar0), readl(ctx.bar0 + GP100_POST),
-                 readl(ctx.bar0 + GP100_MAILBOX), readl(ctx.bar0 + GP100_PFB));
+    if (ctx.consumed) {
+        /* Keep suppressing the `after:` record on failure, but report the failure: when the
+         * run would otherwise succeed, this is the only evidence the caller gets that the
+         * post-DEVINIT readback never happened. The attempt stays consumed either way. */
+        final_error = pci_snapshot(pdev);
+        if (!final_error)
+            dev_info(dev, "cold DEVINIT after: boot0=%08x post=%08x mailbox=%08x pfb=%08x\n",
+                     readl(ctx.bar0), readl(ctx.bar0 + GP100_POST),
+                     readl(ctx.bar0 + GP100_MAILBOX), readl(ctx.bar0 + GP100_PFB));
+    }
 
     if (ctx.transport_error)
         result = ctx.transport_error;
@@ -679,6 +693,8 @@ static ssize_t gp100_cold_devinit_store(struct device *dev,
                 outcome.error, outcome.state, ctx.consumed, ctx.phase,
                 outcome.post, outcome.cstatus, outcome.memory_ready))
         result = -EUCLEAN;
+    else if (final_error)
+        result = final_error;
     else if (ctx.run && gp100_vfio_prepare_private) {
         u64 bytes = 0;
         result = prepare_private_handoff(cold, &ctx, &bytes);
@@ -775,6 +791,7 @@ static int gp100_cold_probe(struct pci_dev *pdev, const struct pci_device_id *id
         return 0;
 
     pci_set_drvdata(pdev, NULL);
+    cold->registered = false;
     pm_runtime_put_noidle(&pdev->dev);
     pci_iounmap(pdev, bar0);
 release:
@@ -878,6 +895,15 @@ int nv_rs_gp100_cold_register(void)
      */
     device_lock(&pdev->dev);
     error = pdev->driver == &gp100_cold_driver ? 0 : -ENODEV;
+    if (!error) {
+        struct gp100_cold_device *cold = pci_get_drvdata(pdev);
+        /* Committed under the same device lock the store takes, so a concurrent run-once
+         * either runs entirely before this point (and is refused) or entirely after it. */
+        if (cold)
+            cold->registered = true;
+        else
+            error = -ENODEV;
+    }
     device_unlock(&pdev->dev);
     if (error)
         pci_unregister_driver(&gp100_cold_driver);
