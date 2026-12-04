@@ -518,12 +518,21 @@ pub fn parse_pascal_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
 }
 
 pub(crate) fn parse_gp104_board_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
+    parse_board_devinit(raw, 0x1b87)
+}
+
+/// Parse the signed DEVINIT application from a board ROM after checking that the ROM
+/// claims the expected PCI device. The caller supplies the device it is bound to, so the
+/// same parser serves GP100 (0x15f8), GP104 (0x1b87) and the rest of the family instead of
+/// trusting a ROM that belongs to some other board.
+pub fn parse_board_devinit(raw: &[u8], device: u16) -> Result<PascalDevinit<'_>, Error> {
     let map = PascalRom::new(raw)?;
     let legacy = map.legacy();
     let pcir = usize::from(rd16(legacy, 0x18)?);
-    if rd16(legacy, pcir + 6)? != 0x1b87 {
+    if rd16(legacy, pcir + 6)? != device {
         return Err(Error::WrongPciDevice);
     }
+    let _ = rd16(legacy, pcir + 4)?;
     parse_pascal_devinit_map(map)
 }
 

@@ -1691,6 +1691,16 @@ const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
 /// PMC_ENABLE bit 8: PFIFO. Enabled by the OBJMC state load on every other path.
 const PMC_ENABLE_PFIFO: u32 = 1 << 8;
+
+/// True when the framebuffer cannot report its own capacity yet, which on this path means
+/// VBIOS Devinit has not run. `usable_bytes(0)` is zero and the capacity HAL rejects it, so
+/// this is exactly the state that makes `probed_vram_bytes` missing later on.
+fn vram_window_is_unreadable(guard: &mut LockedGpuRegisters) -> bool {
+    guard
+        .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
+        .map(|raw| nv_rs_core::mmu::vram::usable_bytes(raw) == 0)
+        .unwrap_or(true)
+}
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
@@ -2637,6 +2647,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 nv_rs_bringup_note(pci, 0x4c47_006b, pmc | PMC_ENABLE_PFIFO);
             }
         }
+    }
+
+    // A Pascal board that reaches this path has not run VBIOS Devinit: on real hardware the
+    // system POST executes it, but a VFIO guest attaches the device after the host driver
+    // released it and nothing here replays it. Without Devinit the framebuffer answers every
+    // store with an error word (0xbad0fbXX with a counter in the low byte) and
+    // LOCAL_MEMORY_RANGE (0x100ce0) reads zero, so VRAM placement, the BAR1 USERD pool and
+    // the 0xc06f channel allocation all fail. Replay it here, before the capacity read, and
+    // record the outcome; a failure is reported and the path continues as before.
+    if profile.id.is_pascal() && vram_window_is_unreadable(&mut guard) {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0058, 1) };
+        let outcome = crate::pascal_devinit::run_on_legacy_path(&mut guard, profile.id);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, outcome) };
     }
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
