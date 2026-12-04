@@ -392,6 +392,15 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        if (nv_rs_gpu_owner_is_gp107(owner) && state != pci_channel_io_normal) {
+            /* The platform has frozen access. Join the software worker
+             * without touching BARs or PCI configuration space. */
+            bool permanent = state == pci_channel_io_perm_failure;
+            retired = nv_rs_gpu_owner_stop_frozen_runtime(owner, permanent);
+            if (!retired || permanent)
+                return PCI_ERS_RESULT_DISCONNECT;
+            return PCI_ERS_RESULT_NEED_RESET;
+        }
         retired = nv_rs_gpu_owner_runtime_stop(owner);
     }
     pci_clear_master(pdev);
@@ -402,8 +411,16 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
-    if (nv_rs_gpu_owner_runtime_lost(pci_get_drvdata(pdev)))
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+
+    if (nv_rs_gpu_owner_runtime_lost(owner) ||
+        !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        /* A link or slot reset does not prove that the quarantined PMU
+         * and channel state has been reset. Keep its backing pinned. */
+        nv_rs_gpu_owner_stop_frozen_runtime(owner, true);
+        pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
+    }
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
     pci_set_master(pdev);
