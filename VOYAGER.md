@@ -311,3 +311,26 @@ The SET payload is now byte-matched to the trace: client 1 at `+0x10`,
 tests / 0 failed. Window16 script:
 `/home/master/.cache/driver-qa/window16.sh`. Backup:
 `/v/backups/voyager-stack-20261203-2109`.
+
+### W2 window 2026-12-04 (module `7894ff9e...`)
+
+GPU1 only, GPU0 stock, `v100_pmu_power=0` so the nine PERF/PMGR groups
+stay out of the known `0xd6` path. Auto pick (`volt_auto=1` +
+`v100_p0_volt_uv=0`) failed closed: `CMDSTEP 0xe/0/0x62 status=0x564`
+(1380 MHz, no curve). The class-5 copy-out at `0xb8c50` is not populated
+without the PERF groups, so the auto target stayed 0.
+
+Explicit rail `v100_p0_volt_uv=781250 volt_set_late=1 volt_sanity=0`:
+VOLT DEVICE/RAIL/POLICY + LOAD + GET accepted (`load=0 get=0`,
+`set=0xffff`, rail 718750), then the bare func-2 SET halted the PMU:
+`CMDSTEP unit=0xe func=0x2 step=15 status=0x56`, `set=0xd6`, IRQSTAT
+`0x11`, CPUCTL `0x50`, EXCI `0x11`, PC15 `0x2455c`. P0 stayed 1290 /
+`0x43`. The SET must go through the five-command change; `build_step`
+exists in core but is not wired into `runtime_pmu_volt_set_only`.
+
+Unload reported `41430076 = 0` (no `dead0007`), but the stock rebind
+still failed `RmInitAdapter (0x23:0xffff:1587)`. A PCI bus reset of
+`0000:03:00.0` (`FLReset-`, `reset_method=bus`) recovered the card;
+both GPUs and the Bonsai route were restored. A clean ACR alarm is
+therefore not sufficient to guarantee the stock probe: try the bus reset
+before a cold power off, and never rebind after `dead0007`.
