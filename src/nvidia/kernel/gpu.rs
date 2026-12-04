@@ -61,6 +61,7 @@ impl PciIdentity {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevinitProgress {
+    Fresh,
     Idle,
     LaunchIncomplete,
     BusPending,
@@ -871,7 +872,7 @@ impl KernelGpu {
                 pci: NonNull::new_unchecked(pci),
                 dma: Some(dma),
                 retained_devinit_dma: Cell::new(None),
-                devinit_progress: Cell::new(DevinitProgress::Idle),
+                devinit_progress: Cell::new(DevinitProgress::Fresh),
                 boot: BootRegisters {
                     boot0: info.boot0,
                     boot1: info.boot1,

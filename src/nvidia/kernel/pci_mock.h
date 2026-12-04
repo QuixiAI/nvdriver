@@ -41,7 +41,12 @@ typedef uint64_t resource_size_t;
 #define NV_RS_IS_ENABLED_1(x) NV_RS_IS_ENABLED_2(NV_RS_ARG_PLACEHOLDER_##x)
 #define IS_ENABLED(option) NV_RS_IS_ENABLED_1(option)
 #endif
+static unsigned int fixture_pci_module_refs;
+#define THIS_MODULE NULL
+#define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+#define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {int placeholder;};
+#define DEFINE_MUTEX(name) struct mutex name = {0}
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}

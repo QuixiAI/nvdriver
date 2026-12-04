@@ -718,6 +718,21 @@ fn finish_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     .map_err(|_| -5)
 }
 
+fn reconcile_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    match guard.devinit_progress().get() {
+        DevinitProgress::Fresh => {
+            if !bus_stage::gp104_devinit_bus_ready(guard).map_err(|_| -5)? {
+                finish_gp104_bus(guard)?;
+            }
+        }
+        DevinitProgress::BusPending => finish_gp104_bus(guard)?,
+        DevinitProgress::Idle => return Ok(()),
+        _ => return Err(-5),
+    }
+    guard.devinit_progress().set(DevinitProgress::Idle);
+    Ok(())
+}
+
 #[inline(never)]
 fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
     let mut prom = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
@@ -807,7 +822,7 @@ pub(crate) fn gp104_runtime_vram(
     if progress == DevinitProgress::DmaRetained {
         return Err(-5);
     }
-    if progress == DevinitProgress::Idle && device == GTX_1070 {
+    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) && device == GTX_1070 {
         // A firmware-initialized 1070 can already report usable memory.
         let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)?;
         if raw == u32::MAX || raw >> 20 == 0xbad {
@@ -817,6 +832,7 @@ pub(crate) fn gp104_runtime_vram(
             nv_rs_core::gpu::chip_arch::ArchFamily::Pascal,
             |_| Some(raw),
         ) {
+            reconcile_gp104_bus(guard)?;
             return Ok(Some(bytes));
         }
     }
@@ -828,9 +844,8 @@ pub(crate) fn gp104_runtime_vram(
         })?;
         let prom = capture_gp104_prom(guard)?;
         gp104_cold_post(guard, firmware, prom.as_slice())?;
-    } else if progress == DevinitProgress::BusPending {
-        finish_gp104_bus(guard)?;
-        guard.devinit_progress().set(DevinitProgress::Idle);
+    } else {
+        reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
 }

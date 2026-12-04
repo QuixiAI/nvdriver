@@ -104,6 +104,8 @@ int main(void){
  p=initial();p.pcie=true;
  CHECK(!nv_rs_pci_open(&p,&lease));
  nv_rs_pci_retain_devinit_dma(lease);
+ nv_rs_pci_retain_devinit_dma(lease);
+ CHECK(fixture_pci_module_refs==1);
  p.pending_timeout=true;
  nv_rs_pci_mark_removed(lease);
  p.driver=NULL;
@@ -116,5 +118,31 @@ int main(void){
  p.driver=NULL;
  CHECK(!nv_rs_pci_drain_removed_dma(lease)&&!p.master);
  nv_rs_pci_put(lease);clean(&p);
+ CHECK(fixture_pci_module_refs==0);
+
+ /* A rebinding probe owns the device lock. It can drain the old binding
+  * before BAR setup, even though the unbound worker cannot take that lock. */
+ p=initial();p.pcie=true;p.pending_timeout=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);
+ nv_rs_pci_mark_removed(lease);
+ p.dev.locked=true;
+ CHECK(nv_rs_pci_open(&p,&second_lease)==-ETIMEDOUT&&!second_lease);
+ CHECK(fixture_pci_module_refs==1&&p.region==1&&p.mappings==1);
+ p.pending_timeout=false;
+ CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN&&!second_lease);
+ CHECK(!nv_rs_pci_drain_removed_dma(lease));
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ CHECK(!nv_rs_pci_open(&p,&second_lease));
+ nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
+
+ /* A permanent config error must keep the pin and mappings until disconnect. */
+ p=initial();p.pcie=true;p.command_read_error=-EIO;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);nv_rs_pci_mark_removed(lease);p.driver=NULL;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO&&fixture_pci_module_refs==1);
+ p.disconnected=true;
+ CHECK(!nv_rs_pci_drain_removed_dma(lease));
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

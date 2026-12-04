@@ -4,6 +4,7 @@
 #include "pci_mock.h"
 #else
 #include <linux/pci.h>
+#include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/version.h>
 #include <generated/utsrelease.h>
@@ -57,6 +58,7 @@ struct nv_rs_pci {
     raw_spinlock_t pmu_dmem_irq;
     struct kref refs;
     bool removed;
+    struct nv_rs_pci *next_retained;
     bool devinit_dma_retained;
     bool devinit_dma_drained;
     unsigned int dma_bits;
@@ -68,9 +70,15 @@ struct nv_rs_pci {
 };
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
 
+/* A failed Devinit owns at most one entry per PCI function. Keeping the
+ * registry on the old lease requires no allocation on the failure path. */
+static DEFINE_MUTEX(retained_lock);
+static struct nv_rs_pci *retained_pci;
+
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
+    bool retained = p->devinit_dma_retained;
     pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1_wc) iounmap(p->bar1_wc);
@@ -78,8 +86,22 @@ static void nv_rs_pci_release(struct kref *ref)
     pci_iounmap(p->pdev, p->bar0);
     pci_release_region(p->pdev, 0);
     pci_disable_device(p->pdev);
+    if (retained) {
+        struct nv_rs_pci **link;
+        mutex_lock(&retained_lock);
+        for (link = &retained_pci; *link; link = &(*link)->next_retained) {
+            if (*link == p) {
+                *link = p->next_retained;
+                break;
+            }
+        }
+        mutex_unlock(&retained_lock);
+        dev_info(&p->pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");
+    }
     pci_dev_put(p->pdev);
     kfree(p);
+    if (retained)
+        module_put(THIS_MODULE);
 }
 bool nv_rs_pci_get(struct nv_rs_pci *p)
 {
@@ -172,9 +194,47 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     WRITE_ONCE(p->removed, true);
     /* Record quiescence while this binding still owns the function. */
     if (p->devinit_dma_retained && !p->devinit_dma_drained &&
-        !pci_dev_is_disconnected(p->pdev))
-        WRITE_ONCE(p->devinit_dma_drained, nv_rs_pci_quiesce_dma_locked(p) == 0);
+        !pci_dev_is_disconnected(p->pdev)) {
+        int error = nv_rs_pci_quiesce_dma_locked(p);
+        WRITE_ONCE(p->devinit_dma_drained, !error);
+        if (error)
+            dev_warn(&p->pdev->dev, "Devinit DMA drain failed (%d); see GP104 recovery in docs/INSTALL.md\n", error);
+    }
     mutex_unlock(&p->access);
+}
+/* Probe holds the device lock and the PCI core has resumed the function.
+ * Give an earlier binding its drain opportunity before taking BAR0 or
+ * changing the device's resources. Its worker still owns DMA teardown. */
+static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *old;
+    int error = 0;
+
+    mutex_lock(&retained_lock);
+    for (old = retained_pci; old; old = old->next_retained) {
+        if (old->pdev == pdev) {
+            if (!nv_rs_pci_get(old)) {
+                mutex_unlock(&retained_lock);
+                return -EAGAIN;
+            }
+            break;
+        }
+    }
+    mutex_unlock(&retained_lock);
+    if (!old)
+        return 0;
+
+    mutex_lock(&old->access);
+    if (!old->removed)
+        error = -EBUSY;
+    else if (!old->devinit_dma_drained && !pci_dev_is_disconnected(pdev)) {
+        error = nv_rs_pci_quiesce_dma_locked(old);
+        if (!error)
+            WRITE_ONCE(old->devinit_dma_drained, true);
+    }
+    mutex_unlock(&old->access);
+    nv_rs_pci_put(old);
+    return error ? error : -EAGAIN;
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
@@ -193,6 +253,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
         (((pdev->class >> 8) & 0xff) != 0 && ((pdev->class >> 8) & 0xff) != 2))
         return -ENODEV;
 #endif
+    error = nv_rs_pci_recover_retained(pdev);
+    if (error) return error;
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
         !pci_resource_start(pdev, 0) || pci_resource_len(pdev, 0) < 0xa04)
         return -ENXIO;
@@ -421,7 +483,17 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
 {
     /* Called under the same GPU operation lock that serializes removal. */
+    if (p->devinit_dma_retained)
+        return;
+    /* The first-open GPU lease already pins this module. Transfer an extra
+     * pin to cleanup so rmmod reports busy before module_exit can wait. */
+    __module_get(THIS_MODULE);
     p->devinit_dma_retained = true;
+    mutex_lock(&retained_lock);
+    p->next_retained = retained_pci;
+    retained_pci = p;
+    mutex_unlock(&retained_lock);
+    dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
 }
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 {
