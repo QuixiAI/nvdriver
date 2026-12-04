@@ -81,10 +81,14 @@ pub const BOOT_VOLT_UV: u32 = vid_duty_to_uv(BOOT_VID_DUTY, BOOT_VID_PERIOD);
 /// Never request below the boot point: the rail is already there.
 pub const MIN_SAFE_VOLT_UV: u32 = BOOT_VOLT_UV;
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
-/// Stock's ramp advances three 6,250 uV VBIOS steps per RPC = 18,750 uV.
-/// The 580.178.04 VFIO trace's first SET (#259) is 737,500 uV from a
-/// 718,750 uV boot, exactly one 18,750 uV step; three steps reach
-/// 768,750 uV. 25 mV was a local safety cap, not the stock ramp.
+/// Stock's per-SET step is 18,750 uV (3 x the 6,250 uV VBIOS step): the
+/// 580.178.04 VFIO trace's #259 SET is 737,500 uV from the 718,750 uV boot,
+/// exactly one step. The trace's three SETs are 650,000 (#247), 737,500
+/// (#259) and 718,750 (#275), each with a func-5 sanity sibling; that is not
+/// a monotonic ramp, and the final SET returns to the boot point. The
+/// 768,750 uV P0 point is an empirical extrapolation from the live 173/179
+/// duty points, not a traced SET. 25 mV was a local safety cap, not the
+/// stock step.
 pub const MAX_VOLT_STEP_UV: u32 = 18_750;
 
 /// `NV2080_CTRL_VOLT_VOLT_POLICY_CLIENT_PERF_CORE_VF_SEQ` (`0x01`).
@@ -118,7 +122,9 @@ pub const fn stock_vid_duty_for_ndiv(ndiv: u16) -> u32 {
 /// Derived from the stock V/F duty curve above, decoded through the same
 /// `vid_duty_to_uv` law the VOLT_DEVICE entry programs:
 /// - `NDIV 172 (1290.0 MHz)` -> 718 750 uV (boot)
-/// - `NDIV 184 (1380.0 MHz)` -> 768 750 uV
+/// - `NDIV 184 (1380.0 MHz)` -> 768 750 uV (extrapolated from the live 173/179
+///   duty points; the VFIO trace's final SET is 718,750, so this is not
+///   trace-confirmed)
 /// - `NDIV 190 (1425.0 MHz)` -> 793 750 uV
 /// - `NDIV 204 (1530.0 MHz)` -> 850 000 uV
 #[inline]
@@ -672,9 +678,11 @@ mod tests {
     }
 
     #[test]
-    fn voltage_stepping_matches_the_stock_ramp() {
-        // VFIO #259: 718,750 -> 737,500 uV, then two more 18,750 uV steps
-        // (stock sends three SETs for the 768,750 uV P0 point).
+    fn voltage_stepping_uses_the_stock_step_size() {
+        // The local helper advances by the observed 18,750 uV stock step. The
+        // stock trace's SETs are 650,000 (#247), 737,500 (#259) and 718,750
+        // (#275) — not a three-step climb — so the intermediate values below
+        // are the helper's, not the stock sequence.
         assert_eq!(BOOT_VOLT_UV, 718_750);
         let s1 = next_volt_step_uv(BOOT_VOLT_UV, 768_750);
         let s2 = next_volt_step_uv(s1, 768_750);
