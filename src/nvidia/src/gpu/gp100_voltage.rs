@@ -60,22 +60,57 @@ const VID_PWM_COUNT_MAX: u32 = 0xfff;
 const GPIO_VID: [u8; 8] = [0x04, 0x05, 0x06, 0x1a, 0x73, 0x74, 0x75, 0x76];
 const GPIO_VID_PWM: u8 = 0x81;
 
+/// One DCB 4.1 GPIO entry with a VID function, decoded as nouveau
+/// `dcb_gpio_parse` (ver 0x41) and `gf119_gpio_reset` do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpioVid {
+    /// DCB function code (nouveau `DCB_GPIO_VIDn`).
+    pub func: u8,
+    /// GPIO line: bits 5:0 of byte 0. Its control register is
+    /// `GPIO_LINE_BASE + 4 * line` (nouveau `gf119_gpio_drive/sense`).
+    pub line: u8,
+    /// Byte 0 bit 7: the default state nouveau's `gf119_gpio_reset` sets.
+    pub default_high: bool,
+    /// Byte 2: nouveau `unk0`, written to the line register bits 7:0
+    /// (envytools `SPECIAL_IDX`/`MODE`); 0 = plain GPIO.
+    pub select: u8,
+    /// Byte 4 bits 5:4 and 7:6: nouveau `log[0]`/`log[1]`, the drive for
+    /// logical 0 and 1 (bit 1 = input, bit 0 = level).
+    pub log: [u8; 2],
+}
+
+/// BAR0 GPIO line registers on GF119 and later (nouveau `gf119_gpio`,
+/// envytools `PGPIO.GPIO[0x20]` at 0xd610): bit 12 OUT, 13 OE, 14 IN,
+/// 15 OUT_NEG, bits 7:0 the special-function select.
+pub const GPIO_LINE_BASE: u32 = 0x00d610;
+pub const GPIO_LINES: u8 = 32;
+
 /// DCB 4.1 GPIO voltage functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpioVoltage {
     /// Bit n set when the VIDn function has a GPIO line.
     pub vid_mask: u8,
+    /// VIDn entries, indexed by n.
+    pub vids: [Option<GpioVid>; 8],
 }
 
 impl GpioVoltage {
     pub fn vid_lines(&self) -> u32 {
         self.vid_mask.count_ones()
     }
+
+    /// The BAR0 register of the line carrying VIDn.
+    pub fn vid_register(&self, n: usize) -> Option<u32> {
+        let vid = self.vids.get(n)?.as_ref()?;
+        Some(GPIO_LINE_BASE + 4 * u32::from(vid.line))
+    }
 }
 
 /// Read the DCB GPIO table: version 0x41, six-byte header, five-byte
 /// entries. Accept only boards without a VID PWM entry and with each VID
-/// function on at most one line, as on both P100 images.
+/// function on at most one line, as on both P100 images. Each VID entry
+/// must be what both images have: a plain GPIO (select 0, byte 3 zero)
+/// on a distinct line below 32, driven low for 0 and high for 1.
 pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
     let table = rom.gpio_table()?;
     let &[0x41, 6, count, 5, ..] = table else {
@@ -83,18 +118,38 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
     };
     let rows = records(Table::Gpio, table, 6, 5, usize::from(count))?;
     let mut vid_mask = 0u8;
+    let mut vids = [None; 8];
+    let mut lines = 0u32;
     for (index, row) in rows.as_chunks::<5>().0.iter().enumerate() {
+        let bad = Error::Record(Table::Gpio, index as u8);
         if row[1] == GPIO_VID_PWM {
-            return Err(Error::Record(Table::Gpio, index as u8));
+            return Err(bad);
         }
-        if let Some(vid) = GPIO_VID.iter().position(|func| *func == row[1]) {
-            if vid_mask & (1 << vid) != 0 {
-                return Err(Error::Record(Table::Gpio, index as u8));
-            }
-            vid_mask |= 1 << vid;
+        let Some(vid) = GPIO_VID.iter().position(|func| *func == row[1]) else {
+            continue;
+        };
+        let entry = GpioVid {
+            func: row[1],
+            line: row[0] & 0x3f,
+            default_high: row[0] & 0x80 != 0,
+            select: row[2],
+            log: [(row[4] >> 4) & 3, row[4] >> 6],
+        };
+        if vid_mask & (1 << vid) != 0
+            || row[0] & 0x40 != 0
+            || entry.line >= GPIO_LINES
+            || lines & (1 << entry.line) != 0
+            || entry.select != 0
+            || row[3] != 0
+            || entry.log != [0, 1]
+        {
+            return Err(bad);
         }
+        lines |= 1 << entry.line;
+        vid_mask |= 1 << vid;
+        vids[vid] = Some(entry);
     }
-    Ok(GpioVoltage { vid_mask })
+    Ok(GpioVoltage { vid_mask, vids })
 }
 
 /// A voltage device record (nvgpu `vbios_voltage_device_table_1x_entry`).
@@ -117,6 +172,44 @@ pub struct VoltageDevice {
 }
 
 impl VoltageDevice {
+    /// Type 1: param0 bits 7:0. Equal to the GPIO VID mask (0x7f) on both
+    /// images, so read here as the VID mask, by analogy with nouveau's
+    /// volt table 0x50 `vidmask`. An inference.
+    pub fn vid_mask(&self) -> Option<u8> {
+        (self.kind == DEVICE_TYPE_1).then_some(self.frequency_hz as u8)
+    }
+
+    /// Type 1: voltage for a VID code, `base + code * scale` as nouveau's
+    /// ranged VIDs (`nvkm_volt` ctor: `base += step` per code). Inferred
+    /// for this device type; integer microvolts.
+    pub fn gpio_vid_uv(&self, code: u8) -> Option<i64> {
+        let mask = self.vid_mask()?;
+        (code & !mask == 0)
+            .then(|| i64::from(self.base_uv) + i64::from(code) * i64::from(self.scale_uv))
+    }
+
+    /// PSV: voltage for a PWM duty and period read from the VID PWM
+    /// registers, `base + scale * duty / period` (nouveau `gk104_volt_get`,
+    /// with nvgpu's base and offset-scale fields). Integer microvolts.
+    pub fn pwm_uv(&self, duty: u32, period: u32) -> Option<i64> {
+        if self.kind != DEVICE_PSV || period == 0 {
+            return None;
+        }
+        Some(
+            i64::from(self.base_uv)
+                + i64::from(self.scale_uv) * i64::from(duty) / i64::from(period),
+        )
+    }
+
+    /// PSV: the largest duty whose voltage stays at or below `max_uv`.
+    pub fn pwm_duty_for(&self, max_uv: u32, period: u32) -> Option<u32> {
+        if self.kind != DEVICE_PSV || self.scale_uv <= 0 || max_uv < self.base_uv {
+            return None;
+        }
+        let duty = (u64::from(max_uv - self.base_uv) * u64::from(period)) / self.scale_uv as u64;
+        u32::try_from(duty).ok()
+    }
+
     /// PWM period in VID PWM counts. Only for PSV devices.
     pub fn pwm_period(&self) -> Option<u32> {
         (self.kind == DEVICE_PSV).then(|| VID_PWM_SOURCE_HZ / self.frequency_hz)
@@ -389,7 +482,15 @@ pub(super) mod tests {
     /// The P100 shape: a type-1 LOGIC device, a PSV SRAM device at 675 kHz,
     /// two rails and one split-rail policy.
     pub fn install(image: &mut Image) {
-        let mut logic = psv(DOMAIN_LOGIC, 600_000, 500_000, 1_200_000, 1_200_000, 0);
+        // A 7-bit VID mask in param0 and a -6.25 mV step, like both images.
+        let mut logic = psv(
+            DOMAIN_LOGIC,
+            0x0a_007f,
+            487_500,
+            1_200_000,
+            1_200_000,
+            0xff_e796,
+        );
         logic[0] = DEVICE_TYPE_1;
         let sram = psv(DOMAIN_SRAM, 675_000, 300_000, 1_300_000, 300_000, 1_000_000);
         let devices = table(&[0x10, 4, 24, 4], &[&logic, &sram, &[0; 24], &[0; 24]]);
@@ -440,8 +541,17 @@ pub(super) mod tests {
         assert_eq!((sram.index, sram.kind, sram.steps), (1, DEVICE_PSV, 1));
         assert_eq!(sram.pwm_period(), Some(160));
         assert_eq!(sram.pwm_registers(), Some((0x20348, 0x2034c)));
+        assert_eq!(sram.pwm_uv(80, 160), Some(800_000));
+        assert_eq!(sram.pwm_duty_for(800_000, 160), Some(80));
+        assert_eq!(sram.pwm_duty_for(800_999, 160), Some(80));
+        assert_eq!(sram.gpio_vid_uv(0), None);
         let logic = tables.device_for_domain(DOMAIN_LOGIC).unwrap();
         assert_eq!((logic.kind, logic.pwm_period()), (DEVICE_TYPE_1, None));
+        assert_eq!((logic.vid_mask(), logic.scale_uv), (Some(0x7f), -6250));
+        assert_eq!(logic.gpio_vid_uv(0), Some(1_200_000));
+        assert_eq!(logic.gpio_vid_uv(127), Some(406_250));
+        assert_eq!(logic.gpio_vid_uv(128), None);
+        assert_eq!(logic.pwm_uv(1, 160), None);
         assert_eq!(tables.rails()[1].boot_uv, 800_000);
         assert_eq!(tables.rails()[1].power_equation, 1);
         assert_eq!(tables.policy.slave_domain, DOMAIN_SRAM);
@@ -452,6 +562,14 @@ pub(super) mod tests {
         );
         let gpio = gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).unwrap();
         assert_eq!((gpio.vid_mask, gpio.vid_lines()), (0b11, 2));
+        assert_eq!(
+            (gpio.vid_register(1), gpio.vid_register(2)),
+            (Some(0xd614), None)
+        );
+        assert_eq!(
+            gpio.vids[0].map(|v| (v.line, v.default_high)),
+            Some((0, false))
+        );
     }
 
     #[test]
@@ -545,5 +663,32 @@ pub(super) mod tests {
             gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).err(),
             Some(Error::Record(Table::Gpio, 0))
         );
+    }
+
+    #[test]
+    fn gp100_gpio_vid_lines_must_be_plain_outputs() {
+        // A special-function select, an input drive, a shared line.
+        let rows: [[u8; 5]; 3] = [
+            [0, 0x04, 0x5d, 0, 0x4f],
+            [0, 0x04, 0, 0, 0x6f],
+            [3, 0x05, 0, 0, 0x4f],
+        ];
+        for (n, row) in rows.iter().enumerate() {
+            let mut image = Image::new();
+            install(&mut image);
+            let first: &[u8] = if n == 2 {
+                &[3, 0x04, 0, 0, 0x4f]
+            } else {
+                &[9, 0x09, 0, 0, 0]
+            };
+            let gpio = table(&[0x41, 6, 2, 5, 0, 0], &[first, row]);
+            let at = image.put(&gpio);
+            image.gpio(at);
+            assert_eq!(
+                gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).err(),
+                Some(Error::Record(Table::Gpio, 1)),
+                "case {n}"
+            );
+        }
     }
 }
