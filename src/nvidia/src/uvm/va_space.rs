@@ -176,6 +176,8 @@ pub trait Backend {
         uuid: &[u8; 16],
         rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
+    /// Whether the ordinary user may enable peer access for these registered GPUs.
+    fn peer_access_supported(&self, gpu_a: u8, gpu_b: u8) -> bool;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
@@ -825,7 +827,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_enable_peer_access` / `uvm_api_disable_peer_access` (`uvm_va_space.c:2037`).
-    fn set_peer_access(&mut self, block: &[u8], enable: bool) -> NvStatus {
+    fn set_peer_access(&mut self, backend: &impl Backend, block: &[u8], enable: bool) -> NvStatus {
         let Some(gpu_a) = self.gpu_by_uuid(&uuid(block, 0)) else {
             return status::INVALID_DEVICE;
         };
@@ -840,6 +842,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if enable {
             if already {
                 return status::INVALID_DEVICE;
+            }
+            if !backend.peer_access_supported(gpu_a.properties.id, gpu_b.properties.id) {
+                return status::NOT_SUPPORTED;
             }
             self.enabled_peers[word] |= mask;
         } else {
@@ -2880,8 +2885,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ALLOW_MIGRATION_RANGE_GROUPS => {
                 self.set_range_groups_migration_policy(block, true)
             }
-            ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
-            ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
+            ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(backend, block, true),
+            ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(backend, block, false),
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
             ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(block, true),
             ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(block, false),

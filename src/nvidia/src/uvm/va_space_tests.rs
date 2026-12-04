@@ -35,6 +35,7 @@ struct Mock {
     fail: Option<(&'static str, NvStatus)>,
     known: Vec<[u8; 16]>,
     next_token: u64,
+    deny_pcie_peers: bool,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
     /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
@@ -79,6 +80,9 @@ impl Mock {
 }
 
 impl Backend for Mock {
+    fn peer_access_supported(&self, _: u8, _: u8) -> bool {
+        !self.deny_pcie_peers
+    }
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
@@ -2982,6 +2986,17 @@ fn pageable_on_gpu_atomics_and_maintenance_ioctls_match_580() {
     let mut peer = vec![0u8; 0x24];
     peer[0..16].copy_from_slice(&UUID_A);
     peer[16..32].copy_from_slice(&UUID_B);
+    mock.deny_pcie_peers = true;
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_ENABLE_PEER_ACCESS,
+            &mut peer
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    mock.deny_pcie_peers = false;
     assert_eq!(
         run(
             &mut file,
