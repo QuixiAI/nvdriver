@@ -387,9 +387,10 @@ pub enum Action {
     Dwell,
 }
 
-/// Counter samples per domain at most, `SAMPLE_GAP_MS` apart (stock's first sample of a start
-/// can read 0).
-pub const SAMPLE_TRIES: u32 = 20;
+/// Counter samples per domain at most, `SAMPLE_GAP_MS` apart; the first non-zero answer ends the
+/// loop. Stock's first sample of a start can read 0, and sub-step a on both cards needed 19
+/// samples (about 1.8 s) before 0x1000 reported, so the limit leaves three times that.
+pub const SAMPLE_TRIES: u32 = 60;
 pub const SAMPLE_GAP_MS: u32 = 100;
 /// The watch after a point: the firmware's own steps came 100 to 282 ms after an action 2 in
 /// the recording.
