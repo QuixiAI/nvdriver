@@ -2086,17 +2086,24 @@ impl LiveEngine {
                 if let Some(global_cbs) =
                     self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
                 {
-                    if let Some(slot) = golden_scratch_slot(pci) {
-                        GOLDEN_SCRATCH[slot]
-                            .instance
-                            .store(scratch_inst, Ordering::Release);
-                    }
                     let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                         self,
                         scratch_inst,
                         golden,
                         &global_cbs,
                     );
+                    // Publish only on success: a failed creation used to leave this board's
+                    // token in the slot with the engine inactive, and the claim then outlived
+                    // the board until module unload, starving later boards of slots.
+                    if out.status == NvStatus::OK {
+                        if let Some(slot) = golden_scratch_slot(pci) {
+                            GOLDEN_SCRATCH[slot]
+                                .instance
+                                .store(scratch_inst, Ordering::Release);
+                        }
+                    } else {
+                        clear_golden_scratch(pci);
+                    }
                     unsafe {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
@@ -3667,9 +3674,15 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 3) };
             return Err(-95);
         }
+        // The pool lives in the reserved low span, and `userd_reserved_span` is what the RM
+        // video heap excludes. Sizing from `num_channels * 512` would be 2 MiB at the 4096
+        // channels every GP102-GP108 profile declares, which runs past the pool and into the
+        // heap the allocator hands out (0x0400_8000 and up). Cap it at the reserved pool.
+        let pool_bytes = Self::USERD_POOL_BYTES.next_multiple_of(Span::PAGE);
         let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
-            .next_multiple_of(Span::PAGE);
-        if bytes == 0 || bytes > Span::VA {
+            .next_multiple_of(Span::PAGE)
+            .min(pool_bytes);
+        if bytes == 0 || bytes > Span::VA || bytes > pool_bytes {
             return Err(-22);
         }
         let data = self.alloc_userd_vram().ok_or(-12)?;
@@ -4511,13 +4524,17 @@ impl Engine for LiveEngine {
             return Ok(None);
         }
         let Some(binding) = self.live_pascal_userd() else {
+            // No BAR1 binding is reachable: `bind_pascal_userd_bar1` returns -16 when the
+            // block is already valid and `activate_legacy` carries on without a binding. On
+            // these chips the caller used to get `Ok(None)` and take the internal slot at
+            // `id * USERD_BYTES`; keep that, or every channel on such an engine fails 0x56.
             let reason = match self.pascal_userd_bar1 {
                 None => 1,
                 Some(binding) if !binding.ready || !self.active => 2,
                 Some(_) => 3,
             };
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0079, reason) };
-            return Err(status::NOT_SUPPORTED);
+            return Ok(None);
         };
         let offset = u64::from(channel) * nv_rs_core::fifo::USERD_BYTES as u64;
         if channel >= self.num_channels || offset >= binding.bytes {
