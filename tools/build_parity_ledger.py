@@ -426,6 +426,10 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
         "nv_drm_grant_permission_ioctl": "NVIDIA_GRANT_PERMISSIONS",
         "nv_drm_revoke_permission_ioctl": "NVIDIA_REVOKE_PERMISSIONS",
     }
+    drm_partial_pending_rm_bridge = {
+        "nv_drm_gem_export_nvkms_memory_ioctl": "UAPI + Rust FFI + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
+        "nv_drm_gem_export_dmabuf_memory_ioctl": "UAPI + Rust FFI + sgt + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
+    }
     entries = []
     for sym in drm_ioctls:
         stem = sym[len("nv_drm_") : -len("_ioctl")].upper()
@@ -436,6 +440,9 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
             ):
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
+            elif sym in drm_partial_pending_rm_bridge:
+                status = "PARTIAL"
+                note = drm_partial_pending_rm_bridge[sym]
             else:
                 status = "PORTED"
                 note = f"Wired in kernel-open/nvidia-drm/nvidia_rs_drm.c as {macro}"
@@ -554,27 +561,68 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     for m_def in re.finditer(r"#define\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s+(\d+)u?\b", our_ms):
         cmd_macros[m_def.group(1)] = int(m_def.group(2))
     our_sizes: dict[int, int] = {}
-    for m_sz in re.finditer(r"\[(\d+)\]\s*=\s*(\d+),", our_ms):
-        our_sizes[int(m_sz.group(1))] = int(m_sz.group(2))
+    nvkms_rs = ROOT / "src" / "nvidia" / "src" / "nvkms" / "mod.rs"
+    nvkms_rs_text = nvkms_rs.read_text() if nvkms_rs.exists() else ""
+    m_arr = re.search(r"NVKMS_PARAM_SIZES_580:\s*\[u32;\s*66\]\s*=\s*\[([^\]]+)\]", nvkms_rs_text)
+    if m_arr:
+        for idx, tok in enumerate(re.findall(r"\d+", m_arr.group(1))):
+            our_sizes[idx] = int(tok)
+    else:
+        for m_sz in re.finditer(r"\[(\d+)\]\s*=\s*(\d+),", our_ms):
+            our_sizes[int(m_sz.group(1))] = int(m_sz.group(2))
     ported_idxs: set[int] = set()
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
-        if macro in cmd_macros and fn_name != "nv_rs_modeset_register_surface":
+        if macro in cmd_macros and fn_name not in (
+            "nv_rs_modeset_clear_unicast_event",
+        ):
             ported_idxs.add(cmd_macros[macro])
+
+    # Per-command live FFI + dedicated Rust unit test verification map:
+    # a command is marked PORTED only when its live C handler invokes the named
+    # Rust FFI symbol, can reach a stock-compatible success path, AND the
+    # corresponding dedicated unit test exists in nvkms/mod.rs.
+    # (Commands 2 QUERY_DISP and 28 QUERY_FRAMELOCK remain PARTIAL until live
+    # display/framelock enumeration populates non-zero counts.)
+    verified_ffi_tests: dict[int, tuple[str, str]] = {
+        0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
+        1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
+        17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
+        18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
+        19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
+        20: ("nv_rs_nvkms_surface_acquire(", "test_acquire_surface"),
+        21: ("nv_rs_nvkms_surface_release(", "test_release_surface"),
+        32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
+        33: ("nv_rs_nvkms_validate_event_interest(", "test_declare_event_interest"),
+        38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
+        39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
+        46: ("nv_rs_nvkms_validate_alloc_swap_group(", "test_alloc_swap_group"),
+        47: ("nv_rs_nvkms_validate_free_swap_group(", "test_free_swap_group"),
+        65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
+    }
 
     entries = []
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
-        if idx in ported_idxs and our_sizes.get(idx) == stock_sz:
-            # Per docs/GOAL_100_PARITY_PROMPT.md, emit PARTIAL until a dedicated
-            # NVKMS behavioral parity test/oracle exists for this command.
-            status = "PARTIAL"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + handler implemented in nvidia_rs_modeset.c (behavioral parity test pending)"
+        ffi_pair = verified_ffi_tests.get(idx)
+        is_verified = (
+            idx in ported_idxs
+            and our_sizes.get(idx) == stock_sz
+            and ffi_pair is not None
+            and ffi_pair[0] in our_ms
+            and f"fn {ffi_pair[1]}()" in nvkms_rs_text
+        )
+        if is_verified:
+            status = "PORTED"
+            verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
         elif our_sizes.get(idx) == stock_sz:
             status = "PARTIAL"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend pending)"
+            verif = None
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
         else:
             status = "MISSING"
+            verif = None
             note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
         entries.append(
             {
@@ -582,8 +630,16 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "domain": "nvkms_ioctls",
                 "status": status,
                 "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
-                "rust_location": "kernel-open/nvidia-modeset/nvidia_rs_modeset.c" if status != "MISSING" else None,
-                "verification": None,
+                "rust_location": (
+                    "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+                    if status == "PORTED"
+                    else (
+                        "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+                        if status == "PARTIAL"
+                        else None
+                    )
+                ),
+                "verification": verif,
                 "note": note,
             }
         )

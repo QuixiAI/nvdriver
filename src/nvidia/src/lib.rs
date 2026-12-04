@@ -22,6 +22,7 @@ pub mod gpu;
 
 pub mod dma;
 pub mod drm;
+pub mod nvkms;
 
 pub mod inventory;
 
