@@ -216,6 +216,7 @@ static void nv_rs_prime_fence_release(struct dma_fence *fence)
     struct nv_rs_prime_fence *pf = container_of(fence, struct nv_rs_prime_fence, base);
 
     kfree_rcu(pf, base.rcu);
+    module_put(THIS_MODULE);
 }
 
 static const struct dma_fence_ops nv_rs_prime_fence_ops = {
@@ -321,6 +322,7 @@ static void nv_rs_semsurf_fence_release(struct dma_fence *fence)
     struct nv_rs_semsurf_fence *sf = container_of(fence, struct nv_rs_semsurf_fence, base);
 
     kfree_rcu(sf, base.rcu);
+    module_put(THIS_MODULE);
 }
 
 static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
@@ -502,6 +504,10 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
     sf = kzalloc(sizeof(*sf), GFP_KERNEL);
     if (!sf)
         return ERR_PTR(-ENOMEM);
+    if (!try_module_get(THIS_MODULE)) {
+        kfree(sf);
+        return ERR_PTR(-ENODEV);
+    }
     spin_lock_init(&sf->fence_lock);
     INIT_LIST_HEAD(&sf->link);
     INIT_LIST_HEAD(&sf->done_link);
@@ -2074,6 +2080,15 @@ static int nv_rs_drm_gem_prime_fence_attach(struct drm_device *dev, void *data,
         nv_rs_prime_finish_fences(&wrapped_fences);
         kfree(pf);
         ret = -ENOSPC;
+        goto out;
+    }
+
+    if (!try_module_get(THIS_MODULE)) {
+        spin_unlock_irqrestore(&ctx->prime_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        nv_rs_prime_finish_fences(&wrapped_fences);
+        kfree(pf);
+        ret = -ENODEV;
         goto out;
     }
 
