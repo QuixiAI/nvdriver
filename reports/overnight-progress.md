@@ -150,6 +150,12 @@ Done today:
 - The handlers at those sites are the next place to decode the expected
   entry layout.
 
+## 05:05 UTC — morning update posted
+
+- Posted `7402011984` on `nvdriver/nvdriver#136` with the SET
+  reachability, 18,750 uV ramp, late-SET split, firmware-confirmed class
+  map, and copy-out conclusion.
+
 ## 04:00 UTC — morning comment drafted
 
 - `reports/morning-comment-draft.md` ready for the 05:30 post on
