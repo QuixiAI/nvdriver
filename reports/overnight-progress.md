@@ -163,10 +163,19 @@ Done today:
   class/firmware map, copy-out out of scope, two open questions).
 - No new GitHub comments.
 
-## Next
+## 05:10 UTC — wrap-up complete
 
-1. 05:30 wrap-up: post the draft, refresh the backup, final report.
-2. Decode one THERM/CLK handler's entry layout after the wrap-up.
+- Morning update posted: `7402011984`.
+- Final backup `/v/backups/voyager-stack-20261204-0506`: 26 files,
+  1,668,356,806 bytes, **0 mismatches**; manifest `7f1601ca`; module
+  inside.
+- Final report `reports/overnight-20261203.md` updated.
+
+## Remaining
+
+1. Cool3reeze's reply on the #23/#258 units.
+2. Window16/17 when the user approves; checklist in
+   `reports/window16-checklist.md`.
 2. Confirm the #23/#258 units with the trace; then pin the builder.
 2. Annotate the remaining copy-out class-map entries as inferred.
 3. Keep the gate green; refresh the backup at 05:30.

@@ -85,8 +85,10 @@ The LS image and a 5.1 MiB disassembly are in
 **1334 tests, 0 failed**, 3 expected SKIPs. Module
 `c9c4b584e1bca7adf60746ef90565b82db841f17707c5dc6e85da34800b08619`.
 
-Backup `/v/backups/voyager-stack-20261203-2109` verified: 26 files,
-1,668,320,394 bytes, 0 SHA256 mismatches.
+Final backup `/v/backups/voyager-stack-20261204-0506` verified: 26
+files, **1,668,356,806 bytes, 0 SHA256 mismatches**; manifest HEAD
+`7f1601ca`, module `c9c4b584…` inside the worktree. The mid-night
+snapshot `20261203-2109` was also verified earlier (0 mismatches).
 
 ## Next
 
