@@ -2262,6 +2262,7 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
 fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    mut hold: Option<&mut crate::gp107_firmware::Gp100Hold<'_, '_>>,
 ) -> bool {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
@@ -2319,6 +2320,14 @@ fn park_legacy_runtime(
                     nv_rs_rmapi_node_unlock();
                 }
             }
+            // GP100 step 15: the held rung's time limit and guard latch, at every wake (at
+            // least once a second), under the node mutex that also guards the PRAMIN window.
+            if let Some(hold) = hold.as_deref_mut() {
+                if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
+                    hold.tick();
+                    nv_rs_rmapi_node_unlock();
+                }
+            }
         }
     }
 }
@@ -2331,6 +2340,7 @@ fn serve_gp107_runtime(
     fb_bytes: u64,
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    hold: Option<&mut crate::gp107_firmware::Gp100Hold<'_, '_>>,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
@@ -2346,7 +2356,7 @@ fn serve_gp107_runtime(
             };
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        let stopped = park_legacy_runtime(pci, clock);
+        let stopped = park_legacy_runtime(pci, clock, hold);
         crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
             .map_err(Gp107RuntimeError::Uncertain)
     }
@@ -2399,7 +2409,9 @@ fn try_gp107_runtime_clock(
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime_with_clock(
         lease, shadow, fb_bytes, graphics, &board,
-        |resources, clock| serve_gp107_runtime(pci, profile, fb_bytes, resources, Some(clock)),
+        |resources, clock| {
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, Some(clock), None)
+        },
     );
     note_gp107_retirement(pci);
     match result {
@@ -2463,7 +2475,7 @@ fn try_gp107_signed_runtime(
     };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, None)
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, None, None)
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
@@ -2643,8 +2655,8 @@ fn try_gp100_signed_runtime(
         tune_gp100_hbm(lease, pci, &mut guard)?;
         note_gp100_copy_engines(pci, &mut guard);
     }
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, None)
+    let result = firmware.run_runtime_gp100(lease, shadow, fb_bytes, &graphics, |resources, hold| {
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, None, hold)
     });
     note_gp107_retirement(pci);
     let restored = restore_gp100_hbm_after_runtime(lease, pci);
@@ -2862,7 +2874,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            park_legacy_runtime(pci, None);
+            park_legacy_runtime(pci, None, None);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {

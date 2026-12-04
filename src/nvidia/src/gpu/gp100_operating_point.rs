@@ -238,6 +238,8 @@ pub enum Refusal {
     BelowFirstPoint = 11,
     /// Step 3.5: a target or floor not exactly the read-back.
     NotReadback = 12,
+    /// One rail's target rises and the other's falls (`order` gives no order for it).
+    Mixed = 13,
 }
 
 /// A refusal and the rail (0, 1) or domain (0..3, `DOMAINS` order) it concerns.
@@ -666,18 +668,59 @@ pub fn snapshot_bit(index: usize, value: u32) -> u32 {
     }
 }
 
-/// The firmware requests of a point, in order: (unit, function) and the stock index noted.
-pub const fn triplet(direction: Direction) -> [(u8, u8, u16); 3] {
-    match direction {
-        Direction::Up => [
+/// The order of a point's voltage and clock requests (the sanity check always comes first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// Sanity check, voltage, clocks (domains ascending).
+    VoltageFirst,
+    /// Sanity check, clocks (domains descending), voltage.
+    ClockFirst,
+}
+
+impl Order {
+    /// The domain order of the clock request: ascending with the voltage first, descending with
+    /// the clocks first (stock's own domain order going up and going down).
+    pub const fn domains(self) -> Direction {
+        match self {
+            Self::VoltageFirst => Direction::Up,
+            Self::ClockFirst => Direction::Down,
+        }
+    }
+}
+
+/// The only order a point `to` may be sent in after `from`: the voltage first when any target
+/// rises, the clocks first when any target falls, None (not sent) when one rises and the other
+/// falls; at equal targets the voltage first when the GPC clock (0x1000) rises, the clocks first
+/// otherwise. So no clock ever rises before the voltage that covers it (nvgpu's rule: voltage
+/// first going up, frequency first going down). Stock sent the opposite (sanity, clocks,
+/// voltage when its targets rose; sanity, voltage, clocks when they fell) with the rail targets
+/// inside its clock request as well (report 18k).
+pub fn order(from: &Point, to: &Point) -> Option<Order> {
+    let rises = (0..RAILS).any(|rail| to.rails[rail].target_uv > from.rails[rail].target_uv);
+    let falls = (0..RAILS).any(|rail| to.rails[rail].target_uv < from.rails[rail].target_uv);
+    match (rises, falls) {
+        (true, true) => None,
+        (true, false) => Some(Order::VoltageFirst),
+        (false, true) => Some(Order::ClockFirst),
+        (false, false) if to.clocks[0] > from.clocks[0] => Some(Order::VoltageFirst),
+        (false, false) => Some(Order::ClockFirst),
+    }
+}
+
+/// The firmware requests of a point in `order`: (unit, function) and the stock index noted (the
+/// index of the stock request of that function: #129..#131 with the voltage first, #159..#161
+/// with the clocks first).
+pub const fn triplet(order: Order) -> [(u8, u8, u16); 3] {
+    match order {
+        Order::VoltageFirst => [
             (VOLT_UNIT, VOLT_SANITY, 129),
-            (CLK_UNIT, CLK_SET, 130),
             (VOLT_UNIT, VOLT_SET, 131),
+            (CLK_UNIT, CLK_SET, 130),
         ],
-        Direction::Down => [
+        Order::ClockFirst => [
             (VOLT_UNIT, VOLT_SANITY, 159),
-            (VOLT_UNIT, VOLT_SET, 160),
             (CLK_UNIT, CLK_SET, 161),
+            (VOLT_UNIT, VOLT_SET, 160),
         ],
     }
 }
@@ -1044,10 +1087,14 @@ mod tests {
         assert_eq!(SubStep::from_u8(3), Some(SubStep::C));
         assert_eq!(SubStep::C.duty_rise(), 1);
         assert_eq!(SubStep::B.duty_rise(), 0);
-        // Down order: sanity, voltage, clocks.
+        // Voltage first: sanity, voltage, clocks; clocks first: sanity, clocks, voltage.
         assert_eq!(
-            triplet(Direction::Down).map(|(unit, function, _)| (unit, function)),
+            triplet(Order::VoltageFirst).map(|(unit, function, _)| (unit, function)),
             [(0x0e, 5), (0x0e, 2), (0x0d, 0x0b)]
+        );
+        assert_eq!(
+            triplet(Order::ClockFirst).map(|(unit, function, _)| (unit, function)),
+            [(0x0e, 5), (0x0d, 0x0b), (0x0e, 2)]
         );
         let readback = [687_500, 693_750];
         assert_eq!(expected_rails(SubStep::C, 1, readback), readback);
@@ -1315,5 +1362,39 @@ mod tests {
         values[11] = 0x8710_0000;
         values[14] = 0x8710_0000;
         assert_eq!(snapshot_mismatch(&values), 1 << 7 | 1 << 11 | 1 << 14);
+    }
+
+    #[test]
+    fn order_never_raises_a_clock_before_the_voltage() {
+        let at = |uv: [u32; RAILS], gpc: u32| stock_at(uv, [gpc, 1_544_000, 1_544_000, 1_670_000]);
+        let low = at([681_250, 687_500], 810_000);
+        // A rise on either rail: voltage first, whatever the clocks do.
+        for to in [
+            at([687_500, 687_500], 810_000),
+            at([681_250, 693_750], 2_000_000),
+            at([687_500, 693_750], 500_000),
+        ] {
+            assert_eq!(order(&low, &to), Some(Order::VoltageFirst));
+            assert_eq!(order(&to, &low), Some(Order::ClockFirst));
+        }
+        // Equal voltages: by the GPC clock.
+        assert_eq!(
+            order(&low, &at([681_250, 687_500], 1_037_000)),
+            Some(Order::VoltageFirst)
+        );
+        assert_eq!(
+            order(&at([681_250, 687_500], 1_037_000), &low),
+            Some(Order::ClockFirst)
+        );
+        assert_eq!(order(&low, &low), Some(Order::ClockFirst));
+        // One up, one down: no order.
+        assert_eq!(order(&low, &at([687_500, 681_250], 810_000)), None);
+        assert_eq!(Order::VoltageFirst.domains(), Direction::Up);
+        assert_eq!(Order::ClockFirst.domains(), Direction::Down);
+        // In every order the clock request comes after a voltage request that raises.
+        let clock_at = |order| triplet(order).iter().position(|r| r.1 == CLK_SET);
+        let volt_at = |order| triplet(order).iter().position(|r| r.1 == VOLT_SET);
+        assert!(volt_at(Order::VoltageFirst) < clock_at(Order::VoltageFirst));
+        assert!(clock_at(Order::ClockFirst) < volt_at(Order::ClockFirst));
     }
 }

@@ -1,0 +1,633 @@
+//! GP100 (Tesla P100) PMU RTOS, stage 3.6: the ladder (`gp100_pmu_step` 15, report 18k).
+//!
+//! Each card's ladder is made only of the operating points NVIDIA's 580 driver sent to that
+//! card's PMU in the second recording (all four starts), one rung per distinct GPC clock
+//! (0x1000), ascending. Where two recorded points share the GPC clock (card 09 at 1695000 and
+//! 1847000), the one recorded more often is kept, then the one with the lower other clocks.
+//!
+//! Per rung:
+//! - `clocks`: a recorded point's four kHz values verbatim (`DOMAINS` order: 0x1000, 0x4000,
+//!   0x2000, 0x8000);
+//! - `stock_uv`: the highest target stock gave each rail with these clocks on this card;
+//! - `target_uv`: what the ladder asks for, the running maximum of `stock_uv` up the ladder, so
+//!   the targets never fall while the clocks rise. It is at or above `stock_uv` and at most one
+//!   6.25 mV step above it (checked again before every move); the floor equals the target;
+//! - `recorded`: how many of stock's points had these clocks.
+//!
+//! Each move's three requests go in `gp100_operating_point::order`: the sanity check, then the
+//! voltage before the clocks when a target rises (or the GPC clock rises at equal voltages), the
+//! clocks before the voltage when a target falls; a move that raises one rail and lowers the
+//! other is refused. A move exists only as the `(Point, Order)` that `check_move` returns.
+//!
+//! The GPC clock is open loop at or below `FFR_LIMIT_KHZ` (the fixed-frequency regime limit of
+//! all nine FLLs in stock's CLK SET class 4, 810 MHz): at the first rung it stays at the boot
+//! value, so arrival there only means "at or below the rung"; above it the counter must reach
+//! the rung within 0.1 % on two successive updates (`Arrival`).
+
+use super::gp100_operating_point::{order, Order, Point, Rail, CLOCK_CEILING_KHZ, RAILS, STEP_UV};
+
+/// The fixed-frequency regime limit of every FLL in stock's CLK SET class 4 (810 MHz, both
+/// cards), in the clock request's kHz.
+pub const FFR_LIMIT_KHZ: u32 = 810_000;
+
+/// One rung (see the module documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rung {
+    pub clocks: [u32; 4],
+    pub stock_uv: [u32; RAILS],
+    pub target_uv: [u32; RAILS],
+    pub recorded: u16,
+}
+
+const fn rung(
+    clocks: [u32; 4],
+    stock_uv: [u32; RAILS],
+    target_uv: [u32; RAILS],
+    recorded: u16,
+) -> Rung {
+    Rung {
+        clocks,
+        stock_uv,
+        target_uv,
+        recorded,
+    }
+}
+
+impl Rung {
+    /// The point of this rung: the targets, floors equal to them, the clocks.
+    pub fn point(&self) -> Point {
+        Point {
+            rails: self.target_uv.map(|uv| Rail {
+                target_uv: uv,
+                floor_uv: uv,
+            }),
+            clocks: self.clocks,
+        }
+    }
+}
+
+/// The ladder of the card at this PCI address; None (nothing sent) for any other card.
+pub fn ladder(domain: u16, bus: u8, device: u8, function: u8) -> Option<&'static [Rung]> {
+    match (domain, bus, device, function) {
+        (0, 0x0a, 0, 0) => Some(&LADDER_0A),
+        (0, 0x09, 0, 0) => Some(&LADDER_09),
+        _ => None,
+    }
+}
+
+/// Why a move is refused (note value: reason << 8 | rail, domain or 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The card has no ladder.
+    NoLadder = 1,
+    /// The rung is past the end of the ladder.
+    BeyondLadder = 2,
+    /// Not the next rung up or down (the first move must go to rung 0).
+    NotAdjacent = 3,
+    /// A clock above `CLOCK_CEILING_KHZ`.
+    AboveCeiling = 4,
+    /// A target below stock's highest voltage for these clocks on this card.
+    BelowStock = 5,
+    /// A target more than one step above stock's highest voltage for these clocks.
+    AboveStockStep = 6,
+    /// A target above the guard window's voltage.
+    AboveCap = 7,
+    /// A move up that lowers a target, or a move down that raises one.
+    WrongDirection = 8,
+    /// One rail up and the other down.
+    Mixed = 9,
+    /// A zero target.
+    Zero = 10,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub reason: Reason,
+    pub index: u8,
+}
+
+impl Refused {
+    pub const fn code(self) -> u32 {
+        (self.reason as u32) << 8 | self.index as u32
+    }
+}
+
+fn refuse<T>(reason: Reason, index: usize) -> Result<T, Refused> {
+    Err(Refused {
+        reason,
+        index: index as u8,
+    })
+}
+
+/// The hard limits of one move, checked before anything of it is built: from rung `from` (None:
+/// the state step 9 left, `current`) to rung `to` of `ladder`, with the guard window's voltage
+/// `cap_uv` per rail. Returns the point and its order.
+pub fn check_move(
+    ladder: &[Rung],
+    from: Option<usize>,
+    to: usize,
+    current: &Point,
+    cap_uv: [u32; RAILS],
+) -> Result<(Point, Order), Refused> {
+    let Some(rung) = ladder.get(to) else {
+        return refuse(Reason::BeyondLadder, 0);
+    };
+    let up = match from {
+        None if to == 0 => None,
+        Some(from) if to == from + 1 => Some(true),
+        Some(from) if from == to + 1 => Some(false),
+        _ => return refuse(Reason::NotAdjacent, 0),
+    };
+    for (index, (&clock, &ceiling)) in rung.clocks.iter().zip(&CLOCK_CEILING_KHZ).enumerate() {
+        if clock == 0 || clock > ceiling {
+            return refuse(Reason::AboveCeiling, index);
+        }
+    }
+    for rail in 0..RAILS {
+        let target = rung.target_uv[rail];
+        if target == 0 {
+            return refuse(Reason::Zero, rail);
+        }
+        if target < rung.stock_uv[rail] {
+            return refuse(Reason::BelowStock, rail);
+        }
+        if target > rung.stock_uv[rail].saturating_add(STEP_UV) {
+            return refuse(Reason::AboveStockStep, rail);
+        }
+        if target > cap_uv[rail] {
+            return refuse(Reason::AboveCap, rail);
+        }
+        let now = current.rails[rail].target_uv;
+        match up {
+            Some(true) if target < now => return refuse(Reason::WrongDirection, rail),
+            Some(false) if target > now => return refuse(Reason::WrongDirection, rail),
+            _ => {}
+        }
+    }
+    let point = rung.point();
+    match order(current, &point) {
+        Some(order) => Ok((point, order)),
+        None => refuse(Reason::Mixed, 0),
+    }
+}
+
+/// Every move of a climb to rung `top` and back, checked before anything is sent: the rung
+/// exists, and each move up from the state step 9 left (`current`) through rung `top`, and each
+/// move back down to rung 0, passes `check_move`. Returns the first refusal.
+pub fn check_plan(
+    ladder: &[Rung],
+    top: usize,
+    current: &Point,
+    cap_uv: [u32; RAILS],
+) -> Result<(), Refused> {
+    if top >= ladder.len() {
+        return refuse(Reason::BeyondLadder, 0);
+    }
+    let (mut at, mut from) = (*current, None);
+    for to in 0..=top {
+        at = check_move(ladder, from, to, &at, cap_uv)?.0;
+        from = Some(to);
+    }
+    for to in (0..top).rev() {
+        at = check_move(ladder, from, to, &at, cap_uv)?.0;
+        from = Some(to);
+    }
+    Ok(())
+}
+
+/// The guard parameters for holding at `rung` from a card whose regulators read `boot_uv` at
+/// arm: (`gp100_pmu_pwm_cap`, `gp100_pmu_vid_floor`). The PWM duty (period 160) of the higher of
+/// the rung's and the boot rail 1 voltage, the GPIO-VID code of the higher of the rung's and the
+/// boot rail 0 voltage.
+pub fn guard_parameters(rung: &Rung, boot_uv: [u32; RAILS]) -> (u32, u32) {
+    let rail0 = rung.target_uv[0].max(boot_uv[0]);
+    let rail1 = rung.target_uv[1].max(boot_uv[1]);
+    let duty = (rail1.saturating_sub(300_000) as u64 * 160).div_ceil(1_000_000) as u32;
+    let code = 1_200_000u32.saturating_sub(rail0) / 6250;
+    (duty, code)
+}
+
+/// The 0x1000 counter is within 0.1 % of `clock`.
+pub fn within(clock: u32, khz: u32) -> bool {
+    u64::from(khz.abs_diff(clock)) * 1000 <= u64::from(clock)
+}
+
+/// Waits for the 0x1000 counter to show a rung's GPC clock. At or below `FFR_LIMIT_KHZ` any
+/// sample at or below 1.001 times the clock arrives (open loop there). Above it the first sample
+/// is the baseline, and the counter must take two successive new values within 0.1 % of the
+/// clock (two updates; it updates about once a second).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Arrival {
+    last: Option<u32>,
+    hits: u8,
+}
+
+impl Arrival {
+    pub fn feed(&mut self, clock: u32, khz: u32) -> bool {
+        if clock <= FFR_LIMIT_KHZ {
+            self.last = Some(khz);
+            return u64::from(khz) * 1000 <= u64::from(clock) * 1001;
+        }
+        match self.last {
+            Some(last) if last != khz => {
+                self.hits = if within(clock, khz) {
+                    self.hits.saturating_add(1)
+                } else {
+                    0
+                };
+            }
+            _ => {}
+        }
+        self.last = Some(khz);
+        self.hits >= 2
+    }
+}
+
+/// Longest wait for `Arrival`, ms: the counter reached 1037000 about 1.9 s after the point in
+/// step 14 and updates about once a second.
+pub const ARRIVAL_MS: u32 = 8000;
+/// Counter samples during the wait, ms apart.
+pub const ARRIVAL_GAP_MS: u32 = 100;
+/// `gp100_pmu_hold_s` when not given (the module parameter's default), and the most it may be,
+/// s. 0 walks back down at once, without a hold.
+pub const HOLD_DEFAULT_S: u32 = 90;
+pub const HOLD_MAX_S: u32 = 3600;
+
+/// The hold time limit in force for a `gp100_pmu_hold_s` value.
+pub const fn hold_limit_s(parameter: u32) -> u32 {
+    if parameter > HOLD_MAX_S {
+        HOLD_MAX_S
+    } else {
+        parameter
+    }
+}
+
+/// Why a hold ended (`HOLD_END`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldEnd {
+    /// Unbind or remove: walked down before the firmware stopped.
+    Teardown = 1,
+    /// `gp100_pmu_hold_s` passed.
+    TimeLimit = 2,
+    /// The guard latched (it already stopped the PMU and restored both regulators).
+    Trip = 3,
+    /// The climb did not reach the rung asked for: walked down at once.
+    Failure = 4,
+    /// `gp100_pmu_hold_s` 0: walked down at once.
+    NoHold = 5,
+}
+
+/// CRC32 of every value of `LADDER_0A` then `LADDER_09` (clocks, stock, target, recorded; u32
+/// little endian), pinned by the tests.
+pub const LADDERS_CRC: u32 = 0x7d8b_9995;
+
+/// Card 0a (PCI 0000:0a:00.0).
+#[rustfmt::skip]
+pub const LADDER_0A: [Rung; 51] = [
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 8),
+    rung([987_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_037_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_063_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_088_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_139_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_164_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_189_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 3),
+    rung([1_215_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([1_240_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 3),
+    rung([1_265_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_316_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([1_341_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_392_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_442_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_518_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([1_569_000, 1_569_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([1_645_000, 1_620_000, 1_594_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_670_000, 1_695_000, 1_645_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 2),
+    rung([1_695_000, 1_670_000, 1_620_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_721_000, 1_695_000, 1_645_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_746_000, 1_746_000, 1_695_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_797_000, 1_797_000, 1_746_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_822_000, 1_797_000, 1_746_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_847_000, 1_847_000, 1_797_000, 1_670_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_873_000, 1_847_000, 1_797_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([1_898_000, 1_898_000, 1_847_000, 1_721_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([1_923_000, 1_898_000, 1_847_000, 1_721_000], [681_250, 681_250], [681_250, 687_500], 2),
+    rung([1_949_000, 1_949_000, 1_898_000, 1_771_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([1_974_000, 1_949_000, 1_898_000, 1_771_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([1_999_000, 2_050_000, 1_999_000, 1_847_000], [681_250, 687_500], [681_250, 687_500], 1),
+    rung([2_050_000, 2_050_000, 1_999_000, 1_847_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([2_075_000, 2_050_000, 1_999_000, 1_847_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([2_100_000, 2_126_000, 2_075_000, 1_923_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([2_126_000, 2_126_000, 2_075_000, 1_923_000], [681_250, 681_250], [681_250, 687_500], 1),
+    rung([2_151_000, 2_126_000, 2_075_000, 1_923_000], [681_250, 687_500], [681_250, 687_500], 3),
+    rung([2_176_000, 2_176_000, 2_126_000, 1_974_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([2_202_000, 2_176_000, 2_126_000, 1_974_000], [681_250, 687_500], [681_250, 687_500], 2),
+    rung([2_227_000, 2_227_000, 2_176_000, 2_025_000], [693_750, 693_750], [693_750, 693_750], 3),
+    rung([2_252_000, 2_227_000, 2_176_000, 2_025_000], [693_750, 693_750], [693_750, 693_750], 3),
+    rung([2_278_000, 2_278_000, 2_227_000, 2_050_000], [700_000, 700_000], [700_000, 700_000], 3),
+    rung([2_328_000, 2_328_000, 2_278_000, 2_100_000], [712_500, 712_500], [712_500, 712_500], 2),
+    rung([2_354_000, 2_328_000, 2_278_000, 2_100_000], [712_500, 712_500], [712_500, 712_500], 2),
+    rung([2_379_000, 2_379_000, 2_328_000, 2_151_000], [725_000, 725_000], [725_000, 725_000], 8),
+    rung([2_430_000, 2_404_000, 2_354_000, 2_176_000], [731_250, 731_250], [731_250, 731_250], 1),
+    rung([2_455_000, 2_455_000, 2_404_000, 2_227_000], [743_750, 743_750], [743_750, 743_750], 1),
+    rung([2_505_000, 2_505_000, 2_455_000, 2_252_000], [750_000, 750_000], [750_000, 750_000], 24),
+    rung([2_531_000, 2_505_000, 2_455_000, 2_252_000], [750_000, 750_000], [750_000, 750_000], 24),
+    rung([2_556_000, 2_505_000, 2_455_000, 2_278_000], [762_500, 762_500], [762_500, 762_500], 4),
+    rung([2_581_000, 2_556_000, 2_505_000, 2_328_000], [775_000, 775_000], [775_000, 775_000], 1),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [793_750, 793_750], [793_750, 793_750], 6),
+];
+
+/// Card 09 (PCI 0000:09:00.0).
+#[rustfmt::skip]
+pub const LADDER_09: [Rung; 47] = [
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 8),
+    rung([1_037_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([1_063_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([1_113_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_164_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 3),
+    rung([1_189_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_215_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([1_240_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_265_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_316_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 3),
+    rung([1_366_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([1_392_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_417_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_442_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_468_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_493_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_518_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_620_000, 1_620_000, 1_594_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([1_645_000, 1_620_000, 1_594_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([1_695_000, 1_670_000, 1_620_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_797_000, 1_847_000, 1_797_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_822_000, 1_822_000, 1_771_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_847_000, 1_822_000, 1_771_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_898_000, 1_923_000, 1_873_000, 1_746_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([1_949_000, 1_923_000, 1_873_000, 1_746_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_974_000, 1_974_000, 1_923_000, 1_797_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([1_999_000, 1_974_000, 1_923_000, 1_797_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([2_025_000, 2_025_000, 1_974_000, 1_822_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([2_050_000, 2_025_000, 1_974_000, 1_822_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([2_075_000, 2_075_000, 2_025_000, 1_873_000], [712_500, 718_750], [712_500, 718_750], 1),
+    rung([2_100_000, 2_075_000, 2_025_000, 1_873_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([2_126_000, 2_126_000, 2_075_000, 1_923_000], [712_500, 718_750], [712_500, 718_750], 3),
+    rung([2_151_000, 2_126_000, 2_075_000, 1_923_000], [712_500, 718_750], [712_500, 718_750], 2),
+    rung([2_176_000, 2_176_000, 2_126_000, 1_974_000], [725_000, 725_000], [725_000, 725_000], 3),
+    rung([2_252_000, 2_227_000, 2_176_000, 2_025_000], [731_250, 731_250], [731_250, 731_250], 1),
+    rung([2_278_000, 2_278_000, 2_227_000, 2_050_000], [743_750, 743_750], [743_750, 743_750], 3),
+    rung([2_303_000, 2_278_000, 2_227_000, 2_050_000], [743_750, 743_750], [743_750, 743_750], 2),
+    rung([2_328_000, 2_328_000, 2_278_000, 2_100_000], [750_000, 750_000], [750_000, 750_000], 2),
+    rung([2_354_000, 2_328_000, 2_278_000, 2_100_000], [750_000, 750_000], [750_000, 750_000], 2),
+    rung([2_379_000, 2_379_000, 2_328_000, 2_151_000], [762_500, 762_500], [762_500, 762_500], 8),
+    rung([2_455_000, 2_455_000, 2_404_000, 2_227_000], [781_250, 781_250], [781_250, 781_250], 2),
+    rung([2_480_000, 2_455_000, 2_404_000, 2_227_000], [781_250, 781_250], [781_250, 781_250], 9),
+    rung([2_505_000, 2_505_000, 2_455_000, 2_252_000], [793_750, 793_750], [793_750, 793_750], 8),
+    rung([2_531_000, 2_505_000, 2_455_000, 2_252_000], [793_750, 793_750], [793_750, 793_750], 14),
+    rung([2_556_000, 2_505_000, 2_455_000, 2_278_000], [800_000, 800_000], [800_000, 800_000], 4),
+    rung([2_581_000, 2_556_000, 2_505_000, 2_328_000], [812_500, 812_500], [812_500, 812_500], 1),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [831_250, 831_250], [831_250, 831_250], 6),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::gp100_operating_point::{
+        window_caps, Direction, FIRST_POINT_KHZ, SECOND_POINT_KHZ, STOCK_MAX_KHZ,
+    };
+
+    const BOOT_0A: [u32; RAILS] = [687_500, 693_750];
+    const BOOT_09: [u32; RAILS] = [718_750, 725_000];
+
+    /// The state step 9 left on a card: the read-backs, the boot clocks.
+    fn boot(uv: [u32; RAILS]) -> Point {
+        Point {
+            rails: uv.map(|uv| Rail {
+                target_uv: uv,
+                floor_uv: uv,
+            }),
+            clocks: [499_573, 1_544_062, 1_544_062, 1_670_624],
+        }
+    }
+
+    /// The guard window's voltages for holding at `rung` (`guard_parameters`, period 160).
+    fn caps(rung: &Rung, boot_uv: [u32; RAILS]) -> [u32; RAILS] {
+        let (duty, code) = guard_parameters(rung, boot_uv);
+        window_caps(code, duty, 160)
+    }
+
+    fn cards() -> [(&'static [Rung], [u32; RAILS]); 2] {
+        [(&LADDER_0A, BOOT_0A), (&LADDER_09, BOOT_09)]
+    }
+
+    #[test]
+    fn ladders_are_stock_points_in_ascending_order() {
+        assert_eq!((LADDER_0A.len(), LADDER_09.len()), (51, 47));
+        assert_eq!(ladder(0, 0x0a, 0, 0).map(<[Rung]>::len), Some(51));
+        assert_eq!(ladder(0, 0x09, 0, 0).map(<[Rung]>::len), Some(47));
+        assert_eq!(ladder(0, 0x0b, 0, 0), None);
+        assert_eq!(ladder(1, 0x0a, 0, 0), None);
+        assert_eq!(ladder(0, 0x0a, 0, 1), None);
+        for (ladder, _) in cards() {
+            assert_eq!(ladder[0].clocks, FIRST_POINT_KHZ);
+            assert_eq!(ladder[ladder.len() - 1].clocks[0], STOCK_MAX_KHZ[0]);
+            for pair in ladder.windows(2) {
+                assert!(pair[0].clocks[0] < pair[1].clocks[0]);
+                for rail in 0..RAILS {
+                    assert!(pair[0].target_uv[rail] <= pair[1].target_uv[rail]);
+                }
+            }
+            for rung in ladder {
+                assert!(rung.recorded >= 1);
+                for (clock, max) in rung.clocks.iter().zip(STOCK_MAX_KHZ) {
+                    assert!(*clock > 0 && *clock <= max);
+                }
+                for rail in 0..RAILS {
+                    let (target, stock) = (rung.target_uv[rail], rung.stock_uv[rail]);
+                    assert_eq!(target % STEP_UV, 0);
+                    assert!(target >= stock && target <= stock + STEP_UV);
+                }
+            }
+        }
+        // The second point (step 14) is rung 2 on card 0a (987000 comes first) and rung 1 on 09.
+        assert_eq!(LADDER_0A[2].clocks, SECOND_POINT_KHZ);
+        assert_eq!(LADDER_09[1].clocks, SECOND_POINT_KHZ);
+        // The top rungs: stock's highest point, 793.75 mV on 0a and 831.25 mV on 09.
+        assert_eq!(LADDER_0A[50].target_uv, [793_750, 793_750]);
+        assert_eq!(LADDER_09[46].target_uv, [831_250, 831_250]);
+        assert_eq!(LADDER_0A[50].clocks, STOCK_MAX_KHZ);
+        // Rung 0 is one step below the read-backs on both rails of both cards.
+        assert_eq!(LADDER_0A[0].target_uv, BOOT_0A.map(|uv| uv - STEP_UV));
+        assert_eq!(LADDER_09[0].target_uv, BOOT_09.map(|uv| uv - STEP_UV));
+        // Every value of both tables, pinned.
+        let mut crc = crate::gpu::gp100_replay::Crc32::new();
+        for (ladder, _) in cards() {
+            for rung in ladder {
+                let words = rung
+                    .clocks
+                    .iter()
+                    .chain(&rung.stock_uv)
+                    .chain(&rung.target_uv);
+                for word in words.chain(core::iter::once(&u32::from(rung.recorded))) {
+                    crc.update(&word.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(crc.finish(), LADDERS_CRC);
+    }
+
+    #[test]
+    fn every_climb_passes_and_follows_the_order_rule() {
+        for (ladder, boot_uv) in cards() {
+            for top in 0..ladder.len() {
+                let cap = caps(&ladder[top], boot_uv);
+                assert_eq!(check_plan(ladder, top, &boot(boot_uv), cap), Ok(()));
+            }
+            let cap = caps(&ladder[ladder.len() - 1], boot_uv);
+            // Into rung 0 both targets fall: the clocks first.
+            let (mut at, order) = check_move(ladder, None, 0, &boot(boot_uv), cap).unwrap();
+            assert_eq!(order, Order::ClockFirst);
+            // Up: always the voltage first; down: always the clocks first.
+            for to in 1..ladder.len() {
+                let (next, order) = check_move(ladder, Some(to - 1), to, &at, cap).unwrap();
+                assert_eq!(order, Order::VoltageFirst);
+                assert_eq!(order.domains(), Direction::Up);
+                at = next;
+            }
+            for to in (0..ladder.len() - 1).rev() {
+                let (next, order) = check_move(ladder, Some(to + 1), to, &at, cap).unwrap();
+                assert_eq!(order, Order::ClockFirst);
+                at = next;
+            }
+            assert_eq!(at, ladder[0].point());
+        }
+    }
+
+    #[test]
+    fn guard_parameters_per_card() {
+        // (pwm_cap, vid_floor): the higher of the rung and boot per rail.
+        assert_eq!(guard_parameters(&LADDER_0A[0], BOOT_0A), (63, 82));
+        assert_eq!(guard_parameters(&LADDER_0A[2], BOOT_0A), (63, 82));
+        assert_eq!(guard_parameters(&LADDER_0A[50], BOOT_0A), (79, 65));
+        assert_eq!(guard_parameters(&LADDER_09[1], BOOT_09), (68, 77));
+        assert_eq!(guard_parameters(&LADDER_09[46], BOOT_09), (85, 59));
+        // Within the caps the coordinator gave: 0a duty 80 / code 64, 09 duty 88 / code 56.
+        for (ladder, boot_uv, duty_cap, code_floor) in [
+            (&LADDER_0A[..], BOOT_0A, 80, 64),
+            (&LADDER_09[..], BOOT_09, 88, 56),
+        ] {
+            for rung in ladder {
+                let (duty, code) = guard_parameters(rung, boot_uv);
+                assert!(duty <= duty_cap && code >= code_floor);
+                let cap = window_caps(code, duty, 160);
+                assert!(rung.target_uv[0] <= cap[0] && rung.target_uv[1] <= cap[1]);
+            }
+        }
+    }
+
+    fn code(result: Result<(Point, Order), Refused>) -> u32 {
+        result.map_or_else(Refused::code, |_| 0)
+    }
+
+    #[test]
+    fn every_refusal() {
+        let start = boot(BOOT_0A);
+        let cap = caps(&LADDER_0A[50], BOOT_0A);
+        let at = |rung: usize| LADDER_0A[rung].point();
+        let check =
+            |from, to, current: &Point, cap| code(check_move(&LADDER_0A, from, to, current, cap));
+        assert_eq!(check(None, 0, &start, cap), 0);
+        // Past the end.
+        assert_eq!(check(Some(50), 51, &at(50), cap), 0x200);
+        assert_eq!(
+            check_plan(&LADDER_0A, 51, &start, cap).unwrap_err().code(),
+            0x200
+        );
+        // Not the next rung: the first move must go to rung 0, then one rung at a time.
+        assert_eq!(check(None, 1, &start, cap), 0x300);
+        assert_eq!(check(Some(0), 2, &at(0), cap), 0x300);
+        assert_eq!(check(Some(3), 1, &at(3), cap), 0x300);
+        assert_eq!(check(Some(2), 2, &at(2), cap), 0x300);
+        // A rail above the guard window: rung 50 needs duty 79 and code 65.
+        let low_cap = caps(&LADDER_0A[49], BOOT_0A);
+        assert_eq!(check(Some(49), 50, &at(49), low_cap), 0x700);
+        assert_eq!(
+            check_plan(&LADDER_0A, 50, &start, low_cap)
+                .unwrap_err()
+                .code(),
+            0x700
+        );
+        let rail1_cap = [cap[0], low_cap[1]];
+        assert_eq!(check(Some(49), 50, &at(49), rail1_cap), 0x701);
+        // Wrong direction: a move up that would lower a target, a move down that would raise one.
+        assert_eq!(check(Some(1), 2, &at(50), cap), 0x800);
+        assert_eq!(check(Some(3), 2, &at(0), cap), 0);
+        let mut below = at(0);
+        below.rails[1].target_uv -= STEP_UV;
+        assert_eq!(check(Some(3), 2, &below, cap), 0x801);
+        // Mixed: one rail up, the other down.
+        let mut mixed = start;
+        mixed.rails[0].target_uv = 650_000;
+        mixed.rails[1].target_uv = 750_000;
+        assert_eq!(check(None, 0, &mixed, cap), 0x900);
+        // Tables that break the rules (never built: the real ones are constants).
+        let good = LADDER_0A[1];
+        let bad = |change: fn(&mut Rung)| {
+            let mut rung = good;
+            change(&mut rung);
+            let ladder = [LADDER_0A[0], rung];
+            code(check_move(&ladder, Some(0), 1, &at(0), cap))
+        };
+        assert_eq!(bad(|_| {}), 0);
+        assert_eq!(bad(|r| r.clocks[0] = CLOCK_CEILING_KHZ[0] + 1), 0x400);
+        assert_eq!(bad(|r| r.clocks[3] = CLOCK_CEILING_KHZ[3] + 1), 0x403);
+        assert_eq!(bad(|r| r.clocks[2] = 0), 0x402);
+        assert_eq!(bad(|r| r.target_uv[1] = r.stock_uv[1] - STEP_UV), 0x501);
+        assert_eq!(bad(|r| r.target_uv[0] = r.stock_uv[0] + 2 * STEP_UV), 0x600);
+        assert_eq!(bad(|r| r.target_uv[1] = 0), 0xa01);
+        assert_eq!(
+            Refused {
+                reason: Reason::NoLadder,
+                index: 0
+            }
+            .code(),
+            0x100
+        );
+    }
+
+    #[test]
+    fn arrival() {
+        // At or below the fixed-frequency limit: the counter only has to stay at or below.
+        let mut first = Arrival::default();
+        assert!(first.feed(810_000, 499_600));
+        assert!(!first.feed(810_000, 811_000));
+        assert!(first.feed(810_000, 810_810));
+        // Step 14 on card 0a: 961710 at 863 ms (no), 1037811 at 1880 ms (one), then a second
+        // new value within 0.1 %.
+        let mut second = Arrival::default();
+        assert!(!second.feed(1_037_000, 597_553));
+        assert!(!second.feed(1_037_000, 961_710));
+        assert!(!second.feed(1_037_000, 1_037_811));
+        assert!(!second.feed(1_037_000, 1_037_811));
+        assert!(second.feed(1_037_000, 1_037_810));
+        // A value outside 0.1 % starts the count again.
+        let mut again = Arrival::default();
+        for (khz, arrived) in [
+            (1_037_811, false),
+            (1_030_000, false),
+            (1_037_100, false),
+            (1_036_990, true),
+        ] {
+            assert_eq!(again.feed(1_037_000, khz), arrived, "{khz}");
+        }
+        assert!(within(2_657_000, 2_657_789));
+        assert!(!within(2_657_000, 2_659_658));
+    }
+
+    #[test]
+    fn hold_limit() {
+        assert_eq!(hold_limit_s(HOLD_DEFAULT_S), 90);
+        assert_eq!(hold_limit_s(0), 0);
+        assert_eq!(hold_limit_s(100_000), HOLD_MAX_S);
+    }
+}

@@ -499,25 +499,28 @@ pub fn plan() -> &'static [Request] {
 /// The offset of #41's evaluation mask.
 pub const EVALUATE_MASK_OFFSET: usize = 0x50;
 
-/// `gp100_pmu_step`: bits 0..3 the step (0..14), bit 4 adds the PMGR SETs to step 3.1 and later.
+/// `gp100_pmu_step`: bits 0..3 the step (0..15), bit 4 adds the PMGR SETs to step 3.1 and later.
 /// Steps 4..8 are step 3.2 (`step` 2) plus the `extra` groups; 9 is step 3.3 plus #16; 10, 11
 /// and 12 are step 9 followed by step 3.4's sub-steps a, b and c (`point` 1..3), 13 and 14 by
-/// step 3.5a and 3.5c (`point` 4, 5; `gp100_operating_point::SubStep`).
+/// step 3.5a and 3.5c (`point` 4, 5; `gp100_operating_point::SubStep`), 15 by the ladder of
+/// stage 3.6 (`point` `LADDER_POINT`; `gp100_ladder`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Steps {
     pub step: u8,
     pub pmgr: bool,
     pub extra: u8,
-    /// 0, or the sub-step after the plan (3.4: 1 a, 2 b, 3 c; 3.5: 4 a, 5 c).
+    /// 0, or the sub-step after the plan (3.4: 1 a, 2 b, 3 c; 3.5: 4 a, 5 c; 3.6: 6 the ladder).
     pub point: u8,
 }
 
 pub const STEP_PMGR: u32 = 0x10;
+/// `Steps::point` of step 15: the ladder (`gp100_ladder`) after step 9.
+pub const LADDER_POINT: u8 = 6;
 /// The `EXTRA_*` groups as parameter bits 5..8, added to the step's own groups.
 pub const STEP_EXTRA_SHIFT: u32 = 5;
 const STEP_EXTRA_MASK: u32 = (EXTRA_ALL as u32) << STEP_EXTRA_SHIFT;
 
-/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but steps 0..14 with
+/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but steps 0..15 with
 /// or without `STEP_PMGR` and the group bits (`STEP_EXTRA_SHIFT`; not with step 0).
 #[inline(never)]
 pub fn steps(parameter: u32) -> Option<Steps> {
@@ -533,7 +536,7 @@ pub fn steps(parameter: u32) -> Option<Steps> {
         6 => (2, EXTRA_PG, 0),
         7 => (2, EXTRA_PERFMON, 0),
         8 => (2, EXTRA_ALL, 0),
-        9..=14 => (3, EXTRA_GPIO, value as u8 - 9),
+        9..=15 => (3, EXTRA_GPIO, value as u8 - 9),
         _ => return None,
     };
     Some(Steps {
@@ -1140,9 +1143,21 @@ mod tests {
                 point: 0
             })
         );
-        assert_eq!(steps(15), None);
+        // Step 15: step 9 and the ladder.
+        assert_eq!(
+            steps(15),
+            Some(Steps {
+                step: 3,
+                pmgr: false,
+                extra: EXTRA_GPIO,
+                point: LADDER_POINT,
+            })
+        );
+        assert_eq!(
+            steps(15).map(|steps| steps.count()),
+            steps(9).map(|steps| steps.count())
+        );
         assert_eq!(steps(0x20), None);
-        assert_eq!(steps(0xf), None);
         assert_eq!(steps(0x200 | 3), None);
         // Steps 4..8: step 3.2 plus one group (8: all), PMGR still optional.
         let sent = |parameter: u32| -> Vec<u8> {
