@@ -171,3 +171,23 @@ fn gp100_rom_card_09_parses() {
     // BIOS 86.00.4d.00.01: 42-byte controllers, 0x12-byte base-clock header.
     assert_eq!(check("09", &rom), (42, 0x12));
 }
+
+/// The chip SKU NVIDIA's driver prints in "GPU Part Number" (15F8-892-A1 on both cards) is the
+/// one the BIT `i` string gives, read the way the driver reads it (through the PROM window).
+#[test]
+fn gp100_rom_chip_sku_is_892() {
+    for card in ["0a", "09"] {
+        let Some(rom) = read_rom(card) else {
+            continue;
+        };
+        let prom = |addr: u64| {
+            let at = (addr - 0x30_0000) as usize;
+            u32::from_le_bytes(rom[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::read_prom_chip_sku(prom),
+            Some(*b"892\0"),
+            "{card}"
+        );
+    }
+}

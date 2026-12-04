@@ -100,6 +100,95 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
     None
 }
 
+/// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `i`
+/// (v2) + 0x30 (envytools `envy_bios_parse_bit_i`, field `unk30`). On a Tesla P100 the string
+/// reads `<chip SKU 3><SKU mod 1><project 4><project SKU 4>` (chip SKU, then the project that
+/// also names the InfoROM image, e.g. "H400"), the field order of
+/// `NV2080_CTRL_BIOS_GET_SKU_INFO_PARAMS`, and the chip SKU is what
+/// `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` puts between the device id and the revision. Returns
+/// the SKU NUL-terminated (`NV2080_MAX_CHIP_SKU_LENGTH` = 4), or None unless the three
+/// characters are ASCII alphanumerics.
+pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
+    let sku = info.get(0x30..0x33)?;
+    if !sku.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([sku[0], sku[1], sku[2], 0])
+}
+
+/// Reads the chip SKU (`chip_sku_from_bit_i`) through the BAR0 PROM window (`0x300000`): BIT
+/// in the first 4 KiB, token `i` version 2 of at least 0x33 bytes.
+pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
+    const PROM_BASE: u64 = 0x30_0000;
+    let mut rd_u8 = |off: u32| -> Option<u8> {
+        let w = rd32(PROM_BASE + u64::from(off & !3));
+        if (w >> 20) == 0xbad {
+            return None;
+        }
+        Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
+    };
+    let mut bit = None;
+    let mut off = 0u32;
+    while off + 12 <= 0x1000 {
+        if rd_u8(off)? == 0xff
+            && rd_u8(off + 1)? == 0xb8
+            && rd_u8(off + 2)? == b'B'
+            && rd_u8(off + 3)? == b'I'
+            && rd_u8(off + 4)? == b'T'
+            && rd_u8(off + 5)? == 0
+        {
+            bit = Some(off);
+            break;
+        }
+        off += 1;
+    }
+    let bit = bit?;
+    let header = u32::from(rd_u8(bit + 8)?);
+    let token = u32::from(rd_u8(bit + 9)?);
+    let count = u32::from(rd_u8(bit + 10)?);
+    if header < 12 || token < 6 || count == 0 || count > 64 {
+        return None;
+    }
+    for i in 0..count {
+        let p = bit + header + i * token;
+        if rd_u8(p)? != b'i' || rd_u8(p + 1)? != 2 {
+            continue;
+        }
+        let size = u16::from_le_bytes([rd_u8(p + 2)?, rd_u8(p + 3)?]);
+        let data = u32::from(u16::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?]));
+        if size < 0x33 || data == 0 {
+            return None;
+        }
+        let mut info = [0u8; 0x33];
+        for (j, byte) in info.iter_mut().enumerate().skip(0x30) {
+            *byte = rd_u8(data + j as u32)?;
+        }
+        return chip_sku_from_bit_i(&info);
+    }
+    None
+}
+
+/// 0x208001a4 `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` from known parts: PCI device id, the
+/// VBIOS chip SKU and the chip major/minor revision (`GPU_PART_NUMBER_FMT` "%04X-%s-%X%X").
+#[inline(never)]
+pub fn gpu_chip_details(
+    device_id: u16,
+    chip_sku: [u8; 4],
+    major: u32,
+    minor: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    put(params, 0x00, u32::from(device_id));
+    params[0x04..0x08].copy_from_slice(&chip_sku);
+    put(params, 0x08, major);
+    put(params, 0x0c, minor);
+    status::OK
+}
+
 /// 0x20800802 `NV2080_CTRL_CMD_BIOS_GET_INFO` (v1 converter, 16-byte top params +
 /// `count * 8` nested list of `(index, data)` pairs) using live PROM BIT VBIOS version.
 #[inline(never)]
@@ -1644,6 +1733,7 @@ pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -1943,5 +2033,67 @@ mod tests {
             status::OK
         );
         assert_eq!(slot, 250_000);
+    }
+
+    /// A synthetic PROM: BIT at 0x40 with a `B` token and an `i` v2 token whose data starts at
+    /// 0x200; `info` is placed at 0x200.
+    fn prom_with_bit_i(version: u8, size: u16, info: &[u8]) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x40..0x46].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        rom[0x48] = 12;
+        rom[0x49] = 6;
+        rom[0x4a] = 2;
+        rom[0x4c..0x52].copy_from_slice(&[b'B', 2, 0x10, 0, 0x00, 0x01]);
+        rom[0x52..0x54].copy_from_slice(&[b'i', version]);
+        rom[0x54..0x56].copy_from_slice(&size.to_le_bytes());
+        rom[0x56..0x58].copy_from_slice(&0x200u16.to_le_bytes());
+        rom[0x200..0x200 + info.len()].copy_from_slice(info);
+        rom
+    }
+
+    fn prom_reader(rom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {
+        move |addr| {
+            let at = (addr - 0x30_0000) as usize;
+            u32::from_le_bytes(rom[at..at + 4].try_into().unwrap())
+        }
+    }
+
+    #[test]
+    fn gp100_chip_sku_comes_from_bit_i_string() {
+        let mut info = [0u8; 0x44];
+        info[0x30..0x3c].copy_from_slice(b"1230X9990777");
+        assert_eq!(chip_sku_from_bit_i(&info), Some(*b"123\0"));
+        let rom = prom_with_bit_i(2, 0x44, &info);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), Some(*b"123\0"));
+        // Wrong token version, too short a token, a non-alphanumeric SKU, no BIT, PRI errors.
+        let rom = prom_with_bit_i(1, 0x44, &info);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), None);
+        let rom = prom_with_bit_i(2, 0x30, &info);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), None);
+        let mut blank = info;
+        blank[0x31] = 0;
+        assert_eq!(chip_sku_from_bit_i(&blank), None);
+        let rom = prom_with_bit_i(2, 0x44, &blank);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), None);
+        assert_eq!(chip_sku_from_bit_i(&info[..0x32]), None);
+        let empty = std::vec![0u8; 0x1000];
+        assert_eq!(read_prom_chip_sku(prom_reader(&empty)), None);
+        assert_eq!(read_prom_chip_sku(|_| 0xbadf_1100), None);
+    }
+
+    #[test]
+    fn gp100_chip_details_format_fields() {
+        let mut params = [0xffu8; 16];
+        assert_eq!(
+            gpu_chip_details(0x15f8, *b"892\0", 0xa, 1, &mut params),
+            status::OK
+        );
+        assert_eq!(get(&params, 0), 0x15f8);
+        assert_eq!(&params[4..8], b"892\0");
+        assert_eq!((get(&params, 8), get(&params, 12)), (0xa, 1));
+        assert_eq!(
+            gpu_chip_details(0x15f8, *b"892\0", 0xa, 1, &mut [0u8; 15]),
+            status::INVALID_PARAM_STRUCT
+        );
     }
 }

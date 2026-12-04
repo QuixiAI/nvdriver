@@ -8603,3 +8603,38 @@ fn gp100_thermal_event_thresholds_are_na_gv100_keeps_its_own() {
         assert_eq!(word(&params, 4) >> 8, if event == 0x0d { 87 } else { 90 });
     }
 }
+
+#[test]
+fn gp100_name_and_part_number_from_pci_table_and_vbios_sku_gv100_unchanged() {
+    let name = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 132];
+        assert_eq!(sub.control(0x2080_0110, &mut params), status::OK.0);
+        let end = params[4..].iter().position(|&b| b == 0).unwrap();
+        String::from_utf8(params[4..4 + end].to_vec()).unwrap()
+    };
+    let part = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 16];
+        let rc = sub.control(0x2080_01a4, &mut params);
+        (rc, params)
+    };
+    let mut p100 = Gp100Subdevice::new();
+    assert_eq!(name(&mut p100), "Tesla P100-PCIE-16GB");
+    // Unknown SKU: N/A, not GV100's "896".
+    assert_eq!(part(&mut p100).0, status::NOT_SUPPORTED.0);
+    p100.facts().vbios_chip_sku = *b"892\0";
+    let (rc, params) = part(&mut p100);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(word(&params, 0), 0x15f8);
+    assert_eq!(&params[4..8], b"892\0");
+    assert_eq!((word(&params, 8), word(&params, 12)), (0xa, 1));
+    // A GP100 id the table does not list keeps the old name.
+    let mut other = Gp100Subdevice::with_chip(0x1300_00a1, 0x15fe_10de);
+    assert_eq!(name(&mut other), "Tesla P100");
+    // GV100 unchanged, even with a SKU in its facts.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    assert_eq!(name(&mut v100), "Tesla V100-SXM2-32GB");
+    v100.facts().vbios_chip_sku = *b"892\0";
+    let (rc, params) = part(&mut v100);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(&params[4..8], b"896\0");
+}

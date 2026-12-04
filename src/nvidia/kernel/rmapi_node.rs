@@ -2154,6 +2154,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
+            if facts.is_gp100() {
+                if let Some(sku) = nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd) {
+                    facts.vbios_chip_sku = sku;
+                }
+            }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {

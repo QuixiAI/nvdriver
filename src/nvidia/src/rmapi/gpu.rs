@@ -2504,6 +2504,9 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// GP100 only: the chip SKU from the VBIOS (BIT `i` + 0x30, `read_prom_chip_sku`),
+    /// NUL-terminated; all zero while unknown.
+    pub vbios_chip_sku: [u8; 4],
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2754,6 +2757,7 @@ impl GpuFacts {
             uuid: [0; 16],
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: xbar_khz, // 1230 MHz (0 on GP100)
             live_sys_khz: sys_khz,   // 1200 MHz (0 on GP100)
@@ -3075,15 +3079,31 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         return status::INVALID_PARAM_STRUCT;
     }
     let flags = get(params, 0);
-    let name: &[u8] = match gpu.pci_device_id >> 16 {
-        0x1db5 => b"Tesla V100-SXM2-32GB",
-        0x1db1 => b"Tesla V100-SXM2-16GB",
-        0x1db4 => b"Tesla V100-PCIE-16GB",
-        0x1db6 => b"Tesla V100-PCIE-32GB",
-        0x1db8 => b"Tesla V100-SXM3-32GB",
-        0x1d81 => b"NVIDIA TITAN V",
-        0x1dba => b"Quadro GV100",
-        _ => {
+    // GP100: the marketing name of the PCI device/subsystem id from the product table
+    // (`hardware::product`, generated from NVIDIA's public supported-GPU list), e.g.
+    // "Tesla P100-PCIE-16GB" for 10de:15f8, as NVIDIA's driver names the card. An id the
+    // table does not know keeps "Tesla P100".
+    let gp100_name = gpu
+        .is_gp100()
+        .then(|| {
+            crate::hardware::product(
+                (gpu.pci_device_id >> 16) as u16,
+                gpu.pci_subsystem_id as u16,
+                (gpu.pci_subsystem_id >> 16) as u16,
+            )
+        })
+        .flatten()
+        .map(|product| product.name.as_bytes());
+    let name: &[u8] = match (gp100_name, gpu.pci_device_id >> 16) {
+        (Some(name), _) => name,
+        (None, 0x1db5) => b"Tesla V100-SXM2-32GB",
+        (None, 0x1db1) => b"Tesla V100-SXM2-16GB",
+        (None, 0x1db4) => b"Tesla V100-PCIE-16GB",
+        (None, 0x1db6) => b"Tesla V100-PCIE-32GB",
+        (None, 0x1db8) => b"Tesla V100-SXM3-32GB",
+        (None, 0x1d81) => b"NVIDIA TITAN V",
+        (None, 0x1dba) => b"Quadro GV100",
+        (None, _) => {
             let arch = (gpu.boot0 >> 20) & 0x1ff;
             match arch {
                 0x110..=0x11f => b"NVIDIA Maxwell GM10x",
@@ -7557,6 +7577,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_GET_FABRIC_PROBE_STATE => {
                 clear(params);
                 status::OK
+            }
+            // GP100: device id, the VBIOS chip SKU and the PMC_BOOT_0 revision ("15F8-892-A1"
+            // on a P100 PCIe 16 GB), not GV100's "896"; N/A while the SKU is unknown.
+            CMD_GPU_GET_PART_NUMBER if gpu.is_gp100() => {
+                if gpu.vbios_chip_sku[0] == 0 {
+                    status::NOT_SUPPORTED
+                } else {
+                    crate::rmapi::nvml_ctrl::gpu_chip_details(
+                        (gpu.pci_device_id >> 16) as u16,
+                        gpu.vbios_chip_sku,
+                        (gpu.boot0 >> 4) & 0xf,
+                        gpu.boot0 & 0xf,
+                        params,
+                    )
+                }
             }
             CMD_GPU_GET_PART_NUMBER => {
                 let dev_id = (gpu.pci_device_id >> 16) as u16;
