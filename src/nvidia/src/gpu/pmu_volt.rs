@@ -85,10 +85,10 @@ pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
 /// 580.178.04 VFIO trace's #259 SET is 737,500 uV from the 718,750 uV boot,
 /// exactly one step. The trace's three SETs are 650,000 (#247), 737,500
 /// (#259) and 718,750 (#275), each with a func-5 sanity sibling; that is not
-/// a monotonic ramp, and the final SET returns to the boot point. The
-/// 768,750 uV P0 point is an empirical extrapolation from the live 173/179
-/// duty points, not a traced SET. 25 mV was a local safety cap, not the
-/// stock step.
+/// a monotonic ramp, and the final SET returns to the boot point. The live
+/// 2026-12-04 read puts the loaded 1380 rail at 781,250 uV (duty 77) and the
+/// idle P0 1380 rail at 775,000 uV (duty 76); 768,750 is the 1365-1372
+/// point. 25 mV was a local safety cap, not the stock step.
 pub const MAX_VOLT_STEP_UV: u32 = 18_750;
 
 /// `NV2080_CTRL_VOLT_VOLT_POLICY_CLIENT_PERF_CORE_VF_SEQ` (`0x01`).
@@ -107,14 +107,22 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
 }
 
 /// Stock GV100 V/F duty for a given GPC NDIV, anchored on live 580.178.04 points:
-/// `NDIV 173 -> duty 68 (0x44)`, `NDIV 179 -> duty 72 (0x48)`, slope `+2/3` duty
-/// per NDIV. `NDIV 172 -> 67 (0x43)`, `184 -> 75 (0x4b)`, `190 -> 79 (0x4f)`.
+/// `172 -> 67 (0x43)`, `173 -> 68 (0x44)`, `179 -> 72 (0x48)`, and the measured
+/// 1380 point `184 -> 77 (0x4d)` = 781,250 uV. The loaded 1380 rail is 781,250;
+/// the idle P0 1380 rail is 775,000 (duty 76). Above 184 the old +2/3 duty/NDIV
+/// extrapolation continues.
 #[inline]
 pub const fn stock_vid_duty_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 172 {
         return BOOT_VID_DUTY;
     }
-    BOOT_VID_DUTY + ((ndiv as u32 - 172) * 2 + 1) / 3
+    if ndiv <= 179 {
+        return BOOT_VID_DUTY + ((ndiv as u32 - 172) * 2 + 1) / 3;
+    }
+    if ndiv <= 184 {
+        return 72 + (ndiv as u32 - 179);
+    }
+    77 + ((ndiv as u32 - 184) * 2 + 1) / 3
 }
 
 /// Calibrated GV100 (Tesla V100) target LOGIC rail voltage (uV) for a given GPC NDIV.
@@ -122,11 +130,10 @@ pub const fn stock_vid_duty_for_ndiv(ndiv: u16) -> u32 {
 /// Derived from the stock V/F duty curve above, decoded through the same
 /// `vid_duty_to_uv` law the VOLT_DEVICE entry programs:
 /// - `NDIV 172 (1290.0 MHz)` -> 718 750 uV (boot)
-/// - `NDIV 184 (1380.0 MHz)` -> 768 750 uV (extrapolated from the live 173/179
-///   duty points; the VFIO trace's final SET is 718,750, so this is not
-///   trace-confirmed)
-/// - `NDIV 190 (1425.0 MHz)` -> 793 750 uV
-/// - `NDIV 204 (1530.0 MHz)` -> 850 000 uV
+/// - `NDIV 184 (1380.0 MHz)` -> 781 250 uV (live 580.178.04 loaded point;
+///   the idle P0 1380 rail is 775 000 uV, duty 76)
+/// - `NDIV 190 (1425.0 MHz)` -> 806 250 uV (extrapolated, non-stock)
+/// - `NDIV 204 (1530.0 MHz)` -> 862 500 uV (extrapolated, non-stock)
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     clamp_safe_volt_uv(vid_duty_to_uv(
@@ -671,9 +678,9 @@ mod tests {
         assert_eq!(stock_vid_duty_for_ndiv(173), 68);
         assert_eq!(stock_vid_duty_for_ndiv(179), 72);
         assert_eq!(target_volt_uv_for_ndiv(172), 718_750);
-        assert_eq!(target_volt_uv_for_ndiv(184), 768_750);
-        assert_eq!(target_volt_uv_for_ndiv(190), 793_750);
-        assert_eq!(target_volt_uv_for_ndiv(204), 850_000);
+        assert_eq!(target_volt_uv_for_ndiv(184), 781_250);
+        assert_eq!(target_volt_uv_for_ndiv(190), 806_250);
+        assert_eq!(target_volt_uv_for_ndiv(204), 862_500);
         assert!(target_volt_uv_for_ndiv(250) <= MAX_SAFE_VOLT_UV);
     }
 
@@ -684,11 +691,14 @@ mod tests {
         // (#275) — not a three-step climb — so the intermediate values below
         // are the helper's, not the stock sequence.
         assert_eq!(BOOT_VOLT_UV, 718_750);
-        let s1 = next_volt_step_uv(BOOT_VOLT_UV, 768_750);
-        let s2 = next_volt_step_uv(s1, 768_750);
-        let s3 = next_volt_step_uv(s2, 768_750);
-        assert_eq!((s1, s2, s3), (737_500, 756_250, 768_750));
-        assert_eq!(next_volt_step_uv(s3, 768_750), 768_750);
+        let target_184 = target_volt_uv_for_ndiv(184);
+        assert_eq!(target_184, 781_250);
+        let s1 = next_volt_step_uv(BOOT_VOLT_UV, target_184);
+        let s2 = next_volt_step_uv(s1, target_184);
+        let s3 = next_volt_step_uv(s2, target_184);
+        let s4 = next_volt_step_uv(s3, target_184);
+        assert_eq!((s1, s2, s3, s4), (737_500, 756_250, 775_000, 781_250));
+        assert_eq!(next_volt_step_uv(s4, target_184), 781_250);
 
         let mut cur = BOOT_VOLT_UV;
         let target = target_volt_uv_for_ndiv(190);
@@ -699,7 +709,7 @@ mod tests {
             cur = next;
             steps += 1;
         }
-        assert_eq!(steps, 4); // 718.75 -> 737.5 -> 756.25 -> 775 -> 793.75 mV
+        assert_eq!(steps, 5); // 718.75 -> 737.5 -> 756.25 -> 775 -> 793.75 -> 806.25 mV
     }
 
     #[test]

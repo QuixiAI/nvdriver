@@ -71,16 +71,17 @@ pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
 /// OEM GV100 VID0 PWM duty for a given GPC NDIV (period = 160).
 ///
 /// This is the stock 580.178.04 curve, anchored on the live V/F points
-/// `NDIV 173 -> 68`, `NDIV 179 -> 72` and on the stock PMU SET target
-/// `768,750 uV` at `NDIV 184` (issue #136, #259):
+/// `NDIV 173 -> 68`, `NDIV 179 -> 72`, and the live 580.178.04 1380 rail
+/// `781,250 uV` at `NDIV 184` (measured 2026-12-04; the idle P0 1380 rail is
+/// `775,000 uV`, duty 76):
 /// - `NDIV <= 172` -> `67 (0x43)`, the VBIOS boot duty
-/// - `NDIV 184 (1380.0 MHz)` -> `75 (0x4b)` = `768,750 uV`
-/// - `NDIV 204 (1530.0 MHz)` -> `88 (0x58)`
+/// - `NDIV 184 (1380.0 MHz)` -> `77 (0x4d)` = `781,250 uV`
+/// - `NDIV 204 (1530.0 MHz)` -> `90 (0x5a)` = `862,500 uV` (non-stock extrapolation)
 ///
-/// The previous fit ran 3 duty steps above this curve at 184 (`79`, ~787,500
-/// uV). That is a fork-only over-voltage and is exactly the kind of deviation
-/// from the OEM V/F table the card can see, so the OEM curve is the single
-/// source of truth here.
+/// The previous fit ran 3 duty steps above the old curve at 184 (`79`,
+/// ~787,500 uV). That is a fork-only over-voltage and is exactly the kind of
+/// deviation from the OEM V/F table the card can see, so the OEM curve is the
+/// single source of truth here.
 #[inline]
 pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
     crate::gpu::pmu_volt::stock_vid_duty_for_ndiv(ndiv)
@@ -669,12 +670,13 @@ mod tests {
     #[test]
     fn vid_duty_curve_matches_the_oem_vf_points() {
         // OEM curve: boot duty up to 172, measured 173 -> 68 and 179 -> 72,
-        // and the stock PMU SET target 768,750 uV -> duty 75 at 184.
+        // and the live 580.178.04 loaded 1380 point 781,250 uV -> duty 77 at 184
+        // (the idle P0 1380 rail is 775,000 uV, duty 76).
         assert_eq!(vid_duty_for_ndiv(160), 67);
         assert_eq!(vid_duty_for_ndiv(172), 67);
         assert_eq!(vid_duty_for_ndiv(173), 68);
         assert_eq!(vid_duty_for_ndiv(179), 72);
-        assert_eq!(vid_duty_for_ndiv(184), 75);
+        assert_eq!(vid_duty_for_ndiv(184), 77);
     }
 
     #[test]
@@ -778,7 +780,7 @@ mod tests {
         assert_eq!(
             boost_gv100_p0(&mut gpu, STOCK_GPC_NDIV, |_| {}),
             P0BoostStatus::VidBlocked {
-                wanted: 75,
+                wanted: 77,
                 got: 67
             }
         );
