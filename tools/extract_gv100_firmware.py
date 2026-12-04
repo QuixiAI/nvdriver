@@ -95,8 +95,7 @@ MINION_BUNDLES = (0x1143968,)
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
-    "gp10x": (0x1143150, 0x1143308, 0x1143768),
-    "gp104-devinit": (0x11432e0,),  # GP104 PMU boot loader pair (_nv052066rm).
+    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -187,7 +186,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-    parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
+    parser.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
                         default="gv100",
                         help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
     parser.add_argument("--out", type=Path,

@@ -170,12 +170,10 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     if (!p) return;
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
-#ifndef NV_RS_PCI_HOST_FIXTURE
     /* Record quiescence while this binding still owns the function. */
     if (p->devinit_dma_retained && !p->devinit_dma_drained &&
         !pci_dev_is_disconnected(p->pdev))
         WRITE_ONCE(p->devinit_dma_drained, nv_rs_pci_quiesce_dma_locked(p) == 0);
-#endif
     mutex_unlock(&p->access);
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
@@ -420,7 +418,6 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
     return error;
 }
 
-#ifndef NV_RS_PCI_HOST_FIXTURE
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
 {
     /* Called under the same GPU operation lock that serializes removal. */
@@ -428,14 +425,27 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
 }
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 {
-    if (!nv_rs_pci_is_removed(p))
+    int error = -EBUSY;
+
+    if (!READ_ONCE(p->removed))
         return -EBUSY;
-    /* Deferred cleanup cannot quiesce a function a new driver may own. */
     if (READ_ONCE(p->devinit_dma_drained) || pci_dev_is_disconnected(p->pdev))
         return 0;
-    return -EBUSY;
+
+    /* remove() can run under the device lock. Never wait for it here.
+     * Retry only on the unbound function, excluding probe and removal. */
+    if (device_trylock(&p->pdev->dev)) {
+        if (!p->pdev->driver) {
+            mutex_lock(&p->access);
+            error = nv_rs_pci_quiesce_dma_locked(p);
+            if (!error)
+                WRITE_ONCE(p->devinit_dma_drained, true);
+            mutex_unlock(&p->access);
+        }
+        device_unlock(&p->pdev->dev);
+    }
+    return error;
 }
-#endif
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)

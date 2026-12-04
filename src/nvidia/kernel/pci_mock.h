@@ -57,7 +57,11 @@ struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;};
+struct device {u64 mask,stream;bool locked;};
+static inline bool device_trylock(struct device *d)
+{ if (d->locked) return false; d->locked = true; return true; }
+static inline void device_unlock(struct device *d)
+{ assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};

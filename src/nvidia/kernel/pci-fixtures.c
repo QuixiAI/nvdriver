@@ -100,5 +100,21 @@ int main(void){
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
  nv_rs_pci_put(lease);CHECK(p.references==2&&p.region==1);nv_rs_pci_put(lease);clean(&p);CHECK(!p.master);CHECK(warnings==0);
+ /* Exercise the real remove and deferred-drain paths. */
+ p=initial();p.pcie=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);
+ p.pending_timeout=true;
+ nv_rs_pci_mark_removed(lease);
+ p.driver=NULL;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-ETIMEDOUT);
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-ETIMEDOUT);
+ p.pending_timeout=false;p.master=true;p.dev.locked=true;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-EBUSY&&p.master);
+ p.dev.locked=false;p.driver=&other;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-EBUSY&&p.master);
+ p.driver=NULL;
+ CHECK(!nv_rs_pci_drain_removed_dma(lease)&&!p.master);
+ nv_rs_pci_put(lease);clean(&p);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }
