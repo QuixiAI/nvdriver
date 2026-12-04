@@ -331,13 +331,15 @@ static unsigned int volt_wait_us = 0;
 module_param(volt_wait_us, uint, 0444);
 MODULE_PARM_DESC(volt_wait_us, "Override the per-wait interval (microseconds) for the in-INIT VOLT post (default: 0 = original ~0.1 s)");
 u32 nv_rs_volt_wait_us(void) { return volt_wait_us; }
-/* Voyager policy: opt in to the stock 184/1380 MHz P0 point without the PMU
- * VOLT unit. The P0 boost writes the calibrated stock VID-duty table itself,
- * so the 172/1290 MHz safety cap can be lifted for that one point. Values
- * above 184 are still capped; this is not an overclock hatch. Default 0. */
-static unsigned int voyager_stock_turbo = 0;
+/* Voyager policy: match the OEM P0 point, 184/1380 MHz, without the PMU VOLT
+ * unit. The P0 boost writes the OEM VID-duty curve itself (duty 75 at 184 =
+ * 768,750 uV), so the 172/1290 MHz safety cap is lifted for that one point.
+ * Values above 184 are still capped; this is not an overclock hatch and does
+ * not exceed the stock V/F table. Default 1: the card should see the OEM
+ * operating point, not a fork-specific derate. */
+static unsigned int voyager_stock_turbo = 1;
 module_param(voyager_stock_turbo, uint, 0444);
-MODULE_PARM_DESC(voyager_stock_turbo, "Voyager policy: 0 = cap GPC at 172/1290 MHz (safe default); 1 = allow the stock V/F point up to 184/1380 MHz through the P0 VID table, no PMU VOLT; >184 still capped");
+MODULE_PARM_DESC(voyager_stock_turbo, "Voyager policy: 1 = OEM P0 point up to 184/1380 MHz through the OEM P0 VID-duty curve (default); 0 = cap GPC at 172/1290 MHz; >184 still capped");
 u32 nv_rs_voyager_stock_turbo(void) { return READ_ONCE(voyager_stock_turbo); }
 /* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
  * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine

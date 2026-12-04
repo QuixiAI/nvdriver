@@ -68,29 +68,22 @@ pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
     (ndiv as u32) * 7_500
 }
 
-/// Calibrated GV100 VID0 PWM duty for a given GPC NDIV (period = 160).
+/// OEM GV100 VID0 PWM duty for a given GPC NDIV (period = 160).
 ///
-/// Reference points measured from live stock 580.178.04 V/F points:
-/// - `NDIV 173 (1297.5 MHz)` -> `duty 68 (0x44)`
-/// - `NDIV 179 (1342.5 MHz)` -> `duty 72 (0x48)`
+/// This is the stock 580.178.04 curve, anchored on the live V/F points
+/// `NDIV 173 -> 68`, `NDIV 179 -> 72` and on the stock PMU SET target
+/// `768,750 uV` at `NDIV 184` (issue #136, #259):
+/// - `NDIV <= 172` -> `67 (0x43)`, the VBIOS boot duty
+/// - `NDIV 184 (1380.0 MHz)` -> `75 (0x4b)` = `768,750 uV`
+/// - `NDIV 204 (1530.0 MHz)` -> `88 (0x58)`
 ///
-/// The fit below deliberately runs 3-4 duty steps above those points (higher
-/// duty = higher voltage), so the fork never sits below the stock V/F curve:
-/// - `NDIV 160 (1200.0 MHz)` -> `duty 62 (0x3e)`
-/// - `NDIV 184 (1380.0 MHz)` -> `duty 79 (0x4f)` (stock point ~76; +3 margin)
-/// - `NDIV 204 (1530.0 MHz)` -> `duty 92 (0x5c)`
+/// The previous fit ran 3 duty steps above this curve at 184 (`79`, ~787,500
+/// uV). That is a fork-only over-voltage and is exactly the kind of deviation
+/// from the OEM V/F table the card can see, so the OEM curve is the single
+/// source of truth here.
 #[inline]
 pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
-    if ndiv <= 160 {
-        return 62;
-    }
-    let delta = (ndiv as u32) - 160;
-    let duty = 62 + (delta * 2 + 1) / 3 + 1;
-    if duty > 96 {
-        96
-    } else {
-        duty
-    }
+    crate::gpu::pmu_volt::stock_vid_duty_for_ndiv(ndiv)
 }
 
 /// `NV_THERM_VID0_PWM_PRIV_LEVEL_MASK` (`0x20324`): bit 7 set means VID writes
@@ -674,6 +667,17 @@ mod tests {
     }
 
     #[test]
+    fn vid_duty_curve_matches_the_oem_vf_points() {
+        // OEM curve: boot duty up to 172, measured 173 -> 68 and 179 -> 72,
+        // and the stock PMU SET target 768,750 uV -> duty 75 at 184.
+        assert_eq!(vid_duty_for_ndiv(160), 67);
+        assert_eq!(vid_duty_for_ndiv(172), 67);
+        assert_eq!(vid_duty_for_ndiv(173), 68);
+        assert_eq!(vid_duty_for_ndiv(179), 72);
+        assert_eq!(vid_duty_for_ndiv(184), 75);
+    }
+
+    #[test]
     fn gv100_p0_boost_thermal_guard_and_restore() {
         let mut gpu = MockGv100::new(BOOT0_GV100);
         let st = boost_gv100_p0(&mut gpu, DEFAULT_P0_GPC_NDIV, |_| {});
@@ -774,7 +778,7 @@ mod tests {
         assert_eq!(
             boost_gv100_p0(&mut gpu, STOCK_GPC_NDIV, |_| {}),
             P0BoostStatus::VidBlocked {
-                wanted: 79,
+                wanted: 75,
                 got: 67
             }
         );
