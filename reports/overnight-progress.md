@@ -188,6 +188,8 @@ Done today:
   the constructed flag set by `_nv059116rm`.
 - Documented in `analysis/closed-driver-580/therm-clock-init.md`.
 - Posted as `7402907301` on `nvdriver/nvdriver#136`.
+- Backup `/v/backups/voyager-stack-20261204-0557`: 26 files,
+  1,668,339,480 bytes, **0 mismatches**; manifest `5c281a07`.
 
 ## Remaining
 

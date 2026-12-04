@@ -103,6 +103,8 @@ table `0x12`) fills `entry[8]`; `obj+0x7734` bit 0 is the constructed
 flag. This removes the "entry layout unknown" blocker for the first
 THERM class. Posted as
 [`#issuecomment-7402907301`](https://github.com/nvdriver/nvdriver/issues/136#issuecomment-7402907301).
+Snapshot `/v/backups/voyager-stack-20261204-0557` verified: 26 files,
+**1,668,339,480 bytes, 0 SHA256 mismatches**; manifest `5c281a07`.
 
 ## How close to a full driver (context)
 
