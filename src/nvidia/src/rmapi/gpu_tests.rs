@@ -8446,12 +8446,37 @@ fn gp100_gpc_clock_and_vpstates_are_na_other_chips_unchanged() {
     assert_eq!(p100.control(0x2080_a0a4, &mut vp), status::NOT_SUPPORTED.0);
     let mut vpc = std::vec![0u8; 34720];
     assert_eq!(p100.control(0x2080_a0a6, &mut vpc), status::NOT_SUPPORTED.0);
-    let mut virt = std::vec![0u8; 532];
-    virt[0..4].copy_from_slice(&0x200u32.to_le_bytes());
-    assert_eq!(
-        p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt),
-        status::NOT_SUPPORTED.0
-    );
+    // PERF_GET_VIRTUAL_PSTATE_INFO must succeed (libcuda init); it answers the P100 rated
+    // GPC clocks and the live memory clock.
+    let virt_query = |vp: u32| {
+        let mut virt = std::vec![0u8; 532];
+        virt[0..4].copy_from_slice(&vp.to_le_bytes());
+        virt[16..20].copy_from_slice(&2u32.to_le_bytes());
+        virt[20..24].copy_from_slice(&0x1u32.to_le_bytes());
+        virt[36..40].copy_from_slice(&0x10u32.to_le_bytes());
+        virt
+    };
+    for (vp, gpc) in [
+        (0x1_0000, 1_328_000),
+        (0x400, 1_328_000),
+        (0x800, 1_189_500),
+        (0x200, 1_189_500),
+    ] {
+        let mut virt = virt_query(vp);
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt), 0);
+        assert_eq!(word(&virt, 12), 1, "P0");
+        assert_eq!(
+            (word(&virt, 28), word(&virt, 44)),
+            (gpc, 715_500),
+            "vp {vp:#x}"
+        );
+    }
+    // Before the first PLL read the memory clock is 0, not the 715.5 MHz default.
+    p100.facts().live_mclk_khz = 0;
+    let mut virt = virt_query(0x1_0000);
+    assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt), 0);
+    assert_eq!((word(&virt, 28), word(&virt, 44)), (1_328_000, 0));
+    p100.facts().live_mclk_khz = 715_500;
     // A measured GP100 GPC clock would be reported.
     p100.facts().live_gpc_khz = 1_189_500;
     let mut gpc = one_domain(0x1);
@@ -8474,4 +8499,20 @@ fn gp100_gpc_clock_and_vpstates_are_na_other_chips_unchanged() {
             0
         );
     }
+}
+
+#[test]
+fn gp100_clock_samples_are_na_gv100_keeps_invalid_state() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut params = std::vec![0u8; 4808];
+    assert_eq!(
+        p100.control(0x2080_9040, &mut params),
+        status::NOT_SUPPORTED.0
+    );
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut params = std::vec![0u8; 4808];
+    assert_eq!(
+        v100.control(0x2080_9040, &mut params),
+        status::INVALID_STATE.0
+    );
 }
