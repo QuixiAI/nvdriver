@@ -913,6 +913,15 @@ impl Engine for NoEngine {
     ) -> Result<usize, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64) -> NvStatus {
+        status::OK
+    }
+    fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
+        status::OK
+    }
+    fn unmap_default_vram_checked(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+        status::OK
+    }
 }
 
 /// The page directory the owner of an externally owned address space registered

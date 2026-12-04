@@ -86,7 +86,7 @@ impl GspFwRelease {
 /// patch releases it is defined for (`620.70.06`, `620.73.04`, `620.85.02`).
 pub const fn releases_for_abi(abi: GspAbiVersion) -> &'static [GspFwRelease] {
     match abi {
-        GspAbiVersion::R580 => &[GspFwRelease::V580_178_04],
+        GspAbiVersion::R580 => &[GspFwRelease::V580_178_04, GspFwRelease::V580_196_07],
         GspAbiVersion::R620 => &[
             GspFwRelease::V620_70_06,
             GspFwRelease::V620_73_04,
@@ -109,7 +109,11 @@ pub fn releases_for_abi_with_hint(
                 Some(GspFwRelease::V580_178_04),
                 None,
             ],
-            _ => [Some(GspFwRelease::V580_178_04), None, None],
+            _ => [
+                Some(GspFwRelease::V580_178_04),
+                Some(GspFwRelease::V580_196_07),
+                None,
+            ],
         },
         GspAbiVersion::R620 => match GspFwRelease::from_version_bytes(preferred_version) {
             Some(GspFwRelease::V620_85_02) => [
@@ -134,7 +138,7 @@ pub fn releases_for_abi_with_hint(
 /// The `.fwversion` strings a container of `abi` may carry.
 pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
     match abi {
-        GspAbiVersion::R580 => &[EXPECTED_FW_VERSION],
+        GspAbiVersion::R580 => &[EXPECTED_FW_VERSION, EXPECTED_FW_VERSION_580_196],
         GspAbiVersion::R620 => &[
             EXPECTED_FW_VERSION_620,
             EXPECTED_FW_VERSION_620_73,
@@ -826,7 +830,7 @@ mod tests {
         );
         assert_eq!(
             releases_for_abi(GspAbiVersion::R580),
-            &[GspFwRelease::V580_178_04]
+            &[GspFwRelease::V580_178_04, GspFwRelease::V580_196_07]
         );
         assert_eq!(
             GspFwRelease::V620_73_04.fw_version(),
@@ -866,7 +870,10 @@ mod tests {
             Some("nvidia/620.70.06/gsp_ga10x.bin")
         );
         assert!(accepted_fw_versions(GspAbiVersion::R620).contains(&EXPECTED_FW_VERSION_620_73));
-        assert_eq!(accepted_fw_versions(GspAbiVersion::R580), &["580.178.04"]);
+        assert_eq!(
+            accepted_fw_versions(GspAbiVersion::R580),
+            &["580.178.04", "580.196.07"]
+        );
     }
 
     #[test]
@@ -949,7 +956,11 @@ mod tests {
         );
         assert_eq!(
             releases_for_abi_with_hint(GspAbiVersion::R580, b"620.73.04"),
-            [Some(GspFwRelease::V580_178_04), None, None]
+            [
+                Some(GspFwRelease::V580_178_04),
+                Some(GspFwRelease::V580_196_07),
+                None,
+            ]
         );
     }
 }
