@@ -351,3 +351,54 @@ fn several_type_2_devices_are_refused() {
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_device_status_shape(&vb), None);
 }
+
+/// `Vbios::remap`: slots at or below the legacy image length are used as-is; a slot
+/// above it is an offset into the expanded image and gets `expansion` added.
+#[test]
+fn p_slots_above_the_legacy_image_use_the_expansion() {
+    let mut rom = vec![0u8; 0x400];
+    rom[..7].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0]);
+    rom[7] = 1; // version
+    rom[8] = 12; // header size
+    rom[9] = 6; // token size
+    rom[10] = 1; // one token
+    rom[12] = 0x50; // 'P'
+    rom[13] = 2;
+    rom[14..16].copy_from_slice(&0xa0u16.to_le_bytes());
+    rom[16..18].copy_from_slice(&0x80u16.to_le_bytes());
+    let p = 0x80usize;
+    rom[p + 0x48..p + 0x4c].copy_from_slice(&0x150u32.to_le_bytes());
+    rom[p + 0x4c..p + 0x50].copy_from_slice(&0x100u32.to_le_bytes());
+    let vb = Vbios::new(&rom, 0, 0x100, 0x200).expect("P token");
+    assert_eq!(vb.therm_table(), Some(0x350));
+    assert_eq!(vb.table(0x4c), Some(0x100));
+    assert_eq!(vb.table(0xa0), None);
+}
+
+/// Real 88.00.48.00.02 image: the class-0x25 constructors read VBIOS table `0x12`
+/// (BIT 'P' slot `0x48`) through `dev->0x198`. With the descriptor-expanded image
+/// (`base=0xe400`, `expansion=0x11800`) it is the 32 x 5-byte thermal table at
+/// `0x330f4`, tag `0x10`, header 9, entry 5, count 32.
+#[test]
+fn real_rom_table_0x12_is_the_32_entry_thermal_table_when_present() {
+    let Ok(path) = std::env::var("NV_RS_VBIOS_ROM") else {
+        return;
+    };
+    let rom = std::fs::read(path).expect("rom");
+    let bit = (0..rom.len() - 4)
+        .find(|&i| &rom[i..i + 4] == b"BIT\0")
+        .expect("BIT") as u32
+        - 2;
+    let parsed =
+        crate::gpu::rom_descriptors::parse_owned_gv100::<64>(&rom).expect("owned descriptors");
+    let (expansion, base) = crate::gpu::gr_level::vbios_expansion(
+        parsed
+            .entries()
+            .iter()
+            .map(|e| (e.relative_offset, e.bytes, e.code_type)),
+    );
+    let vb = Vbios::new(&rom, bit, base, expansion).expect("P token");
+    let at = vb.therm_table().expect("table 0x12");
+    assert_eq!(at, 0x330f4);
+    assert_eq!(&rom[at..at + 4], &[0x10, 0x09, 0x05, 0x20]);
+}

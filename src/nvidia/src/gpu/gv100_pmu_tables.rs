@@ -74,6 +74,11 @@ pub const GROUPS: [Group; 9] = [
     },
 ];
 
+/// BIT 'P' slot (byte offset) that carries VBIOS table `0x12`: the 32-entry
+/// thermal table the class-0x25 THERM client reads (`0x330f4` on
+/// 88.00.48.00.02: tag `0x10`, header 9, entry 5, count 32).
+pub const THERM_TABLE_SLOT: usize = 0x48;
+
 /// A VBIOS image with its BIT 'P' (v2) data located.
 #[derive(Clone, Copy)]
 pub struct Vbios<'a> {
@@ -147,6 +152,11 @@ impl<'a> Vbios<'a> {
             return None;
         }
         self.remap(self.u32(self.p + slot)?)
+    }
+    /// Offset of VBIOS table `0x12` (BIT 'P' slot `0x48`), the class-0x25 THERM
+    /// client's 32 x 5-byte table. `0x330f4` on the 88.00.48.00.02 image.
+    pub fn therm_table(&self) -> Option<usize> {
+        self.table(THERM_TABLE_SLOT)
     }
     fn dcb_i2c_devices(&self) -> Option<usize> {
         let dcb = usize::from(self.u16(0x36)?);
