@@ -31,13 +31,18 @@ class. Primary = first `_nv017931rm` call [I].
 
 | class | primary surface | size | slots | constructor |
 |---|---|---|---|---|
-| `0x25` | `0x3c8c0` | `0x220` | `0x10` | `_nv059442rm` |
+| `0x25` | `0x3c8c0` | `0x220` | `0x20`* | `_nv059442rm` |
 | `0x22` | `0x3c4b0` | `0x410` | `0x20` | `_nv059036rm` |
 | `0x23` | `0x394b0` | `0x3000` | `0x30` | `_nv058901rm` |
 | `0x24` | `0x3cae0` | `0x1250` | `0x90` | `_nv059151rm` |
 
 Copy-outs: `0x41d20/0x410/0x20`, `0x43850/0x210/0x10`,
 `0x3dd30/0x3ff0/0x40`, `0x42130/0x1720/0xb0`.
+
+\* Stored slot count for class `0x25` is `0x20`; the constructor passes
+`0x10` and `_nv017931rm` raises it to its `0x20` argument (see the
+entry-geometry section below). The other rows record the constructor
+argument.
 
 The trace's four THERM classes are exactly `0x25,0x22,0x23,0x24`, so
 unit `0x14` = THERM is confirmed [T+O]. The primary surfaces are the
@@ -139,27 +144,54 @@ diagnostic run on the raw ROM resolved most slots to the sentinels
 the THERM/CLK entries needs that captured image or the stock request
 bytes, not this file.
 
-## THERM class-0x25 source (breadcrumb)
+## Class-0x25 object and entry geometry (2026-12-04)
 
-`_nv059442rm` reads a **0x60-byte policy record** (object table id
-`0x12`; `_nv059439rm` -> `_nv018074rm`/`_nv058931rm`), stores a value at
-`obj+0x7730`, and registers the 0x20-slot / 0x20-stride group at
-`0x3c8c0` (`0x220` bytes). The 0x20-byte group entry is filled by the
-generic `_nv017931rm` writer from that policy object.
+`_nv059442rm` (`0xa66f10`) is the class-0x25 constructor. It reads
+VBIOS table `0x12` through `dev->0x198` and stores the u32 at
+`obj+0x7730` when nonzero; sets `obj+0xa0 = 0x14` (THERM unit) and
+`obj+0xa3 = 0`; writes the class byte `0x25` at `container_of(obj)+3`;
+and installs six callbacks. It registers two descriptors with
+`_nv017931rm`:
 
-The object itself is built locally by `_nv059116rm`: a 0x60-byte record
-with `type = 2` at `+0` and `+0x58 = 0`, passed to `_nv059439rm`.
-`_nv018074rm` then sets `obj[0]=type`, `obj[2..4]=0xffff`,
-`obj[4]=(1<<type)|src[4]`, zeroes `+8/+0x10/+0x18`, and `_nv058931rm`
-copies `src[0x58]` to `obj[0x58]`. So the class-0x25 group's object
-type is **2**, not 0x25.
+| group | descriptor | size | slots | surface | entry |
+|---|---|---|---|---|---|
+| primary | `obj+0xa8` | `0x220` | `0x20` | `0x3c8c0` | `0x10` |
+| copy-out | `obj+0xc0` | `0x410` | `0x20` | `0x41d20` | `0x20` |
 
-`_nv059442rm` registers only the primary (`0x3c8c0`, `0x220`, `0x20`
-stride) and the copy-out (`0x41d20`, `0x410`); it writes **no entry
-payload** at registration. The flush (`_nv012207rm`) serializes the
-0x60-byte object into the 0x20-byte entry. The object's class-specific
-fields (the table-`0x12` value at `obj+0x7730` and `obj+0x58`) are the
-next decode for a full builder.
+The call arguments are `(dev, obj, desc, 0x20, 0x10, 0x220, 0,
+0x3c8c0)` and `(dev, obj, desc, 0x10, 0x20, 0x410, 0, 0x41d20)`.
+`_nv017931rm` (`0x942860`) writes only the 0x10-byte descriptor:
+`[+0]=0`, `[+2]=max(arg4, arg5)`, `[+4]=surface`, `[+8]=size`, and
+`obj+0xa2 = arg6`. It writes **no per-slot entries**. The stored slot
+count is `0x20` for both groups; the constructor's `0x10` is the lower
+argument.
+
+The six callbacks give the entry geometry byte-exactly:
+
+| offset | callback | role |
+|---|---|---|
+| `+0x8` | `_nv016250rm` | primary filler: `entry[8] = obj[0x7730]` after `_nv017920rm` |
+| `+0x58` | `_nv016251rm` | u16 table: `obj + 0xc + 2*i`, max `i = 0x1f` |
+| `+0x68` | `_nv016246rm` | source records: `obj + 8 + 0x18*i` |
+| `+0xf0` | `_nv016243rm` | copy-out filler: `entry[0xc] = obj[0x7730]`, `entry[0x10] = obj[0x7734]`; gated on `dev->0x2120` and byte `+0x97b` |
+| `+0x118` | `_nv016244rm` | primary pointer map: `base + 0x20 + i*0x10` |
+| `+0x120` | `_nv016245rm` | copy-out pointer map: `base + 0x10 + i*0x20` |
+
+So the primary group is a `0x20`-byte header plus `0x20` entries of
+`0x10` bytes (`0x220` total); the copy-out is a `0x10`-byte header plus
+`0x20` entries of `0x20` bytes (`0x410` total). Both sums match the
+registered sizes exactly.
+
+The class-0x25 object's source is a **0x60-byte record** built by
+`_nv059116rm` (`0xa8d020`) with `[0] = 2` and `[0x58] = 0`, passed to
+`_nv059439rm`; on success the driver sets bit 0 of `obj+0x7734`.
+`_nv012207rm` (`0x941c80`) builds only the 0x14-byte group header from
+`obj+0xa0` (unit), `obj+0xa2` (request byte) and the class byte at
+`object+3`; neither it nor the constructor copies the 0x60-byte record
+into entries.
+
+Still open: the remaining primary-entry fields (`+0..+7`, `+0xc`) and
+the `0x18`-byte source records; those are the next decode.
 
 ## Missing payloads
 
