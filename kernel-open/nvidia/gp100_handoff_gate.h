@@ -8,7 +8,7 @@ static inline bool nv_rs_gp100_completed_checkpoint_gate(u32 error, u32 state,
         bool consumed, u32 phase, u32 post, u32 cstatus, u32 memory_ready)
 {
     return error == 0 && state == 5 && consumed && phase == 9 &&
-           post != (u32)-1 && (post >> 16) != 0xbadf && (post & 2) != 0 &&
+           post != (u32)-1 && (post >> 20) != 0xbad && (post & 2) != 0 &&
            cstatus == 0x209 && memory_ready == 0;
 }
 
