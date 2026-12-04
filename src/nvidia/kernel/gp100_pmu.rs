@@ -25,7 +25,7 @@
 //! at 1037000 kHz and back, all at the read-back voltages. The guard window is one step above
 //! the voltage at arm (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03ce (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d1 (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -35,8 +35,8 @@ use nv_rs_core::gpu::{
     gp100_guard::{self, Breach, Window},
     gp100_halt,
     gp100_ladder::{
-        self as ladder, AfterStage2, HoldEnd, HoldSamples, Left, Outcome, Perf, Plan, PlanTop,
-        Rung,
+        self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Left, Outcome,
+        Perf, Plan, PlanTop, Rung,
     },
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_replay,
@@ -75,6 +75,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_perf() -> u32;
     fn nv_rs_gp100_pmu_plan_top() -> u32;
     fn nv_rs_gp100_pmu_sample() -> u32;
+    fn nv_rs_gp100_pmu_ctrl() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
@@ -436,6 +437,23 @@ pub(crate) mod note {
     /// (kHz), the held clock (kHz), rail 0 and rail 1 as the firmware senses them (µV; 0: not
     /// read).
     pub const SAMPLE_LOW: u32 = 0x4c47_03ce;
+    /// Controllers-on test mode (`gp100_pmu_ctrl`), right after `HOLD` when asked for, 6
+    /// values: the parameter, 0 when the controllers were switched on (otherwise a
+    /// `gp100_ladder::CtrlRefused` code, and nothing is sent), the status of stock's #134 (a2
+    /// x4) and #136 (a2 x0) (u32::MAX: not sent), the guard window's PWM duty cap and GPIO-VID
+    /// code floor. When #134 or #136 failed, `CTRL_OFF` follows (switched off again at once).
+    pub const CTRL_ON: u32 = 0x4c47_03cf;
+    /// The controllers switched off (before the way down, or at once after a failed start), 8
+    /// values: the status of stock's #128 (a0 x4) and #166 (a0 x0) (u32::MAX: not sent), 1 if
+    /// both regulators were back at the held targets within `CTRL_SETTLE_MS`, the ms waited,
+    /// the regulators read by the host at the end (rail 0, rail 1; µV), the held targets (µV).
+    /// Not back: the way down still goes (clocks first, then the voltage request, which sets
+    /// rung 0's targets whatever the regulators were left at).
+    pub const CTRL_OFF: u32 = 0x4c47_03d0;
+    /// Controllers on, a regulator below its held target on two reads in a row (the hold tick,
+    /// at least once a second): the regulator, the second read (µV), the target (µV), ms into
+    /// the hold. A trip follows (the PMU stopped, both regulators back to the boot voltages).
+    pub const CTRL_LOW: u32 = 0x4c47_03d1;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -816,6 +834,20 @@ fn read_rails(guard: &mut LockedGpuRegisters, window: &Window) -> Result<Reading
     Ok(now)
 }
 
+/// Both regulators as the host reads them, µV: rail 0 from the seven GPIO VID lines (0: not
+/// driven), rail 1 from the PWM.
+fn host_rails(guard: &mut LockedGpuRegisters) -> Result<[u32; point::RAILS], i32> {
+    let pwm = read_pwm(guard)?;
+    let mut lines = [0u32; 7];
+    for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
+        *line = guard.read(register)?;
+    }
+    Ok([
+        gp100_guard::vid_code(&lines).map_or(0, gp100_guard::vid_microvolts),
+        gp100_guard::pwm_microvolts(pwm.duty1(), pwm.0[2]),
+    ])
+}
+
 fn read_pwm(guard: &mut LockedGpuRegisters) -> Result<Pwm, i32> {
     let mut words = [0; 4];
     for (word, register) in words.iter_mut().zip(PWM) {
@@ -891,6 +923,11 @@ pub(crate) struct Rtos {
     sample_parameter: u32,
     samples: HoldSamples,
     samples_noted: bool,
+    /// `gp100_pmu_ctrl` as given, as read (None: refused), and true while the controllers are
+    /// on.
+    ctrl_parameter: u32,
+    ctrl: Option<Ctrl>,
+    ctrl_on: bool,
 }
 
 /// `Rtos::rung` before the ladder.
@@ -938,11 +975,16 @@ impl RtosStorage {
             }
             _ => None,
         };
-        let outer_uv = if known {
-            ladder::outer_limit_uv(domain, bus, dev, func).unwrap_or(0)
-        } else {
-            0
+        let ctrl_parameter = unsafe { nv_rs_gp100_pmu_ctrl() };
+        let ctrl = Ctrl::from_parameter(ctrl_parameter);
+        let card_outer = known.then(|| ladder::outer_limit_uv(domain, bus, dev, func)).flatten();
+        // Controllers-on mode: the guard's outer limit is NVIDIA's maximum under load (850 mV);
+        // the plan keeps the card's own (`Plan::outer_uv`), so its targets are unchanged.
+        let outer = match (ctrl, plan) {
+            (Some(Ctrl::On), Some(_)) => ladder::ctrl_outer_uv(card_outer),
+            _ => card_outer,
         };
+        let outer_uv = outer.unwrap_or(0);
         let hold_parameter = unsafe { nv_rs_gp100_pmu_hold_s() };
         let hold_limit_s = perf.map_or(ladder::hold_limit_s(hold_parameter), |perf| {
             perf.hold_limit_s(hold_parameter)
@@ -997,6 +1039,9 @@ impl RtosStorage {
             (&raw mut (*rtos).sample_parameter).write(nv_rs_gp100_pmu_sample());
             (&raw mut (*rtos).samples).write(HoldSamples::default());
             (&raw mut (*rtos).samples_noted).write(false);
+            (&raw mut (*rtos).ctrl_parameter).write(ctrl_parameter);
+            (&raw mut (*rtos).ctrl).write(ctrl);
+            (&raw mut (*rtos).ctrl_on).write(false);
         }
         Ok(Self(storage))
     }
@@ -1045,13 +1090,19 @@ impl Rtos {
                 code.map_or(0, gp100_guard::vid_microvolts),
                 gp100_guard::pwm_microvolts(snapshot.duty1(), period),
             ];
-            (self.cap, floor) = ladder::plan_window(
-                &plan,
-                boot_uv,
-                period,
-                self.pwm_cap_parameter,
-                self.vid_floor_parameter,
-            );
+            (self.cap, floor) = if self.ctrl == Some(Ctrl::On) {
+                // Controllers-on mode: NVIDIA's maximum under load on both regulators.
+                let (pwm, vid) = (self.pwm_cap_parameter, self.vid_floor_parameter);
+                ladder::ctrl_window(period, pwm, vid)
+            } else {
+                ladder::plan_window(
+                    &plan,
+                    boot_uv,
+                    period,
+                    self.pwm_cap_parameter,
+                    self.vid_floor_parameter,
+                )
+            };
         }
         if self.outer_uv != 0 {
             // Every mode: never past NVIDIA's own regulator maximum on this card.
@@ -2719,6 +2770,7 @@ impl Rtos {
             self.hold_ns = LinuxClock.monotonic_ns();
             note(pci, note::HOLD, self.rung);
             note(pci, note::HOLD, self.hold_limit_s);
+            self.ctrl_start(aperture, transport, buffer)?;
             return Ok(true);
         }
         if let Some(rung) = from {
@@ -3108,6 +3160,10 @@ impl Rtos {
         } else if elapsed_ms(self.hold_ns) / 1000 >= self.hold_limit_s {
             self.release(aperture, HoldEnd::TimeLimit);
         } else {
+            if self.ctrl_on && self.ctrl_low(aperture.guard) {
+                self.end_tripped();
+                return;
+            }
             self.hold_sample(aperture);
             if self.tripped() {
                 self.end_tripped();
@@ -3115,10 +3171,153 @@ impl Rtos {
         }
     }
 
+    /// Controllers on: both regulators as the host reads them, each against the held target
+    /// (`gp100_ladder::below_held`). A regulator below its target on two reads in a row is
+    /// outside the mode's window: `CTRL_LOW`, then the trip (PMU stopped, boot voltages back).
+    /// True when it tripped.
+    #[inline(never)]
+    fn ctrl_low(&mut self, guard: &mut LockedGpuRegisters) -> bool {
+        let Some(held) = self.held_point() else {
+            return false;
+        };
+        let want = held.rails.map(|rail| rail.target_uv);
+        // Two reads: a GPIO-VID code read between two line writes is not a level.
+        let first = host_rails(guard).ok().and_then(|uv| ladder::below_held(uv, want));
+        let Some(rail) = first else {
+            return false;
+        };
+        let Ok(now) = host_rails(guard) else {
+            return false;
+        };
+        if ladder::below_held(now, want).is_none() {
+            return false;
+        }
+        for value in [rail as u32, now[rail], want[rail], elapsed_ms(self.hold_ns)] {
+            note(self.pci, note::CTRL_LOW, value);
+        }
+        let Ok(readings) = read_rails(guard, &self.window) else {
+            return false;
+        };
+        let breach = gp100_guard::Breach {
+            index: if rail == 0 { gp100_guard::VID_FIRST } else { gp100_guard::PWM_DUTY_INDEX },
+            code: gp100_guard::code::BELOW_HELD,
+        };
+        let _ = self.trip(guard, 17, breach, &readings);
+        self.ctrl_on = false;
+        true
+    }
+
+    /// Controllers-on mode, right after the hold starts (`HOLD`): when `gp100_ladder::
+    /// ctrl_allowed`, stock's #134 (a2 x4) then #136 (a2 x0), in stock's order. Either one not
+    /// answering 0 switches them off again at once (`ctrl_stop`). Nothing else is sent; the
+    /// firmware then steps the regulators by itself, one 6.25 mV step per 100 ms period while
+    /// the slowest GPC is below its clock, within its own limits and the guard's window.
+    #[inline(never)]
+    fn ctrl_start(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<(), i32> {
+        let allowed = ladder::ctrl_allowed(self.ctrl, self.plan.as_ref(), self.rung as usize);
+        let allowed = match allowed {
+            Ok(true) if !transport.is_ready() || transport.has_failed() => {
+                Err(CtrlRefused::Transport)
+            }
+            other => other,
+        };
+        if allowed == Ok(false) {
+            return Ok(());
+        }
+        let mut status = [u32::MAX; 2];
+        if allowed.is_ok() {
+            let mut summary = Summary::default();
+            let loads = [point::ControllerLoad::ResumeHold, point::ControllerLoad::Start];
+            for (slot, load) in loads.into_iter().enumerate() {
+                let bytes = point::controller_load(load, buffer).unwrap_or(0);
+                let request = &mut buffer[..bytes];
+                let stock = load.fields().2;
+                status[slot] =
+                    self.point_send(aperture, transport, request, stock, true, &mut summary)?;
+                if status[slot] != 0 {
+                    break;
+                }
+            }
+        }
+        let refused = allowed.err().map_or(0, |refused| refused as u32);
+        let (cap, floor) = (self.window.pwm_cap(), self.window.vid_floor());
+        for value in [self.ctrl_parameter, refused, status[0], status[1], cap, floor] {
+            note(self.pci, note::CTRL_ON, value);
+        }
+        if status == [0, 0] {
+            self.ctrl_on = true;
+        } else if status[0] != u32::MAX {
+            // #134 went out: switch off again as at the end.
+            self.ctrl_on = true;
+            self.ctrl_stop(aperture, transport, buffer)?;
+        }
+        Ok(())
+    }
+
+    /// Controllers off before the way down (or after a failed start): stock's #128 (a0 x4, the
+    /// request stock sends before every change) then #166 (a0 x0, stock's last), then up to
+    /// `CTRL_SETTLE_MS` for both regulators to read the held targets (`CTRL_OFF`). The caller
+    /// goes on in every case: not back is noted and the way down sets rung 0's targets.
+    #[inline(never)]
+    fn ctrl_stop(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<(), i32> {
+        if !self.ctrl_on {
+            return Ok(());
+        }
+        self.ctrl_on = false;
+        let mut status = [u32::MAX; 2];
+        let mut summary = Summary::default();
+        let loads = [point::ControllerLoad::HoldOn, point::ControllerLoad::Stop];
+        for (slot, load) in loads.into_iter().enumerate() {
+            if !transport.is_ready() || transport.has_failed() {
+                break;
+            }
+            let bytes = point::controller_load(load, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            let stock = load.fields().2;
+            status[slot] =
+                self.point_send(aperture, transport, request, stock, true, &mut summary)?;
+        }
+        let want = self.held_point().map_or([0; point::RAILS], |held| {
+            held.rails.map(|rail| rail.target_uv)
+        });
+        let started = LinuxClock.monotonic_ns();
+        let mut now = [0u32; point::RAILS];
+        let settled = loop {
+            if let Ok(rails) = host_rails(aperture.guard) {
+                now = rails;
+                if rails == want {
+                    break true;
+                }
+            }
+            if elapsed_ms(started) >= ladder::CTRL_SETTLE_MS {
+                break false;
+            }
+            self.dwell(aperture, ladder::CTRL_SETTLE_GAP_MS)?;
+        };
+        let waited = elapsed_ms(started);
+        let head = [status[0], status[1], u32::from(settled), waited];
+        for value in head.into_iter().chain(now).chain(want) {
+            note(self.pci, note::CTRL_OFF, value);
+        }
+        Ok(())
+    }
+
     /// The guard latched during the hold: the PMU is stopped and the regulators are at the
     /// boot voltages, so nothing is sent (no way down).
     fn end_tripped(&mut self) {
         self.holding = false;
+        // The PMU is stopped, so the controllers are too.
+        self.ctrl_on = false;
         self.note_samples();
         let rung = self.rung as usize;
         if !self.transport.is_null() {
@@ -3213,22 +3412,12 @@ impl Rtos {
             self.samples.firmware[rail].feed(*value);
         }
         if complete {
-            let mut lines = [0u32; 7];
-            let mut read = read_pwm(aperture.guard).ok();
-            for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
-                match aperture.guard.read(register) {
-                    Ok(value) => *line = value,
-                    Err(_) => read = None,
+            match host_rails(aperture.guard) {
+                Ok(host) => {
+                    self.samples.host[0].feed(host[0]);
+                    self.samples.host[1].feed(host[1]);
                 }
-            }
-            match read {
-                Some(pwm) => {
-                    let vid = gp100_guard::vid_code(&lines).map_or(0, gp100_guard::vid_microvolts);
-                    self.samples.host[0].feed(vid);
-                    let duty = pwm.duty1();
-                    self.samples.host[1].feed(gp100_guard::pwm_microvolts(duty, pwm.0[2]));
-                }
-                None => complete = false,
+                Err(_) => complete = false,
             }
         }
         if low {
@@ -3311,7 +3500,11 @@ impl Rtos {
             None => rungs.get(held).map(|rung| rung.point_with(margin_uv)),
         }
         .unwrap_or_default();
-        let walked = self.descend(aperture, transport, buffer, rungs, held, at);
+        // Controllers-on mode: off first, so the firmware does not chase the way down.
+        let walked = match self.ctrl_stop(aperture, transport, buffer) {
+            Ok(()) => self.descend(aperture, transport, buffer, rungs, held, at),
+            Err(error) => Err(error),
+        };
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         transport.shut_down();
         match walked {

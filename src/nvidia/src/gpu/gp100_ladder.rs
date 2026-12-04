@@ -775,6 +775,94 @@ pub const LADDER_09: [Rung; 47] = [
     rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [831_250, 831_250], [831_250, 831_250], 6),
 ];
 
+/// Controllers-on test mode (`gp100_pmu_ctrl`): the highest voltage on either regulator of
+/// either card, µV. NVIDIA's own maximum under load: both regulators of both cards climbed to
+/// 850 mV and stayed there during llama-bench under NVIDIA's driver (09 18.1 s, 0a 11.6 s of
+/// 46 s). PWM duty 88 of 160, GPIO-VID code 56.
+pub const CTRL_MAX_UV: u32 = 850_000;
+/// The longest wait, after the controllers are switched off, for both regulators to be back at
+/// the held targets, ms (10 controller periods of 100 ms).
+pub const CTRL_SETTLE_MS: u32 = 1000;
+/// The gap between two reads of the regulators during that wait, ms.
+pub const CTRL_SETTLE_GAP_MS: u32 = 50;
+
+/// `gp100_pmu_ctrl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ctrl {
+    /// 0: the controllers stay off (as tested).
+    Off,
+    /// 1: switched on once the plan holds its top stage, off again before the way down.
+    On,
+}
+
+impl Ctrl {
+    /// None for any other value (refused: the controllers stay off).
+    pub const fn from_parameter(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Off),
+            1 => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+/// Why the controllers were not switched on (`CTRL_ON`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtrlRefused {
+    /// No plan (`gp100_pmu_perf` 0, a refused value, or a card without one).
+    NoPlan = 1,
+    /// The plan holds a stage below its top (the fallback to stage 1).
+    NotTop = 2,
+    /// `gp100_pmu_ctrl` is not 0 or 1.
+    Parameter = 3,
+    /// The firmware's transport is not ready.
+    Transport = 4,
+}
+
+/// Whether the controllers may be switched on: `ctrl` asks for them, there is a plan, and the
+/// card holds the plan's top (`Plan::aim`). Ok(false): not asked for.
+pub fn ctrl_allowed(
+    ctrl: Option<Ctrl>,
+    plan: Option<&Plan>,
+    held: usize,
+) -> Result<bool, CtrlRefused> {
+    match (ctrl, plan) {
+        (None, _) => Err(CtrlRefused::Parameter),
+        (Some(Ctrl::Off), _) => Ok(false),
+        (Some(Ctrl::On), None) => Err(CtrlRefused::NoPlan),
+        (Some(Ctrl::On), Some(plan)) if held != plan.aim() => Err(CtrlRefused::NotTop),
+        (Some(Ctrl::On), Some(_)) => Ok(true),
+    }
+}
+
+/// The outer limit in controllers-on mode: `CTRL_MAX_UV` on a card that has an outer limit at
+/// all (0a and 09), none otherwise. Only the guard window uses it; the plan's targets keep the
+/// card's own outer limit (`Plan::outer_uv`, 0a 800 mV), so what the plan sends is unchanged.
+pub fn ctrl_outer_uv(card_outer_uv: Option<u32>) -> Option<u32> {
+    card_outer_uv.map(|_| CTRL_MAX_UV)
+}
+
+/// The guard window in controllers-on mode: (PWM duty cap, GPIO-VID code floor) at
+/// `CTRL_MAX_UV` on both regulators, tightened (never loosened) by `gp100_pmu_pwm_cap` and
+/// `gp100_pmu_vid_floor` (0: not given).
+pub fn ctrl_window(period: u32, pwm_parameter: u32, vid_parameter: u32) -> (u32, u32) {
+    let (duty, code) = outer_bounds(CTRL_MAX_UV, period);
+    within_outer(
+        duty,
+        code,
+        CTRL_MAX_UV,
+        period,
+        pwm_parameter,
+        vid_parameter,
+    )
+}
+
+/// The first regulator (0 GPIO-VID, 1 PWM) below its held target, if any: in controllers-on
+/// mode the floor sent is the target, so the firmware may add voltage but not remove it.
+pub fn below_held(host_uv: [u32; RAILS], target_uv: [u32; RAILS]) -> Option<usize> {
+    (0..RAILS).find(|&rail| host_uv[rail] < target_uv[rail])
+}
+
 /// Hold sampling (`gp100_pmu_sample`): ms between two samples of the held clock and both rails.
 pub const SAMPLE_PERIOD_MS: u32 = 2000;
 
@@ -1464,5 +1552,75 @@ mod tests {
         s.stopped = true;
         assert!(!s.due(100_000));
         assert_eq!(Spread::default().values(), [0; 4]);
+    }
+
+    #[test]
+    fn controllers_on_limits() {
+        use crate::gpu::gp100_guard::{pwm_microvolts, vid_microvolts};
+        assert_eq!(Ctrl::from_parameter(0), Some(Ctrl::Off));
+        assert_eq!(Ctrl::from_parameter(1), Some(Ctrl::On));
+        assert_eq!(Ctrl::from_parameter(2), None);
+        // NVIDIA's maximum under load on both cards: duty 88 / code 56.
+        assert_eq!(ctrl_window(160, 0, 0), (88, 56));
+        assert_eq!(pwm_microvolts(88, 160), 850_000);
+        assert_eq!(vid_microvolts(56), 850_000);
+        // Nothing above 850 mV passes, whatever the parameters or the period.
+        for period in [100, 159, 160, 161, 200, 256] {
+            for parameter in 0..256 {
+                let (cap, floor) = ctrl_window(period, parameter, parameter);
+                assert!(
+                    pwm_microvolts(cap, period) <= CTRL_MAX_UV,
+                    "{period} {parameter}"
+                );
+                assert!(vid_microvolts(floor) <= CTRL_MAX_UV, "{period} {parameter}");
+                let (cap, floor) = ctrl_window(period, parameter, 0);
+                assert!(pwm_microvolts(cap, period) <= CTRL_MAX_UV);
+                assert!(vid_microvolts(floor) <= CTRL_MAX_UV);
+            }
+        }
+        // The parameters only tighten.
+        assert_eq!(ctrl_window(160, 87, 57), (87, 57));
+        assert_eq!(ctrl_window(160, 120, 40), (88, 56));
+        // The mode's outer limit is 850 mV on both cards, none on any other.
+        assert_eq!(ctrl_outer_uv(outer_limit_uv(0, 0x0a, 0, 0)), Some(850_000));
+        assert_eq!(ctrl_outer_uv(outer_limit_uv(0, 0x09, 0, 0)), Some(850_000));
+        assert_eq!(ctrl_outer_uv(outer_limit_uv(0, 0x0b, 0, 0)), None);
+        // The plans and their targets stay as tested (0a stage 2 at 800 mV), inside the window.
+        for (bus, stage2_uv) in [(0x0a, [800_000, 800_000]), (0x09, [843_750, 843_750])] {
+            let plan = plan(0, bus, 0, 0, PlanTop::Stock).unwrap();
+            let top = plan.point(plan.aim()).unwrap();
+            assert_eq!(top.rails.map(|rail| rail.target_uv), stage2_uv);
+            assert!(top.rails.iter().all(|rail| rail.floor_uv == rail.target_uv));
+            assert!(top.rails.iter().all(|rail| rail.target_uv <= CTRL_MAX_UV));
+            // Allowed only at the plan's top.
+            assert_eq!(
+                ctrl_allowed(Some(Ctrl::On), Some(&plan), plan.aim()),
+                Ok(true)
+            );
+            assert_eq!(
+                ctrl_allowed(Some(Ctrl::On), Some(&plan), plan.top),
+                Err(CtrlRefused::NotTop)
+            );
+            assert_eq!(
+                ctrl_allowed(Some(Ctrl::Off), Some(&plan), plan.aim()),
+                Ok(false)
+            );
+            assert_eq!(
+                ctrl_allowed(None, Some(&plan), plan.aim()),
+                Err(CtrlRefused::Parameter)
+            );
+            let one = super::plan(0, bus, 0, 0, PlanTop::StageOne).unwrap();
+            assert_eq!(ctrl_allowed(Some(Ctrl::On), Some(&one), one.top), Ok(true));
+        }
+        assert_eq!(
+            ctrl_allowed(Some(Ctrl::On), None, 0),
+            Err(CtrlRefused::NoPlan)
+        );
+        // Below the held target on either regulator.
+        let held = [800_000, 800_000];
+        assert_eq!(below_held(held, held), None);
+        assert_eq!(below_held([850_000, 806_250], held), None);
+        assert_eq!(below_held([793_750, 850_000], held), Some(0));
+        assert_eq!(below_held([800_000, 793_750], held), Some(1));
     }
 }

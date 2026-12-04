@@ -68,6 +68,9 @@ pub mod code {
     pub const VID_LINE: u32 = 6;
     /// The GPIO-VID code is below the floor (voltage above the cap).
     pub const VID_BELOW_FLOOR: u32 = 7;
+    /// Controllers-on test mode (`gp100_pmu_ctrl`), from process context only: a regulator
+    /// below the held target (the guard's window has no lower bound).
+    pub const BELOW_HELD: u32 = 8;
 }
 
 /// The value under `mask` must equal the expected value.

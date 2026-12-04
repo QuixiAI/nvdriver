@@ -173,6 +173,7 @@ const CLOCK_RAIL_LIST: usize = 0xa8;
 const SAMPLE_VALUES: usize = 0x14;
 const FREQUENCY_CONTROLLERS: u8 = 3;
 const CONTROLLERS_OFF: u8 = 0;
+const CONTROLLERS_ON: u8 = 2;
 const CONTROLLER_WORD: usize = 0x1c;
 const CONTROLLER_MASK: u8 = 4;
 
@@ -449,6 +450,42 @@ pub fn controllers_off(out: &mut [u8]) -> Option<usize> {
     out[0x10] = FREQUENCY_CONTROLLERS;
     out[0x14] = CONTROLLERS_OFF;
     out[CONTROLLER_WORD] = CONTROLLER_MASK;
+    Some(LOAD_BYTES)
+}
+
+/// The four CLK_LOAD feature 3 requests stock sends (identical on both cards in every
+/// recording; body CRC32 in brackets): action 0 or 2 at +0x14, 4 or 0 at +0x1c.
+/// - `HoldOn` (a0 x4, #128 and before every later point) [4a1168f0];
+/// - `ResumeHold` (a2 x4, #134 and after every later point) [a62af66f];
+/// - `Start` (a2 x0, #136, once after the first point) [29486138];
+/// - `Stop` (a0 x0, #166, once at the end) [c573ffa7].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerLoad {
+    HoldOn,
+    ResumeHold,
+    Start,
+    Stop,
+}
+
+impl ControllerLoad {
+    /// (action, the byte at +0x1c, stock's request number in start 1 on 0a).
+    pub const fn fields(self) -> (u8, u8, u32) {
+        match self {
+            Self::HoldOn => (CONTROLLERS_OFF, CONTROLLER_MASK, 128),
+            Self::ResumeHold => (CONTROLLERS_ON, CONTROLLER_MASK, 134),
+            Self::Start => (CONTROLLERS_ON, 0, 136),
+            Self::Stop => (CONTROLLERS_OFF, 0, 166),
+        }
+    }
+}
+
+/// One of stock's CLK_LOAD feature 3 requests (`ControllerLoad`); returns the RPC size.
+pub fn controller_load(load: ControllerLoad, out: &mut [u8]) -> Option<usize> {
+    let (action, word, _) = load.fields();
+    start(out, LOAD_BYTES, CLK_UNIT, CLK_LOAD)?;
+    out[0x10] = FREQUENCY_CONTROLLERS;
+    out[0x14] = action;
+    out[CONTROLLER_WORD] = word;
     Some(LOAD_BYTES)
 }
 
@@ -801,6 +838,17 @@ mod tests {
         assert_eq!(body(&out[..POINT_BYTES]), 0x4ec6_bada);
         assert_eq!(controllers_off(&mut out), Some(LOAD_BYTES));
         assert_eq!(body(&out[..LOAD_BYTES]), 0x4a11_68f0);
+        // Stock's four CLK_LOAD feature 3 requests, as recorded on both cards.
+        for (load, crc) in [
+            (ControllerLoad::HoldOn, 0x4a11_68f0),
+            (ControllerLoad::ResumeHold, 0xa62a_f66f),
+            (ControllerLoad::Start, 0x2948_6138),
+            (ControllerLoad::Stop, 0xc573_ffa7),
+        ] {
+            assert_eq!(controller_load(load, &mut out), Some(LOAD_BYTES));
+            assert_eq!(&out[..3], &[0, 0x0d, 0x0a]);
+            assert_eq!(body(&out[..LOAD_BYTES]), crc);
+        }
         // The descending point: domains reversed, rails as before (stock #161 layout).
         // Stock #159..#161 (the teardown point, 681.25 / 687.5 mV, idle clocks).
         let down = Point {
