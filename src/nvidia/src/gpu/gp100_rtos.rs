@@ -318,6 +318,74 @@ pub fn instance_tables(
     Ok(())
 }
 
+// Stage 2 (gp100_pmu_rtos=3) layout probe: copy-out list and surface scan bookkeeping.
+
+/// Mode 3 copy-outs: (unit, class, scratch bytes), in the order of the stage 2 plan. Units and
+/// scratch sizes are the ones the repo's GP107 580 PMU path uses for the same classes
+/// (`kernel/gp107_pmu.rs`: VOLT 0x0e, CLK 0x0d, PERF 0x13, THERM 0x14).
+pub const COPY_OUTS: [(u8, u8, usize); 13] = [
+    (0x0e, 0x13, 0x40),
+    (0x0e, 0x12, 0x50),
+    (0x0e, 0x14, 0x20),
+    (0x0d, 1, 0x190),
+    (0x0d, 2, 0xb0),
+    (0x0d, 3, 0x40),
+    (0x0d, 4, 0x40),
+    (0x0d, 5, 0x110),
+    (0x0d, 6, 0xe0),
+    (0x13, 0x19, 0x1e0),
+    (0x13, 0x1a, 0x110),
+    (0x14, 0x22, 0x20),
+    (0x14, 0x23, 0x30),
+];
+pub const PATTERN: u32 = 0xa5a5_a5a5;
+/// The queues (HPQ from 0x200, LPQ, MSGQ) and the INIT area up to 0x10644, never touched.
+pub const QUEUES_END: u32 = 0x1_0644;
+
+/// Word ranges found by a scan: the first 8 kept, all counted.
+#[derive(Default, Debug)]
+pub struct Ranges {
+    pub list: [(u32, u32); 8],
+    pub count: u32,
+    pub bytes: u32,
+    /// End of the most recent range (kept or not).
+    end: u32,
+}
+
+impl Ranges {
+    /// Adds the word at `offset`; scans add in increasing order.
+    pub fn add(&mut self, offset: u32) {
+        self.bytes += 4;
+        if self.count > 0 && self.end == offset {
+            self.end += 4;
+            if let Some(last) = self.list.get_mut(self.count as usize - 1) {
+                last.1 += 4;
+            }
+            return;
+        }
+        if let Some(slot) = self.list.get_mut(self.count as usize) {
+            *slot = (offset, 4);
+        }
+        self.count += 1;
+        self.end = offset + 4;
+    }
+
+    pub fn stored(&self) -> &[(u32, u32)] {
+        &self.list[..(self.count as usize).min(self.list.len())]
+    }
+}
+
+/// The end of the skipped range `offset` lies in, if any.
+pub fn skipped(offset: u32, skip: &Ranges) -> Option<u32> {
+    if (super::pmu_fbq::HPQ_OFFSET..QUEUES_END).contains(&offset) {
+        return Some(QUEUES_END);
+    }
+    skip.stored()
+        .iter()
+        .find(|(start, bytes)| (*start..start + bytes).contains(&offset))
+        .map(|(start, bytes)| start + bytes)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -491,5 +559,61 @@ mod tests {
             &mut overlap
         )
         .is_err());
+    }
+
+    #[test]
+    fn ranges_merge_contiguous_words_and_count_past_the_list() {
+        let mut ranges = Ranges::default();
+        for offset in [0x100, 0x104, 0x108, 0x200, 0x300, 0x304] {
+            ranges.add(offset);
+        }
+        assert_eq!(ranges.count, 3);
+        assert_eq!(ranges.bytes, 24);
+        assert_eq!(ranges.stored(), &[(0x100, 12), (0x200, 4), (0x300, 8)]);
+        let mut many = Ranges::default();
+        for index in 0..12u32 {
+            many.add(index * 0x10);
+            many.add(index * 0x10 + 4);
+        }
+        // Twelve two-word ranges: eight kept, all counted, contiguous words never miscounted.
+        assert_eq!(many.count, 12);
+        assert_eq!(many.bytes, 96);
+        assert_eq!(many.stored().len(), 8);
+        assert_eq!(many.stored()[7], (0x70, 8));
+    }
+
+    #[test]
+    fn scans_skip_the_queues_init_area_and_given_ranges() {
+        let mut skip = Ranges::default();
+        skip.add(0x2_0000);
+        skip.add(0x2_0004);
+        assert_eq!(skipped(0x1fc, &skip), None);
+        assert_eq!(skipped(0x200, &skip), Some(QUEUES_END));
+        assert_eq!(skipped(0x1_0640, &skip), Some(QUEUES_END));
+        assert_eq!(skipped(0x1_0644, &skip), None);
+        assert_eq!(skipped(0x2_0004, &skip), Some(0x2_0008));
+        assert_eq!(skipped(0x2_0008, &skip), None);
+    }
+
+    #[test]
+    fn copy_outs_cover_the_stage_two_classes_with_room_in_command_memory() {
+        let classes: std::vec::Vec<(u8, u8)> = COPY_OUTS
+            .iter()
+            .map(|&(unit, class, _)| (unit, class))
+            .collect();
+        assert_eq!(classes.len(), 13);
+        assert_eq!(&classes[..3], &[(0x0e, 0x13), (0x0e, 0x12), (0x0e, 0x14)]);
+        assert!(classes[3..9]
+            .iter()
+            .zip(1..=6)
+            .all(|(&(u, c), n)| u == 0x0d && c == n));
+        assert_eq!(
+            &classes[9..],
+            &[(0x13, 0x19), (0x13, 0x1a), (0x14, 0x22), (0x14, 0x23)]
+        );
+        // Request (0x14) plus scratch must fit a command element's heap (0x800, INIT 0x800).
+        assert!(COPY_OUTS
+            .iter()
+            .all(|&(_, _, scratch)| (0x14 + scratch + 0x17) & !3 < 0x800));
     }
 }

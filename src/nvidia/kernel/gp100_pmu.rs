@@ -6,7 +6,9 @@
 //! The first message is read and classified. With `gp100_pmu_rtos=1` no command is ever sent;
 //! with `=2` GPCCS and FECS are lazy in the WPR and, after the first message, the RTOS's ACR
 //! unit is asked to register the WPR region and to bootstrap FECS and GPCCS (the requests of the
-//! repo's GP107 580 PMU path, `gp107_pmu`), and nothing else. A watchdog compares the
+//! repo's GP107 580 PMU path, `gp107_pmu`), and nothing else. With `=3` (stage 2) mode 2 runs,
+//! then, once graphics is up, read-only queries only (`Rtos::query_board`): VOLT rail voltage
+//! reads and board-object group copy-outs with a surface scan. A watchdog compares the
 //! voltage PWM with a snapshot taken before the ACR and stops the PMU and restores the PWM on
 //! any change. Teardown stops the RTOS before the ACR unload.
 //!
@@ -20,7 +22,7 @@ use nv_rs_core::gpu::{
     gp100_rtos::{self, Framing, Pwm, Trip, PWM},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
-    pmu_fbq, pmu_irq_service, pmu_level,
+    pmu_fbq, pmu_irq_service, pmu_level, pmu_volt,
     registers::RegisterIo,
     wpr_blob::{self, Composed, Gp100Inputs},
 };
@@ -40,6 +42,7 @@ use crate::{
 
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
+    fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
         domain: *mut u16,
@@ -56,7 +59,8 @@ pub(crate) mod note {
     /// halted after the ACR, 5 instance bound, 6 argument block written, 7 BOOTVEC set and CPU
     /// started, 8 FBQ INIT with status 0, 9 two-second watch clean, 10 no-op write after the boot
     /// held, 11 FECS/GPCCS and the context self-test passed with the RTOS running, 12 RTOS
-    /// stopped at teardown, 13 PWM equal to the snapshot after the ACR unload.
+    /// stopped at teardown, 13 PWM equal to the snapshot after the ACR unload, 14 (mode 3, between
+    /// 11 and 12) stage 2 queries done.
     pub const PHASE: u32 = 0x4c47_0360;
     /// On failure: the phase that failed, then the errno.
     pub const FAILED_PHASE: u32 = 0x4c47_0361;
@@ -136,6 +140,28 @@ pub(crate) mod note {
     pub const GRAPHICS_SCTL: u32 = 0x4c47_0384;
     /// Mode 2, an event message seen during a request: unit << 8 | type.
     pub const EVENT: u32 = 0x4c47_0385;
+    /// Mode 3 (stage 2), `Rtos::query_board`. Per VOLT_RAIL_GET_VOLTAGE (rail 0, then rail 1):
+    /// the rail, the status (firmware status; 0x1_0000 | status when the transport refused),
+    /// then reply words +0x10 (microvolts) and +0x14.
+    pub const VOLTAGE: u32 = 0x4c47_0386;
+    /// Words the PMU wrote into the surface before the probe (non-zero outside the queues and
+    /// 0x10600..0x10644; the surface was zeroed before the RTOS start): the number of ranges,
+    /// the bytes, then up to 8 (offset, bytes) pairs. These ranges are left alone. More than
+    /// 8 ranges skips the layout probe.
+    pub const BOOT_AREAS: u32 = 0x4c47_0387;
+    /// Pattern fill: words written, then milliseconds.
+    pub const FILL: u32 = 0x4c47_0388;
+    /// Per copy-out: unit << 8 | class, then its status (as `VOLTAGE`), then the changed ranges
+    /// found by the scan, the changed bytes, then up to 4 (offset, bytes) pairs in
+    /// `GROUP_RANGE`, then the scan's milliseconds in `SCAN_MS`.
+    pub const GROUP: u32 = 0x4c47_0389;
+    pub const GROUP_STATUS: u32 = 0x4c47_038a;
+    pub const GROUP_CHANGED: u32 = 0x4c47_038b;
+    pub const GROUP_RANGE: u32 = 0x4c47_038c;
+    pub const SCAN_MS: u32 = 0x4c47_038d;
+    /// End of the queries: requests sent, firmware refusals (non-zero status), then 1 when the
+    /// queries stopped early (transport timeout or refusal; the rest were not sent), else 0.
+    pub const QUERY_SUMMARY: u32 = 0x4c47_038e;
 }
 
 /// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
@@ -328,7 +354,7 @@ pub(crate) unsafe fn prepare(
         region_base: protected,
         pmu_debug_word: if debug_device { 0x10_0000 } else { 0 },
         pmu_hwcfg,
-        lazy_graphics: mode == 2,
+        lazy_graphics: mode >= 2,
     };
     let image = compose(&pack, &inputs).map_err(|(s, e)| step(s, e))?;
     note(pci, note::WPR_TOTAL, image.size as u32);
@@ -398,8 +424,12 @@ pub(crate) struct Rtos {
     /// The PMU CPU was started and has not been reset since.
     running: bool,
     phase: u32,
-    /// `gp100_pmu_rtos`: 2 bootstraps GPCCS/FECS through the RTOS (`bootstrap_graphics`).
+    /// `gp100_pmu_rtos`: 2 bootstraps GPCCS/FECS through the RTOS (`bootstrap_graphics`), 3 also
+    /// runs the stage 2 queries (`query_board`).
     mode: u32,
+    /// Mode 3: the FBQ transport on the heap, kept from the bootstrap to the queries (null
+    /// otherwise; freed with the storage).
+    transport: *mut pmu_fbq::Transport,
 }
 
 /// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
@@ -408,7 +438,13 @@ pub(crate) struct RtosStorage(core::ptr::NonNull<Rtos>);
 
 impl Drop for RtosStorage {
     fn drop(&mut self) {
-        unsafe { nv_rs_rom_buffer_free(self.0.as_ptr().cast()) };
+        unsafe {
+            let transport = (*self.0.as_ptr()).transport;
+            if !transport.is_null() {
+                nv_rs_rom_buffer_free(transport.cast());
+            }
+            nv_rs_rom_buffer_free(self.0.as_ptr().cast());
+        }
     }
 }
 
@@ -437,6 +473,7 @@ impl RtosStorage {
             (&raw mut (*rtos).running).write(false);
             (&raw mut (*rtos).phase).write(1);
             (&raw mut (*rtos).mode).write(nv_rs_gp100_pmu_rtos());
+            (&raw mut (*rtos).transport).write(core::ptr::null_mut());
         }
         Ok(Self(storage))
     }
@@ -814,14 +851,22 @@ impl Rtos {
     /// RTOS as usual).
     #[inline(never)]
     pub(crate) fn bootstrap_graphics(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
-        if self.mode != 2 {
+        if self.mode < 2 {
             return Ok(());
         }
         let Some(snapshot) = self.snapshot else {
             return Err(self.fail(11, -5));
         };
         let pci = self.pci;
-        let mut transport = pmu_fbq::Transport::for_gp107();
+        let mut local;
+        let transport: &mut pmu_fbq::Transport = if self.mode == 3 {
+            let pointer = self.allocate_transport().map_err(|error| self.fail(11, error))?;
+            // The heap transport lives as long as the storage; nothing else refers to it.
+            unsafe { &mut *pointer }
+        } else {
+            local = pmu_fbq::Transport::for_gp107();
+            &mut local
+        };
         let mut io = FbqIo {
             aperture,
             surface: self.surface,
@@ -831,8 +876,10 @@ impl Rtos {
             tripped: None,
             clock: LinuxClock,
         };
-        let result = Self::requests(&mut io, &mut transport);
-        transport.shut_down();
+        let result = Self::requests(&mut io, transport);
+        if self.mode == 2 || result.is_err() || io.tripped.is_some() {
+            transport.shut_down();
+        }
         let tripped = io.tripped;
         let guard = &mut *io.aperture.guard;
         if let Some((trip, now)) = tripped {
@@ -874,6 +921,229 @@ impl Rtos {
             io.check()?;
         }
         Ok(())
+    }
+
+    /// Mode 3: the heap FBQ transport (constructed on the stack and copied, as `gp107_pmu` keeps
+    /// its session, so no value of its size is moved by compiler-generated copies).
+    fn allocate_transport(&mut self) -> Result<*mut pmu_fbq::Transport, i32> {
+        if !self.transport.is_null() {
+            return Ok(self.transport);
+        }
+        let bytes = core::mem::size_of::<pmu_fbq::Transport>();
+        let storage = unsafe { nv_rs_rom_buffer_alloc(bytes) }.cast::<pmu_fbq::Transport>();
+        if storage.is_null() {
+            return Err(-12);
+        }
+        let value = core::mem::ManuallyDrop::new(pmu_fbq::Transport::for_gp107());
+        unsafe {
+            nv_rs_copy_owned(
+                storage.cast(),
+                (&*value as *const pmu_fbq::Transport).cast(),
+                bytes,
+            );
+        }
+        self.transport = storage;
+        Ok(storage)
+    }
+
+    /// Mode 3 (stage 2), after phase 11 (graphics up, golden context and self-test passed) and
+    /// before the runtime goes on: read-only queries on the transport the bootstrap left ready.
+    /// Done here rather than before the FECS start so a query problem cannot be mistaken for a
+    /// graphics problem, and while nothing else uses the PMU or its surface.
+    ///
+    /// 1. VOLT_RAIL_GET_VOLTAGE (unit 0x0e, function 4) for rails 0 and 1, before any SET.
+    /// 2. Layout probe: note what the PMU already wrote into the surface, fill the rest (outside
+    ///    the queues and 0x10600..0x10644) with 0xa5a5a5a5, then one board-object group copy-out
+    ///    (`+0x11 = 1`, low-priority queue, GP107's scratch size) per class, each followed by a
+    ///    scan that notes and re-patterns the changed words.
+    ///
+    /// Nothing that sets or loads PMU state is sent. Refusals and timeouts are noted and end
+    /// the queries without failing the bring-up; only a watchdog trip (or a register failure)
+    /// fails it. The transport is shut down at the end either way.
+    #[inline(never)]
+    pub(crate) fn query_board(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        if self.mode != 3 {
+            return Ok(());
+        }
+        let (Some(snapshot), false) = (self.snapshot, self.transport.is_null()) else {
+            return Ok(());
+        };
+        let transport = unsafe { &mut *self.transport };
+        if !transport.is_ready() {
+            note(self.pci, note::QUERY_SUMMARY, 0);
+            return Ok(());
+        }
+        let mut summary = Summary::default();
+        let result = self.queries(aperture, transport, snapshot, &mut summary);
+        transport.shut_down();
+        for value in [summary.sent, summary.refused, u32::from(summary.stopped)] {
+            note(self.pci, note::QUERY_SUMMARY, value);
+        }
+        match result {
+            Ok(()) => {
+                self.check(aperture.guard, 14)?;
+                self.reached(14);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[inline(never)]
+    fn queries(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        snapshot: Pwm,
+        summary: &mut Summary,
+    ) -> Result<(), i32> {
+        for rail in 0..2u8 {
+            let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(rail);
+            let result = self.query(aperture, transport, snapshot, &mut request, 0, summary)?;
+            note(self.pci, note::VOLTAGE, u32::from(rail));
+            note(self.pci, note::VOLTAGE, result);
+            for offset in [0x10, 0x14] {
+                note(self.pci, note::VOLTAGE, word_at(&request, offset));
+            }
+            if summary.stopped {
+                return Ok(());
+            }
+        }
+        let mut boot = gp100_rtos::Ranges::default();
+        self.scan(aperture, Scan::Boot, &mut boot, &gp100_rtos::Ranges::default())?;
+        note(self.pci, note::BOOT_AREAS, boot.count);
+        note(self.pci, note::BOOT_AREAS, boot.bytes);
+        for (offset, bytes) in boot.stored() {
+            note(self.pci, note::BOOT_AREAS, *offset);
+            note(self.pci, note::BOOT_AREAS, *bytes);
+        }
+        if boot.count as usize > boot.list.len() {
+            return Ok(());
+        }
+        let mut filled = gp100_rtos::Ranges::default();
+        let started = LinuxClock.monotonic_ns();
+        self.scan(aperture, Scan::Fill, &mut filled, &boot)?;
+        note(self.pci, note::FILL, filled.bytes / 4);
+        note(self.pci, note::FILL, elapsed_ms(started));
+        for &(unit, class, scratch) in gp100_rtos::COPY_OUTS.iter() {
+            let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
+            request[1] = unit;
+            request[0x11] = 1;
+            let status =
+                self.query(aperture, transport, snapshot, &mut request, scratch, summary)?;
+            note(self.pci, note::GROUP, u32::from(unit) << 8 | u32::from(class));
+            note(self.pci, note::GROUP_STATUS, status);
+            let mut changed = gp100_rtos::Ranges::default();
+            let started = LinuxClock.monotonic_ns();
+            self.scan(aperture, Scan::Changed, &mut changed, &boot)?;
+            note(self.pci, note::GROUP_CHANGED, changed.count);
+            note(self.pci, note::GROUP_CHANGED, changed.bytes);
+            for (offset, bytes) in changed.stored().iter().take(4) {
+                note(self.pci, note::GROUP_RANGE, *offset);
+                note(self.pci, note::GROUP_RANGE, *bytes);
+            }
+            note(self.pci, note::SCAN_MS, elapsed_ms(started));
+            if summary.stopped {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// One query on the low-priority queue with the watchdog in every wait pass. Returns the
+    /// value to note (firmware status, or 0x1_0000 | status for a transport refusal); a
+    /// timeout or refusal sets `stopped` (the transport takes nothing after it). Err only for
+    /// a watchdog trip (PMU stopped, PWM restored).
+    fn query(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        snapshot: Pwm,
+        request: &mut [u8],
+        scratch: usize,
+        summary: &mut Summary,
+    ) -> Result<u32, i32> {
+        let mut io = FbqIo {
+            aperture,
+            surface: self.surface,
+            pci: self.pci,
+            snapshot,
+            cap: self.cap,
+            tripped: None,
+            clock: LinuxClock,
+        };
+        summary.sent += 1;
+        let result =
+            transport.execute_with_scratch(&mut io, pmu_fbq::Queue::Low, request, scratch);
+        let tripped = io.tripped;
+        if let Some((trip, now)) = tripped {
+            return Err(self.trip(aperture.guard, 14, trip, now));
+        }
+        self.check(aperture.guard, 14)?;
+        Ok(match result {
+            Ok(status) => {
+                if status != NvStatus::OK {
+                    summary.refused += 1;
+                }
+                if status == pmu_fbq::TIMEOUT || transport.has_failed() {
+                    summary.stopped = true;
+                }
+                status.0
+            }
+            Err(status) => {
+                summary.stopped = true;
+                0x1_0000 | status.0
+            }
+        })
+    }
+
+    /// One pass over the surface outside the queues, 0x10600..0x10644 and `skip`: `Boot` notes
+    /// non-zero words, `Fill` writes the pattern, `Changed` notes words that are not the
+    /// pattern and writes it back. The PWM is checked every 1024 words (a trip fails with the
+    /// PMU stopped and the PWM restored).
+    #[inline(never)]
+    fn scan(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        scan: Scan,
+        found: &mut gp100_rtos::Ranges,
+        skip: &gp100_rtos::Ranges,
+    ) -> Result<(), i32> {
+        let mut offset = 0u32;
+        let mut words = 0u32;
+        while offset < SURFACE_BYTES {
+            if let Some(end) = gp100_rtos::skipped(offset, skip) {
+                offset = end;
+                continue;
+            }
+            let address = self.surface + u64::from(offset);
+            match scan {
+                Scan::Boot => {
+                    if aperture.read(address)? != 0 {
+                        found.add(offset);
+                    }
+                }
+                Scan::Fill => {
+                    aperture.write(address, gp100_rtos::PATTERN)?;
+                    found.bytes += 4;
+                }
+                Scan::Changed => {
+                    if aperture.read(address)? != gp100_rtos::PATTERN {
+                        found.add(offset);
+                        aperture.write(address, gp100_rtos::PATTERN)?;
+                    }
+                }
+            }
+            offset += 4;
+            words += 1;
+            if words % 1024 == 0 {
+                self.check(aperture.guard, 14)?;
+                if words % 8192 == 0 {
+                    unsafe { nv_rs_os_schedule_tick() };
+                }
+            }
+        }
+        self.check(aperture.guard, 14)
     }
 
     /// Phase 11: the graphics falcons and the context self-test passed with the RTOS running.
@@ -918,6 +1188,30 @@ impl Rtos {
         }
         self.snapshot = None;
     }
+}
+
+#[derive(Clone, Copy)]
+enum Scan {
+    Boot,
+    Fill,
+    Changed,
+}
+
+#[derive(Default)]
+struct Summary {
+    sent: u32,
+    refused: u32,
+    stopped: bool,
+}
+
+fn word_at(bytes: &[u8], offset: usize) -> u32 {
+    bytes
+        .get(offset..offset + 4)
+        .map_or(u32::MAX, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+}
+
+fn elapsed_ms(started: u64) -> u32 {
+    (LinuxClock.monotonic_ns().wrapping_sub(started) / 1_000_000) as u32
 }
 
 /// The FBQ transport's provider for mode 2: registers through the lease, the RTOS surface

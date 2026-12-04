@@ -2602,7 +2602,7 @@ fn try_gp100_signed_runtime(
         // DMEM. Any other value refuses the start rather than guessing a mode.
         let rtos_hwcfg = match unsafe { nv_rs_gp100_pmu_rtos() } {
             0 => None,
-            1 | 2 => Some(guard.read(0x10_a108)?),
+            1..=3 => Some(guard.read(0x10_a108)?),
             _ => return Err(-22),
         };
         (

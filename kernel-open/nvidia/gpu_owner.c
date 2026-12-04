@@ -102,7 +102,7 @@ MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP10
 bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
 static unsigned int gp100_pmu_rtos;
 module_param(gp100_pmu_rtos, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_rtos, "Opt-in, Tesla P100 (GP100) only: 1 = run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), start the 580 PMU RTOS and read its first message without sending any command; 2 = the same with GPCCS/FECS marked lazy, then the PMU RTOS is asked (WPR region, then FECS and GPCCS bootstrap; no clock, voltage or other command) to load them; a PWM watchdog stops the PMU and restores the voltage PWM on any change; other values refuse the start (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_rtos, "Opt-in, Tesla P100 (GP100) only: 1 = run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), start the 580 PMU RTOS and read its first message without sending any command; 2 = the same with GPCCS/FECS marked lazy, then the PMU RTOS is asked (WPR region, then FECS and GPCCS bootstrap; no clock, voltage or other command) to load them; 3 = mode 2, then read-only PMU queries once graphics is up (rail voltage reads, board-object group copy-outs with a surface scan; nothing set or loaded); a PWM watchdog stops the PMU and restores the voltage PWM on any change; other values refuse the start (default: 0)");
 unsigned int nv_rs_gp100_pmu_rtos(void) { return gp100_pmu_rtos; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

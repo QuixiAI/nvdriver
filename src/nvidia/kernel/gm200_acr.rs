@@ -344,6 +344,8 @@ pub(super) fn start_graphics(
     state.context_bytes = main_bytes;
     if let Some(rtos) = rtos {
         rtos.graphics_up(aperture.guard)?;
+        // gp100_pmu_rtos=3 only: the stage 2 read-only queries.
+        rtos.query_board(aperture)?;
     }
     Ok(())
 }
