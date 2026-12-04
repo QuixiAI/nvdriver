@@ -2709,6 +2709,10 @@ impl GpuFacts {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
         let imp = (boot0 >> 20) & 0xf;
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
+        // GP100: the HBM2 clock is read from the PLL by the telemetry tick, seeded when the
+        // runtime starts. Until then it is unknown (0 = N/A), not the stock 715.5 MHz.
+        let gp100 = arch == 0x130 && imp == 0;
+        let default_mclk_khz = if gp100 { 0 } else { default_mclk_khz };
         let default_pwr_mw =
             crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw;
         Self {
@@ -2852,6 +2856,12 @@ impl GpuFacts {
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
+    }
+    /// Tesla P100 / CMP 100-100 (`GP100`, `0x130:0`). The telemetry and perf answers that
+    /// this driver has no real source for on GP100 are N/A there, not GV100 values.
+    pub fn is_gp100(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation) == (0x130, 0)
     }
     fn is_quadro_p2000_mobile(&self) -> bool {
         self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
@@ -7554,8 +7564,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
             CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),
-            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info(params),
-            CMD_PERF_PSTATES_GET_STATUS => crate::rmapi::nvml_ctrl::perf_pstates_status(params),
+            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info_with_mclk(
+                gpu.is_gp100().then_some(gpu.live_mclk_khz),
+                params,
+            ),
+            CMD_PERF_PSTATES_GET_STATUS => crate::rmapi::nvml_ctrl::perf_pstates_status_with_mclk(
+                gpu.is_gp100().then_some(gpu.live_mclk_khz),
+                params,
+            ),
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)

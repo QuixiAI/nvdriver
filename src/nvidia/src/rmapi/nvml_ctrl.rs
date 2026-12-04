@@ -1260,6 +1260,38 @@ pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// MCLK words of the P0 entry in [`perf_pstates_info`] (all 877 MHz in the GV100 table).
+pub const PSTATES_INFO_MCLK_WORDS: [usize; 6] = [0x5d8, 0x5dc, 0x5e0, 0x5e4, 0x5e8, 0x5ec];
+/// MCLK words of the P0 entry in [`perf_pstates_status`] (all 877 MHz in the GV100 table).
+pub const PSTATES_STATUS_MCLK_WORDS: [usize; 6] = [0x788, 0x78c, 0x790, 0x794, 0x798, 0x79c];
+
+/// `0x2080a0a7` with the P0 memory clock replaced by `mclk_khz` when given. GP100 has one
+/// memory clock (the HBM2 PLL, no memory P-states), so its P0 min/max/nominal are the live
+/// clock; 0 when the PLL has not been read. `None` keeps the GV100 table.
+#[inline(never)]
+pub fn perf_pstates_info_with_mclk(mclk_khz: Option<u32>, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_info(params);
+    if let (status::OK, Some(khz)) = (st, mclk_khz) {
+        for off in PSTATES_INFO_MCLK_WORDS {
+            put(params, off, khz);
+        }
+    }
+    st
+}
+
+/// `0x2080a0a8` with the P0 memory clock replaced by `mclk_khz` when given (see
+/// [`perf_pstates_info_with_mclk`]).
+#[inline(never)]
+pub fn perf_pstates_status_with_mclk(mclk_khz: Option<u32>, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_status(params);
+    if let (status::OK, Some(khz)) = (st, mclk_khz) {
+        for off in PSTATES_STATUS_MCLK_WORDS {
+            put(params, off, khz);
+        }
+    }
+    st
+}
+
 /// 0x20809019 `_nv057530rm` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO`, 10800 bytes).
 #[inline(never)]
 pub fn clk_domains_info(params: &mut [u8]) -> NvStatus {
@@ -1800,5 +1832,37 @@ mod tests {
             status::OK
         );
         assert_eq!(slot, 15_000);
+    }
+
+    #[test]
+    fn gp100_pstates_memory_clock_is_the_live_hbm2_clock() {
+        let mut info = [0u8; 14988];
+        assert_eq!(perf_pstates_info_with_mclk(None, &mut info), status::OK);
+        assert_eq!(get(&info, 0x5d8), 877_000);
+        assert_eq!(
+            perf_pstates_info_with_mclk(Some(729_000), &mut info),
+            status::OK
+        );
+        for off in PSTATES_INFO_MCLK_WORDS {
+            assert_eq!(get(&info, off), 729_000);
+        }
+        // GPC words are untouched.
+        assert_eq!(get(&info, 0x5a8), 1_530_000);
+
+        let mut st = [0u8; 19724];
+        assert_eq!(perf_pstates_status_with_mclk(None, &mut st), status::OK);
+        assert_eq!(get(&st, 0x788), 877_000);
+        assert_eq!(
+            perf_pstates_status_with_mclk(Some(715_500), &mut st),
+            status::OK
+        );
+        for off in PSTATES_STATUS_MCLK_WORDS {
+            assert_eq!(get(&st, off), 715_500);
+        }
+        let mut short = [0u8; 8];
+        assert_eq!(
+            perf_pstates_info_with_mclk(Some(1), &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
     }
 }

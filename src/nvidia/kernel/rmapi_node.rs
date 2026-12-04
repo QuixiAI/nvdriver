@@ -1979,15 +1979,15 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_khz = mclk_khz;
         } else if mclk_khz == 0 {
             // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
-            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`).
+            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`) and convert it
+            // with the GP100 profile: an MDIV=1 board reads 0x13501, which is 715.5 MHz HBM2
+            // behind the fixed /2, not the 1431 MHz of the generic formula. A failed read leaves
+            // the last real value (or 0 = N/A before the first one).
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
             if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
-                let raw_coeff = rd(0x90_9250);
-                if (raw_coeff >> 20) != 0xbad && raw_coeff != u32::MAX && raw_coeff != 0 {
-                    let khz = nv_rs_core::gpu::hbm_clock::HbmCoeff(raw_coeff).khz();
-                    if (400_000..=1_500_000).contains(&khz) {
-                        f.live_mclk_khz = khz;
-                    }
+                use nv_rs_core::gpu::hbm_clock::{gp100_live_mclk_khz, GP100_TELEMETRY_COEFF_REG};
+                if let Some(khz) = gp100_live_mclk_khz(rd(u64::from(GP100_TELEMETRY_COEFF_REG))) {
+                    f.live_mclk_khz = khz;
                 }
             }
         }

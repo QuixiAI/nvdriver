@@ -2344,6 +2344,12 @@ fn serve_gp107_runtime(
                 Err(Gp107RuntimeError::Clean(error))
             };
         }
+        // GP100: take the first telemetry sample (HBM2 PLL clock, temperature) before the first
+        // client is let in, as the unsigned legacy path does, so the first nvidia-smi does not
+        // see the pre-runtime N/A. The park loop refreshes it every second.
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+        }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let stopped = park_legacy_runtime(pci, clock);
         crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)

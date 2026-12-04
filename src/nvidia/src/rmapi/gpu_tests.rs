@@ -4835,8 +4835,9 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     //    temp_celsius starts at 0 (unknown) so fan daemons fail safe until live 0x20400 succeeds.
     let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
     assert_eq!(gp100.temp_celsius, 0);
-    // GP100 (Tesla P100) stock defaults: 715.5 MHz HBM2, 1189.5 MHz base / 1328 MHz boost.
-    assert_eq!(gp100.live_mclk_khz, 715_500);
+    // GP100 (Tesla P100): the HBM2 clock is unknown (N/A) until the telemetry tick reads the
+    // PLL; the nominal 715.5 MHz stays in the arch defaults only.
+    assert_eq!(gp100.live_mclk_khz, 0);
     assert_eq!(gp100.live_gpc_khz, 1_189_500);
     assert_eq!(
         GpuFacts::arch_clock_defaults(0x1300_00a1),
@@ -8270,4 +8271,95 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
 
     let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(gv100.power_limit_mw, 300_000);
+}
+
+/// A Tesla P100 PCIe (`GP100`) node with one client and subdevice, for the parity tests.
+struct Gp100Subdevice {
+    node: Box<Node>,
+    who: Caller,
+    client: u32,
+    subdevice: u32,
+}
+
+impl Gp100Subdevice {
+    const GPU_ID: u32 = 0xb300;
+
+    fn new() -> Self {
+        const BAD: u32 = 0xbadf_5040;
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = 0x15f8;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        Self {
+            node,
+            who,
+            client,
+            subdevice,
+        }
+    }
+
+    fn facts(&mut self) -> &mut GpuFacts {
+        self.node.gpus.facts_mut(Self::GPU_ID).unwrap()
+    }
+
+    /// Runs one subdevice control; returns its RM status.
+    fn control(&mut self, cmd: u32, params: &mut Vec<u8>) -> u32 {
+        let mut request = [0u8; 0x20];
+        request[0..4].copy_from_slice(&self.client.to_le_bytes());
+        request[4..8].copy_from_slice(&self.subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: self.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, reply) = escape_call(&mut self.node, &call, &request, params);
+        assert_eq!(rc, 0);
+        word(&reply, 28)
+    }
+}
+
+#[test]
+fn gp100_memory_clock_is_na_until_read_then_the_live_pll_clock() {
+    let mut p100 = Gp100Subdevice::new();
+    assert!(p100.facts().is_gp100());
+    // One MCLK domain, as nvidia-smi --query-gpu=clocks.mem asks it.
+    let mclk_query = || {
+        let mut params = std::vec![0u8; 1544];
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+        params
+    };
+    let mut params = mclk_query();
+    assert_eq!(
+        p100.control(CMD_CLK_GET_INFO_V2, &mut params),
+        status::NOT_SUPPORTED.0
+    );
+    // The telemetry tick read 0x13601 (NDIV 54): 729 MHz.
+    p100.facts().live_mclk_khz = 729_000;
+    let mut params = mclk_query();
+    assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut params), 0);
+    assert_eq!(word(&params, 16), 729_000);
+    assert_eq!(word(&params, 20), 729_000);
+    // P-state P0 memory clock follows it.
+    let mut info = std::vec![0u8; 14988];
+    assert_eq!(p100.control(0x2080_a0a7, &mut info), 0);
+    assert_eq!(word(&info, 0x5d8), 729_000);
+    let mut st = std::vec![0u8; 19724];
+    assert_eq!(p100.control(0x2080_a0a8, &mut st), 0);
+    assert_eq!(word(&st, 0x788), 729_000);
 }
