@@ -34,7 +34,7 @@ use nv_rs_core::gpu::{
     firmware_unpack::Workspace,
     gp100_guard::{self, Breach, Window},
     gp100_halt,
-    gp100_ladder::{self as ladder, HoldEnd, Perf, Plan, Rung},
+    gp100_ladder::{self as ladder, AfterStage2, HoldEnd, Left, Outcome, Perf, Plan, PlanTop, Rung},
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
@@ -70,6 +70,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_hold_s() -> u32;
     fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_perf() -> u32;
+    fn nv_rs_gp100_pmu_plan_top() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
@@ -394,21 +395,30 @@ pub(crate) mod note {
     pub const RUNG_ARRIVAL: u32 = 0x4c47_03c6;
     /// A move refused by the hard limits (`gp100_ladder::Refused::code`), then the rung.
     pub const RUNG_REFUSED: u32 = 0x4c47_03c7;
-    /// After the climb: the rung asked for, the highest rung reached (u32::MAX: none), the rung
-    /// the card is at now, requests sent, 1 if it reached the rung asked for.
+    /// After the climb: the rung asked for (the plan: its highest stage), the highest rung
+    /// reached (u32::MAX: none), the rung the card is at now, requests sent, 1 if it reached the
+    /// rung asked for (the plan: 1 if a stage is held, `PLAN_STAGE` says which).
     pub const LADDER_SUMMARY: u32 = 0x4c47_03c8;
     /// The hold starts: the rung, the hold limit (s).
     pub const HOLD: u32 = 0x4c47_03c9;
-    /// The hold ends: the reason (`gp100_ladder::HoldEnd`), the rung held, ms held, the rung
-    /// after the walk down (u32::MAX: not known), 1 if the walk down reached rung 0.
+    /// The hold ends: the reason (`gp100_ladder::HoldEnd`), the rung held, ms held (from the
+    /// hold's start to the end of the way down, so it includes the way down), the rung after the
+    /// walk down (u32::MAX: not known), 1 if the walk down reached rung 0.
     pub const HOLD_END: u32 = 0x4c47_03ca;
     /// Stage 3.7 (`gp100_pmu_perf`), right after `LADDER_PLAN` (alone when the card has no
-    /// plan or the value is refused): the parameter, 0 when the plan can
-    /// run (otherwise a `gp100_ladder::Refused` code, and nothing is sent), the top rung, its
-    /// GPC clock (kHz), the margin (µV), the guard window's voltage on rail 0 and rail 1 (µV,
-    /// computed from the top target), the card's outer limit (µV), then the hold limit (s;
-    /// u32::MAX: until teardown).
+    /// plan or a value is refused), 12 values: the parameter, 0 when the plan can run
+    /// (otherwise a `gp100_ladder::Refused` code, and nothing is sent), stage 1's rung and GPC
+    /// clock (kHz), stage 2's rung and GPC clock (u32::MAX and 0: none), `gp100_pmu_plan_top`,
+    /// the margin (µV), the guard window's voltage on rail 0 and rail 1 (µV, computed from the
+    /// highest stage's targets), the card's outer limit (µV), then the hold limit (s; u32::MAX:
+    /// until teardown).
     pub const PERF_PLAN: u32 = 0x4c47_03cb;
+    /// Stage 3.8, after the plan's climb (before `LADDER_SUMMARY`): the stage held (0 none: the
+    /// failure path follows; 1 stage 1; 2 stage 2), the rung the card is at (u32::MAX: none),
+    /// why stage 2 was left (`gp100_ladder::Left`: 0 not left or not tried, 1 did not arrive,
+    /// 2 rails or the voltage request not as expected, 3 refused unsent), then 1 if the move
+    /// back to stage 1 arrived with its rails.
+    pub const PLAN_STAGE: u32 = 0x4c47_03cc;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -853,8 +863,10 @@ pub(crate) struct Rtos {
     /// `gp100_pmu_perf` (None: a value that is refused).
     perf: Option<Perf>,
     /// The card's built-in plan when `perf` asks for one (None otherwise, or for a card without
-    /// one). With it the climb and every way down are one move each (`check_jump`).
+    /// one). With it the climb and every way down are one move each (`Plan::check_jump`).
     plan: Option<Plan>,
+    /// `gp100_pmu_plan_top` as given (noted in `PERF_PLAN`).
+    plan_top_parameter: u32,
     /// The card's outer limit (µV; 0: a card without one), applied to the guard window at arm
     /// in every mode.
     outer_uv: u32,
@@ -898,9 +910,10 @@ impl RtosStorage {
             gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
         };
         let perf = Perf::from_parameter(unsafe { nv_rs_gp100_pmu_perf() });
-        let plan = match perf {
-            Some(Perf::UntilTeardown | Perf::TimeLimit) if known => {
-                ladder::plan(domain, bus, dev, func)
+        let plan_top_parameter = unsafe { nv_rs_gp100_pmu_plan_top() };
+        let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
+            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if known => {
+                ladder::plan(domain, bus, dev, func, top)
             }
             _ => None,
         };
@@ -958,6 +971,7 @@ impl RtosStorage {
             (&raw mut (*rtos).pwm_cap_parameter).write(nv_rs_gp100_pmu_pwm_cap());
             (&raw mut (*rtos).perf).write(perf);
             (&raw mut (*rtos).plan).write(plan);
+            (&raw mut (*rtos).plan_top_parameter).write(plan_top_parameter);
             (&raw mut (*rtos).outer_uv).write(outer_uv);
         }
         Ok(Self(storage))
@@ -2591,10 +2605,10 @@ impl Rtos {
                 reason: ladder::Reason::NoPlan,
                 index: 0,
             };
-            self.note_perf(refused.code(), 0, 0, [0; point::RAILS]);
+            self.note_perf(refused.code(), [0; point::RAILS]);
             return Ok(false);
         }
-        let top = plan.map_or(self.point_parameter as usize, |plan| plan.top);
+        let top = plan.map_or(self.point_parameter as usize, |plan| plan.aim());
         let Some(rungs) = plan.map(|plan| plan.rungs).or_else(|| self.card_ladder()) else {
             let refused = ladder::Refused {
                 reason: ladder::Reason::NoLadder,
@@ -2631,28 +2645,26 @@ impl Rtos {
             }),
             clocks: limits.reported_khz,
         };
-        let checked = if plan.is_some() {
-            ladder::check_jump_plan(rungs, top, &current, cap_uv, self.margin_uv)
-        } else {
-            ladder::check_plan_with(rungs, top, &current, cap_uv, self.margin_uv)
+        let checked = match plan {
+            Some(plan) => plan.check(&current, cap_uv),
+            None => ladder::check_plan_with(rungs, top, &current, cap_uv, self.margin_uv),
         };
         let perf_code = plan.is_some().then(|| checked.err().map_or(0, ladder::Refused::code));
-        let plan = checked;
         for value in [
             top as u32,
             rungs.len() as u32,
             cap_uv[0],
             cap_uv[1],
             self.hold_limit_s,
-            plan.err().map_or(0, ladder::Refused::code),
+            checked.err().map_or(0, ladder::Refused::code),
             self.margin_uv,
         ] {
             note(pci, note::LADDER_PLAN, value);
         }
         if let Some(code) = perf_code {
-            self.note_perf(code, top, rungs[top].clocks[0], cap_uv);
+            self.note_perf(code, cap_uv);
         }
-        if !ready || plan.is_err() {
+        if !ready || checked.is_err() {
             note(pci, note::LADDER_SUMMARY, top as u32);
             note(pci, note::LADDER_SUMMARY, NO_RUNG);
             note(pci, note::LADDER_SUMMARY, NO_RUNG);
@@ -2660,45 +2672,18 @@ impl Rtos {
             note(pci, note::LADDER_SUMMARY, 0);
             return Ok(false);
         }
-        let jump = self.plan.is_some();
-        let mut at = current;
-        let mut from: Option<usize> = None;
-        let mut reached: Option<usize> = None;
-        // The ladder: rung 0, 1, ... top; the plan: rung 0, then top in one move.
-        let mut next = Some(0);
-        while let Some(to) = next {
-            let moved = self.rung_move(
-                aperture,
-                transport,
-                buffer,
-                rungs,
-                from,
-                to,
-                &at,
-                jump,
-                &mut summary,
-            )?;
-            match moved {
-                Moved::Arrived(point) => {
-                    at = point;
-                    from = Some(to);
-                    reached = Some(to);
-                }
-                Moved::Sent(point) => {
-                    // Not arrived or not at its targets: back down from this rung.
-                    at = point;
-                    from = Some(to);
-                    break;
-                }
-                Moved::NotSent => break,
+        let (from, reached, at, completed) = match plan {
+            Some(plan) => {
+                let summary = &mut summary;
+                self.plan_climb(aperture, transport, buffer, &plan, current, summary)?
             }
-            next = match (to == top, jump) {
-                (true, _) => None,
-                (false, true) => Some(top),
-                (false, false) => Some(to + 1),
-            };
-        }
-        let completed = reached == Some(top);
+            None => {
+                let summary = &mut summary;
+                let (from, reached, at) =
+                    self.ladder_climb(aperture, transport, buffer, rungs, top, current, summary)?;
+                (from, reached, at, reached == Some(top))
+            }
+        };
         self.rung = from.map_or(NO_RUNG, |rung| rung as u32);
         note(pci, note::LADDER_SUMMARY, top as u32);
         note(pci, note::LADDER_SUMMARY, reached.map_or(NO_RUNG, |rung| rung as u32));
@@ -2725,6 +2710,126 @@ impl Rtos {
         Ok(completed)
     }
 
+    /// The ladder's climb: rung 0, 1, ... `top`, one rung at a time, stopping at the first move
+    /// that does not arrive. Returns (the rung the card is at, the highest rung reached, the
+    /// point the card is at).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn ladder_climb(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rungs: &'static [Rung],
+        top: usize,
+        current: point::Point,
+        summary: &mut Summary,
+    ) -> Result<(Option<usize>, Option<usize>, point::Point), i32> {
+        let mut at = current;
+        let mut from: Option<usize> = None;
+        let mut reached: Option<usize> = None;
+        for to in 0..=top {
+            let moved =
+                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, false, summary)?;
+            match moved {
+                Moved::Arrived(point) => {
+                    at = point;
+                    from = Some(to);
+                    reached = Some(to);
+                }
+                Moved::Sent(point, _) => {
+                    // Not arrived or not at its targets: back down from this rung.
+                    at = point;
+                    from = Some(to);
+                    break;
+                }
+                Moved::NotSent => break,
+            }
+        }
+        Ok((from, reached, at))
+    }
+
+    /// The plan's climb (`gp100_pmu_perf`): rung 0, stage 1 in one move, and with a stage 2 one
+    /// more move up to it. A stage 2 that does not arrive or does not read back its rails goes
+    /// back to stage 1 in one move (clocks first, `AfterStage2`), which is held if it arrives;
+    /// a stage 2 refused unsent leaves the card at stage 1, which is held. `PLAN_STAGE` says
+    /// which. Returns (the rung the card is at, the highest rung reached, the point the card is
+    /// at, true when a stage is to be held).
+    #[inline(never)]
+    fn plan_climb(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        plan: &Plan,
+        current: point::Point,
+        summary: &mut Summary,
+    ) -> Result<(Option<usize>, Option<usize>, point::Point, bool), i32> {
+        let rungs = plan.rungs;
+        let (mut at, mut from, mut reached) = (current, None, None);
+        let first = if plan.top == 0 { &[0][..] } else { &[0, plan.top][..] };
+        for &to in first {
+            let moved =
+                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, true, summary)?;
+            match moved {
+                Moved::Arrived(point) => (at, from, reached) = (point, Some(to), Some(to)),
+                Moved::Sent(point, _) => {
+                    self.note_stage(0, Some(to), Left::NotLeft, false);
+                    return Ok((Some(to), reached, point, false));
+                }
+                Moved::NotSent => {
+                    self.note_stage(0, from, Left::NotLeft, false);
+                    return Ok((from, reached, at, false));
+                }
+            }
+        }
+        let Some(high) = plan.high.filter(|_| plan.top > 0) else {
+            self.note_stage(1, from, Left::NotLeft, false);
+            return Ok((from, reached, at, true));
+        };
+        let top = plan.top;
+        let to_two = Some(top);
+        let moved =
+            self.rung_move(aperture, transport, buffer, rungs, to_two, high, &at, true, summary)?;
+        let (two, outcome) = moved.outcome(at);
+        let left = match AfterStage2::of(outcome) {
+            AfterStage2::Hold => {
+                self.note_stage(2, Some(high), Left::NotLeft, false);
+                return Ok((Some(high), Some(high), two, true));
+            }
+            AfterStage2::StayAtStage1 => {
+                self.note_stage(1, Some(top), Left::NotSent, false);
+                return Ok((Some(top), reached, at, true));
+            }
+            AfterStage2::BackToStage1(left) => left,
+        };
+        let from_two = Some(high);
+        let back =
+            self.rung_move(aperture, transport, buffer, rungs, from_two, top, &two, true, summary)?;
+        let (one, outcome) = back.outcome(two);
+        if ladder::hold_after_fallback(outcome) {
+            self.note_stage(1, Some(top), left, true);
+            return Ok((Some(top), reached, one, true));
+        }
+        // The failure path goes down to rung 0 from where the card is: stage 1 once the move
+        // back was sent, stage 2 when nothing of it was set.
+        let rung = if outcome == Outcome::NotSent { high } else { top };
+        self.note_stage(0, Some(rung), left, false);
+        Ok((Some(rung), reached, one, false))
+    }
+
+    /// `PLAN_STAGE` (see there).
+    fn note_stage(&self, stage: u32, rung: Option<usize>, left: Left, back: bool) {
+        for value in [
+            stage,
+            rung.map_or(NO_RUNG, |rung| rung as u32),
+            left as u32,
+            u32::from(back),
+        ] {
+            note(self.pci, note::PLAN_STAGE, value);
+        }
+    }
+
     /// One move of the ladder, from rung `from` (None: the state step 9 left) to rung `to`,
     /// `at` the point the card is at: `check_move` (`check_jump` for the plan's one move,
     /// `jump`), the three requests in its order, the arrival watch after the clock request
@@ -2745,10 +2850,13 @@ impl Rtos {
     ) -> Result<Moved, i32> {
         let pci = self.pci;
         let (cap_uv, margin_uv) = (self.ladder_cap_uv, self.margin_uv);
-        let checked = if jump {
-            ladder::check_jump(rungs, from, to, at, cap_uv, margin_uv)
-        } else {
-            ladder::check_move_with(rungs, from, to, at, cap_uv, margin_uv)
+        let checked = match (jump, self.plan) {
+            (true, Some(plan)) => plan.check_jump(from, to, at, cap_uv),
+            (true, None) => Err(ladder::Refused {
+                reason: ladder::Reason::NoPlan,
+                index: 0,
+            }),
+            (false, _) => ladder::check_move_with(rungs, from, to, at, cap_uv, margin_uv),
         };
         let (target, order) = match checked {
             Ok(checked) => checked,
@@ -2771,10 +2879,10 @@ impl Rtos {
         }
         let want = [target.rails[0].target_uv, target.rails[1].target_uv];
         let rails = sent && self.point_rails(aperture, transport, buffer, want, summary)?;
-        Ok(if arrived && rails {
-            Moved::Arrived(target)
-        } else {
-            Moved::Sent(target)
+        Ok(match (arrived, rails) {
+            (true, true) => Moved::Arrived(target),
+            (false, _) => Moved::Sent(target, Outcome::NotArrived),
+            (true, false) => Moved::Sent(target, Outcome::Rails),
         })
     }
 
@@ -2860,7 +2968,7 @@ impl Rtos {
             )?;
             match moved {
                 Moved::Arrived(point) => (rung, at) = (to, point),
-                Moved::Sent(point) => (rung, at, clean) = (to, point, false),
+                Moved::Sent(point, _) => (rung, at, clean) = (to, point, false),
                 Moved::NotSent => {
                     clean = false;
                     break;
@@ -2900,7 +3008,7 @@ impl Rtos {
         )?;
         let (after, clean) = match moved {
             Moved::Arrived(_) => (0, true),
-            Moved::Sent(_) => (0, false),
+            Moved::Sent(..) => (0, false),
             Moved::NotSent => (rung, false),
         };
         self.rung = after as u32;
@@ -2908,19 +3016,29 @@ impl Rtos {
     }
 
     /// `PERF_PLAN` (see there).
-    fn note_perf(&self, code: u32, top: usize, top_khz: u32, cap_uv: [u32; point::RAILS]) {
+    fn note_perf(&self, code: u32, cap_uv: [u32; point::RAILS]) {
         let perf = match self.perf {
             Some(Perf::Off) => 0,
             Some(Perf::UntilTeardown) => 1,
             Some(Perf::TimeLimit) => 2,
             None => u32::MAX,
         };
+        let plan = self.plan;
+        let khz = |rung: Option<usize>| {
+            plan.zip(rung)
+                .and_then(|(plan, rung)| plan.rungs.get(rung))
+                .map_or(0, |rung| rung.clocks[0])
+        };
+        let (top, high) = (plan.map(|plan| plan.top), plan.and_then(|plan| plan.high));
         for value in [
             perf,
             code,
-            top as u32,
-            top_khz,
-            self.plan.map_or(0, |plan| plan.margin_uv),
+            top.map_or(NO_RUNG, |rung| rung as u32),
+            khz(top),
+            high.map_or(NO_RUNG, |rung| rung as u32),
+            khz(high),
+            self.plan_top_parameter,
+            plan.map_or(0, |plan| plan.margin_uv),
             cap_uv[0],
             cap_uv[1],
             self.outer_uv,
@@ -3021,9 +3139,11 @@ impl Rtos {
         }
         let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
         let margin_uv = self.margin_uv;
-        let at = rungs
-            .get(held)
-            .map_or_else(point::Point::default, |rung| rung.point_with(margin_uv));
+        let at = match self.plan {
+            Some(plan) => plan.point(held),
+            None => rungs.get(held).map(|rung| rung.point_with(margin_uv)),
+        }
+        .unwrap_or_default();
         let walked = self.descend(aperture, transport, buffer, rungs, held, at);
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         transport.shut_down();
@@ -3180,10 +3300,22 @@ impl Rtos {
 enum Moved {
     /// Sent, the counter arrived, both rails read back their targets.
     Arrived(point::Point),
-    /// A setting request went out but something after it did not go as expected.
-    Sent(point::Point),
+    /// A setting request went out but something after it did not go as expected
+    /// (`Outcome::NotArrived` or `Outcome::Rails`).
+    Sent(point::Point, Outcome),
     /// Refused by the hard limits, or the sanity check did not answer 0: nothing set.
     NotSent,
+}
+
+impl Moved {
+    /// (the point the card is at, `at` when nothing was set; the outcome).
+    fn outcome(self, at: point::Point) -> (point::Point, Outcome) {
+        match self {
+            Self::Arrived(point) => (point, Outcome::Arrived),
+            Self::Sent(point, outcome) => (point, outcome),
+            Self::NotSent => (at, Outcome::NotSent),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -27,9 +27,12 @@
 //!
 //! Stage 3.7 (`gp100_pmu_perf`, report 18m): each card's built-in `Plan` uses the same table:
 //! rung 0, then `PLAN_TOP_KHZ` (stock's under-load point) in one move and back in one move
-//! (`check_jump`: every limit of a ladder move except adjacency), with `PLAN_MARGIN_STEPS` on
-//! every target, the guard window computed from the top target (`plan_window`), and the card's
-//! outer limit (`outer_limit_uv`, NVIDIA's own regulator maximum) above everything.
+//! (`Plan::check_jump`: every limit of a ladder move except adjacency), with `PLAN_MARGIN_STEPS`
+//! on every target, the guard window computed from the targets (`plan_window`), and the card's
+//! outer limit (`outer_limit_uv`, NVIDIA's own regulator maximum) above everything. Stage 3.8
+//! (report 18n): from stage 1 a second move to stock's top (`PLAN_STAGE2_KHZ`), each target at
+//! most the outer limit; if it does not arrive the plan goes back to stage 1 and holds it
+//! (`AfterStage2`). `gp100_pmu_plan_top=1` keeps stage 1 only.
 
 use super::gp100_operating_point::{order, Order, Point, Rail, CLOCK_CEILING_KHZ, RAILS, STEP_UV};
 
@@ -68,10 +71,18 @@ impl Rung {
 
     /// `point` with `margin_uv` (`gp100_pmu_margin` steps) added to both targets and floors.
     pub fn point_with(&self, margin_uv: u32) -> Point {
+        self.point_within(margin_uv, u32::MAX)
+    }
+
+    /// `point_with`, each target and floor at most `limit_uv` (the plan's outer limit).
+    pub fn point_within(&self, margin_uv: u32, limit_uv: u32) -> Point {
         Point {
-            rails: self.target_uv.map(|uv| Rail {
-                target_uv: uv.saturating_add(margin_uv),
-                floor_uv: uv.saturating_add(margin_uv),
+            rails: self.target_uv.map(|uv| {
+                let uv = uv.saturating_add(margin_uv).min(limit_uv);
+                Rail {
+                    target_uv: uv,
+                    floor_uv: uv,
+                }
             }),
             clocks: self.clocks,
         }
@@ -112,8 +123,8 @@ pub enum Reason {
     Zero = 10,
     /// A margin of more than `MARGIN_MAX_STEPS` steps, or not a whole number of steps.
     Margin = 11,
-    /// `gp100_pmu_perf` asked for, but the card has no plan, the value is unknown, or the step is
-    /// not the ladder's.
+    /// `gp100_pmu_perf` asked for, but the card has no plan, a value (`gp100_pmu_perf`,
+    /// `gp100_pmu_plan_top`) is unknown, or the plan has no outer limit.
     NoPlan = 12,
 }
 
@@ -178,17 +189,19 @@ pub fn check_move_with(
         Some(from) if from == to + 1 => Some(false),
         _ => return refuse(Reason::NotAdjacent, 0),
     };
-    check_to(rung, up, current, cap_uv, margin_uv)
+    check_to(rung, up, current, cap_uv, margin_uv, u32::MAX)
 }
 
 /// The limits of a move to `rung` once its direction is known (`up`: None into rung 0 from the
-/// state step 9 left, which may go either way per rail but not mixed).
+/// state step 9 left, which may go either way per rail but not mixed). Each target is the table
+/// plus `margin_uv`, at most `limit_uv`, and never below stock's highest voltage for the clocks.
 fn check_to(
     rung: &Rung,
     up: Option<bool>,
     current: &Point,
     cap_uv: [u32; RAILS],
     margin_uv: u32,
+    limit_uv: u32,
 ) -> Result<(Point, Order), Refused> {
     for (index, (&clock, &ceiling)) in rung.clocks.iter().zip(&CLOCK_CEILING_KHZ).enumerate() {
         if clock == 0 || clock > ceiling {
@@ -206,7 +219,10 @@ fn check_to(
         if table > rung.stock_uv[rail].saturating_add(STEP_UV) {
             return refuse(Reason::AboveStockStep, rail);
         }
-        let target = table.saturating_add(margin_uv);
+        let target = table.saturating_add(margin_uv).min(limit_uv);
+        if target < rung.stock_uv[rail] {
+            return refuse(Reason::BelowStock, rail);
+        }
         if target > cap_uv[rail] {
             return refuse(Reason::AboveCap, rail);
         }
@@ -217,7 +233,7 @@ fn check_to(
             _ => {}
         }
     }
-    let point = rung.point_with(margin_uv);
+    let point = rung.point_within(margin_uv, limit_uv);
     match order(current, &point) {
         Some(order) => Ok((point, order)),
         None => refuse(Reason::Mixed, 0),
@@ -255,53 +271,6 @@ pub fn check_plan_with(
     for to in (0..top).rev() {
         at = check_move_with(ladder, from, to, &at, cap_uv, margin_uv)?.0;
         from = Some(to);
-    }
-    Ok(())
-}
-
-/// The plan's one move (`gp100_pmu_perf`): into rung 0 from the state step 9 left (`from`
-/// None), from rung 0 straight to rung `to`, or from any rung straight back to rung 0. Every
-/// limit of `check_move_with` applies to the rung moved to (ceiling, stock, the step above it,
-/// the guard window, the direction of both rails, not mixed); only adjacency is replaced.
-pub fn check_jump(
-    ladder: &[Rung],
-    from: Option<usize>,
-    to: usize,
-    current: &Point,
-    cap_uv: [u32; RAILS],
-    margin_uv: u32,
-) -> Result<(Point, Order), Refused> {
-    if !margin_uv.is_multiple_of(STEP_UV) || margin_uv / STEP_UV > MARGIN_MAX_STEPS {
-        return refuse(Reason::Margin, 0);
-    }
-    let Some(rung) = ladder.get(to) else {
-        return refuse(Reason::BeyondLadder, 0);
-    };
-    let up = match from {
-        None if to == 0 => None,
-        Some(0) if to > 0 => Some(true),
-        Some(from) if from > 0 && to == 0 && from < ladder.len() => Some(false),
-        _ => return refuse(Reason::NotAdjacent, 0),
-    };
-    check_to(rung, up, current, cap_uv, margin_uv)
-}
-
-/// The plan's three moves, checked before anything is sent: into rung 0, straight up to rung
-/// `top`, straight back down to rung 0 (`check_jump`). Returns the first refusal.
-pub fn check_jump_plan(
-    ladder: &[Rung],
-    top: usize,
-    current: &Point,
-    cap_uv: [u32; RAILS],
-    margin_uv: u32,
-) -> Result<(), Refused> {
-    if top >= ladder.len() {
-        return refuse(Reason::BeyondLadder, 0);
-    }
-    let at = check_jump(ladder, None, 0, current, cap_uv, margin_uv)?.0;
-    if top > 0 {
-        let at = check_jump(ladder, Some(0), top, &at, cap_uv, margin_uv)?.0;
-        check_jump(ladder, Some(top), 0, &at, cap_uv, margin_uv)?;
     }
     Ok(())
 }
@@ -358,26 +327,194 @@ pub fn outer_limit_uv(domain: u16, bus: u8, device: u8, function: u8) -> Option<
     }
 }
 
-/// The built-in plan of one card.
+/// `gp100_pmu_plan_top`: how high the plan goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanTop {
+    /// 0: stage 1 (`PLAN_TOP_KHZ`), then stage 2, stock's top (`PLAN_STAGE2_KHZ`).
+    Stock,
+    /// 1: stage 1 only (stage 3.7 as first built, for comparison).
+    StageOne,
+}
+
+impl PlanTop {
+    /// None for any other value (refused: nothing is sent).
+    pub const fn from_parameter(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Stock),
+            1 => Some(Self::StageOne),
+            _ => None,
+        }
+    }
+}
+
+/// Stage 2 of the plan: stock's top point (the clock stock ran the compute phase at, 1328 MHz
+/// as nvidia-smi shows it), the last rung of both ladders.
+pub const PLAN_STAGE2_KHZ: u32 = 2_657_000;
+
+/// The built-in plan of one card: rung 0, stage 1 (`top`), and with `PlanTop::Stock` stage 2
+/// (`high`). Every target is the table plus `margin_uv`, at most `outer_uv`
+/// (`Rung::point_within`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub rungs: &'static [Rung],
-    /// The rung of `PLAN_TOP_KHZ`.
+    /// Stage 1: the rung of `PLAN_TOP_KHZ`.
     pub top: usize,
+    /// Stage 2: the rung of `PLAN_STAGE2_KHZ` (None: stage 1 only).
+    pub high: Option<usize>,
     pub margin_uv: u32,
     pub outer_uv: u32,
 }
 
+impl Plan {
+    /// The rung the plan aims to hold: stage 2 when there is one, else stage 1.
+    pub fn aim(&self) -> usize {
+        self.high.unwrap_or(self.top)
+    }
+
+    /// The point of `rung` in this plan (margin added, at most the outer limit).
+    pub fn point(&self, rung: usize) -> Option<Point> {
+        let rung = self.rungs.get(rung)?;
+        Some(rung.point_within(self.margin_uv, self.outer_uv))
+    }
+
+    /// The plan's rungs a move may start or end at: rung 0, stage 1, stage 2.
+    fn stop(&self, rung: usize) -> bool {
+        rung == 0 || rung == self.top || Some(rung) == self.high
+    }
+
+    /// One move of the plan: into rung 0 from the state step 9 left (`from` None), or from one
+    /// of the plan's rungs (0, stage 1, stage 2) straight to another. Every limit of a ladder
+    /// move applies to the rung moved to (ceiling, stock and the one step above it in the table,
+    /// never below stock with the margin and the outer limit, the guard window, the direction
+    /// of both rails, not mixed); only adjacency is replaced by the plan's rungs.
+    pub fn check_jump(
+        &self,
+        from: Option<usize>,
+        to: usize,
+        current: &Point,
+        cap_uv: [u32; RAILS],
+    ) -> Result<(Point, Order), Refused> {
+        let margin_uv = self.margin_uv;
+        if !margin_uv.is_multiple_of(STEP_UV) || margin_uv / STEP_UV > MARGIN_MAX_STEPS {
+            return refuse(Reason::Margin, 0);
+        }
+        let Some(rung) = self.rungs.get(to) else {
+            return refuse(Reason::BeyondLadder, 0);
+        };
+        let up = match from {
+            None if to == 0 => None,
+            Some(from) if from != to && self.stop(from) && self.stop(to) => Some(to > from),
+            _ => return refuse(Reason::NotAdjacent, 0),
+        };
+        if self.outer_uv == 0 {
+            return refuse(Reason::NoPlan, 0);
+        }
+        check_to(rung, up, current, cap_uv, margin_uv, self.outer_uv)
+    }
+
+    /// Every move the plan may make, checked before anything is sent: into rung 0, up to stage
+    /// 1, from stage 1 up to stage 2 and back, and down to rung 0 from either stage. Returns the
+    /// first refusal.
+    pub fn check(&self, current: &Point, cap_uv: [u32; RAILS]) -> Result<(), Refused> {
+        let len = self.rungs.len();
+        if self.top >= len
+            || self
+                .high
+                .is_some_and(|high| high >= len || high <= self.top)
+        {
+            return refuse(Reason::BeyondLadder, 0);
+        }
+        let zero = self.check_jump(None, 0, current, cap_uv)?.0;
+        if self.top == 0 {
+            return Ok(());
+        }
+        let one = self.check_jump(Some(0), self.top, &zero, cap_uv)?.0;
+        self.check_jump(Some(self.top), 0, &one, cap_uv)?;
+        if let Some(high) = self.high {
+            let two = self.check_jump(Some(self.top), high, &one, cap_uv)?.0;
+            self.check_jump(Some(high), self.top, &two, cap_uv)?;
+            self.check_jump(Some(high), 0, &two, cap_uv)?;
+        }
+        Ok(())
+    }
+}
+
+/// The outcome of one plan move (as the driver saw it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Sent, the counter arrived, both rails read back their targets.
+    Arrived,
+    /// Sent, the counter did not arrive within `ARRIVAL_MS` (or a request's status was not 0
+    /// before the arrival watch).
+    NotArrived,
+    /// The counter arrived, but the voltage request's status or the rails read-back was not as
+    /// expected.
+    Rails,
+    /// Refused by the hard limits, or the sanity check did not answer 0: nothing set.
+    NotSent,
+}
+
+/// Why stage 2 was left (`PLAN_STAGE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// Stage 2 was not part of the plan, or was not tried.
+    NotLeft = 0,
+    NotArrived = 1,
+    Rails = 2,
+    /// Nothing of stage 2 was set: the card is still at stage 1.
+    NotSent = 3,
+}
+
+/// What follows a move from stage 1 to stage 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterStage2 {
+    /// Hold stage 2.
+    Hold,
+    /// Nothing was set: hold stage 1 where the card still is.
+    StayAtStage1,
+    /// Back to stage 1 in one move (clocks first), then hold it if that arrives.
+    BackToStage1(Left),
+}
+
+impl AfterStage2 {
+    pub const fn of(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Arrived => Self::Hold,
+            Outcome::NotSent => Self::StayAtStage1,
+            Outcome::NotArrived => Self::BackToStage1(Left::NotArrived),
+            Outcome::Rails => Self::BackToStage1(Left::Rails),
+        }
+    }
+
+    /// Why stage 2 was left (`Left::NotLeft` when it is held).
+    pub const fn left(self) -> Left {
+        match self {
+            Self::Hold => Left::NotLeft,
+            Self::StayAtStage1 => Left::NotSent,
+            Self::BackToStage1(left) => left,
+        }
+    }
+}
+
+/// After the move back from stage 2: hold stage 1 only when it arrived and its rails read back;
+/// otherwise go down to rung 0 (the failure path, as when stage 1 fails).
+pub const fn hold_after_fallback(outcome: Outcome) -> bool {
+    matches!(outcome, Outcome::Arrived)
+}
+
 /// The plan of the card at this PCI address (None for any other card).
-pub fn plan(domain: u16, bus: u8, device: u8, function: u8) -> Option<Plan> {
+pub fn plan(domain: u16, bus: u8, device: u8, function: u8, top: PlanTop) -> Option<Plan> {
     let rungs = ladder(domain, bus, device, function)?;
     let outer_uv = outer_limit_uv(domain, bus, device, function)?;
-    let top = rungs
-        .iter()
-        .position(|rung| rung.clocks[0] == PLAN_TOP_KHZ)?;
+    let at = |khz: u32| rungs.iter().position(|rung| rung.clocks[0] == khz);
+    let high = match top {
+        PlanTop::Stock => Some(at(PLAN_STAGE2_KHZ)?),
+        PlanTop::StageOne => None,
+    };
     Some(Plan {
         rungs,
-        top,
+        top: at(PLAN_TOP_KHZ)?,
+        high,
         margin_uv: PLAN_MARGIN_STEPS * STEP_UV,
         outer_uv,
     })
@@ -392,7 +529,8 @@ pub fn outer_bounds(outer_uv: u32, period: u32) -> (u32, u32) {
 }
 
 /// The guard window of a plan, computed in the driver: (PWM duty cap, GPIO-VID code floor) for
-/// the top rung's targets plus the margin, or the boot voltages where higher (`boot_uv`, the
+/// the targets of the rung it aims to hold (`Plan::aim`: stage 2, else stage 1; margin added, at
+/// most the outer limit), or the boot voltages where higher (`boot_uv`, the
 /// regulators at arm), never past the card's outer limit; then `pwm_parameter` and
 /// `vid_parameter` (`gp100_pmu_pwm_cap`, `gp100_pmu_vid_floor`; 0 not given) can only tighten
 /// it.
@@ -403,7 +541,7 @@ pub fn plan_window(
     pwm_parameter: u32,
     vid_parameter: u32,
 ) -> (u32, u32) {
-    let top = plan.rungs[plan.top].point_with(plan.margin_uv);
+    let top = plan.point(plan.aim()).unwrap_or_default();
     let rail0 = top.rails[0].target_uv.max(boot_uv[0]);
     let rail1 = top.rails[1].target_uv.max(boot_uv[1]);
     let duty = (u64::from(rail1.saturating_sub(300_000)) * u64::from(period)).div_ceil(1_000_000);
@@ -932,26 +1070,49 @@ mod tests {
 
     /// The plan of a card in the tests (as `plan` gives it for its address).
     fn card_plan(bus: u8) -> Plan {
-        plan(0, bus, 0, 0).unwrap()
+        plan(0, bus, 0, 0, PlanTop::Stock).unwrap()
+    }
+
+    fn targets(point: Point) -> [u32; RAILS] {
+        point.rails.map(|rail| rail.target_uv)
+    }
+
+    /// The guard window's voltages of a plan at the usual boot read-backs.
+    fn plan_caps(plan: &Plan, boot_uv: [u32; RAILS]) -> [u32; RAILS] {
+        let (duty, code) = plan_window(plan, boot_uv, 160, 0, 0);
+        window_caps(code, duty, 160)
     }
 
     #[test]
     fn plans_per_card() {
         let (a, b) = (card_plan(0x0a), card_plan(0x09));
-        assert_eq!((a.top, b.top), (46, 43));
+        assert_eq!((a.top, a.high, b.top, b.high), (46, Some(49), 43, Some(46)));
+        assert_eq!((a.aim(), b.aim()), (49, 46));
         assert_eq!(a.rungs[a.top].clocks[0], PLAN_TOP_KHZ);
         assert_eq!(b.rungs[b.top].clocks[0], PLAN_TOP_KHZ);
+        assert_eq!(a.rungs[49].clocks, STOCK_MAX_KHZ);
+        assert_eq!(b.rungs[46].clocks, STOCK_MAX_KHZ);
         assert_eq!((a.margin_uv, b.margin_uv), (12_500, 12_500));
         assert_eq!((a.outer_uv, b.outer_uv), (800_000, 850_000));
-        assert_eq!(plan(0, 0x0b, 0, 0), None);
+        assert_eq!(plan(0, 0x0b, 0, 0, PlanTop::Stock), None);
         assert_eq!(outer_limit_uv(0, 0x0a, 0, 1), None);
-        // The top targets: what both cards reached (762.5 mV on 0a, 806.25 mV on 09).
-        let top = |plan: Plan| plan.rungs[plan.top].point_with(plan.margin_uv);
-        assert_eq!(top(a).rails.map(|r| r.target_uv), [762_500; RAILS]);
-        assert_eq!(top(b).rails.map(|r| r.target_uv), [806_250; RAILS]);
-        // Stock's clocks there, unchanged.
-        assert_eq!(top(a).clocks, [2_531_000, 2_505_000, 2_455_000, 2_252_000]);
-        assert_eq!(top(b).clocks, top(a).clocks);
+        // Stage 1 as in stage 3.7: 762.5 mV on 0a, 806.25 mV on 09.
+        assert_eq!(targets(a.point(a.top).unwrap()), [762_500; RAILS]);
+        assert_eq!(targets(b.point(b.top).unwrap()), [806_250; RAILS]);
+        assert_eq!(
+            a.point(a.top).unwrap().clocks,
+            [2_531_000, 2_505_000, 2_455_000, 2_252_000]
+        );
+        // Stage 2: 0a at its outer limit (793.75 + 12.5 would be 806.25), 09 at 843.75 mV.
+        assert_eq!(targets(a.point(49).unwrap()), [800_000; RAILS]);
+        assert_eq!(a.point(49).unwrap().rails[0].floor_uv, 800_000);
+        assert_eq!(targets(b.point(46).unwrap()), [843_750; RAILS]);
+        // Stage 1 only (`gp100_pmu_plan_top=1`).
+        let one = plan(0, 0x0a, 0, 0, PlanTop::StageOne).unwrap();
+        assert_eq!((one.top, one.high, one.aim()), (46, None, 46));
+        assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
+        assert_eq!(PlanTop::from_parameter(1), Some(PlanTop::StageOne));
+        assert_eq!(PlanTop::from_parameter(2), None);
     }
 
     #[test]
@@ -962,19 +1123,25 @@ mod tests {
         // Between steps: the duty rounds down and the code up (never above the limit).
         assert_eq!(outer_bounds(803_000, 160), (80, 64));
         let (a, b) = (card_plan(0x0a), card_plan(0x09));
-        // The window is the top target with the margin: 762.5 mV (duty 74 / code 70) on 0a,
-        // 806.25 mV (duty 81 / code 63) on 09.
-        assert_eq!(plan_window(&a, BOOT_0A, 160, 0, 0), (74, 70));
-        assert_eq!(plan_window(&b, BOOT_09, 160, 0, 0), (81, 63));
-        assert_eq!(window_caps(70, 74, 160), [762_500; RAILS]);
-        assert_eq!(window_caps(63, 81, 160), [806_250; RAILS]);
+        // From stage 2: 800 mV (duty 80 / code 64, the outer limit) on 0a, 843.75 mV (duty 87 /
+        // code 57) on 09.
+        assert_eq!(plan_window(&a, BOOT_0A, 160, 0, 0), (80, 64));
+        assert_eq!(plan_window(&b, BOOT_09, 160, 0, 0), (87, 57));
+        assert_eq!(window_caps(64, 80, 160), [800_000; RAILS]);
+        assert_eq!(window_caps(57, 87, 160), [843_750; RAILS]);
+        // Stage 1 only: the stage 3.7 windows, 762.5 mV (74 / 70) and 806.25 mV (81 / 63).
+        let one = |bus| plan(0, bus, 0, 0, PlanTop::StageOne).unwrap();
+        assert_eq!(plan_window(&one(0x0a), BOOT_0A, 160, 0, 0), (74, 70));
+        assert_eq!(plan_window(&one(0x09), BOOT_09, 160, 0, 0), (81, 63));
+        // Lower start values (tonight's hand-over: one step under) change nothing.
+        let low = BOOT_0A.map(|uv| uv - STEP_UV);
+        assert_eq!(plan_window(&a, low, 160, 0, 0), (80, 64));
         // The parameters only tighten.
-        assert_eq!(plan_window(&a, BOOT_0A, 160, 70, 0), (70, 70));
-        assert_eq!(plan_window(&a, BOOT_0A, 160, 100, 0), (74, 70));
-        assert_eq!(plan_window(&a, BOOT_0A, 160, 0, 75), (74, 75));
-        assert_eq!(plan_window(&a, BOOT_0A, 160, 0, 40), (74, 70));
-        // Boot above the top target (never seen): the window keeps the boot voltage, but never
-        // past the outer limit.
+        assert_eq!(plan_window(&b, BOOT_09, 160, 85, 0), (85, 57));
+        assert_eq!(plan_window(&b, BOOT_09, 160, 100, 0), (87, 57));
+        assert_eq!(plan_window(&b, BOOT_09, 160, 0, 60), (87, 60));
+        assert_eq!(plan_window(&b, BOOT_09, 160, 0, 40), (87, 57));
+        // Boot above the target (never seen): never past the outer limit.
         assert_eq!(plan_window(&a, [900_000; RAILS], 160, 0, 0), (80, 64));
         let high = Plan {
             outer_uv: 750_000,
@@ -987,80 +1154,167 @@ mod tests {
     }
 
     #[test]
-    fn every_plan_jumps_up_and_back() {
+    fn every_plan_moves_up_and_back() {
         for (plan, boot_uv) in [(card_plan(0x0a), BOOT_0A), (card_plan(0x09), BOOT_09)] {
-            let (duty, code) = plan_window(&plan, boot_uv, 160, 0, 0);
-            let cap = window_caps(code, duty, 160);
-            let (rungs, top, margin) = (plan.rungs, plan.top, plan.margin_uv);
+            let cap = plan_caps(&plan, boot_uv);
+            let high = plan.high.unwrap();
+            for start in [boot_uv, boot_uv.map(|uv| uv - STEP_UV)] {
+                assert_eq!(plan.check(&boot(start), cap), Ok(()));
+            }
             let start = boot(boot_uv);
-            assert_eq!(check_jump_plan(rungs, top, &start, cap, margin), Ok(()));
-            // Into rung 0, which is one step above boot with the margin: the voltage first.
-            let (zero, order) = check_jump(rungs, None, 0, &start, cap, margin).unwrap();
-            assert_eq!(zero, rungs[0].point_with(margin));
+            // Into rung 0 (one step above boot with the margin): the voltage first.
+            let (zero, order) = plan.check_jump(None, 0, &start, cap).unwrap();
+            assert_eq!(Some(zero), plan.point(0));
             assert_eq!(order, Order::VoltageFirst);
-            // Up in one move: the voltage first; down in one move: the clocks first.
-            let (high, order) = check_jump(rungs, Some(0), top, &zero, cap, margin).unwrap();
-            assert_eq!(high, rungs[top].point_with(margin));
+            // Stage 1, then stage 2: each the voltage first.
+            let (one, order) = plan.check_jump(Some(0), plan.top, &zero, cap).unwrap();
+            assert_eq!(Some(one), plan.point(plan.top));
+            assert_eq!(order, Order::VoltageFirst);
+            let (two, order) = plan.check_jump(Some(plan.top), high, &one, cap).unwrap();
+            assert_eq!(Some(two), plan.point(high));
             assert_eq!(order, Order::VoltageFirst);
             assert_eq!(order.domains(), Direction::Up);
-            let (back, order) = check_jump(rungs, Some(top), 0, &high, cap, margin).unwrap();
-            assert_eq!(back, zero);
+            // The step from stage 1 to stage 2 is 37.5 mV on both cards.
+            for rail in 0..RAILS {
+                assert_eq!(
+                    two.rails[rail].target_uv - one.rails[rail].target_uv,
+                    6 * STEP_UV
+                );
+            }
+            // The fallback and both ways down: the clocks first.
+            let (back, order) = plan.check_jump(Some(high), plan.top, &two, cap).unwrap();
+            assert_eq!(back, one);
             assert_eq!(order, Order::ClockFirst);
-            // Every voltage of the plan within the card's outer limit.
-            assert!(high
-                .rails
-                .iter()
-                .all(|rail| rail.target_uv <= plan.outer_uv));
-            // One step less of window refuses the plan before anything is sent.
+            for (from, at) in [(high, two), (plan.top, one)] {
+                let (down, order) = plan.check_jump(Some(from), 0, &at, cap).unwrap();
+                assert_eq!(down, zero);
+                assert_eq!(order, Order::ClockFirst);
+            }
+            // Never above the outer limit, never below stock's highest voltage for the clocks.
+            for rung in [0, plan.top, high] {
+                let point = plan.point(rung).unwrap();
+                for rail in 0..RAILS {
+                    assert!(point.rails[rail].target_uv <= plan.outer_uv);
+                    assert!(point.rails[rail].target_uv >= plan.rungs[rung].stock_uv[rail]);
+                }
+            }
+            // A window one step short of stage 2 refuses the whole plan before anything is sent;
+            // stage 1 only still fits.
             let short = cap.map(|uv| uv - STEP_UV);
             assert_eq!(
-                check_jump_plan(rungs, top, &start, short, margin).map_err(|r| r.reason),
+                plan.check(&start, short).map_err(|r| r.reason),
                 Err(Reason::AboveCap)
             );
+            let one_only = Plan { high: None, ..plan };
+            assert_eq!(one_only.check(&start, short), Ok(()));
         }
+    }
+
+    #[test]
+    fn the_outer_limit_clamps_and_refuses() {
+        let plan = card_plan(0x0a);
+        // Whatever the margin, no plan target passes the outer limit.
+        for steps in 0..=MARGIN_MAX_STEPS {
+            let margin = Plan {
+                margin_uv: steps * STEP_UV,
+                ..plan
+            };
+            for rung in 0..plan.rungs.len() {
+                let point = margin.point(rung).unwrap();
+                assert!(point.rails.iter().all(|rail| rail.target_uv <= 800_000));
+            }
+        }
+        // An outer limit below stock's highest voltage at stage 2 (793.75 mV) refuses it: the
+        // clamp never takes a target below stock.
+        let low = Plan {
+            outer_uv: 787_500,
+            ..plan
+        };
+        let cap = [800_000; RAILS];
+        let one = low.point(low.top).unwrap();
+        assert_eq!(code(low.check_jump(Some(low.top), 49, &one, cap)), 0x500);
+        assert_eq!(
+            low.check(&boot(BOOT_0A), cap).map_err(|r| r.reason),
+            Err(Reason::BelowStock)
+        );
+        // A window above the outer limit does not raise a target past it.
+        let wide = [900_000; RAILS];
+        let (two, _) = plan.check_jump(Some(plan.top), 49, &one, wide).unwrap();
+        assert_eq!(targets(two), [800_000; RAILS]);
+        // No outer limit: refused.
+        let none = Plan {
+            outer_uv: 0,
+            ..plan
+        };
+        assert_eq!(code(none.check_jump(None, 0, &boot(BOOT_0A), cap)), 0xc00);
     }
 
     #[test]
     fn jump_refusals() {
         let plan = card_plan(0x0a);
-        let (rungs, top, margin) = (plan.rungs, plan.top, plan.margin_uv);
+        let (top, high) = (plan.top, plan.high.unwrap());
         let cap = [800_000; RAILS];
-        let at = |rung: usize| rungs[rung].point_with(margin);
-        let jump =
-            |from, to, current: &Point| code(check_jump(rungs, from, to, current, cap, margin));
-        // Only into rung 0, from rung 0 up, or down to rung 0.
+        let at = |rung: usize| plan.point(rung).unwrap();
+        let jump = |from, to, current: &Point| code(plan.check_jump(from, to, current, cap));
+        // Only into rung 0, and between the plan's rungs (0, stage 1, stage 2).
         assert_eq!(jump(None, top, &boot(BOOT_0A)), 0x300);
         assert_eq!(jump(Some(0), 0, &at(0)), 0x300);
         assert_eq!(jump(Some(3), 5, &at(3)), 0x300);
         assert_eq!(jump(Some(top), 1, &at(top)), 0x300);
-        assert_eq!(jump(Some(0), rungs.len(), &at(0)), 0x200);
-        assert_eq!(jump(Some(rungs.len()), 0, &at(0)), 0x300);
+        assert_eq!(jump(Some(top), 47, &at(top)), 0x300);
+        assert_eq!(jump(Some(high), high, &at(high)), 0x300);
+        assert_eq!(jump(Some(0), plan.rungs.len(), &at(0)), 0x200);
+        assert_eq!(jump(Some(plan.rungs.len()), 0, &at(0)), 0x300);
+        // Without stage 2 its rung is not one of the plan's.
+        let one_only = Plan { high: None, ..plan };
+        assert_eq!(
+            code(one_only.check_jump(Some(top), high, &at(top), cap)),
+            0x300
+        );
         // Direction: up must not lower a target, down must not raise one.
-        assert_eq!(jump(Some(0), top, &at(top + 1)), 0x800);
+        assert_eq!(jump(Some(top), high, &boot([805_000; RAILS])), 0x800);
+        assert_eq!(jump(Some(high), top, &boot([700_000; RAILS])), 0x800);
         assert_eq!(jump(Some(top), 0, &boot([650_000; RAILS])), 0x800);
         // The margin rules as for the ladder.
+        let wide = Plan {
+            margin_uv: 4 * STEP_UV,
+            ..plan
+        };
+        assert_eq!(code(wide.check_jump(Some(0), top, &at(0), cap)), 0xb00);
+        // A plan whose stages are out of order or past the end.
+        let bad = Plan {
+            high: Some(top),
+            ..plan
+        };
+        assert_eq!(bad.check(&boot(BOOT_0A), cap).unwrap_err().code(), 0x200);
+        let past = Plan {
+            top: plan.rungs.len(),
+            high: None,
+            ..plan
+        };
+        assert_eq!(past.check(&boot(BOOT_0A), cap).unwrap_err().code(), 0x200);
+    }
+
+    #[test]
+    fn the_fallback_decision() {
+        assert_eq!(AfterStage2::of(Outcome::Arrived), AfterStage2::Hold);
+        assert_eq!(AfterStage2::of(Outcome::NotSent), AfterStage2::StayAtStage1);
         assert_eq!(
-            code(check_jump(rungs, Some(0), top, &at(0), cap, 4 * STEP_UV)),
-            0xb00
+            AfterStage2::of(Outcome::NotArrived),
+            AfterStage2::BackToStage1(Left::NotArrived)
         );
         assert_eq!(
-            check_jump_plan(rungs, rungs.len(), &boot(BOOT_0A), cap, margin)
-                .unwrap_err()
-                .code(),
-            0x200
+            AfterStage2::of(Outcome::Rails),
+            AfterStage2::BackToStage1(Left::Rails)
         );
-        assert_eq!(
-            check_jump_plan(rungs, 0, &boot(BOOT_0A), cap, margin),
-            Ok(())
-        );
-        assert_eq!(
-            Refused {
-                reason: Reason::NoPlan,
-                index: 0
-            }
-            .code(),
-            0xc00
-        );
+        assert_eq!(AfterStage2::Hold.left(), Left::NotLeft);
+        assert_eq!(AfterStage2::StayAtStage1.left(), Left::NotSent);
+        assert_eq!(AfterStage2::of(Outcome::Rails).left() as u32, 2);
+        // Back at stage 1: held only when that move arrived with its rails.
+        assert!(hold_after_fallback(Outcome::Arrived));
+        for outcome in [Outcome::NotArrived, Outcome::Rails, Outcome::NotSent] {
+            assert!(!hold_after_fallback(outcome));
+        }
     }
 
     #[test]
