@@ -426,11 +426,15 @@ def reservation_parameters(parser, args):
     if not (0 < scratch < fb <= 0xffffffff and start >= GP104_LEGACY_FLOOR_MB
             and 256 <= limit <= start):
         parser.error("reservation must stay within the GP104 legacy VRAM window")
+    # These are the kernel's own preconditions, checked before DEVINIT so a request it will
+    # reject does not first consume the single attempt. `reserve-only` goes through the same
+    # scratch placement as the signed modes, so the PMU tables must fit inside the
+    # reservation there too.
+    if start << 20 > PMU_TABLES:
+        parser.error("reservation must cover the retained PMU tables below the WPR")
     if args.mode in SIGNED_MODES:
         if not (start << 20 <= SIGNED_WPR[0] < SIGNED_WPR[1] <= end << 20):
             parser.error("signed ACR requires the captured 8 GiB GP104 layout within scratch")
-        if args.mode in PMU_MAPPING_MODES and start << 20 > PMU_TABLES:
-            parser.error("PMU mapping requires scratch covering the retained PMU tables")
     names = ("gp104_scratch_preflight_mb", "gp104_scratch_confirmed_fb_mb", "vram_limit_mb")
     return [f"{name}={value}" for name, value in zip(names, values, strict=True)]
 
