@@ -1159,6 +1159,56 @@ pub fn request_byte(cmd: usize, i: usize) -> u8 {
     }
 }
 
+/// Board power envelope in mW from the BIT 'P' policy table (slot `0x2c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardPowerLimit {
+    pub min_mw: u32,
+    pub rated_mw: u32,
+    pub max_mw: u32,
+}
+
+/// The board power policy: the type-`0x01` entry of the slot-`0x2c` table
+/// (live `0x32a1d` on 88.00.48.00.02: 100,000 / 250,000 / 250,000 mW).
+///
+/// The `0x0a`/`0x04` entries are device rails (voltage supplies), not the
+/// board envelope; only `0x01` carries the min/rated/max triplet the stock
+/// class-`0x29` entry 2 shows at capture `0x1c158`. A table with several
+/// `0x01` entries is ambiguous and refused, as is a 300,001+ mW ceiling
+/// (300,000 is the generic GV100 maximum, not a board value).
+pub fn board_power_limit(vb: &Vbios<'_>) -> Option<BoardPowerLimit> {
+    let t = vb.table(0x2c)?;
+    let (hs, es, n) = (
+        usize::from(vb.b(t + 1)?),
+        usize::from(vb.b(t + 2)?),
+        usize::from(vb.b(t + 3)?),
+    );
+    if es < 14 || n == 0 || n > 32 {
+        return None;
+    }
+    let mut found: Option<BoardPowerLimit> = None;
+    for i in 0..n {
+        let v = t.checked_add(hs)?.checked_add(i.checked_mul(es)?)?;
+        if vb.b(v)? != 0x01 {
+            continue;
+        }
+        let min_mw = vb.u32(v + 2)?;
+        let rated_mw = vb.u32(v + 6)?;
+        let max_mw = vb.u32(v + 10)?;
+        if min_mw == 0 || rated_mw < min_mw || max_mw < rated_mw {
+            return None;
+        }
+        if max_mw > 300_000 || found.is_some() {
+            return None;
+        }
+        found = Some(BoardPowerLimit {
+            min_mw,
+            rated_mw,
+            max_mw,
+        });
+    }
+    found
+}
+
 /// What the copy-out region needs from the VBIOS: the PWR_DEVICE mask (devices of type
 /// 1 or 2) and the sub-group count (highest input index of a type-2 device + 1), the same
 /// values the SET group (command 8) carries. `None` if the table is not understood.

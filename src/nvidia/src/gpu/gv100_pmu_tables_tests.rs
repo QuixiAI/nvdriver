@@ -237,6 +237,106 @@ fn status_shape_matches_reference_card_when_fixture_present() {
     assert_eq!(pwr_device_status_shape(&vb), Some((0x83, 7)));
 }
 
+/// The policy table (P slot 0x2c) type-0x01 entry is the board envelope; the
+/// class-0x29 entry 2 block in the stock surface must carry the same triplet
+/// at `0x1c158` (min), `0x1c15c` (rated) and `0x1c160` (max).
+#[test]
+fn board_power_limit_matches_the_vbios_when_fixture_present() {
+    let Ok(rom) = std::env::var("NV_RS_V100_VBIOS") else {
+        return;
+    };
+    let rom = std::fs::read(rom).unwrap();
+    let bit = (0..rom.len() - 4)
+        .find(|&i| &rom[i..i + 4] == b"BIT\0")
+        .unwrap() as u32
+        - 2;
+    let vb = Vbios::new(&rom, bit, 0xe400, 0x1fc00 - 0xe400).unwrap();
+    let limit = board_power_limit(&vb).expect("board policy");
+    assert_eq!(limit.min_mw, 100_000);
+    assert_eq!(limit.rated_mw, 250_000);
+    assert_eq!(limit.max_mw, 250_000);
+    assert_ne!(limit.max_mw, 300_000);
+
+    let Ok(surf) = std::env::var("NV_RS_V100_SURF") else {
+        return;
+    };
+    let surf = std::fs::read(surf).unwrap();
+    let at = 0x1c158;
+    let u = |o: usize| u32::from_le_bytes(surf[o..o + 4].try_into().unwrap());
+    assert_eq!(
+        (u(at), u(at + 4), u(at + 8)),
+        (limit.min_mw, limit.rated_mw, limit.max_mw),
+        "class-0x29 entry 2 must carry the VBIOS policy"
+    );
+}
+
+/// A P slot-0x2c policy table at `0x100` with one `entry_len`-byte entry.
+fn policy_rom(entry: &[u8], es: u8, n: u8) -> Vec<u8> {
+    let mut rom = rom_with_p(0x40);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+    let t = 0x100;
+    rom[t] = 0x30;
+    rom[t + 1] = 4;
+    rom[t + 2] = es;
+    rom[t + 3] = n;
+    rom[t + 4..t + 4 + entry.len()].copy_from_slice(entry);
+    rom
+}
+
+fn policy_entry(ty: u8, min: u32, rated: u32, max: u32) -> [u8; 14] {
+    let mut e = [0u8; 14];
+    e[0] = ty;
+    e[2..6].copy_from_slice(&min.to_le_bytes());
+    e[6..10].copy_from_slice(&rated.to_le_bytes());
+    e[10..14].copy_from_slice(&max.to_le_bytes());
+    e
+}
+
+#[test]
+fn board_power_limit_decodes_the_policy_entry() {
+    let rom = policy_rom(&policy_entry(0x01, 100_000, 250_000, 250_000), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        board_power_limit(&vb),
+        Some(BoardPowerLimit {
+            min_mw: 100_000,
+            rated_mw: 250_000,
+            max_mw: 250_000,
+        })
+    );
+}
+
+#[test]
+fn board_power_limit_refuses_a_malformed_policy() {
+    // Stride too short for the triplet.
+    let rom = policy_rom(&policy_entry(0x01, 100_000, 250_000, 250_000), 13, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // No type-0x01 entry.
+    let rom = policy_rom(&policy_entry(0x04, 1_000, 250_000, 250_000), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // Inverted triplet.
+    let rom = policy_rom(&policy_entry(0x01, 250_000, 100_000, 250_000), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // The generic GV100 ceiling is not a board value.
+    let rom = policy_rom(&policy_entry(0x01, 100_000, 300_001, 300_001), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // Two board entries are ambiguous.
+    let mut two = [0u8; 28];
+    two[..14].copy_from_slice(&policy_entry(0x01, 100_000, 250_000, 250_000));
+    two[14..].copy_from_slice(&policy_entry(0x01, 100_000, 200_000, 200_000));
+    let rom = policy_rom(&two, 14, 2);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+}
+
 /// A BIT header at 0 with one 'P' v2 token whose data (at 0x40) is `p_size` bytes long.
 fn rom_with_p(p_size: u16) -> Vec<u8> {
     let mut rom = vec![0u8; 0x400];
