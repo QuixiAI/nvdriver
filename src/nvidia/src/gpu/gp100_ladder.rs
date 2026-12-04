@@ -923,7 +923,17 @@ pub struct HoldSamples {
     pub stopped: bool,
     /// ms into the hold of the last sample started.
     pub last_ms: Option<u32>,
+    /// The other three counters (`DOMAINS[1..]`: 0x4000, 0x2000, 0x8000; kHz), information
+    /// only: all three in the first sample, then one per sample in turn. A read that fails or
+    /// answers 0 is counted in `domain_failed` and not fed.
+    pub domains: [Spread; OTHER_DOMAINS],
+    pub domain_failed: u32,
+    /// Samples that read the other domains so far (the rotation's position).
+    pub domain_rounds: u32,
 }
+
+/// The counters sampled besides 0x1000 (`gp100_operating_point::DOMAINS[1..]`).
+pub const OTHER_DOMAINS: usize = 3;
 
 impl HoldSamples {
     /// True when a sample is due at `now_ms` into the hold: the first `SAMPLE_PERIOD_MS` in,
@@ -951,6 +961,44 @@ impl HoldSamples {
             return true;
         }
         false
+    }
+
+    /// Which of `DOMAINS[1..]` (0, 1, 2) this sample reads: all three in the first sample
+    /// (one full round right after the hold starts), then one per sample in turn.
+    pub fn other_domains(&self) -> core::ops::Range<usize> {
+        if self.domain_rounds == 0 {
+            0..OTHER_DOMAINS
+        } else {
+            let next = (self.domain_rounds as usize - 1) % OTHER_DOMAINS;
+            next..next + 1
+        }
+    }
+
+    /// One other domain's answer (`slot` in `DOMAINS[1..]`); 0 counts as failed.
+    pub fn domain(&mut self, slot: usize, khz: Option<u32>) {
+        match (khz, self.domains.get_mut(slot)) {
+            (Some(khz), Some(spread)) if khz != 0 => spread.feed(khz),
+            _ => self.domain_failed = self.domain_failed.saturating_add(1),
+        }
+    }
+
+    /// The per-domain values of `HOLD_DOMAINS` in `DOMAINS` order (0x1000 from `clock`): the
+    /// target, count, lowest, highest, last; then the failed reads of the other domains.
+    pub fn domain_values(&self, targets: [u32; 4]) -> [u32; 21] {
+        let mut out = [0u32; 21];
+        let spreads = [
+            &self.clock,
+            &self.domains[0],
+            &self.domains[1],
+            &self.domains[2],
+        ];
+        let values = spreads.iter().zip(targets).flat_map(|(spread, target)| {
+            [target, spread.count, spread.min, spread.max, spread.last]
+        });
+        for (slot, value) in out.iter_mut().zip(values.chain([self.domain_failed])) {
+            *slot = value;
+        }
+        out
     }
 
     pub fn finish(&mut self, failed: bool, us: u32) {
@@ -1622,5 +1670,32 @@ mod tests {
         assert_eq!(below_held([850_000, 806_250], held), None);
         assert_eq!(below_held([793_750, 850_000], held), Some(0));
         assert_eq!(below_held([800_000, 793_750], held), Some(1));
+    }
+
+    #[test]
+    fn hold_samples_rotate_the_other_domains() {
+        let mut s = HoldSamples::default();
+        // The first sample reads all three, then one each in turn.
+        assert_eq!(s.other_domains(), 0..3);
+        s.domain_rounds = 1;
+        assert_eq!(s.other_domains(), 0..1);
+        s.domain_rounds = 2;
+        assert_eq!(s.other_domains(), 1..2);
+        s.domain_rounds = 3;
+        assert_eq!(s.other_domains(), 2..3);
+        s.domain_rounds = 4;
+        assert_eq!(s.other_domains(), 0..1);
+        s.domain(0, Some(2_607_100));
+        s.domain(1, Some(1_544_062));
+        s.domain(2, Some(0));
+        s.domain(2, None);
+        s.domain(7, Some(1));
+        assert_eq!(s.domain_failed, 3);
+        s.clock(2_657_000, 2_647_524, 0);
+        let v = s.domain_values([2_657_000, 2_607_000, 2_556_000, 2_379_000]);
+        assert_eq!(&v[..5], &[2_657_000, 1, 2_647_524, 2_647_524, 2_647_524]);
+        assert_eq!(&v[5..10], &[2_607_000, 1, 2_607_100, 2_607_100, 2_607_100]);
+        assert_eq!(&v[10..15], &[2_556_000, 1, 1_544_062, 1_544_062, 1_544_062]);
+        assert_eq!(&v[15..21], &[2_379_000, 0, 0, 0, 0, 3]);
     }
 }

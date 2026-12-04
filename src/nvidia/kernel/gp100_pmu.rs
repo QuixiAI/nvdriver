@@ -25,7 +25,7 @@
 //! at 1037000 kHz and back, all at the read-back voltages. The guard window is one step above
 //! the voltage at arm (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d1 (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d3 (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -454,6 +454,15 @@ pub(crate) mod note {
     /// at least once a second): the regulator, the second read (µV), the target (µV), ms into
     /// the hold. A trip follows (the PMU stopped, both regulators back to the boot voltages).
     pub const CTRL_LOW: u32 = 0x4c47_03d1;
+    /// Hold sampling, all four clock domains (information only; nothing is decided from
+    /// them), at the end of the hold right after `HOLD_SAMPLES`, 21 values: per domain in
+    /// `DOMAINS` order (0x1000, 0x4000, 0x2000, 0x8000) the held point's kHz, samples, lowest,
+    /// highest, last (kHz); then the failed reads of the other three. 0x1000 is read every
+    /// sample (2 s); the other three all in the first sample, then one per sample in turn
+    /// (each about every 6 s).
+    pub const HOLD_DOMAINS: u32 = 0x4c47_03d2;
+    /// The same 21 values once, right after the first sample (the first full round).
+    pub const DOMAINS_FIRST: u32 = 0x4c47_03d3;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1037,7 +1046,8 @@ impl RtosStorage {
             (&raw mut (*rtos).plan_top_parameter).write(plan_top_parameter);
             (&raw mut (*rtos).outer_uv).write(outer_uv);
             (&raw mut (*rtos).sample_parameter).write(nv_rs_gp100_pmu_sample());
-            (&raw mut (*rtos).samples).write(HoldSamples::default());
+            // `samples` stays all zero, which is `HoldSamples::default()` (the allocation is
+            // zeroed; writing a value this size would be a memcpy call through the GOT).
             (&raw mut (*rtos).samples_noted).write(false);
             (&raw mut (*rtos).ctrl_parameter).write(ctrl_parameter);
             (&raw mut (*rtos).ctrl).write(ctrl);
@@ -3398,6 +3408,22 @@ impl Rtos {
             return Ok(false);
         }
         let low = self.samples.clock(held_khz, khz, now);
+        // The other three counters, information only: a failed read is counted, never an
+        // error, and does not end the sample (a guard trip inside the request still does).
+        for slot in self.samples.other_domains() {
+            let Some(&domain) = point::DOMAINS.get(1 + slot) else {
+                break;
+            };
+            let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            let status = self.point_send(aperture, transport, request, 154, false, &mut summary)?;
+            let khz = (status == 0).then(|| point::sample_khz(&buffer[..bytes], domain));
+            self.samples.domain(slot, khz);
+        }
+        self.samples.domain_rounds = self.samples.domain_rounds.saturating_add(1);
+        if self.samples.domain_rounds == 1 {
+            self.note_domains(note::DOMAINS_FIRST);
+        }
         let mut firmware = [0u32; point::RAILS];
         let mut complete = true;
         for (rail, value) in firmware.iter_mut().enumerate() {
@@ -3434,7 +3460,7 @@ impl Rtos {
             return;
         }
         self.samples_noted = true;
-        let s = self.samples;
+        let s = &self.samples;
         let held = self.held_point().map_or(0, |point| point.clocks[0]);
         let head = [self.sample_parameter, s.started, s.failed, u32::from(s.stopped), held];
         let host = [s.host[0].min, s.host[0].max, s.host[1].min, s.host[1].max];
@@ -3448,6 +3474,15 @@ impl Rtos {
             .chain(tail);
         for value in values {
             note(self.pci, note::HOLD_SAMPLES, value);
+        }
+        self.note_domains(note::HOLD_DOMAINS);
+    }
+
+    /// `HOLD_DOMAINS` or `DOMAINS_FIRST` (see there).
+    fn note_domains(&self, code: u32) {
+        let targets = self.held_point().map_or([0; 4], |point| point.clocks);
+        for value in self.samples.domain_values(targets) {
+            note(self.pci, code, value);
         }
     }
 
