@@ -2677,8 +2677,9 @@ impl Rtos {
             }
             khz = point::sample_khz(&buffer[..bytes], domain);
             samples += 1;
-            if khz != 0 && arrival.feed(target.clocks[0], khz) {
-                at = Some(elapsed_ms(started));
+            let now = elapsed_ms(started);
+            if khz != 0 && arrival.feed(target.clocks[0], khz, now) {
+                at = Some(now);
                 break;
             }
             if elapsed_ms(started) >= ladder::ARRIVAL_MS {

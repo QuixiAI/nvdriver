@@ -213,36 +213,34 @@ pub fn within(clock: u32, khz: u32) -> bool {
 }
 
 /// Waits for the 0x1000 counter to show a rung's GPC clock. At or below `FFR_LIMIT_KHZ` any
-/// sample at or below 1.001 times the clock arrives (open loop there). Above it the first sample
-/// is the baseline, and the counter must take two successive new values within 0.1 % of the
-/// clock (two updates; it updates about once a second).
+/// sample at or below 1.001 times the clock arrives (open loop there). Above it every sample
+/// must stay within 0.1 % of the clock for `ARRIVAL_STABLE_MS`: the counter updates about once
+/// a second, so that spans a whole counting window at the clock. New values are not required,
+/// because a steady clock repeats one value (card 09 at 1037000 read 1037810 for 7 s). A sample
+/// outside 0.1 % starts the wait again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Arrival {
-    last: Option<u32>,
-    hits: u8,
+    since_ms: Option<u32>,
 }
 
 impl Arrival {
-    pub fn feed(&mut self, clock: u32, khz: u32) -> bool {
+    /// `ms`: the time of this sample on any steady clock.
+    pub fn feed(&mut self, clock: u32, khz: u32, ms: u32) -> bool {
         if clock <= FFR_LIMIT_KHZ {
-            self.last = Some(khz);
             return u64::from(khz) * 1000 <= u64::from(clock) * 1001;
         }
-        match self.last {
-            Some(last) if last != khz => {
-                self.hits = if within(clock, khz) {
-                    self.hits.saturating_add(1)
-                } else {
-                    0
-                };
-            }
-            _ => {}
+        if !within(clock, khz) {
+            self.since_ms = None;
+            return false;
         }
-        self.last = Some(khz);
-        self.hits >= 2
+        let since = *self.since_ms.get_or_insert(ms);
+        ms.saturating_sub(since) >= ARRIVAL_STABLE_MS
     }
 }
 
+/// How long the counter must stay within 0.1 % of a rung's clock, ms (more than one counter
+/// update, which come about 1020 ms apart).
+pub const ARRIVAL_STABLE_MS: u32 = 1300;
 /// Longest wait for `Arrival`, ms: the counter reached 1037000 about 1.9 s after the point in
 /// step 14 and updates about once a second.
 pub const ARRIVAL_MS: u32 = 8000;
@@ -599,26 +597,32 @@ mod tests {
     fn arrival() {
         // At or below the fixed-frequency limit: the counter only has to stay at or below.
         let mut first = Arrival::default();
-        assert!(first.feed(810_000, 499_600));
-        assert!(!first.feed(810_000, 811_000));
-        assert!(first.feed(810_000, 810_810));
-        // Step 14 on card 0a: 961710 at 863 ms (no), 1037811 at 1880 ms (one), then a second
-        // new value within 0.1 %.
+        assert!(first.feed(810_000, 499_600, 0));
+        assert!(!first.feed(810_000, 811_000, 100));
+        assert!(first.feed(810_000, 810_810, 200));
+        // Step 14 on card 0a: 961710 at 863 ms (no), 1037811 from 1880 ms on, arrived once it
+        // has stayed for ARRIVAL_STABLE_MS.
         let mut second = Arrival::default();
-        assert!(!second.feed(1_037_000, 597_553));
-        assert!(!second.feed(1_037_000, 961_710));
-        assert!(!second.feed(1_037_000, 1_037_811));
-        assert!(!second.feed(1_037_000, 1_037_811));
-        assert!(second.feed(1_037_000, 1_037_810));
-        // A value outside 0.1 % starts the count again.
+        assert!(!second.feed(1_037_000, 597_553, 0));
+        assert!(!second.feed(1_037_000, 961_710, 863));
+        assert!(!second.feed(1_037_000, 1_037_811, 1880));
+        assert!(!second.feed(1_037_000, 1_037_810, 2904));
+        assert!(second.feed(1_037_000, 1_037_810, 3180));
+        // A steady clock that repeats one value arrives too.
+        let mut steady = Arrival::default();
+        assert!(!steady.feed(1_037_000, 1_037_810, 100));
+        assert!(!steady.feed(1_037_000, 1_037_810, 1399));
+        assert!(steady.feed(1_037_000, 1_037_810, 1400));
+        // A value outside 0.1 % starts the wait again.
         let mut again = Arrival::default();
-        for (khz, arrived) in [
-            (1_037_811, false),
-            (1_030_000, false),
-            (1_037_100, false),
-            (1_036_990, true),
+        for (khz, ms, arrived) in [
+            (1_037_811, 0, false),
+            (1_030_000, 1000, false),
+            (1_037_100, 2000, false),
+            (1_036_990, 3299, false),
+            (1_036_990, 3300, true),
         ] {
-            assert_eq!(again.feed(1_037_000, khz), arrived, "{khz}");
+            assert_eq!(again.feed(1_037_000, khz, ms), arrived, "{khz} at {ms}");
         }
         assert!(within(2_657_000, 2_657_789));
         assert!(!within(2_657_000, 2_659_658));
