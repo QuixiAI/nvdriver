@@ -131,18 +131,20 @@ u16 `2` at `+0x14`, and a u32 at `+0x18` from the client object. If
 confirm the unit of #23 (0x14 vs 0x0d) and #258 (0x0d vs 0x03). The
 `_nv053243rm` func-0xb RPC is unit `0x03`, not CLK.
 
-## Negative: the raw ROM's `Bit 'P'` slots are not the clock tables
+## Corrected: the raw file is a 0xA00 container, and 'P' pointers remap
 
-`pmu_volt::BitPerfTables` reads u32 "pointers" at slots 0x28/0x2c/0x30.
-That is wrong for the PCIe ROM: its `BIT 'P'` data starts at `0x2be` and
-is packed (the first u32 is `0x9c9e0002`), and the nine-group emitters
-already assign slot 0x28 to `PWR_SENSOR` and 0x2c to `PWR_POLICY`. A
-diagnostic run on the raw ROM resolved most slots to the sentinels
-`0x217ff`/`0x8`, not table pointers. Do not use `clk_domain_ptr` /
-`clk_prog_ptr` / `clk_vf_point_ptr` to build groups. The kernel's
-`pmu_vbios_capture` handle may lay the token out differently; deriving
-the THERM/CLK entries needs that captured image or the stock request
-bytes, not this file.
+The 326.5 KB reference file is not the ROM: it carries an `NVGI` container
+header and the image starts at `0xA00`. Its `0x2BE` (`0x9c9e0002`) is
+container data, not the BIT 'P' table. The live 512 KiB PROM capture puts
+the BIT header at `0x1B0` and 'P' v2 at `0x2BE` (`55 f2 01 00`), and the
+descriptor chain (`base=0xE400`, first code-0xE0 image `0x1FC00`) gives
+`expansion=0x11800`: pointers above `0xE400` are extended-image offsets
+and get `+0x11800`. The remapped slots include `0x20` -> `0x3160E` (VFE),
+`0x28` -> `0x3259C` (P[10]), `0x50` -> `0x33040` (P[20]), and `0x48`
+(table `0x12`) -> `0x330F4` (32 x 5-byte thermal table, tag `0x10`).
+`BitPerfTables`/`clk_*` still must not read raw slots as clock tables; the
+'P' directory is the power/thermal table set, not the clock programs.
+Evidence: `reports/live-vbios-capture-20261204.md`.
 
 ## Class-0x25 object and entry geometry (2026-12-04)
 
@@ -231,7 +233,9 @@ the VBIOS tables and the user approves a window.
 - `_nv059439rm` (`0xa672c0`): copies a 0x60-byte source record and calls the
   group constructor; the 0x18-byte source-record fields remain the open decode.
 
-The raw ROM's BIT `'P'` v2 data is packed (`0x2be`, first u32
-`0x9c9e0002`): slot `0x12` is not a u32 table pointer there. Table 0x12 must
-come from the kernel's captured VBIOS image (or the stock request bytes), not
-from the raw ROM. That is the remaining blocker for the class-0x25 builder.
+The earlier "packed" reading was the container header at raw `0x2BE`;
+the live image's 'P' table is at image `0x2BE`, and table `0x12` is slot
+`0x48`: raw `0x218F4`, remapped `0x330F4`. The table is the 32 x 5-byte
+thermal table (tag `0x10`, header 9, entry 5, count 32), matching the
+class-0x25 primary group's 0x20 entries. The remaining blocker is the
+0x18-byte source-record/entry field mapping, not the table offset.
