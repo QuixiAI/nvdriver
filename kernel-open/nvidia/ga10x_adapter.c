@@ -23,7 +23,7 @@
 
 static int gsp_passthru = -1;
 module_param(gsp_passthru, int, 0444);
-MODULE_PARM_DESC(gsp_passthru, "GspSystemInfo.bIsPassthru: -1 = detect (default), 0 or 1 = force");
+MODULE_PARM_DESC(gsp_passthru, "GspSystemInfo.bIsPassthru: -1 = detect (default; x86 hypervisor flag, 0 on other architectures), 0 or 1 = force");
 
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);
@@ -149,8 +149,10 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     out->domain = (u32)pci_domain_nr(pdev->bus);
     pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &out->link_cap);
 #ifdef CONFIG_X86
-    out->is_passthru = gsp_passthru >= 0 ? (gsp_passthru != 0) : (boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u);
+    out->is_passthru = boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u;
 #endif
+    if (gsp_passthru >= 0)
+        out->is_passthru = gsp_passthru != 0;
     return 0;
 }
 
