@@ -32,6 +32,18 @@ ifeq ($(shell grep -qs 'video_is_primary_device' $(srctree)/arch/$(SRCARCH)/incl
 ccflags-y += -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 endif
 
+# class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
+# RHEL 9 backports both to 5.14, so probe the header instead of LINUX_VERSION_CODE.
+NV_RS_CLASS_H := $(srctree)/include/linux/device/class.h
+NV_RS_CLASS_CREATE_DECL := class_create(const char *name)
+NV_RS_CLASS_DEVNODE_DECL := (*devnode)(const struct device
+ifeq ($(shell grep -Fq '$(NV_RS_CLASS_CREATE_DECL)' $(NV_RS_CLASS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_CLASS_CREATE_NO_OWNER
+endif
+ifeq ($(shell grep -Fq '$(NV_RS_CLASS_DEVNODE_DECL)' $(NV_RS_CLASS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_CLASS_DEVNODE_CONST_DEV
+endif
+
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h
 ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR
