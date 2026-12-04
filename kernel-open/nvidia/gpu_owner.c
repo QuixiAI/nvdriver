@@ -49,6 +49,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     bool runtime_clock_available;
+    bool runtime_fast_tick;
     bool runtime_clock_req;
     u32 runtime_clock_args[5];
     u32 runtime_clock_status;
@@ -137,6 +138,10 @@ static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
 MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; e.g. 60 for idle testing)");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
+static unsigned int gp10x_boost3 = 0;
+module_param(gp10x_boost3, uint, 0444);
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
+u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
@@ -402,7 +407,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
                            READ_ONCE(owner->runtime_gr_reset_req) ||
                            READ_ONCE(owner->runtime_hshub_req) ||
                            READ_ONCE(owner->runtime_clock_req),
-                       msecs_to_jiffies(1000));
+                       msecs_to_jiffies(READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;
@@ -443,6 +448,14 @@ void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available)
 
     if (owner)
         WRITE_ONCE(owner->runtime_clock_available, available);
+}
+
+void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (owner)
+        WRITE_ONCE(owner->runtime_fast_tick, fast);
 }
 
 void nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args)
