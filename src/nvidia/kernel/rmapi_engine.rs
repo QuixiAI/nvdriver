@@ -4294,6 +4294,25 @@ fn preempt_wait_loop(
     }
 }
 
+impl LiveEngine {
+    /// Channels this engine can actually back with a USERD slot.
+    ///
+    /// `num_channels` comes from the chip profile; the pool that has to hold one 512-byte slot
+    /// per channel is bound separately. Advertising the profile count when the binding covers
+    /// less would hand out channels that `pascal_userd_slot` then refuses with
+    /// INVALID_ADDRESS, so the smaller of the two wins.
+    fn advertised_channels(&self) -> u32 {
+        const SLOT: u64 = nv_rs_core::fifo::USERD_BYTES as u64;
+        match self.pascal_userd_bar1 {
+            Some(binding) if binding.ready && binding.bytes >= SLOT => {
+                let covered = (binding.bytes / SLOT).min(u64::from(u32::MAX)) as u32;
+                self.num_channels.min(covered)
+            }
+            _ => self.num_channels,
+        }
+    }
+}
+
 impl Engine for LiveEngine {
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
@@ -4303,7 +4322,7 @@ impl Engine for LiveEngine {
         KernelIds {
             channel_blocks: 0,
             groups: 0,
-            channels: self.num_channels,
+            channels: self.advertised_channels(),
         }
     }
 
@@ -4528,20 +4547,29 @@ impl Engine for LiveEngine {
             return Ok(None);
         }
         let Some(binding) = self.live_pascal_userd() else {
-            // No BAR1 binding is reachable: `bind_pascal_userd_bar1` returns -16 when the
-            // block is already valid and `activate_legacy` carries on without a binding. On
-            // these chips the caller used to get `Ok(None)` and take the internal slot at
-            // `id * USERD_BYTES`; keep that, or every channel on such an engine fails 0x56.
             let reason = match self.pascal_userd_bar1 {
+                // No binding was ever installed. `bind_pascal_userd_bar1` returns -16 when
+                // the block is already valid and `activate_legacy` carries on, so this state
+                // is reachable; the caller falls back to the internal slot, as it did before
+                // the pool existed.
                 None => 1,
+                // A binding exists but the engine is not live. Same fallback.
                 Some(binding) if !binding.ready || !self.active => 2,
+                // Ready, active, and the programmed registers no longer match what the bind
+                // wrote. Falling back here would let channel creation skip
+                // `clear_pascal_userd_block` and zero 512 bytes at `id * USERD_BYTES`, which
+                // another owner may hold. Refuse instead of degrading silently.
                 Some(_) => 3,
             };
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0079, reason) };
-            return Ok(None);
+            return if reason == 3 {
+                Err(status::INVALID_STATE)
+            } else {
+                Ok(None)
+            };
         };
         let offset = u64::from(channel) * nv_rs_core::fifo::USERD_BYTES as u64;
-        if channel >= self.num_channels || offset >= binding.bytes {
+        if channel >= self.advertised_channels() || offset >= binding.bytes {
             return Err(status::INVALID_ADDRESS);
         }
         Ok(Some((binding.data, binding.data + offset)))
