@@ -10,16 +10,19 @@
 //! then, once graphics is up, read-only queries only (`Rtos::query_board`): VOLT rail voltage
 //! reads and board-object group copy-outs with a surface scan. A watchdog compares the
 //! voltage PWM with a snapshot taken before the ACR and stops the PMU and restores the PWM on
-//! any change. Teardown stops the RTOS before the ACR unload.
+//! any change. Teardown stops the RTOS before the ACR unload. In every mode an always-on guard
+//! (`gm200::guard`, gp100_guard.rs) watches the PWM and the PMU about every millisecond from the
+//! CPU start until teardown resets the PMU; its latch fails every later check.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_037f (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_039f (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
-    gp100_rtos::{self, Framing, Pwm, Trip, PWM},
+    gp100_guard::{self, Breach, Window},
+    gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
     pmu_fbq, pmu_irq_service, pmu_level, pmu_volt,
@@ -33,7 +36,11 @@ use super::super::{
     validate_acr_dma, Aperture, ImageBuffer, LoadUcode, PreparedFirmware, ACR_CODE_BYTES, CODE_VA,
     PAGE, PMU, read_snapshot, wait_register, write_image,
 };
-use super::{bind_pmu_instance, reset_pmu};
+use super::{
+    bind_pmu_instance,
+    guard::{Guard, Latch},
+    reset_pmu,
+};
 use crate::{
     clock::LinuxClock,
     firmware_pack::{FirmwareBytes, LoadedPack},
@@ -43,6 +50,10 @@ use crate::{
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
     fn nv_rs_gp100_pmu_query() -> u32;
+    fn nv_rs_gp100_pmu_guard_test() -> u32;
+    fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
+    fn nv_rs_gp100_pmu_pwm_cap() -> u32;
+    fn nv_rs_gp100_pmu_vid_floor() -> u32;
     fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
@@ -117,14 +128,19 @@ pub(crate) mod note {
     pub const INIT_MS: u32 = 0x4c47_037a;
     /// Watch: PWM checks made, then the longest gap between two checks in microseconds.
     pub const WATCH: u32 = 0x4c47_037b;
-    /// Watchdog trip: phase << 8 | trip code (1 period 0x20340, 3 period 0x20348, 2 0x20344
-    /// changed, 4 duty rose, 5 above the cap), then the four PWM words read.
+    /// In-line watchdog trip: phase << 8 | trip code (`gp100_guard::code`: 1 period 0x20340,
+    /// 3 period 0x20348, 2 0x20344 changed, 4 duty rose, 5 duty above the cap, 6 a VID line's
+    /// OE/OUT_NEG/MODE/SPECIAL_IDX changed, 7 GPIO-VID code below the floor), then the watched
+    /// words read in window order: 0x20340, 0x20348, 0x20344, 0x2034c, then the VID lines
+    /// 0xd610, 0xd614, 0xd618, 0xd628, 0xd62c, 0xd638, 0xd67c.
     pub const TRIP: u32 = 0x4c47_037c;
-    /// PWM restore: 1 written and read back equal, 2 written but differs, 3 refused (cap).
+    /// Rails restore (`gp100_guard::restore`, both regulators): 1 written, read back equal and
+    /// the VID pins following, 2 not (see `RESTORE_DETAIL`).
     pub const RESTORE: u32 = 0x4c47_037d;
     /// Teardown: PMU CPUCTL before the stop, then 1 once the PMU is reset.
     pub const STOP: u32 = 0x4c47_037e;
-    /// End: 1 PWM equals the snapshot after the ACR unload, 0 not (a restore follows).
+    /// End: 1 both regulators equal the snapshot after the ACR unload (PWM words, VID line
+    /// registers and pins), 0 not (a restore follows).
     pub const END_PWM: u32 = 0x4c47_037f;
     /// The `gp100_pmu_rtos` mode at preparation: 1 no command (GPCCS/FECS not lazy), 2 GPCCS/FECS
     /// lazy and bootstrapped by the RTOS.
@@ -189,6 +205,51 @@ pub(crate) mod note {
     /// Before each query: its number as in `gp100_pmu_query` (1..13 a copy-out, 14 rail 0,
     /// 15 rail 1).
     pub const QUERY: u32 = 0x4c47_0397;
+    /// The always-on guard (`gm200::guard`), when it starts right after the RTOS CPU start:
+    /// the requested period in ns (1000000), the number of watched registers (11: 4 PWM words
+    /// and 7 VID lines), the trip test delay in ms (`gp100_pmu_guard_test`; 0 off, 0xffffffff
+    /// asked but not armed), then the test rail (`gp100_pmu_guard_test_rail`: 0 PWM, 1 VID).
+    pub const GUARD_START: u32 = 0x4c47_0398;
+    /// When the guard is retired (teardown, rollback or an in-line trip), after the timer was
+    /// joined: passes made, the longest gap between two passes in microseconds, the
+    /// milliseconds from the start to the last pass.
+    pub const GUARD_PASSES: u32 = 0x4c47_0399;
+    /// Then, after a guard trip: test << 16 | watched index << 8 | trip code (codes as
+    /// `TRIP`, plus 0x20 a halt handled as a trip; test 1 when the trip-test window was in
+    /// force), the pass number, the PMU CPUCTL at detection, then the 11 watched words read
+    /// (order as `TRIP`).
+    pub const GUARD_TRIP: u32 = 0x4c47_039a;
+    /// Then: 1 if NV_PMC_ENABLE read back with the PMU bit clear after the stop, then the
+    /// restore as `RESTORE_DETAIL` (four words), then ns from detection to the PMU stopped, ns
+    /// from detection to both regulators written back and verified.
+    pub const GUARD_RESTORE: u32 = 0x4c47_039b;
+    /// Then, after the PMU was found halted (CPUCTL bit 4) outside a planned reset: CPUCTL, the
+    /// pass number, milliseconds from the guard start.
+    pub const GUARD_HALT: u32 = 0x4c47_039c;
+    /// Then, after a guard register read failed (device removed): the errno, the pass number.
+    pub const GUARD_LOST: u32 = 0x4c47_039d;
+    /// When a check first sees the guard latched (or teardown finds a latch no check saw, phase
+    /// 12): the latch bits (1 tripped, 2 halted, 4 lost), then the phase. After a trip, both
+    /// regulators are then restored once more from process context (`RESTORE`).
+    pub const GUARD_LATCH: u32 = 0x4c47_039e;
+    /// Last guard note: the final state bits, then 0 (timer closed) or the close errno (timer,
+    /// its lease and data leaked).
+    pub const GUARD_END: u32 = 0x4c47_039f;
+    /// At arm, with the PWM snapshot: the seven VID line registers (0xd610, 0xd614, 0xd618,
+    /// 0xd628, 0xd62c, 0xd638, 0xd67c), then the GPIO-VID code (0xffffffff: a line not driven).
+    pub const VID_SNAPSHOT: u32 = 0x4c47_03a0;
+    /// The GPIO-VID code floor in force (snapshot code - 3, or `gp100_pmu_vid_floor`; never
+    /// below 32 = 1.0 V), then the parameter.
+    pub const VID_FLOOR: u32 = 0x4c47_03a1;
+    /// The snapshot is outside the window (`gp100_guard::Refusal`: 1 PWM duty above the cap,
+    /// 2 a VID line not a driven output, 3 code below the floor); the bring-up fails at phase 2.
+    pub const RAILS_REFUSED: u32 = 0x4c47_03a2;
+    /// After `RESTORE`: 1 if the GPIO-VID regulator was written first (its voltage had to come
+    /// down), the mask of failed writes (bit n = write n of the plan), the verify mask (bit n =
+    /// watched register n not back, order as `TRIP`; 0xffffffff unreadable), then pins:
+    /// mismatch mask before any trigger (bit n = VIDn) | 0x100 if the PGPIO update trigger
+    /// (0xd604) was written | mismatch mask after it << 16.
+    pub const RESTORE_DETAIL: u32 = 0x4c47_03a3;
 }
 
 /// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
@@ -433,6 +494,17 @@ impl RegisterIo for ReadOnly<'_> {
     }
 }
 
+/// The watched registers of a rails window, in its order.
+type Readings = [u32; gp100_guard::MAX_WATCHED];
+
+fn read_rails(guard: &mut LockedGpuRegisters, window: &Window) -> Result<Readings, i32> {
+    let mut now = [0; gp100_guard::MAX_WATCHED];
+    for (value, watched) in now.iter_mut().zip(window.watched()) {
+        *value = guard.read(watched.register)?;
+    }
+    Ok(now)
+}
+
 fn read_pwm(guard: &mut LockedGpuRegisters) -> Result<Pwm, i32> {
     let mut words = [0; 4];
     for (word, register) in words.iter_mut().zip(PWM) {
@@ -459,6 +531,18 @@ pub(crate) struct Rtos {
     transport: *mut pmu_fbq::Transport,
     /// Mode 3: `gp100_pmu_query`, the stage 2 plan (`gp100_rtos::query_plan`).
     query: u32,
+    /// The always-on guard, from the CPU start to the PMU reset (`retire_guard`).
+    guard: Option<Guard>,
+    /// `gp100_pmu_guard_test`: ms from the guard start to the trip test (0 off), and
+    /// `gp100_pmu_guard_test_rail`: 0 PWM, 1 GPIO-VID.
+    guard_test: u32,
+    guard_test_rail: u32,
+    /// `gp100_pmu_vid_floor` (0: snapshot code - 3; never below 32).
+    vid_floor_parameter: u32,
+    /// Both regulators' window (`gp100_guard::Window`), filled at arm with the snapshot.
+    window: Window,
+    /// The guard latch bits once a check has seen them (they stay after the guard is retired).
+    latched: u32,
 }
 
 /// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
@@ -468,6 +552,8 @@ pub(crate) struct RtosStorage(core::ptr::NonNull<Rtos>);
 impl Drop for RtosStorage {
     fn drop(&mut self) {
         unsafe {
+            // Normally retired by `stop`; a rollback that drops the storage retires it here.
+            (*self.0.as_ptr()).retire_guard();
             let transport = (*self.0.as_ptr()).transport;
             if !transport.is_null() {
                 nv_rs_rom_buffer_free(transport.cast());
@@ -484,11 +570,13 @@ impl RtosStorage {
         let boot_vector = gp100_rtos::pmu_boot_vector(wpr_image).ok_or(-22)?;
         let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
         let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let cap = if known {
+        let table = if known {
             gp100_rtos::duty_cap(domain, bus, dev, func)
         } else {
             gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
         };
+        // `gp100_pmu_pwm_cap` (0: the table), never above duty 112 (1.0 V).
+        let cap = gp100_guard::pwm_cap(unsafe { nv_rs_gp100_pmu_pwm_cap() }, table);
         let storage = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Rtos>()) };
         let storage = core::ptr::NonNull::new(storage.cast::<Rtos>()).ok_or(-12)?;
         // Field by field into the zeroed allocation (no value of the struct's size is moved).
@@ -504,6 +592,12 @@ impl RtosStorage {
             (&raw mut (*rtos).mode).write(nv_rs_gp100_pmu_rtos());
             (&raw mut (*rtos).transport).write(core::ptr::null_mut());
             (&raw mut (*rtos).query).write(nv_rs_gp100_pmu_query());
+            (&raw mut (*rtos).guard).write(None);
+            (&raw mut (*rtos).guard_test).write(nv_rs_gp100_pmu_guard_test());
+            (&raw mut (*rtos).guard_test_rail).write(nv_rs_gp100_pmu_guard_test_rail());
+            (&raw mut (*rtos).vid_floor_parameter).write(nv_rs_gp100_pmu_vid_floor());
+            // `window` stays all zero (empty) until `arm`.
+            (&raw mut (*rtos).latched).write(0);
         }
         Ok(Self(storage))
     }
@@ -540,6 +634,21 @@ impl Rtos {
             note(pci, note::NOOP_BEFORE, 0x100);
             return Err(self.fail(2, -1));
         }
+        // The GPIO-VID regulator: the seven line registers, read only.
+        let mut lines = [0u32; 7];
+        for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
+            *line = aperture.guard.read(register).map_err(|e| self.fail(2, e))?;
+            note(pci, note::VID_SNAPSHOT, *line);
+        }
+        let code = gp100_guard::vid_code(&lines);
+        note(pci, note::VID_SNAPSHOT, code.unwrap_or(u32::MAX));
+        let floor = gp100_guard::vid_floor(self.vid_floor_parameter, code.unwrap_or(0));
+        note(pci, note::VID_FLOOR, floor);
+        note(pci, note::VID_FLOOR, self.vid_floor_parameter);
+        if let Err(refusal) = self.window.rails(&snapshot, self.cap, &lines, floor) {
+            note(pci, note::RAILS_REFUSED, refusal as u32);
+            return Err(self.fail(2, -1));
+        }
         self.snapshot = Some(snapshot);
         let mask = self.noop(aperture.guard).map_err(|e| self.fail(2, e))?;
         note(pci, note::NOOP_BEFORE, mask);
@@ -568,47 +677,108 @@ impl Rtos {
         Ok(gp100_rtos::noop_mismatch(&before, &after))
     }
 
-    /// One watchdog check. On a trip: stop the PMU, put the snapshot back, note, fail.
+    /// One watchdog check. A latched guard fails it (the guard already stopped the PMU and
+    /// restored the PWM, or found the PMU halted). On an in-line trip: stop the PMU, put the
+    /// snapshot back, note, fail.
     pub(crate) fn check(&mut self, guard: &mut LockedGpuRegisters, phase: u32) -> Result<(), i32> {
-        let Some(snapshot) = self.snapshot else {
+        let latched = self.latched | self.latch().latched();
+        if latched != 0 {
+            if self.latched == 0 {
+                self.latched = latched;
+                note(self.pci, note::GUARD_LATCH, latched);
+                note(self.pci, note::GUARD_LATCH, phase);
+                if latched & gp100_guard::state::TRIPPED != 0 {
+                    // The guard stopped the PMU and restored both regulators in its callback.
+                    // Retire it (it no longer runs) and restore once more from here: this
+                    // undoes any write process context made between the guard's restore and
+                    // now (the phase 10 no-op write could put back a value it read before).
+                    self.retire_guard();
+                    self.restore_rails(guard);
+                }
+            }
+            return Err(self.fail(phase, -5));
+        }
+        if self.snapshot.is_none() {
             return Ok(());
-        };
-        let now = read_pwm(guard).map_err(|e| self.fail(phase, e))?;
-        match snapshot.check(&now, self.cap) {
-            Ok(()) => Ok(()),
-            Err(trip) => Err(self.trip(guard, phase, trip, now)),
+        }
+        let now = read_rails(guard, &self.window).map_err(|e| self.fail(phase, e))?;
+        match self.window.check(&now[..self.window.watched().len()]) {
+            None => Ok(()),
+            Some(breach) => Err(self.trip(guard, phase, breach, &now)),
         }
     }
 
     #[inline(never)]
-    fn trip(&mut self, guard: &mut LockedGpuRegisters, phase: u32, trip: Trip, now: Pwm) -> i32 {
+    fn trip(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        phase: u32,
+        breach: Breach,
+        now: &Readings,
+    ) -> i32 {
         let pci = self.pci;
-        note(pci, note::TRIP, phase << 8 | trip.code());
-        for word in now.0 {
+        note(pci, note::TRIP, (phase << 8) | breach.code);
+        for &word in &now[..self.window.watched().len()] {
             note(pci, note::TRIP, word);
         }
-        // Stop the PMU first so nothing drives the PWM while it is restored.
+        // Stop the PMU first so nothing drives the PWM while it is restored (the guard first, so
+        // its callback cannot run during this reset).
+        self.retire_guard();
         let _ = reset_pmu(guard);
         self.running = false;
-        self.restore_pwm(guard);
+        self.restore_rails(guard);
         self.fail(phase, -5)
     }
 
-    fn restore_pwm(&self, guard: &mut LockedGpuRegisters) {
-        let Some(snapshot) = self.snapshot else {
-            return;
-        };
-        let Some(writes) = snapshot.restore_writes(self.cap) else {
-            note(self.pci, note::RESTORE, 3);
-            return;
-        };
-        let mut written = true;
-        for (register, value) in writes {
-            written &= guard.write(register, value).is_ok();
+    fn latch(&self) -> Latch {
+        self.guard.as_ref().map_or(Latch::NONE, Guard::latch)
+    }
+
+    /// Stops the guard (joins its callback) and notes what it saw. Before every planned PMU
+    /// reset, so the guard and process context never reset the PMU at the same time.
+    /// Returns the guard's final latch bits (0 when there was none).
+    fn retire_guard(&mut self) -> u32 {
+        self.guard
+            .take()
+            .map_or(0, |guard| guard.retire() & gp100_guard::state::LATCHED)
+    }
+
+    /// Phase 7: the always-on guard, right after the CPU start. A guard that cannot start fails
+    /// the start (rollback resets the PMU).
+    #[inline(never)]
+    fn start_guard(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        if self.snapshot.is_none() {
+            return Err(-5);
         }
-        let equal = written
-            && read_pwm(guard).is_ok_and(|now| gp100_rtos::noop_mismatch(&snapshot, &now) == 0);
-        note(self.pci, note::RESTORE, if equal { 1 } else { 2 });
+        let lease = guard.lease()?;
+        let started = Guard::start(
+            lease,
+            self.pci,
+            &self.window,
+            self.guard_test,
+            self.guard_test_rail,
+            false,
+        )?;
+        self.guard = Some(started);
+        Ok(())
+    }
+
+    /// Both regulators back to the snapshot (`gp100_guard::restore`), the PMU already stopped.
+    fn restore_rails(&self, guard: &mut LockedGpuRegisters) {
+        if self.snapshot.is_none() {
+            return;
+        }
+        let restored = gp100_guard::restore(guard, &self.window);
+        let pci = self.pci;
+        note(pci, note::RESTORE, if restored.back() { 1 } else { 2 });
+        note(pci, note::RESTORE_DETAIL, u32::from(restored.vid_first));
+        note(pci, note::RESTORE_DETAIL, restored.failed);
+        note(pci, note::RESTORE_DETAIL, restored.verify);
+        note(
+            pci,
+            note::RESTORE_DETAIL,
+            restored.pins | (u32::from(restored.triggered) << 8) | (restored.pins_after << 16),
+        );
     }
 
     /// Phases 4 to 10, right after the HS ACR halted with MAILBOX0 0 and WPR1 matched (phase 3):
@@ -632,6 +802,7 @@ impl Rtos {
         note(pci, note::BOOTVEC_WRITTEN, self.boot_vector);
         self.running = true;
         start_falcon(guard, PMU).map_err(|e| self.fail(7, e))?;
+        self.start_guard(aperture.guard).map_err(|e| self.fail(7, e))?;
         self.reached(7);
         let framing = self.watch(aperture)?;
         self.first_message(aperture, framing)?;
@@ -884,9 +1055,9 @@ impl Rtos {
         if self.mode < 2 {
             return Ok(());
         }
-        let Some(snapshot) = self.snapshot else {
+        if self.snapshot.is_none() {
             return Err(self.fail(11, -5));
-        };
+        }
         let pci = self.pci;
         let mut local;
         let transport: &mut pmu_fbq::Transport = if self.mode == 3 {
@@ -897,13 +1068,14 @@ impl Rtos {
             local = pmu_fbq::Transport::for_gp107();
             &mut local
         };
+        let latch = self.latch();
         let mut io = FbqIo {
             aperture,
             surface: self.surface,
             pci,
-            snapshot,
-            cap: self.cap,
+            window: &raw const self.window,
             tripped: None,
+            latch,
             clock: LinuxClock,
         };
         let result = Self::requests(&mut io, transport);
@@ -912,8 +1084,8 @@ impl Rtos {
         }
         let tripped = io.tripped;
         let guard = &mut *io.aperture.guard;
-        if let Some((trip, now)) = tripped {
-            return Err(self.trip(guard, 11, trip, now));
+        if let Some((breach, now)) = tripped {
+            return Err(self.trip(guard, 11, breach, &now));
         }
         for register in [0x40_9240, 0x41_a240] {
             note(pci, note::GRAPHICS_SCTL, guard.read(register).unwrap_or(u32::MAX));
@@ -1000,16 +1172,16 @@ impl Rtos {
         if self.mode != 3 {
             return Ok(());
         }
-        let (Some(snapshot), false) = (self.snapshot, self.transport.is_null()) else {
+        if self.snapshot.is_none() || self.transport.is_null() {
             return Ok(());
-        };
+        }
         let transport = unsafe { &mut *self.transport };
         if !transport.is_ready() {
             note(self.pci, note::QUERY_SUMMARY, 0);
             return Ok(());
         }
         let mut summary = Summary::default();
-        let result = self.queries(aperture, transport, snapshot, &mut summary);
+        let result = self.queries(aperture, transport, &mut summary);
         transport.shut_down();
         for value in [summary.sent, summary.refused, u32::from(summary.stopped)] {
             note(self.pci, note::QUERY_SUMMARY, value);
@@ -1034,7 +1206,6 @@ impl Rtos {
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
-        snapshot: Pwm,
         summary: &mut Summary,
     ) -> Result<(), i32> {
         let mut plan = [gp100_rtos::Query::Rail(0); gp100_rtos::PLAN_MAX];
@@ -1052,7 +1223,7 @@ impl Rtos {
                     note(self.pci, note::QUERY, 14 + u32::from(rail));
                     let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(rail);
                     let result =
-                        self.query(aperture, transport, snapshot, &mut request, 0, summary)?;
+                        self.query(aperture, transport, &mut request, 0, summary)?;
                     note(self.pci, note::VOLTAGE, u32::from(rail));
                     note(self.pci, note::VOLTAGE, result);
                     for offset in [0x10, 0x14] {
@@ -1067,7 +1238,7 @@ impl Rtos {
                         filled = true;
                     }
                     note(self.pci, note::QUERY, 1 + u32::from(index));
-                    self.copy_out(aperture, transport, snapshot, index, &boot, summary)?;
+                    self.copy_out(aperture, transport, index, &boot, summary)?;
                 }
             }
             if summary.stopped {
@@ -1109,7 +1280,6 @@ impl Rtos {
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
-        snapshot: Pwm,
         index: u8,
         boot: &gp100_rtos::Ranges,
         summary: &mut Summary,
@@ -1118,7 +1288,7 @@ impl Rtos {
         let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
         request[1] = unit;
         request[0x11] = 1;
-        let status = self.query(aperture, transport, snapshot, &mut request, scratch, summary)?;
+        let status = self.query(aperture, transport, &mut request, scratch, summary)?;
         note(self.pci, note::GROUP, u32::from(unit) << 8 | u32::from(class));
         note(self.pci, note::GROUP_STATUS, status);
         let mut changed = gp100_rtos::Ranges::default();
@@ -1199,18 +1369,18 @@ impl Rtos {
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
-        snapshot: Pwm,
         request: &mut [u8],
         scratch: usize,
         summary: &mut Summary,
     ) -> Result<u32, i32> {
+        let latch = self.latch();
         let mut io = FbqIo {
             aperture,
             surface: self.surface,
             pci: self.pci,
-            snapshot,
-            cap: self.cap,
+            window: &raw const self.window,
             tripped: None,
+            latch,
             clock: LinuxClock,
         };
         summary.sent += 1;
@@ -1218,8 +1388,8 @@ impl Rtos {
         let result =
             transport.execute_with_scratch(&mut io, pmu_fbq::Queue::Low, request, scratch);
         let tripped = io.tripped;
-        if let Some((trip, now)) = tripped {
-            return Err(self.trip(aperture.guard, 14, trip, now));
+        if let Some((breach, now)) = tripped {
+            return Err(self.trip(aperture.guard, 14, breach, &now));
         }
         if matches!(result, Ok(pmu_fbq::TIMEOUT) | Err(_)) {
             self.diagnose(aperture, transport, &before);
@@ -1298,10 +1468,23 @@ impl Rtos {
         Ok(())
     }
 
-    /// Teardown and rollback, before the ACR unload: a last check (a trip restores the PWM but
-    /// does not fail the teardown), then the PMU reset that stops the RTOS. Idempotent.
+    /// Teardown and rollback, before the ACR unload: the guard retired, a last check (a trip
+    /// restores the PWM but does not fail the teardown), then the PMU reset that stops the RTOS.
+    /// Idempotent.
     #[inline(never)]
     pub(crate) fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        // The guard ends before the reset (after a guard trip the PMU is held in reset; the full
+        // reset below makes it usable again for the ACR unload). A trip no check saw yet is
+        // handled as `check` does: noted, both regulators restored once more.
+        let bits = self.retire_guard();
+        if bits != 0 && self.latched == 0 {
+            self.latched = bits;
+            note(self.pci, note::GUARD_LATCH, bits);
+            note(self.pci, note::GUARD_LATCH, 12);
+            if bits & gp100_guard::state::TRIPPED != 0 {
+                self.restore_rails(guard);
+            }
+        }
         if !self.running {
             return Ok(());
         }
@@ -1317,19 +1500,22 @@ impl Rtos {
         Ok(())
     }
 
-    /// After the ACR unload: the PWM must equal the snapshot; otherwise it is put back.
+    /// After the ACR unload: both regulators must equal the snapshot (PWM words, VID line
+    /// registers and pins); otherwise they are put back.
     #[inline(never)]
     pub(crate) fn finish(&mut self, guard: &mut LockedGpuRegisters) {
-        let Some(snapshot) = self.snapshot else {
+        if self.snapshot.is_none() {
             return;
-        };
-        let equal =
-            read_pwm(guard).is_ok_and(|now| gp100_rtos::noop_mismatch(&snapshot, &now) == 0);
+        }
+        let equal = read_rails(guard, &self.window).is_ok_and(|now| {
+            let now = &now[..self.window.watched().len()];
+            self.window.verify(now) == 0 && self.window.pins(now) == 0
+        });
         note(self.pci, note::END_PWM, u32::from(equal));
         if equal {
             self.reached(13);
         } else {
-            self.restore_pwm(guard);
+            self.restore_rails(guard);
         }
         self.snapshot = None;
     }
@@ -1380,9 +1566,11 @@ struct FbqIo<'a, 'b> {
     aperture: &'a mut Aperture<'b>,
     surface: u64,
     pci: *mut c_void,
-    snapshot: Pwm,
-    cap: u32,
-    tripped: Option<(Trip, Pwm)>,
+    /// The rails window (`Rtos::window`, in the RTOS storage, which outlives the provider).
+    window: *const Window,
+    tripped: Option<(Breach, Readings)>,
+    /// The guard's latch: once set, every wait pass fails and nothing more is sent.
+    latch: Latch,
     clock: LinuxClock,
 }
 
@@ -1393,14 +1581,16 @@ const BUS_FLUSH: u32 = 0x7_0000;
 impl FbqIo<'_, '_> {
     /// One watchdog check; a trip is kept for the caller and ends the request.
     fn check(&mut self) -> Result<(), i32> {
-        if self.tripped.is_some() {
+        if self.tripped.is_some() || self.latch.latched() != 0 {
             return Err(-5);
         }
-        let now = read_pwm(self.aperture.guard)?;
-        match self.snapshot.check(&now, self.cap) {
-            Ok(()) => Ok(()),
-            Err(trip) => {
-                self.tripped = Some((trip, now));
+        // SAFETY: see `window`.
+        let window = unsafe { &*self.window };
+        let now = read_rails(self.aperture.guard, window)?;
+        match window.check(&now[..window.watched().len()]) {
+            None => Ok(()),
+            Some(breach) => {
+                self.tripped = Some((breach, now));
                 Err(-5)
             }
         }

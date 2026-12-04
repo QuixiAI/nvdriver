@@ -682,6 +682,10 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
+    /// A new lease on this owner (for a registration that outlives the lock, such as a timer).
+    pub(crate) fn lease(&self) -> Result<GpuLease, i32> {
+        self.registers.gpu.try_clone()
+    }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,

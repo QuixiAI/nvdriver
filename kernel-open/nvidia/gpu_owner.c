@@ -108,6 +108,22 @@ static unsigned int gp100_pmu_query;
 module_param(gp100_pmu_query, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_query, "With gp100_pmu_rtos=3 only, which read-only PMU queries to send: 0 = the 13 board-object group copy-outs, then the VOLT rail 0 and rail 1 voltage reads; 1..13 = copy-out n alone (VOLT 0x13, 0x12, 0x14, CLK 1..6, PERF 0x19, 0x1a, THERM 0x22, 0x23); 14 = rail 0 alone; 15 = rail 1 alone; 16 = rail 0, rail 1, then the copy-outs; other values send none (default: 0)");
 unsigned int nv_rs_gp100_pmu_query(void) { return gp100_pmu_query; }
+static unsigned int gp100_pmu_guard_test;
+module_param(gp100_pmu_guard_test, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_guard_test, "With gp100_pmu_rtos only, the voltage guard trip test: N > 0 makes the always-on guard, N ms after the RTOS CPU start, treat the unchanged PWM duty as out of window (cap one below the duty), so the whole trip runs: PMU stopped, the same PWM value written back and verified, the device latched as failed (default: 0, off)");
+unsigned int nv_rs_gp100_pmu_guard_test(void) { return gp100_pmu_guard_test; }
+static unsigned int gp100_pmu_guard_test_rail;
+module_param(gp100_pmu_guard_test_rail, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_guard_test_rail, "With gp100_pmu_guard_test, which regulator's window the trip test tightens: 0 = the PWM duty cap one below the duty, 1 = the GPIO-VID code floor one above the code; both regulators are restored either way (default: 0)");
+unsigned int nv_rs_gp100_pmu_guard_test_rail(void) { return gp100_pmu_guard_test_rail; }
+static unsigned int gp100_pmu_pwm_cap;
+module_param(gp100_pmu_pwm_cap, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_pwm_cap, "With gp100_pmu_rtos only, the highest PWM duty (0x2034c) the guard allows: 0 = the per-card table (62 on 0a, 68 on 09); never above 112 (1.0 V) whatever the value (default: 0)");
+unsigned int nv_rs_gp100_pmu_pwm_cap(void) { return gp100_pmu_pwm_cap; }
+static unsigned int gp100_pmu_vid_floor;
+module_param(gp100_pmu_vid_floor, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_vid_floor, "With gp100_pmu_rtos only, the lowest GPIO-VID code (highest voltage, 1.2 V - 6.25 mV x code) the guard allows: 0 = the code at arm minus 3; never below 32 (1.0 V) whatever the value (default: 0)");
+unsigned int nv_rs_gp100_pmu_vid_floor(void) { return gp100_pmu_vid_floor; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
