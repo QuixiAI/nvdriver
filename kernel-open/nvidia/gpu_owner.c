@@ -434,7 +434,7 @@ int nv_rs_pci_link_words(struct nv_rs_pci *pci, u32 *gpu_cap, u32 *gpu_ctl_sta,
     if (!gpu_cap || !gpu_ctl_sta || !root_cap || !root_ctl_sta)
         return -EINVAL;
     *gpu_cap = *gpu_ctl_sta = *root_cap = *root_ctl_sta = 0;
-    if (!device)
+    if (!device || nv_rs_pci_is_removed(pci))
         return -ENODEV;
     pdev = to_pci_dev(device);
     if (!pci_is_pcie(pdev))
