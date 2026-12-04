@@ -30,16 +30,42 @@ use crate::gpu::LockedGpuRegisters;
 /// Set once a replay has been allowed to touch the PMU, keyed by PCI token. Kept outside
 /// `LegacyIo` because `run_on_legacy_path` builds a fresh adapter per call: a per-object flag
 /// let a second open replay DEVINIT on a board the first attempt had left partly running.
-static DEVINIT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// One latch per live GPU, keyed by the PCI token. A single global value was wrong for a
+/// mixed machine: the first P100 claimed it, and a P102, which needs the same GM200-order
+/// replay through a different executor, was then refused as if it had already been replayed.
+static DEVINIT_EPOCH: [AtomicU64; crate::rmapi_engine::MAX_LIVE_GPUS] =
+    [const { AtomicU64::new(0) }; crate::rmapi_engine::MAX_LIVE_GPUS];
 
 /// Release the latch for a board that has reached a fresh cold state (module unload, or a
 /// successful runtime init). Without this, a card that was re-bound after a failed replay
 /// could never be retried in the same boot.
 pub(crate) fn clear_devinit_epoch(pci: *mut c_void) {
     let me = pci as u64;
-    if me != 0 {
-        let _ = DEVINIT_EPOCH.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Acquire);
+    if me == 0 {
+        return;
     }
+    for slot in DEVINIT_EPOCH.iter() {
+        let _ = slot.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// Index of this board's latch, or `None` when every slot is taken by another board.
+fn epoch_slot(pci: *mut c_void) -> Option<usize> {
+    let me = pci as u64;
+    if me == 0 {
+        return None;
+    }
+    let mut free = None;
+    for (index, slot) in DEVINIT_EPOCH.iter().enumerate() {
+        let held = slot.load(Ordering::Acquire);
+        if held == me {
+            return Some(index);
+        }
+        if held == 0 && free.is_none() {
+            free = Some(index);
+        }
+    }
+    free
 }
 
 const NOTE_LATCH: u32 = 0x4c47_005b;
@@ -196,10 +222,12 @@ impl DevinitIo for LegacyIo<'_> {
         if me == 0 {
             return Err(NvStatus(0x16));
         }
-        let claimed = DEVINIT_EPOCH
-            .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| true)
-            .unwrap_or_else(|held| held == me);
+        let claimed = epoch_slot(self.pci).is_some_and(|index| {
+            DEVINIT_EPOCH[index]
+                .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                || DEVINIT_EPOCH[index].load(Ordering::Acquire) == me
+        });
         unsafe { nv_rs_bringup_note(self.pci, NOTE_LATCH, u32::from(claimed)) };
         if !claimed {
             return Err(NvStatus(0x16));
