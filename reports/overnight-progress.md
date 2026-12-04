@@ -175,15 +175,27 @@ Done today:
   in the live repo and will ride the next snapshot.
 - Final report `reports/overnight-20261203.md` updated.
 
+## 05:55 UTC — THERM 0x25 entry geometry decoded
+
+- `_nv059442rm` installs six callbacks; the entry maps are
+  `base+0x20+i*0x10` (primary, `0x3c8c0`) and `base+0x10+i*0x20`
+  (copy-out, `0x41d20`), and the fillers write `entry[8] = obj+0x7730`
+  (primary) and `entry[0xc]/[0x10] = obj+0x7730/+0x7734` (copy-out).
+- Geometry sums are exact: `0x20 + 0x20*0x10 = 0x220` and
+  `0x10 + 0x20*0x20 = 0x410`. The stored slot count is `0x20`; the
+  constructor's `0x10` is the lower argument to `_nv017931rm`.
+- `obj+0x7730` is the VBIOS table-`0x12` u32; `obj+0x7734` bit 0 is
+  the constructed flag set by `_nv059116rm`.
+- Documented in `analysis/closed-driver-580/therm-clock-init.md`.
+
 ## Remaining
 
 1. Cool3reeze's reply on the #23/#258 units.
 2. Window16/17 when the user approves; checklist in
    `reports/window16-checklist.md`.
-2. Confirm the #23/#258 units with the trace; then pin the builder.
-2. Annotate the remaining copy-out class-map entries as inferred.
-3. Keep the gate green; refresh the backup at 05:30.
-4. Morning #136 update.
+3. The remaining class-0x25 primary-entry fields (`+0..+7`, `+0xc`)
+   and the `0x18`-byte source records.
+4. Refresh the backup after the next code change.
 
 ## Blockers
 

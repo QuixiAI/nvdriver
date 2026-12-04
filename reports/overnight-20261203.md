@@ -92,6 +92,17 @@ files, **1,668,358,584 bytes, 0 SHA256 mismatches**; manifest HEAD
 snapshots `20261203-2109` and `20261204-0506` were also verified (0
 mismatches).
 
+## Post-window addendum (05:55 UTC)
+
+The THERM class-0x25 group is now decoded to byte-level entry geometry
+(see `analysis/closed-driver-580/therm-clock-init.md`): the primary
+`0x3c8c0` group is a `0x20`-byte header plus `0x20` entries of `0x10`
+bytes (`0x220`), and the copy-out `0x41d20` is a `0x10`-byte header
+plus `0x20` entries of `0x20` bytes (`0x410`). `obj+0x7730` (VBIOS
+table `0x12`) fills `entry[8]`; `obj+0x7734` bit 0 is the constructed
+flag. This removes the "entry layout unknown" blocker for the first
+THERM class.
+
 ## How close to a full driver (context)
 
 - 580.178.04 closed-world ledger: **2540 ported / 76 partial / 0
