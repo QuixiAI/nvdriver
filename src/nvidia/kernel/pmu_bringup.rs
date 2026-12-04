@@ -4701,7 +4701,10 @@ fn runtime_pmu_volt_init_and_scale(
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let pwm_before = io.registers.read32(0x0002_0344).unwrap_or(0);
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
-    if target_uv <= pmu_volt::BOOT_VOLT_UV {
+    let noop = unsafe { nv_rs_v100_volt_noop() };
+    if target_uv < pmu_volt::BOOT_VOLT_UV
+        || (target_uv == pmu_volt::BOOT_VOLT_UV && !noop)
+    {
         return (false, pmu_volt::BOOT_VOLT_UV, false);
     }
     // The OEM only posts these groups inside the INIT client loop, after the
