@@ -187,6 +187,7 @@ Done today:
 - `obj+0x7730` is the VBIOS table-`0x12` u32; `obj+0x7734` bit 0 is
   the constructed flag set by `_nv059116rm`.
 - Documented in `analysis/closed-driver-580/therm-clock-init.md`.
+- Posted as `7402907301` on `nvdriver/nvdriver#136`.
 
 ## Remaining
 
