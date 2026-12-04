@@ -17,10 +17,13 @@
 //! With `=4` (stage 3) mode 2 runs, then, once graphics is up, the step `gp100_pmu_step` of
 //! `gp100_replay`: NVIDIA's own requests before its first operating point, in its order, the
 //! unexplained member bytes from a private per-card image (`nvidia-rs/gp100-replay-<bus>.bin`,
-//! refused when absent). No voltage or clock request. The guard window is one step above the
-//! voltage at arm and a PMU halt is a full trip.
+//! refused when absent). Steps 0..9 send no voltage or clock request; steps 10..12 then send
+//! step 3.4's sub-steps (`gp100_operating_point`): the first operating point at today's
+//! voltages and clocks, and in 12 one 6.25 mV step up and back, every point checked against
+//! the hard limits first. The guard window is one step above the voltage at arm (12: the PWM
+//! duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03ae (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03bf (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -29,6 +32,7 @@ use nv_rs_core::gpu::{
     firmware_unpack::Workspace,
     gp100_guard::{self, Breach, Window},
     gp100_halt,
+    gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
@@ -320,6 +324,30 @@ pub(crate) mod note {
     /// only (stock's host sets lines 3, 4, 9, 11, 12 to 0x5000 and line 28 to 0x2057 before
     /// its RTOS start; #16's pin table names the same lines).
     pub const REPLAY_GPIO: u32 = 0x4c47_03b8;
+    /// Step 3.4 (steps 10..12), at arm: the PWM duty steps allowed above the snapshot (12: 1).
+    /// After step 9's requests: the sub-step (1 a, 2 b, 3 c), its action count, then the
+    /// highest voltage the window allows on rail 0 (GPIO-VID) and rail 1 (PWM), µV.
+    pub const POINT_STEP: u32 = 0x4c47_03b9;
+    /// Per domain (0x1000, 0x4000, 0x2000, 0x8000): the domain, the samples taken, the kHz the
+    /// counter reported (0: none within `SAMPLE_TRIES`). Each sample's request, body CRC and
+    /// status are noted as `REPLAY_*` on the first try only (stock index 154).
+    pub const POINT_SAMPLE: u32 = 0x4c47_03ba;
+    /// Per rail read: the firmware's rail 0 and rail 1 (VOLT_RAIL_GET_VOLTAGE, stock 21 and 22
+    /// in `REPLAY_REQUEST`), then the host's reading of the GPIO-VID code and the PWM duty as
+    /// µV, then the value all four should be.
+    pub const POINT_RAILS: u32 = 0x4c47_03bb;
+    /// Before a point, once it passed the hard limits: rail 0 target, floor, rail 1 target,
+    /// floor (µV), then the direction (0 up, 1 down). The three requests follow as
+    /// `REPLAY_REQUEST` (stock 129, 130, 131 up; 159, 160, 161 down), `REPLAY_BODY_CRC`,
+    /// `REPLAY_STATUS`.
+    pub const POINT_TARGET: u32 = 0x4c47_03bc;
+    /// A point refused by the hard limits (`gp100_operating_point::Refused::code`: reason << 8
+    /// | rail or domain), then the action index. Nothing of that point was sent.
+    pub const POINT_REFUSED: u32 = 0x4c47_03bd;
+    /// After each action: action index << 8 | 1 when it went as expected (0 otherwise).
+    pub const POINT_ACTION: u32 = 0x4c47_03be;
+    /// At the end: requests sent, actions done, 1 if the sub-step completed as expected.
+    pub const POINT_SUMMARY: u32 = 0x4c47_03bf;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -872,6 +900,17 @@ impl Rtos {
             self.window.set_vid_floor(tight_floor);
             note(pci, note::REPLAY_TIGHT, cap);
             note(pci, note::REPLAY_TIGHT, tight_floor);
+            // Step 3.4c: exactly the requested step on the PWM side too (the GPIO-VID side is
+            // the floor above, from `gp100_pmu_vid_floor`).
+            let sub =
+                gp100_replay::steps(self.step).and_then(|steps| SubStep::from_u8(steps.point));
+            if let Some(sub) = sub {
+                let rise = sub.duty_rise();
+                if rise > 0 {
+                    self.window.allow_duty_rise(rise);
+                }
+                note(pci, note::POINT_STEP, rise);
+            }
         }
         self.snapshot = Some(snapshot);
         let mask = self.noop(aperture.guard).map_err(|e| self.fail(2, e))?;
@@ -1851,6 +1890,7 @@ impl Rtos {
         let mut summary = Summary::default();
         let mut mask = None;
         let mut last = 0u32;
+        let mut readback = [0u32; point::RAILS];
         for request in gp100_replay::plan().iter().filter(|request| steps.sends(request)) {
             let stock = u32::from(request.stock);
             note(
@@ -1904,7 +1944,11 @@ impl Rtos {
                 break;
             }
             match request.stock {
-                21 | 22 => note(pci, note::REPLAY_VALUE, word_at(built, 0x10)),
+                21 | 22 => {
+                    let microvolts = word_at(built, 0x10);
+                    note(pci, note::REPLAY_VALUE, microvolts);
+                    readback[usize::from(request.stock - 21)] = microvolts;
+                }
                 41 => {
                     for index in 0..6 {
                         note(pci, note::REPLAY_VALUE, word_at(built, 0x10 + 4 * index));
@@ -1920,7 +1964,268 @@ impl Rtos {
         note(pci, note::REPLAY_SUMMARY, summary.sent);
         note(pci, note::REPLAY_SUMMARY, last);
         note(pci, note::REPLAY_SUMMARY, u32::from(completed));
+        match SubStep::from_u8(steps.point) {
+            Some(sub) if completed => {
+                self.operating_point(aperture, transport, sub, readback, buffer)
+            }
+            _ => Ok(completed),
+        }
+    }
+
+    /// Step 3.4 sub-step `sub` after step 9's requests (`gp100_operating_point`), `readback` the
+    /// #21/#22 rail voltages. Ok(true) when every action went as expected. A point that fails
+    /// the hard limits is not sent and ends the sub-step; so does any status other than 0, a
+    /// counter that never reports, or a rail read that is not the expected value (except after
+    /// the raised point of c: the point back down is still sent, the sub-step is then not
+    /// complete).
+    #[inline(never)]
+    fn operating_point(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        sub: SubStep,
+        readback: [u32; point::RAILS],
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let actions = sub.actions();
+        note(pci, note::POINT_STEP, sub as u32);
+        note(pci, note::POINT_STEP, actions.len() as u32);
+        let Some(snapshot) = self.snapshot else {
+            return Ok(false);
+        };
+        let mut limits = Limits {
+            readback_uv: readback,
+            cap_uv: point::window_caps(
+                self.window.vid_floor(),
+                self.window.pwm_cap(),
+                snapshot.0[2],
+            ),
+            reported_khz: [0; 4],
+        };
+        note(pci, note::POINT_STEP, limits.cap_uv[0]);
+        note(pci, note::POINT_STEP, limits.cap_uv[1]);
+        let mut summary = Summary::default();
+        let mut expected = true;
+        let mut done = 0u32;
+        for (index, &action) in actions.iter().enumerate() {
+            let ok = match action {
+                Action::Sample => {
+                    self.point_samples(aperture, transport, buffer, &mut limits, &mut summary)?
+                }
+                Action::Rails => {
+                    let want = point::expected_rails(sub, index, readback);
+                    self.point_rails(aperture, transport, buffer, want, &mut summary)?
+                }
+                Action::ControllersOff => {
+                    let bytes = point::controllers_off(buffer).unwrap_or(0);
+                    let request = &mut buffer[..bytes];
+                    self.point_send(aperture, transport, request, 128, true, &mut summary)? == 0
+                }
+                Action::Point {
+                    raise_uv,
+                    direction,
+                } => {
+                    let target = point::point_at(&limits, raise_uv);
+                    match point::check(&target, &limits) {
+                        Ok(()) => self.point_triplet(
+                            aperture,
+                            transport,
+                            buffer,
+                            &target,
+                            direction,
+                            &mut summary,
+                        )?,
+                        Err(refused) => {
+                            note(pci, note::POINT_REFUSED, refused.code());
+                            note(pci, note::POINT_REFUSED, index as u32);
+                            false
+                        }
+                    }
+                }
+                Action::Dwell => {
+                    self.dwell(aperture, point::DWELL_MS)?;
+                    true
+                }
+            };
+            done += 1;
+            note(pci, note::POINT_ACTION, (index as u32) << 8 | u32::from(ok));
+            if !ok {
+                expected = false;
+                // Raised (c, after the step up): the rail read differs, still go back down.
+                let raised = point::expected_rails(sub, index, readback) != readback;
+                if !(raised && matches!(action, Action::Rails) && !summary.stopped) {
+                    break;
+                }
+            }
+        }
+        note(pci, note::POINT_SUMMARY, summary.sent);
+        note(pci, note::POINT_SUMMARY, done);
+        let completed = expected && done as usize == actions.len();
+        note(pci, note::POINT_SUMMARY, u32::from(completed));
         Ok(completed)
+    }
+
+    /// One step 3.4 request on the low-priority queue (no scratch): `REPLAY_REQUEST` with the
+    /// stock index it stands for, its body CRC and its status when `loud`. Returns the status
+    /// (0 good; a transport refusal or timeout also ends the sub-step through `stopped`).
+    #[inline(never)]
+    fn point_send(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        request: &mut [u8],
+        stock: u32,
+        loud: bool,
+        summary: &mut Summary,
+    ) -> Result<u32, i32> {
+        let pci = self.pci;
+        if request.len() <= gp100_replay::HEADER_BYTES {
+            summary.stopped = true;
+            return Ok(u32::MAX);
+        }
+        if loud {
+            let call = stock << 16 | u32::from(request[1]) << 8 | u32::from(request[2]);
+            note(pci, note::REPLAY_REQUEST, call);
+            note(pci, note::REPLAY_BODY_CRC, gp100_replay::body_crc32(request));
+        }
+        let status = self.query(aperture, transport, request, 0, summary)?;
+        if loud || status != 0 {
+            note(pci, note::REPLAY_STATUS, status);
+        }
+        Ok(if summary.stopped && status == 0 {
+            u32::MAX
+        } else {
+            status
+        })
+    }
+
+    /// The counters of every domain: up to `SAMPLE_TRIES` samples `SAMPLE_GAP_MS` apart until
+    /// one reports. True when all four reported.
+    #[inline(never)]
+    fn point_samples(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        limits: &mut Limits,
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        for (slot, &domain) in point::DOMAINS.iter().enumerate() {
+            let mut khz = 0;
+            let mut tries = 0;
+            while tries < point::SAMPLE_TRIES && khz == 0 {
+                if tries > 0 {
+                    self.dwell(aperture, point::SAMPLE_GAP_MS)?;
+                }
+                let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+                let request = &mut buffer[..bytes];
+                let loud = tries == 0;
+                let status = self.point_send(aperture, transport, request, 154, loud, summary)?;
+                tries += 1;
+                if status != 0 {
+                    break;
+                }
+                khz = point::sample_khz(&buffer[..bytes], domain);
+            }
+            note(pci, note::POINT_SAMPLE, domain);
+            note(pci, note::POINT_SAMPLE, tries);
+            note(pci, note::POINT_SAMPLE, khz);
+            limits.reported_khz[slot] = khz;
+            if khz == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Both rails as the firmware reports them and as the host reads the regulators. True when
+    /// all four equal `want`.
+    #[inline(never)]
+    fn point_rails(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        want: [u32; point::RAILS],
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let mut firmware = [0u32; point::RAILS];
+        for (rail, value) in firmware.iter_mut().enumerate() {
+            let bytes = point::rail_request(rail as u8, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            let stock = 21 + rail as u32;
+            if self.point_send(aperture, transport, request, stock, true, summary)? != 0 {
+                return Ok(false);
+            }
+            *value = point::rail_uv(&buffer[..bytes]);
+        }
+        let pwm = read_pwm(aperture.guard).map_err(|e| self.fail(15, e))?;
+        let mut lines = [0u32; 7];
+        for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
+            *line = aperture.guard.read(register).map_err(|e| self.fail(15, e))?;
+        }
+        let host = [
+            gp100_guard::vid_code(&lines).map_or(0, gp100_guard::vid_microvolts),
+            gp100_guard::pwm_microvolts(pwm.duty1(), pwm.0[2]),
+        ];
+        for value in [firmware[0], firmware[1], host[0], host[1]] {
+            note(pci, note::POINT_RAILS, value);
+        }
+        note(pci, note::POINT_RAILS, want[0]);
+        note(pci, note::POINT_RAILS, want[1]);
+        self.check(aperture.guard, 15)?;
+        Ok(firmware == want && host == want)
+    }
+
+    /// One point that passed `gp100_operating_point::check`: sanity check, clocks, voltage going
+    /// up; sanity check, voltage, clocks going down. True when all three answered status 0.
+    #[inline(never)]
+    fn point_triplet(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        target: &point::Point,
+        direction: point::Direction,
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        for rail in &target.rails {
+            note(pci, note::POINT_TARGET, rail.target_uv);
+            note(pci, note::POINT_TARGET, rail.floor_uv);
+        }
+        let down = matches!(direction, point::Direction::Down);
+        note(pci, note::POINT_TARGET, u32::from(down));
+        for (unit, function, stock) in point::triplet(direction) {
+            let bytes = if unit == point::VOLT_UNIT {
+                point::volt_request(target, function, buffer)
+            } else {
+                point::clock_request(target, direction, buffer)
+            };
+            let request = &mut buffer[..bytes.unwrap_or(0)];
+            let stock = u32::from(stock);
+            if self.point_send(aperture, transport, request, stock, true, summary)? != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `ms` milliseconds with the guard checked on every pass (about 1 to 4 ms apart, as
+    /// `watch`); nothing is sent.
+    #[inline(never)]
+    fn dwell(&mut self, aperture: &mut Aperture<'_>, ms: u32) -> Result<(), i32> {
+        let started = LinuxClock.monotonic_ns();
+        loop {
+            self.check(aperture.guard, 15)?;
+            if elapsed_ms(started) >= ms {
+                return Ok(());
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
     }
 
     /// One member region: zero-filled except its stored bytes, written word by word with the

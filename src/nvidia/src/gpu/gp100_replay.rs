@@ -32,7 +32,9 @@
 //! - 7: #15, unit 0x11 (PMU_UNIT_PERFMON_T18X) function 0 (NV_PMU_RPC_ID_PERFMON_T18X_INIT),
 //!   flag 2, the perfmon parameters built here (`PERFMON_*`);
 //! - 8: all four groups together, in stock order;
-//! - 9: step 3.3 with #16 in its stock place (step 4 showed #16 is VOLT_LOAD's prerequisite).
+//! - 9: step 3.3 with #16 in its stock place (step 4 showed #16 is VOLT_LOAD's prerequisite);
+//! - 10, 11, 12: step 9, then step 3.4's sub-steps a, b, c (`gp100_operating_point`): the
+//!   first requests that ask the firmware for a voltage and clocks.
 //!
 //! The groups also combine with any step 1..9 through `STEP_EXTRA_SHIFT`: bit 5 #16, bit 6
 //! unit 0x0c, bit 7 unit 0x06, bit 8 perfmon (`EXTRA_*` << 5). For example 3 | 0x20 is step 9.
@@ -495,13 +497,17 @@ pub fn plan() -> &'static [Request] {
 /// The offset of #41's evaluation mask.
 pub const EVALUATE_MASK_OFFSET: usize = 0x50;
 
-/// `gp100_pmu_step`: bits 0..3 the step (0..8), bit 4 adds the PMGR SETs to step 3.1 and later.
-/// Steps 4..8 are step 3.2 (`step` 2) plus the `extra` groups.
+/// `gp100_pmu_step`: bits 0..3 the step (0..12), bit 4 adds the PMGR SETs to step 3.1 and later.
+/// Steps 4..8 are step 3.2 (`step` 2) plus the `extra` groups; 9 is step 3.3 plus #16; 10, 11
+/// and 12 are step 9 followed by step 3.4's sub-steps a, b and c (`point` 1..3,
+/// `gp100_operating_point::SubStep`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Steps {
     pub step: u8,
     pub pmgr: bool,
     pub extra: u8,
+    /// 0, or step 3.4's sub-step after the plan (1 a, 2 b, 3 c).
+    pub point: u8,
 }
 
 pub const STEP_PMGR: u32 = 0x10;
@@ -509,7 +515,7 @@ pub const STEP_PMGR: u32 = 0x10;
 pub const STEP_EXTRA_SHIFT: u32 = 5;
 const STEP_EXTRA_MASK: u32 = (EXTRA_ALL as u32) << STEP_EXTRA_SHIFT;
 
-/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but steps 0..9 with
+/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but steps 0..12 with
 /// or without `STEP_PMGR` and the group bits (`STEP_EXTRA_SHIFT`; not with step 0).
 #[inline(never)]
 pub fn steps(parameter: u32) -> Option<Steps> {
@@ -518,20 +524,21 @@ pub fn steps(parameter: u32) -> Option<Steps> {
     if bits != 0 && value == 0 {
         return None;
     }
-    let (step, extra) = match value {
-        0..=3 => (value as u8, 0),
-        4 => (2, EXTRA_GPIO),
-        5 => (2, EXTRA_0C),
-        6 => (2, EXTRA_PG),
-        7 => (2, EXTRA_PERFMON),
-        8 => (2, EXTRA_ALL),
-        9 => (3, EXTRA_GPIO),
+    let (step, extra, point) = match value {
+        0..=3 => (value as u8, 0, 0),
+        4 => (2, EXTRA_GPIO, 0),
+        5 => (2, EXTRA_0C, 0),
+        6 => (2, EXTRA_PG, 0),
+        7 => (2, EXTRA_PERFMON, 0),
+        8 => (2, EXTRA_ALL, 0),
+        9..=12 => (3, EXTRA_GPIO, value as u8 - 9),
         _ => return None,
     };
     Some(Steps {
         step,
         pmgr: parameter & STEP_PMGR != 0,
         extra: extra | bits,
+        point,
     })
 }
 
@@ -1118,7 +1125,8 @@ mod tests {
             Some(Steps {
                 step: 0,
                 pmgr: false,
-                extra: 0
+                extra: 0,
+                point: 0
             })
         );
         assert_eq!(
@@ -1126,10 +1134,11 @@ mod tests {
             Some(Steps {
                 step: 3,
                 pmgr: true,
-                extra: 0
+                extra: 0,
+                point: 0
             })
         );
-        assert_eq!(steps(10), None);
+        assert_eq!(steps(13), None);
         assert_eq!(steps(0x20), None);
         assert_eq!(steps(0xf), None);
         assert_eq!(steps(0x200 | 3), None);
@@ -1184,6 +1193,20 @@ mod tests {
         assert_eq!(steps(1 | STEP_PMGR).map(|s| s.count()), Some(12));
         assert_eq!(steps(2).map(|s| s.count()), Some(10));
         assert_eq!(steps(3).map(|s| s.count()), Some(30));
+        // Steps 10..12: step 9's requests, then step 3.4 a, b, c; groups still combine.
+        for (parameter, point) in [(10, 1), (11, 2), (12, 3)] {
+            let with_point = steps(parameter).unwrap();
+            assert_eq!(with_point.point, point);
+            assert_eq!(sent(parameter), sent(9));
+            assert_eq!(
+                steps(parameter | 0x40),
+                Some(Steps {
+                    extra: EXTRA_GPIO | EXTRA_0C,
+                    ..with_point
+                })
+            );
+        }
+        assert_eq!(steps(9).unwrap().point, 0);
         assert!(!steps(0).unwrap().needs_image());
         assert!(steps(1).unwrap().needs_image());
     }

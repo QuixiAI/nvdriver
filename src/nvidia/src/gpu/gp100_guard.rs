@@ -296,6 +296,20 @@ impl Window {
         self.vid_floor = floor;
     }
 
+    /// Stage 3 step 3.4c: the channel 1 duty may rise `steps` above the snapshot before
+    /// `DUTY_ROSE` trips (the cap rule is unchanged, so a rise above the cap still trips first
+    /// as `ABOVE_CAP`). The restore writes stay the snapshot's.
+    pub fn allow_duty_rise(&mut self, steps: u32) {
+        let watched = &mut self.watched[PWM_DUTY_INDEX];
+        let duty = (watched.expected & DUTY_MASK).saturating_add(steps) & DUTY_MASK;
+        watched.expected = (watched.expected & !DUTY_MASK) | duty;
+    }
+
+    /// The channel 1 duty cap in force.
+    pub fn pwm_cap(&self) -> u32 {
+        self.watched[PWM_DUTY_INDEX].limit
+    }
+
     pub fn vid_code(&self) -> u32 {
         self.vid_code
     }
@@ -630,6 +644,33 @@ mod tests {
         assert_eq!(vid_code(&LINES_0A[..6]), None);
         assert_eq!(lines_for(85), LINES_0A);
         assert_eq!(lines_for(79), LINES_09);
+    }
+
+    #[test]
+    fn one_duty_step_allowed_exactly() {
+        // Step 3.4c on card 0a: snapshot duty 0x3b, tightened cap 0x3c, one rise allowed.
+        let mut window = window_0a();
+        window.set_pwm_cap(0x3c);
+        let at = |duty: u32| ordered(&Pwm([0xa0, 0x50, 0xa0, duty]), &LINES_0A);
+        assert_eq!(
+            window.check(&at(0x3c)).map(|b| b.code),
+            Some(code::DUTY_ROSE)
+        );
+        window.allow_duty_rise(1);
+        assert_eq!(window.pwm_cap(), 0x3c);
+        assert_eq!(window.check(&at(0x3b)), None);
+        assert_eq!(window.check(&at(0x3c)), None);
+        assert_eq!(window.check(&at(0x3c | TRIGGER)), None);
+        assert_eq!(
+            window.check(&at(0x3d)).map(|b| b.code),
+            Some(code::ABOVE_CAP)
+        );
+        // The restore still writes the snapshot duty.
+        let mut plan = [Write::default(); MAX_WRITES];
+        let (count, _) = window.restore_plan(&at(0x3c), &mut plan);
+        assert!(plan[..count]
+            .iter()
+            .any(|write| write.register == PWM[3] && write.value & DUTY_MASK == 0x3b));
     }
 
     #[test]
