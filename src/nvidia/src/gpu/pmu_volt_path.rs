@@ -9,12 +9,14 @@
 //!
 //! 1. CLK `0x0a` controller off (`03` at `+0x10`, `04` at `+0x1c`).
 //! 2. VOLT func 5 sanity (target at `+0x1c`, floor at `+0x20`).
-//! 3. CLK `0x0b` (four NAFLL domains plus the rail) - builder not recovered.
+//! 3. CLK `0x0b` (four NAFLL domains plus the rail) - `_nv020896rm`, `0xd8`.
 //! 4. VOLT func 2 SET (target at `+0x1c`).
 //! 5. CLK `0x0a` controller on (`02` at `+0x14`).
 //!
 //! For a **lower** clock the SET comes before the CLK `0x0b`; for a raise it
 //! comes after.
+
+use crate::gpu::pmu_therm_clk;
 
 /// Class-5 copy-out super-surface offset (`0xb8c50`).
 pub const CLASS5_COPY_OFFSET: u32 = 0xb8c50;
@@ -130,6 +132,59 @@ pub enum ChangeStep {
     VoltSet,
     /// CLK `0x0a` controller on.
     ClkOn,
+}
+
+/// Largest change request (`CLK 0x0b`, `VOLT 5`, `VOLT 2` are `0xd8`).
+pub const MAX_CHANGE_RPC: usize = 0xd8;
+
+/// Build one change RPC into `out`. Returns the length, or `None` for a bad
+/// entry count / short buffer.
+pub fn build_step(
+    step: ChangeStep,
+    client_id: u8,
+    target_uv: u32,
+    floor_uv: u32,
+    clk_entries: &[pmu_therm_clk::Clk0bEntry],
+    out: &mut [u8; MAX_CHANGE_RPC],
+) -> Option<usize> {
+    let zero = core::hint::black_box(0u8);
+    for byte in out.iter_mut() {
+        *byte = core::hint::black_box(zero);
+    }
+    match step {
+        ChangeStep::ClkOff => {
+            let mut rpc = [0u8; pmu_therm_clk::RPC_SIZE_CLK_0A];
+            pmu_therm_clk::init_clk_0a_off_rpc(&mut rpc);
+            out[..rpc.len()].copy_from_slice(&rpc);
+            Some(rpc.len())
+        }
+        ChangeStep::VoltSanity => {
+            let mut rpc = [0u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SANITY_CHECK];
+            crate::gpu::pmu_volt::init_volt_sanity_rpc_floor(
+                &mut rpc, client_id, target_uv, floor_uv,
+            );
+            out[..rpc.len()].copy_from_slice(&rpc);
+            Some(rpc.len())
+        }
+        ChangeStep::ClkDomains => {
+            let mut rpc = [0u8; pmu_therm_clk::RPC_SIZE_CLK_0B];
+            pmu_therm_clk::init_clk_0b_rpc(&mut rpc, clk_entries)?;
+            out[..rpc.len()].copy_from_slice(&rpc);
+            Some(rpc.len())
+        }
+        ChangeStep::VoltSet => {
+            let mut rpc = [0u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE];
+            crate::gpu::pmu_volt::init_volt_set_voltage_rpc(&mut rpc, client_id, 0, target_uv);
+            out[..rpc.len()].copy_from_slice(&rpc);
+            Some(rpc.len())
+        }
+        ChangeStep::ClkOn => {
+            let mut rpc = [0u8; pmu_therm_clk::RPC_SIZE_CLK_0A];
+            pmu_therm_clk::init_clk_0a_on_rpc(&mut rpc);
+            out[..rpc.len()].copy_from_slice(&rpc);
+            Some(rpc.len())
+        }
+    }
 }
 
 /// Stock order: raising puts the NAFLL update before the SET; lowering puts
@@ -251,5 +306,33 @@ mod tests {
                 ChangeStep::ClkOn,
             ]
         );
+    }
+
+    #[test]
+    fn change_steps_build_the_five_requests() {
+        let entries = [pmu_therm_clk::Clk0bEntry { a: 1, b: 2, c: 3 }; 4];
+        let mut buf = [0u8; MAX_CHANGE_RPC];
+        let mut lens = [0usize; 5];
+        for (index, step) in change_steps(false).iter().enumerate() {
+            lens[index] = build_step(*step, 0, 781_250, 656_250, &entries, &mut buf).unwrap();
+            let unit = match step {
+                ChangeStep::ClkOff | ChangeStep::ClkOn | ChangeStep::ClkDomains => {
+                    pmu_therm_clk::UNIT_CLK
+                }
+                ChangeStep::VoltSanity | ChangeStep::VoltSet => crate::gpu::pmu_volt::UNIT_VOLT,
+            };
+            assert_eq!(buf[1], unit, "step {step:?}");
+        }
+        assert_eq!(lens, [0x20, 0xd8, 0xd8, 0xd8, 0x20]);
+        let too_many = [pmu_therm_clk::Clk0bEntry { a: 0, b: 0, c: 0 }; 12];
+        assert!(build_step(
+            ChangeStep::ClkDomains,
+            0,
+            781_250,
+            656_250,
+            &too_many,
+            &mut buf
+        )
+        .is_none());
     }
 }
