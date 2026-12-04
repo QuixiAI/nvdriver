@@ -2663,7 +2663,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Every other start outcome used to be silent (#399).
                                     log_hbm_outcome(
                                         &hbm_session,
-                                        hbm_session.outcome(init_hbm_st, init_hbm_snap.ndiv),
+                                        hbm_session.outcome(init_hbm_st),
                                         init_hbm_snap.ndiv,
                                     );
                                 }
@@ -2816,7 +2816,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         ) => {}
                                         Some(st) => log_hbm_outcome(
                                             &hbm_session,
-                                            hbm_session.outcome(st, cur_hbm_snap.ndiv),
+                                            hbm_session.outcome(st),
                                             cur_hbm_snap.ndiv,
                                         ),
                                         None if user_wrote_hbm && hbm_session.write_inhibited() => {

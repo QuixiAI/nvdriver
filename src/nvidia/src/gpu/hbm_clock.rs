@@ -626,6 +626,10 @@ pub struct HbmSession {
     /// The read that refused the card in the latest start or step, when one did: the
     /// baseline survey, the step's own survey or canary, or the survey after a rollback.
     pub survey_fault: Option<HbmSurveyFault>,
+    /// The NDIV the latest start or step acted on: the `v100_hbm_ndiv` request at start,
+    /// or the effective target of a step (for `v100_hbm_ndiv = 0` with a baseline, the
+    /// baseline NDIV being restored). Zero only when no target was requested.
+    pub target_ndiv: u8,
 }
 
 /// What an [`HbmSession`] step did to the HBM2 clock, for the kernel log (#399).
@@ -684,6 +688,7 @@ impl HbmSession {
                         current_khz: 0,
                         backoff,
                         survey_fault: Some(fault),
+                        target_ndiv,
                     },
                     HbmUnlockStatus::FailedRolledBack,
                 );
@@ -702,6 +707,7 @@ impl HbmSession {
                         current_khz: to.khz(),
                         backoff,
                         survey_fault: None,
+                        target_ndiv,
                     },
                     st,
                 )
@@ -715,6 +721,7 @@ impl HbmSession {
                         current_khz: current.khz(),
                         backoff,
                         survey_fault: None,
+                        target_ndiv,
                     },
                     st,
                 )
@@ -726,6 +733,7 @@ impl HbmSession {
                     current_khz: base.khz(),
                     backoff,
                     survey_fault: fault,
+                    target_ndiv,
                 },
                 st,
             ),
@@ -748,6 +756,7 @@ impl HbmSession {
                         current_khz: khz,
                         backoff,
                         survey_fault,
+                        target_ndiv,
                     },
                     st,
                 )
@@ -759,6 +768,7 @@ impl HbmSession {
                     current_khz: 0,
                     backoff,
                     survey_fault: fault,
+                    target_ndiv,
                 },
                 st,
             ),
@@ -771,9 +781,10 @@ impl HbmSession {
     }
 
     /// Classifies `status` — as just returned by [`HbmSession::begin`], [`HbmSession::step_to`]
-    /// or one of the `on_*` steps of this session — for the kernel log. `requested_ndiv` is
-    /// the `v100_hbm_ndiv` value the step acted on.
-    pub const fn outcome(&self, status: HbmUnlockStatus, requested_ndiv: u8) -> HbmOutcome {
+    /// or one of the `on_*` steps of this session — for the kernel log. `Disabled` is
+    /// reserved for a start or step whose effective target was zero: a refused baseline
+    /// restoration (`v100_hbm_ndiv = 0`) is classified by its actual skip reason.
+    pub const fn outcome(&self, status: HbmUnlockStatus) -> HbmOutcome {
         match status {
             HbmUnlockStatus::Unlocked { .. } => HbmOutcome::Unlocked,
             HbmUnlockStatus::AlreadyAtOrAbove { .. } => HbmOutcome::AlreadyAtTarget,
@@ -788,7 +799,7 @@ impl HbmSession {
             HbmUnlockStatus::Skipped => {
                 if self.write_inhibited() {
                     HbmOutcome::WriteInhibited
-                } else if requested_ndiv == 0 {
+                } else if self.target_ndiv == 0 {
                     HbmOutcome::Disabled
                 } else if self.survey_fault.is_some() {
                     HbmOutcome::CanaryFailed
@@ -810,6 +821,7 @@ impl HbmSession {
         if self.write_inhibited() {
             return HbmUnlockStatus::Skipped;
         }
+        self.target_ndiv = target_ndiv;
         let (st, fault) = set_gv100_hbm_ndiv_noted(io, target_ndiv, &mut delay_us);
         self.survey_fault = fault;
         match st {
@@ -2114,7 +2126,7 @@ mod tests {
             let mut swept = cmp_100_210_three_stack();
             let (sess, st) = HbmSession::begin(&mut swept, target, |_| {});
             assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
-            assert_eq!(sess.outcome(st, target), HbmOutcome::SurveyFailed);
+            assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
             assert_eq!(
                 sess.survey_fault,
                 Some(HbmSurveyFault {
@@ -2131,7 +2143,7 @@ mod tests {
         // No target: baseline surveyed, nothing written.
         let mut gpu = MockGv100::new(65);
         let (sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
-        assert_eq!(sess.outcome(st, 0), HbmOutcome::Disabled);
+        assert_eq!(sess.outcome(st), HbmOutcome::Disabled);
         assert_eq!(
             (sess.current_khz, sess.survey_fault, gpu.writes),
             (877_500, None, 0)
@@ -2140,12 +2152,12 @@ mod tests {
         // Verified unlock.
         let mut gpu = MockGv100::new(65);
         let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::Unlocked);
+        assert_eq!(sess.outcome(st), HbmOutcome::Unlocked);
 
         // V100S already at 1107 MHz.
         let mut gpu = MockGv100::new(82);
         let (sess, st) = HbmSession::begin(&mut gpu, 78, |_| {});
-        assert_eq!(sess.outcome(st, 78), HbmOutcome::AlreadyAtTarget);
+        assert_eq!(sess.outcome(st), HbmOutcome::AlreadyAtTarget);
         assert_eq!((sess.current_khz, gpu.writes), (1_107_000, 0));
 
         // Target requested but the PLL is not at a stock M divider.
@@ -2153,7 +2165,7 @@ mod tests {
         gpu.coeff = [0x0001_4103; FBPA_COUNT];
         let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
         assert_eq!(st, HbmUnlockStatus::Skipped);
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::NonStockPll);
+        assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
         assert_eq!(gpu.writes, 0);
 
         // The PLL does not take NDIV 82 and is verified back at 877.5 MHz.
@@ -2162,20 +2174,20 @@ mod tests {
         let (mut sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(sess.state, HbmSessionState::RolledBack);
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::RolledBack);
+        assert_eq!(sess.outcome(st), HbmOutcome::RolledBack);
         assert_eq!((sess.current_khz, sess.survey_fault), (877_500, None));
         // A later request is dropped by the write-inhibit; step_to reports it as such.
         assert!(sess.on_user_write(&mut gpu, 78, |_| {}).is_none());
         let st = sess.step_to(&mut gpu, 78, |_| {});
         assert_eq!(st, HbmUnlockStatus::Skipped);
-        assert_eq!(sess.outcome(st, 78), HbmOutcome::WriteInhibited);
+        assert_eq!(sess.outcome(st), HbmOutcome::WriteInhibited);
 
         // The write loses PLL lock and the rollback cannot be verified.
         let mut gpu = MockStubbornGv100::new(65);
         gpu.writes_kill_lock = true;
         let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
         assert!(matches!(st, HbmUnlockStatus::FailedUnverified { .. }));
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::ClockUnknown);
+        assert_eq!(sess.outcome(st), HbmOutcome::ClockUnknown);
         assert_eq!(sess.current_khz, 0);
 
         // A live step from a healthy session that rolls back is named the same way.
@@ -2185,7 +2197,7 @@ mod tests {
         let st = sess
             .on_user_write(&mut gpu, 80, |_| {})
             .expect("step attempted");
-        assert_eq!(sess.outcome(st, 80), HbmOutcome::RolledBack);
+        assert_eq!(sess.outcome(st), HbmOutcome::RolledBack);
         assert_eq!(sess.current_khz, 877_500);
     }
 
@@ -2250,8 +2262,8 @@ mod tests {
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(gpu.gpu.gpu.writes, 2);
         assert_eq!(HbmCoeff(gpu.gpu.gpu.coeff[0]).ndiv(), 65);
-        assert_ne!(sess.outcome(st, 82), HbmOutcome::ClockUnknown);
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::RolledBackSurveyLost);
+        assert_ne!(sess.outcome(st), HbmOutcome::ClockUnknown);
+        assert_eq!(sess.outcome(st), HbmOutcome::RolledBackSurveyLost);
         assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
         // The live clock is unknown after that later failure, and writes stay inhibited.
         assert_eq!(
@@ -2268,8 +2280,8 @@ mod tests {
             .on_user_write(&mut gpu, 80, |_| {})
             .expect("step attempted");
         assert_eq!(gpu.gpu.gpu.writes, 2);
-        assert_ne!(sess.outcome(st, 80), HbmOutcome::ClockUnknown);
-        assert_eq!(sess.outcome(st, 80), HbmOutcome::RolledBackSurveyLost);
+        assert_ne!(sess.outcome(st), HbmOutcome::ClockUnknown);
+        assert_eq!(sess.outcome(st), HbmOutcome::RolledBackSurveyLost);
         assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
         assert_eq!(
             (sess.state, sess.current_khz),
@@ -2285,7 +2297,7 @@ mod tests {
         let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(gpu.gpu.gpu.writes, 0);
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
         assert_eq!(
             (sess.state, sess.current_khz),
@@ -2297,7 +2309,7 @@ mod tests {
         let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 2, usize::MAX, 0x0000_0009);
         let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
         assert_eq!(gpu.gpu.gpu.writes, 0);
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
         assert_eq!(
             (sess.state, sess.current_khz),
@@ -2307,13 +2319,13 @@ mod tests {
         // Same for a live step: start (read 1) is fine, the step's survey (read 2) is not.
         let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 2, 3, 0x0000_0009);
         let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
-        assert_eq!(sess.outcome(st, 0), HbmOutcome::Disabled);
+        assert_eq!(sess.outcome(st), HbmOutcome::Disabled);
         let st = sess
             .on_user_write(&mut gpu, 80, |_| {})
             .expect("step attempted");
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(gpu.gpu.gpu.writes, 0);
-        assert_eq!(sess.outcome(st, 80), HbmOutcome::SurveyFailed);
+        assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, Some(pll_unlocked(5)));
         assert_eq!(
             (sess.state, sess.current_khz),
@@ -2337,8 +2349,8 @@ mod tests {
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
         assert_eq!((gpu.watch_reads, gpu.gpu.gpu.writes), (12, 1));
         assert_eq!(HbmCoeff(gpu.gpu.gpu.coeff[0]).ndiv(), 65);
-        assert_ne!(sess.outcome(st, 82), HbmOutcome::RolledBack);
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+        assert_ne!(sess.outcome(st), HbmOutcome::RolledBack);
+        assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, canary);
         assert_eq!(
             (sess.state, sess.current_khz),
@@ -2354,8 +2366,8 @@ mod tests {
             .expect("step attempted");
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(gpu.gpu.gpu.writes, 1);
-        assert_ne!(sess.outcome(st, 80), HbmOutcome::RolledBack);
-        assert_eq!(sess.outcome(st, 80), HbmOutcome::SurveyFailed);
+        assert_ne!(sess.outcome(st), HbmOutcome::RolledBack);
+        assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, canary);
         assert_eq!(
             (sess.state, sess.current_khz),
@@ -2372,8 +2384,8 @@ mod tests {
         let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
         assert_eq!(st, HbmUnlockStatus::Skipped);
         assert_eq!((gpu.watch_reads, gpu.gpu.gpu.writes), (3, 0));
-        assert_ne!(sess.outcome(st, 82), HbmOutcome::NonStockPll);
-        assert_eq!(sess.outcome(st, 82), HbmOutcome::CanaryFailed);
+        assert_ne!(sess.outcome(st), HbmOutcome::NonStockPll);
+        assert_eq!(sess.outcome(st), HbmOutcome::CanaryFailed);
         assert_eq!(
             sess.survey_fault,
             Some(HbmSurveyFault {
@@ -2395,8 +2407,28 @@ mod tests {
         gpu.gpu.gpu.coeff = [0x0001_4103; FBPA_COUNT];
         let st = sess.step_to(&mut gpu, 80, |_| {});
         assert_eq!(st, HbmUnlockStatus::Skipped);
-        assert_eq!(sess.outcome(st, 80), HbmOutcome::NonStockPll);
+        assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
         assert_eq!(sess.survey_fault, None);
+
+        // A refused baseline restoration (`v100_hbm_ndiv = 0` after a rejected request) is
+        // reported as the refusal, not as Disabled: start at MDIV 3 / NDIV 65, request 80
+        // (rejected, but it moves the active NDIV), then 0 (restore to 65, also rejected).
+        let mut gpu = MockGv100::new(65);
+        gpu.coeff = [0x0001_4103; FBPA_COUNT];
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        assert_eq!(sess.outcome(st), HbmOutcome::Disabled);
+        let st = sess
+            .on_user_write(&mut gpu, 80, |_| {})
+            .expect("step attempted");
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
+        let st = sess
+            .on_user_write(&mut gpu, 0, |_| {})
+            .expect("baseline restoration attempted");
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!(sess.target_ndiv, 65);
+        assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
+        assert_eq!(gpu.writes, 0);
     }
 
     #[test]
