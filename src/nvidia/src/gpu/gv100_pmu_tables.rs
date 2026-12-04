@@ -826,7 +826,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     if es < 16 || n > 32 {
         return None;
     }
-    let (mut mask, mut smask, mut top) = (0u32, 0u32, 0u16);
+    let (mut mask, mut smask, mut top, mut derived) = (0u32, 0u32, 0u16, 0u32);
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
@@ -834,6 +834,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             0x01 => mask |= 1 << i,
             0x02 => {
                 mask |= 1 << i;
+                derived += 1;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 if a >= 32 || b >= 32 {
                     return None;
@@ -844,6 +845,13 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             _ => {}
         }
         i += 1;
+    }
+    // [O] The sub-group layout (one entry per input index) was matched on a board with a
+    // single type-2 device. A table with several (the PCIe board in #136 has four sharing
+    // inputs) has no stock reference, and the PMU halted on it, so refuse it: no power
+    // reading rather than a PMU fault.
+    if derived > 1 {
+        return None;
     }
     Some(PwrDevices {
         t,
