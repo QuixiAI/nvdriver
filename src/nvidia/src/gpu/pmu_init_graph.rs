@@ -25,7 +25,7 @@
 //! is why a flat "post groups in order" sequence cannot reproduce the stock
 //! release points.
 
-use crate::gpu::pmu_therm_clk;
+use crate::gpu::{pmu_init_groups, pmu_therm_clk, pmu_volt};
 
 /// `_nv053004rm` accepts command indices `<= 0x3f`.
 pub const MAX_COMMAND: u8 = 0x3f;
@@ -127,6 +127,194 @@ pub const CLASS25_PRIMARY: u32 = 0;
 pub const CLASS25_COPY: u32 = 1;
 pub const CLASS24_POST: u32 = 2;
 
+/// The kind of a client-loop command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    /// `BOARDOBJ_GRP_CMD` SET for `class`.
+    GroupSet,
+    /// A unit function command (`func`).
+    Func(u8),
+}
+
+/// One command in the stock INIT tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitStep {
+    pub cmd: u8,
+    pub unit: u8,
+    pub class: u8,
+    pub kind: StepKind,
+    /// The one-byte payload for the few funcs that carry one (CLK `0x0a`).
+    pub arg: u8,
+}
+
+/// Commands 17-38 from the stock trace, after the nine Perf/Pmgr groups
+/// (`therm-clock-init.md`, trace `#17-#38`).
+///
+/// `17-19` VOLT groups, `20` LOAD, `21` GET, `22-29` THERM, `30-37` CLK,
+/// `38` PERF func 2. The four THERM group classes are in stock order
+/// (`0x25, 0x22, 0x23, 0x24`); CLK classes `1..5` then `6`.
+pub const STOCK_INIT_TAIL: [InitStep; 22] = [
+    InitStep {
+        cmd: 17,
+        unit: pmu_volt::UNIT_VOLT,
+        class: pmu_volt::CLASS_VOLT_DEVICE,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 18,
+        unit: pmu_volt::UNIT_VOLT,
+        class: pmu_volt::CLASS_VOLT_RAIL,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 19,
+        unit: pmu_volt::UNIT_VOLT,
+        class: pmu_volt::CLASS_VOLT_POLICY,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 20,
+        unit: pmu_volt::UNIT_VOLT,
+        class: 0,
+        kind: StepKind::Func(pmu_volt::FUNC_VOLT_LOAD),
+        arg: 0,
+    },
+    InitStep {
+        cmd: 21,
+        unit: pmu_volt::UNIT_VOLT,
+        class: 0,
+        kind: StepKind::Func(pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE),
+        arg: 0,
+    },
+    InitStep {
+        cmd: 22,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0,
+        kind: StepKind::Func(pmu_therm_clk::FUNC_THERM_6),
+        arg: 0,
+    },
+    InitStep {
+        cmd: 23,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0,
+        kind: StepKind::Func(3),
+        arg: 0,
+    },
+    InitStep {
+        cmd: 24,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0x25,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 25,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0x22,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 26,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0x23,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 27,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0x24,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 28,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0,
+        kind: StepKind::Func(pmu_therm_clk::FUNC_THERM_0A),
+        arg: 0,
+    },
+    InitStep {
+        cmd: 29,
+        unit: pmu_therm_clk::UNIT_THERM,
+        class: 0,
+        kind: StepKind::Func(pmu_therm_clk::FUNC_THERM_4),
+        arg: 0,
+    },
+    InitStep {
+        cmd: 30,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 1,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 31,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 2,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 32,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 3,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 33,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 4,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 34,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 5,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 35,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 0,
+        kind: StepKind::Func(pmu_therm_clk::FUNC_CLK_0A),
+        arg: pmu_therm_clk::CLK_DOMAIN_A,
+    },
+    InitStep {
+        cmd: 36,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 0,
+        kind: StepKind::Func(pmu_therm_clk::FUNC_CLK_0A),
+        arg: pmu_therm_clk::CLK_DOMAIN_B,
+    },
+    InitStep {
+        cmd: 37,
+        unit: pmu_therm_clk::UNIT_CLK,
+        class: 6,
+        kind: StepKind::GroupSet,
+        arg: 0,
+    },
+    InitStep {
+        cmd: 38,
+        unit: pmu_init_groups::UNIT_PERF,
+        class: 0,
+        kind: StepKind::Func(2),
+        arg: 0,
+    },
+];
+
+/// The stock tail step for `cmd`, if it is in `17..=38`.
+pub fn stock_init_tail(cmd: u8) -> Option<InitStep> {
+    STOCK_INIT_TAIL.iter().copied().find(|step| step.cmd == cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +356,71 @@ mod tests {
         let mut graph = InitGraph::new(STOCK_THERM_NODES);
         assert_eq!(graph.complete(MAX_COMMAND + 1), None);
         assert_eq!(graph.completed(), 0);
+    }
+
+    #[test]
+    fn stock_init_tail_covers_17_to_38() {
+        for (index, step) in STOCK_INIT_TAIL.iter().enumerate() {
+            assert_eq!(usize::from(step.cmd), 17 + index);
+            assert_eq!(stock_init_tail(step.cmd), Some(*step));
+        }
+        assert_eq!(stock_init_tail(16), None);
+        assert_eq!(stock_init_tail(39), None);
+    }
+
+    #[test]
+    fn stock_init_tail_matches_the_trace_units_and_classes() {
+        let therm: [u8; 4] = [24, 25, 26, 27].map(|cmd| stock_init_tail(cmd).unwrap().class);
+        assert_eq!(therm, [0x25, 0x22, 0x23, 0x24]);
+        let clk: [u8; 6] = [30, 31, 32, 33, 34, 37].map(|cmd| stock_init_tail(cmd).unwrap().class);
+        assert_eq!(clk, [1, 2, 3, 4, 5, 6]);
+        assert!(matches!(
+            stock_init_tail(20).unwrap().kind,
+            StepKind::Func(3)
+        ));
+        assert!(matches!(
+            stock_init_tail(21).unwrap().kind,
+            StepKind::Func(4)
+        ));
+        assert!(matches!(
+            stock_init_tail(22).unwrap().kind,
+            StepKind::Func(6)
+        ));
+        assert!(matches!(
+            stock_init_tail(23).unwrap().kind,
+            StepKind::Func(3)
+        ));
+        assert!(matches!(
+            stock_init_tail(28).unwrap().kind,
+            StepKind::Func(0x0a)
+        ));
+        assert!(matches!(
+            stock_init_tail(29).unwrap().kind,
+            StepKind::Func(4)
+        ));
+        assert_eq!(stock_init_tail(35).unwrap().arg, 5);
+        assert_eq!(stock_init_tail(36).unwrap().arg, 6);
+        assert_eq!(
+            stock_init_tail(38).unwrap().unit,
+            pmu_init_groups::UNIT_PERF
+        );
+        assert!(matches!(
+            stock_init_tail(38).unwrap().kind,
+            StepKind::Func(2)
+        ));
+    }
+
+    #[test]
+    fn running_the_tail_fires_the_therm_nodes_at_command_34() {
+        let mut graph = InitGraph::new(STOCK_THERM_NODES);
+        for cmd in 1..=9 {
+            graph.complete(cmd);
+        }
+        for cmd in 17..=33 {
+            let fired = graph.complete(cmd).unwrap();
+            assert_eq!(fired, 0, "no node may fire before command 34");
+        }
+        let fired = graph.complete(34).unwrap();
+        assert_eq!(fired, 0b111, "primary, copy-out and class-0x24 all fire");
     }
 }
