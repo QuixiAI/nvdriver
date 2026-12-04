@@ -116,9 +116,17 @@ Done today:
   `v100_pmu_copyout=0`; the power read is not needed for the voltage
   goal.
 
+## 01:00 UTC — checklist + func-2 table negative
+
+- `reports/window16-checklist.md` committed (module hash, expected
+  statuses, stop rules).
+- The ucode has no absolute pointer table to `0x25d80`/`0x25a24`; the
+  func-2 dispatch is relative or built at runtime. A full decode is
+  deferred until a window16 AER makes it necessary.
+
 ## Next
 
-1. Read `volt-region.txt` for the func-2 handler.
+1. 05:30 wrap-up: final report, backup refresh, #136 summary.
 2. Confirm the #23/#258 units with the trace; then pin the builder.
 2. Annotate the remaining copy-out class-map entries as inferred.
 3. Keep the gate green; refresh the backup at 05:30.
