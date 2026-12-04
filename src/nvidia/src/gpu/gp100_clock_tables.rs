@@ -26,8 +26,8 @@ const MAX_CONTROLLERS: usize = 32;
 /// An unused clock program on both images: no flags or frequency, PLL
 /// index 0xff, no slaves, no VF entries.
 const BLANK_PROGRAM: [u8; PROGRAM_BYTES] = [
-    0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0,
-    0xff, 0xff, 0xff, 0xff,
+    0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff,
+    0xff, 0xff, 0xff,
 ];
 /// An unused FLL descriptor on both images.
 const BLANK_FLL: [u8; 15] = [0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
@@ -78,7 +78,10 @@ impl ClockDomains {
         if header[4] != 1 || body.len() != DOMAIN_COUNT * DOMAIN_BYTES {
             return Err(Error::Header(table));
         }
-        let usage_of = |index: u8| body.get(usize::from(index) * DOMAIN_BYTES).map(|b| b & 0x1f);
+        let usage_of = |index: u8| {
+            body.get(usize::from(index) * DOMAIN_BYTES)
+                .map(|b| b & 0x1f)
+        };
         let mut domains = [ClockDomain {
             index: 0,
             usage: 0,
@@ -87,7 +90,11 @@ impl ClockDomains {
             fixed_mhz: None,
             ordering: 0,
         }; DOMAIN_COUNT];
-        for (index, (record, out)) in body.chunks_exact(DOMAIN_BYTES).zip(&mut domains).enumerate() {
+        for (index, (record, out)) in body
+            .chunks_exact(DOMAIN_BYTES)
+            .zip(&mut domains)
+            .enumerate()
+        {
             let bad = Error::Record(table, index as u8);
             let usage = record[0] & 0x1f;
             // flags0 bits 7:5 and param2 bits 15:8 are clear on both images.
@@ -149,9 +156,10 @@ impl ClockDomains {
 
     /// The domain whose program range holds `program`.
     pub fn owner(&self, program: u8) -> Option<&ClockDomain> {
-        self.domains
-            .iter()
-            .find(|d| d.programs.is_some_and(|(first, last)| (first..=last).contains(&program)))
+        self.domains.iter().find(|d| {
+            d.programs
+                .is_some_and(|(first, last)| (first..=last).contains(&program))
+        })
     }
 
     pub fn count(&self, usage: u8) -> usize {
@@ -210,13 +218,8 @@ impl ClockPrograms {
         if count == 0 || usize::from(count) > MAX_PROGRAMS {
             return Err(Error::Header(table));
         }
-        let body = super::gp100_vbios_tables::records(
-            table,
-            data,
-            8,
-            PROGRAM_BYTES,
-            usize::from(count),
-        )?;
+        let body =
+            super::gp100_vbios_tables::records(table, data, 8, PROGRAM_BYTES, usize::from(count))?;
         let empty = ClockProgram {
             index: 0,
             kind: 0,
@@ -226,14 +229,21 @@ impl ClockPrograms {
             param0: 0,
             param1: 0,
             reserved: [0; 8],
-            slaves: [SlaveEntry { domain: 0, param: 0 }; 4],
+            slaves: [SlaveEntry {
+                domain: 0,
+                param: 0,
+            }; 4],
             vf: [VfEntry {
                 vfe_equation: 0,
                 gain_equation: 0,
             }; 2],
         };
         let mut programs = [empty; MAX_PROGRAMS];
-        for (index, (record, out)) in body.chunks_exact(PROGRAM_BYTES).zip(&mut programs).enumerate() {
+        for (index, (record, out)) in body
+            .chunks_exact(PROGRAM_BYTES)
+            .zip(&mut programs)
+            .enumerate()
+        {
             let index = index as u8;
             let bad = Error::Record(table, index);
             let slave = |n: usize| SlaveEntry {
@@ -282,17 +292,26 @@ impl ClockPrograms {
                     continue;
                 }
                 // Only masters name slaves, and only their own.
-                let target = domains.get(entry.domain).ok_or(Error::Reference(table, index))?;
+                let target = domains
+                    .get(entry.domain)
+                    .ok_or(Error::Reference(table, index))?;
                 if program.kind == PROGRAM_SLAVE || target.master != Some(owner.index) {
                     return Err(Error::Reference(table, index));
                 }
-                let mask = if program.kind == MASTER_RATIO { 0x00ff } else { 0x3fff };
+                let mask = if program.kind == MASTER_RATIO {
+                    0x00ff
+                } else {
+                    0x3fff
+                };
                 if entry.param == 0 || entry.param & !mask != 0 {
                     return Err(bad);
                 }
             }
             if program.kind == PROGRAM_SLAVE
-                && program.vf.iter().any(|vf| vf.vfe_equation != u8::MAX || vf.gain_equation != u8::MAX)
+                && program
+                    .vf
+                    .iter()
+                    .any(|vf| vf.vfe_equation != u8::MAX || vf.gain_equation != u8::MAX)
             {
                 return Err(bad);
             }
@@ -397,7 +416,11 @@ impl FllTable {
             };
             // Type 1 only; fll_params bits 15:6 clear; MDIV and the
             // reference frequency nonzero.
-            if record[0] != 1 || fll.fll_params & !0x3f != 0 || fll.mdiv() == 0 || fll.ref_freq_mhz == 0 {
+            if record[0] != 1
+                || fll.fll_params & !0x3f != 0
+                || fll.mdiv() == 0
+                || fll.ref_freq_mhz == 0
+            {
                 return Err(bad);
             }
             let id = 1u32.checked_shl(u32::from(fll.device_id)).ok_or(bad)?;
@@ -651,7 +674,9 @@ impl ClockTables {
     }
 
     pub fn vfe_equations(&self) -> impl Iterator<Item = u8> + '_ {
-        self.programs.vfe_equations().chain(self.flls.vfe_equations())
+        self.programs
+            .vfe_equations()
+            .chain(self.flls.vfe_equations())
     }
 }
 
@@ -727,14 +752,22 @@ pub(super) mod tests {
         // type, domain, id, lut(2), vin logic, vin sram, fll params(2),
         // min-freq VFE, controller, ref MHz(2), cutoff(2)
         let fll = |domain: u8, id: u8, vin: u8, ctrl: u8| {
-            [1, domain, id, 0x00, 0x06, vin, 3, 0x10, 0, 3, ctrl, 0x95, 0x01, 0, 0]
+            [
+                1, domain, id, 0x00, 0x06, vin, 3, 0x10, 0, 3, ctrl, 0x95, 0x01, 0, 0,
+            ]
         };
         let flls = [fll(0, 3, 0, 0), fll(0, 4, 1, 1), fll(1, 2, 2, 2), BLANK_FLL];
         let refs: Vec<&[u8]> = flls.iter().map(|r| &r[..]).collect();
         let at = image.put(&table(&[0x10, 6, 15, 4, 0x40, 0x04], &refs));
         image.clock_pointer(0x10, at);
 
-        let vins: [&[u8]; 5] = [&[1, 0, 3], &[1, 0, 4], &[1, 0, 2], &[1, 1, 10], &[0, 0, 0xff]];
+        let vins: [&[u8]; 5] = [
+            &[1, 0, 3],
+            &[1, 0, 4],
+            &[1, 0, 2],
+            &[1, 1, 10],
+            &[0, 0, 0xff],
+        ];
         let at = image.put(&table(&[0x10, 9, 3, 5, 0x0a, 0, 0x24, 0x40, 6], &vins));
         image.clock_pointer(0x14, at);
 
@@ -767,17 +800,39 @@ pub(super) mod tests {
             let tables = parse(&image).unwrap();
             let domains = &tables.domains;
             assert_eq!((domains.hal, domains.sampling_period_ms), (1, 1000));
-            assert_eq!((domains.count(MASTER), domains.count(SLAVE), domains.count(FIXED)), (2, 4, 4));
+            assert_eq!(
+                (
+                    domains.count(MASTER),
+                    domains.count(SLAVE),
+                    domains.count(FIXED)
+                ),
+                (2, 4, 4)
+            );
             assert_eq!(domains.get(5).unwrap().master, Some(8));
             assert_eq!(domains.get(3).unwrap().fixed_mhz, Some(0xcb));
             assert_eq!(tables.programs.programs().len(), 11);
-            assert_eq!(tables.programs.domain_source(domains.get(0).unwrap()), Some(SOURCE_FLL));
-            assert_eq!(tables.programs.programs()[4].slaves[2], SlaveEntry { domain: 4, param: 0x20 });
+            assert_eq!(
+                tables.programs.domain_source(domains.get(0).unwrap()),
+                Some(SOURCE_FLL)
+            );
+            assert_eq!(
+                tables.programs.programs()[4].slaves[2],
+                SlaveEntry {
+                    domain: 4,
+                    param: 0x20
+                }
+            );
             assert_eq!((tables.flls.count(), tables.flls.count_on(0)), (3, 2));
             assert_eq!(tables.flls.max_min_freq_mhz, 0x440);
             assert_eq!(tables.flls.flls().next().unwrap().mdiv(), 16);
-            assert_eq!((tables.vins.count(), tables.vins.calibration_revision()), (4, 2));
-            assert_eq!((tables.controllers.count(), tables.controllers.stride), (3, stride));
+            assert_eq!(
+                (tables.vins.count(), tables.vins.calibration_revision()),
+                (4, 2)
+            );
+            assert_eq!(
+                (tables.controllers.count(), tables.controllers.stride),
+                (3, stride)
+            );
             assert_eq!(tables.controllers.get(2).unwrap().params[0], 0x2000);
             assert_eq!(
                 tables.controllers.get(0).unwrap().extra[0],
@@ -794,43 +849,59 @@ pub(super) mod tests {
 
     #[test]
     fn gp100_clock_tables_reject_other_shapes() {
-        type Edit = fn(&mut Image);
-        let cases: [(Edit, Error); 15] = [
+        // (BIT C pointer, offset in that table, new byte, error)
+        let cases: [(usize, usize, u8, Error); 15] = [
             // GP107's HAL 2.
-            (|i| { let p = pointer(i, 8); i.rom[p + 4] = 2 }, Error::Header(Table::ClockDomains)),
+            (8, 4, 2, Error::Header(Table::ClockDomains)),
             // A slave of a slave.
-            (|i| { let p = pointer(i, 8); i.rom[p + 7 + 5 * 9 + 3] = 1 }, Error::Reference(Table::ClockDomains, 5)),
+            (
+                8,
+                7 + 5 * 9 + 3,
+                1,
+                Error::Reference(Table::ClockDomains, 5),
+            ),
             // GP107's one VF entry per program.
-            (|i| { let p = pointer(i, 0x0c); i.rom[p + 7] = 1 }, Error::Header(Table::ClockPrograms)),
+            (0x0c, 7, 1, Error::Header(Table::ClockPrograms)),
             // A master-ratio slave entry naming a domain of another master.
-            (|i| { let p = pointer(i, 0x0c); i.rom[p + 8 + 4 * 29 + 13] = 5 }, Error::Reference(Table::ClockPrograms, 4)),
+            (
+                0x0c,
+                8 + 4 * 29 + 13,
+                5,
+                Error::Reference(Table::ClockPrograms, 4),
+            ),
             // Reserved bytes in a non-FLL program.
-            (|i| { let p = pointer(i, 0x0c); i.rom[p + 8 + 6] = 1 }, Error::Record(Table::ClockPrograms, 0)),
+            (0x0c, 8 + 6, 1, Error::Record(Table::ClockPrograms, 0)),
             // A program range past the table.
-            (|i| { let p = pointer(i, 0x0c); i.rom[p + 3] = 8 }, Error::Reference(Table::ClockDomains, 4)),
+            (0x0c, 3, 8, Error::Reference(Table::ClockDomains, 4)),
             // An FLL on a PLL-sourced domain.
-            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 1] = 8 }, Error::Reference(Table::Fll, 0)),
+            (0x10, 6 + 1, 8, Error::Reference(Table::Fll, 0)),
             // An FLL whose logic VIN is disabled.
-            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 5] = 4 }, Error::Reference(Table::Fll, 0)),
+            (0x10, 6 + 5, 4, Error::Reference(Table::Fll, 0)),
             // Duplicate FLL device ids.
-            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 15 + 2] = 3 }, Error::Record(Table::Fll, 1)),
+            (0x10, 6 + 15 + 2, 3, Error::Record(Table::Fll, 1)),
             // Frequency-controller stride 36.
-            (|i| { let p = pointer(i, 0x18); i.rom[p + 2] = 36 }, Error::Header(Table::FreqControllers)),
+            (0x18, 2, 36, Error::Header(Table::FreqControllers)),
             // A logic VIN on volt domain 1.
-            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 5] = 3 }, Error::Reference(Table::Fll, 0)),
+            (0x10, 6 + 5, 3, Error::Reference(Table::Fll, 0)),
             // An FLL whose controller has another ID.
-            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 10] = 1 }, Error::Reference(Table::Fll, 0)),
+            (0x10, 6 + 10, 1, Error::Reference(Table::Fll, 0)),
             // A non-blank disabled FLL.
-            (|i| { let p = pointer(i, 0x10); i.rom[p + 6 + 3 * 15 + 2] = 0 }, Error::Record(Table::Fll, 3)),
+            (0x10, 6 + 3 * 15 + 2, 0, Error::Record(Table::Fll, 3)),
             // A non-blank unowned program.
-            (|i| { let p = pointer(i, 0x0c); i.rom[p + 8 + 9 * 29 + 3] = 0 }, Error::Record(Table::ClockPrograms, 9)),
+            (
+                0x0c,
+                8 + 9 * 29 + 3,
+                0,
+                Error::Record(Table::ClockPrograms, 9),
+            ),
             // VIN calibration type V20.
-            (|i| { let p = pointer(i, 0x14); i.rom[p + 4] = 0x1a }, Error::Header(Table::Vin)),
+            (0x14, 4, 0x1a, Error::Header(Table::Vin)),
         ];
-        for (edit, error) in cases {
+        for (table, offset, value, error) in cases {
             let mut image = Image::new();
             install(&mut image, 34);
-            edit(&mut image);
+            let at = pointer(&image, table) + offset;
+            image.rom[at] = value;
             assert_eq!(parse(&image).err(), Some(error));
         }
     }

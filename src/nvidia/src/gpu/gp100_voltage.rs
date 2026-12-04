@@ -180,7 +180,10 @@ fn device(index: usize, record: &[u8]) -> Result<Option<VoltageDevice>> {
         if device.min_uv == 0
             || device.min_uv > device.base_uv
             || scale == 0
-            || device.base_uv.checked_add(scale).is_none_or(|top| top > device.max_uv)
+            || device
+                .base_uv
+                .checked_add(scale)
+                .is_none_or(|top| top > device.max_uv)
         {
             return Err(bad);
         }
@@ -275,8 +278,7 @@ impl VoltageTables {
         }
 
         let data = rom.perf_table(Table::VoltPolicy, POLICY_POINTER)?;
-        let (header, body, _) =
-            table_v10(Table::VoltPolicy, data, 5, &[POLICY_BYTES as u8], 1)?;
+        let (header, body, _) = table_v10(Table::VoltPolicy, data, 5, &[POLICY_BYTES as u8], 1)?;
         let record = body;
         if header[4] != 0 {
             return Err(Error::Header(Table::VoltPolicy));
@@ -330,7 +332,8 @@ impl VoltageTables {
     }
 
     pub fn device_for_domain(&self, domain: u8) -> Option<&VoltageDevice> {
-        self.devices_iter().find(|device| device.volt_domain == domain)
+        self.devices_iter()
+            .find(|device| device.volt_domain == domain)
     }
 
     pub fn rails(&self) -> &[VoltageRail; 2] {
@@ -343,7 +346,10 @@ impl VoltageTables {
         self.rails
             .iter()
             .flat_map(|rail| rail.vfe_equations)
-            .chain([self.policy.delta_min_equation, self.policy.delta_max_equation])
+            .chain([
+                self.policy.delta_min_equation,
+                self.policy.delta_max_equation,
+            ])
             .filter(|index| *index != u8::MAX)
     }
 }
@@ -354,7 +360,14 @@ pub(super) mod tests {
     use super::super::gp100_vbios_tables::fixture::{table, Image};
     use super::*;
 
-    pub fn psv(domain: u8, frequency_hz: u32, min: u32, max: u32, base: u32, scale: u32) -> [u8; 24] {
+    pub fn psv(
+        domain: u8,
+        frequency_hz: u32,
+        min: u32,
+        max: u32,
+        base: u32,
+        scale: u32,
+    ) -> [u8; 24] {
         let mut r = [0u8; 24];
         r[0] = DEVICE_PSV;
         r[1] = domain;
@@ -386,7 +399,10 @@ pub(super) mod tests {
             r[9] = first + 1;
             r
         };
-        let rails = table(&[0x10, 5, 11, 2, 1], &[&rail(800_000, 0), &rail(800_000, 2)]);
+        let rails = table(
+            &[0x10, 5, 11, 2, 1],
+            &[&rail(800_000, 0), &rail(800_000, 2)],
+        );
         let at = image.put(&rails);
         image.perf_pointer(RAIL_POINTER, at);
         let policy = table(&[0x10, 5, 9, 1, 0], &[&[2, 0, 1, 0, 1, 0x80, 0, 0, 0]]);
@@ -394,7 +410,11 @@ pub(super) mod tests {
         image.perf_pointer(POLICY_POINTER, at);
         let gpio = table(
             &[0x41, 6, 3, 5, 0, 0],
-            &[&[0, 0x04, 0, 0, 0x4f], &[1, 0x05, 0, 0, 0x4f], &[2, 0x09, 0, 0, 0]],
+            &[
+                &[0, 0x04, 0, 0, 0x4f],
+                &[1, 0x05, 0, 0, 0x4f],
+                &[2, 0x09, 0, 0, 0],
+            ],
         );
         let at = image.put(&gpio);
         image.gpio(at);
@@ -443,12 +463,27 @@ pub(super) mod tests {
         };
         let cases: [(&dyn Fn(&mut Image), Error); 7] = [
             // GP107-style single-rail HAL.
-            (&|i| { let p = rail_at(i); i.rom[p + 4] = 0 }, Error::Header(Table::VoltRail)),
+            (
+                &|i| {
+                    let p = rail_at(i);
+                    i.rom[p + 4] = 0
+                },
+                Error::Header(Table::VoltRail),
+            ),
             // An alternate reliability limit equation.
-            (&|i| { let p = rail_at(i); i.rom[p + 5 + 5] = 3 }, Error::Record(Table::VoltRail, 0)),
+            (
+                &|i| {
+                    let p = rail_at(i);
+                    i.rom[p + 5 + 5] = 3
+                },
+                Error::Record(Table::VoltRail, 0),
+            ),
             // An operation-type-1 (LPWR) device.
             (
-                &|i| { let p = device_at(i); i.rom[p + 4 + 24 + 11] = 1 },
+                &|i| {
+                    let p = device_at(i);
+                    i.rom[p + 4 + 24 + 11] = 1
+                },
                 Error::Record(Table::VoltDevice, 1),
             ),
             // A PWM frequency whose period overflows the 12-bit counter.
@@ -461,13 +496,28 @@ pub(super) mod tests {
             ),
             // Both devices on LOGIC.
             (
-                &|i| { let p = device_at(i); i.rom[p + 4 + 24 + 1] = 0 },
+                &|i| {
+                    let p = device_at(i);
+                    i.rom[p + 4 + 24 + 1] = 0
+                },
                 Error::Reference(Table::VoltDevice, DOMAIN_LOGIC),
             ),
             // Device stride 20.
-            (&|i| { let p = device_at(i); i.rom[p + 2] = 20 }, Error::Header(Table::VoltDevice)),
+            (
+                &|i| {
+                    let p = device_at(i);
+                    i.rom[p + 2] = 20
+                },
+                Error::Header(Table::VoltDevice),
+            ),
             // Unknown device type 3.
-            (&|i| { let p = device_at(i); i.rom[p + 4] = 3 }, Error::Record(Table::VoltDevice, 0)),
+            (
+                &|i| {
+                    let p = device_at(i);
+                    i.rom[p + 4] = 3
+                },
+                Error::Record(Table::VoltDevice, 0),
+            ),
         ];
         for (edit, error) in cases {
             let mut image = Image::new();

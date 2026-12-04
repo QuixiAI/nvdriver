@@ -147,7 +147,10 @@ impl<'a> BaseClocks<'a> {
             return Err(Error::Header(table));
         }
         let header = &data[..usize::from(header_size)];
-        if header[6..].iter().any(|&index| index != SKIP && index >= count) {
+        if header[6..]
+            .iter()
+            .any(|&index| index != SKIP && index >= count)
+        {
             return Err(Error::Header(table));
         }
         let rows = records(
@@ -482,8 +485,13 @@ impl<'a> Thermal<'a> {
             return Err(Error::Header(Table::ThermDevices));
         }
         let data = rom.perf_table(Table::ThermChannels, 0x48)?;
-        let (header, body, _) =
-            table_v10(Table::ThermChannels, data, 9, &[5], MAX_THERM_CHANNELS as u8)?;
+        let (header, body, _) = table_v10(
+            Table::ThermChannels,
+            data,
+            9,
+            &[5],
+            MAX_THERM_CHANNELS as u8,
+        )?;
         let channels = body.as_chunks::<5>().0;
         for (index, channel) in channels.iter().enumerate() {
             let enabled_device = devices
@@ -492,7 +500,9 @@ impl<'a> Thermal<'a> {
             match channel[0] {
                 0 => {}
                 THERM_CHANNEL_DEVICE if enabled_device => {}
-                THERM_CHANNEL_DEVICE => return Err(Error::Reference(Table::ThermChannels, index as u8)),
+                THERM_CHANNEL_DEVICE => {
+                    return Err(Error::Reference(Table::ThermChannels, index as u8))
+                }
                 _ => return Err(Error::Record(Table::ThermChannels, index as u8)),
             }
         }
@@ -518,7 +528,10 @@ impl<'a> Thermal<'a> {
     }
 
     pub fn gpu_devices(&self) -> usize {
-        self.devices.iter().filter(|d| d[0] == THERM_DEVICE_GPU).count()
+        self.devices
+            .iter()
+            .filter(|d| d[0] == THERM_DEVICE_GPU)
+            .count()
     }
 
     pub fn device_rows(&self) -> usize {
@@ -563,7 +576,13 @@ pub(super) mod tests {
         r
     }
 
-    fn equation(kind: u8, var: u8, next: u8, branches: [u8; 2], output: u8) -> [u8; EQUATION_BYTES] {
+    fn equation(
+        kind: u8,
+        var: u8,
+        next: u8,
+        branches: [u8; 2],
+        output: u8,
+    ) -> [u8; EQUATION_BYTES] {
         let mut r = [0u8; EQUATION_BYTES];
         r[..3].copy_from_slice(&[kind, var, next]);
         match kind {
@@ -662,12 +681,22 @@ pub(super) mod tests {
             let mut image = Image::new();
             install(&mut image, header);
             let parsed = parse(&image).unwrap();
-            assert_eq!((parsed.pstates, parsed.base_rows, parsed.variables), (1, 2, 4));
+            assert_eq!(
+                (parsed.pstates, parsed.base_rows, parsed.variables),
+                (1, 2, 4)
+            );
             assert_eq!(parsed.equations, [1, 1, 1, 1, 1, 0]);
             let rom = Gp100Rom::new(&image.rom).unwrap();
             let pstates = Pstates::from_rom(&rom).unwrap();
             let p0 = pstates.by_level(15).unwrap();
-            assert_eq!(p0.clocks[9], ClockBounds { nominal_mhz: 1328, min_mhz: 664, max_mhz: 1328 });
+            assert_eq!(
+                p0.clocks[9],
+                ClockBounds {
+                    nominal_mhz: 1328,
+                    min_mhz: 664,
+                    max_mhz: 1328
+                }
+            );
             let base = BaseClocks::from_rom(&rom, &pstates).unwrap();
             assert_eq!(base.index_bytes().len(), usize::from(header) - 6);
             let thermal = Thermal::from_rom(&rom).unwrap();
@@ -680,43 +709,84 @@ pub(super) mod tests {
         u32::from_le_bytes(image.rom[p..p + 4].try_into().unwrap()) as usize
     }
 
-    fn vfe_at(image: &Image, equation: usize) -> usize {
-        pointer(image, 0x20) + 7 + 4 * VARIABLE_BYTES + equation * EQUATION_BYTES
-    }
+    /// Offset of the equations in the fixture's VFE table (four variables).
+    const EQUATIONS: usize = 7 + 4 * VARIABLE_BYTES;
+    const FUSE_REGISTERS: usize = usize::MAX;
 
     #[test]
     fn gp100_perf_tables_reject_other_shapes() {
-        type Edit = fn(&mut Image);
-        let cases: [(Edit, Error); 12] = [
+        // (BIT P pointer or FUSE_REGISTERS, offset in that table, new byte, error)
+        let cases: [(usize, usize, u8, Error); 12] = [
             // GP107's nine P-state clock entries.
-            (|i| { let p = pointer(i, 0); i.rom[p + 5] = 9 }, Error::Header(Table::Pstates)),
+            (0, 5, 9, Error::Header(Table::Pstates)),
             // Initial P-state not enabled.
-            (|i| { let p = pointer(i, 0); i.rom[p + 7] = 8 }, Error::Header(Table::Pstates)),
+            (0, 7, 8, Error::Header(Table::Pstates)),
             // Minimum above nominal.
-            (|i| { let p = pointer(i, 0); i.rom[p + 10 + 2 * PSTATE_BYTES + 4] = 0 }, Error::Record(Table::Pstates, 2)),
+            (
+                0,
+                10 + 2 * PSTATE_BYTES + 4,
+                0,
+                Error::Record(Table::Pstates, 2),
+            ),
             // Base-clock header 0x14.
-            (|i| { let p = pointer(i, 0x38); i.rom[p + 1] = 0x14 }, Error::Header(Table::BaseClocks)),
+            (0x38, 1, 0x14, Error::Header(Table::BaseClocks)),
             // Base-clock row for a missing P-state level.
-            (|i| { let p = pointer(i, 0x38); i.rom[p + 0x10] = 7 }, Error::Reference(Table::BaseClocks, 0)),
+            (0x38, 0x10, 7, Error::Reference(Table::BaseClocks, 0)),
             // VFE variable type 1 (frequency), absent on P100.
-            (|i| { let p = pointer(i, 0x20); i.rom[p + 7 + 2 * VARIABLE_BYTES] = 1 }, Error::Record(Table::Vfe, 2)),
+            (
+                0x20,
+                7 + 2 * VARIABLE_BYTES,
+                1,
+                Error::Record(Table::Vfe, 2),
+            ),
             // A product of a later variable.
-            (|i| { let p = pointer(i, 0x20); i.rom[p + 7 + 3 * VARIABLE_BYTES + 10] = 3 }, Error::Reference(Table::Vfe, 3)),
+            (
+                0x20,
+                7 + 3 * VARIABLE_BYTES + 10,
+                3,
+                Error::Reference(Table::Vfe, 3),
+            ),
             // An equation chain into a disabled equation.
-            (|i| { let p = vfe_at(i, 0); i.rom[p + 2] = 4 }, Error::Reference(Table::Vfe, 0)),
+            (0x20, EQUATIONS + 2, 4, Error::Reference(Table::Vfe, 0)),
             // A cycle: 0 -> 3 -> 0.
-            (|i| { let p = vfe_at(i, 0); i.rom[p + 2] = 3 }, Error::Reference(Table::Vfe, u8::MAX)),
+            (
+                0x20,
+                EQUATIONS + 2,
+                3,
+                Error::Reference(Table::Vfe, u8::MAX),
+            ),
             // A disabled variable.
-            (|i| { let p = pointer(i, 0x20); i.rom[p + 7 + 2 * VARIABLE_BYTES] = 0 }, Error::Record(Table::Vfe, 2)),
+            (
+                0x20,
+                7 + 2 * VARIABLE_BYTES,
+                0,
+                Error::Record(Table::Vfe, 2),
+            ),
             // A disabled equation with a successor.
-            (|i| { let p = vfe_at(i, 4); i.rom[p + 2] = 0 }, Error::Record(Table::Vfe, 4)),
+            (
+                0x20,
+                EQUATIONS + 4 * EQUATION_BYTES + 2,
+                0,
+                Error::Record(Table::Vfe, 4),
+            ),
             // Fuse register descriptor with an index register.
-            (|i| { let p = u16::from_le_bytes([i.rom[0x1f2], i.rom[0x1f3]]) as usize; i.rom[p + 3] = 0x54 }, Error::Record(Table::VfieldRegisters, 0)),
+            (
+                FUSE_REGISTERS,
+                3,
+                0x54,
+                Error::Record(Table::VfieldRegisters, 0),
+            ),
         ];
-        for (edit, error) in cases {
+        for (table, offset, value, error) in cases {
             let mut image = Image::new();
             install(&mut image, 0x10);
-            edit(&mut image);
+            let base = if table == FUSE_REGISTERS {
+                let at = super::super::gp100_vbios_tables::fixture::VIRT + 2;
+                usize::from(u16::from_le_bytes([image.rom[at], image.rom[at + 1]]))
+            } else {
+                pointer(&image, table)
+            };
+            image.rom[base + offset] = value;
             assert_eq!(parse(&image).err(), Some(error));
         }
     }

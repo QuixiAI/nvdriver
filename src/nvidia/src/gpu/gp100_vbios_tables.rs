@@ -172,7 +172,9 @@ pub struct Gp100Tables<'a> {
 
 impl<'a> Gp100Tables<'a> {
     pub fn from_rom(rom: &Gp100Rom<'a>) -> Result<Self> {
-        use super::{gp100_clock_tables as clock, gp100_perf_tables as perf, gp100_voltage as volt};
+        use super::{
+            gp100_clock_tables as clock, gp100_perf_tables as perf, gp100_voltage as volt,
+        };
         let gpio = volt::gpio_voltage(rom)?;
         let voltage = volt::VoltageTables::from_rom(rom)?;
         let clocks = clock::ClockTables::from_rom(rom)?;
@@ -278,9 +280,8 @@ pub(super) mod fixture {
                 rom[at + 2..at + 4].copy_from_slice(&size.to_le_bytes());
                 rom[at + 4..at + 6].copy_from_slice(&(ptr as u16).to_le_bytes());
             }
-            rom[DCB..DCB + 12].copy_from_slice(&[
-                0x41, 0x23, 0, 0, 0, 0, 0xcb, 0xbd, 0xdc, 0x4e, 0, 0,
-            ]);
+            rom[DCB..DCB + 12]
+                .copy_from_slice(&[0x41, 0x23, 0, 0, 0, 0, 0xcb, 0xbd, 0xdc, 0x4e, 0, 0]);
             Self { rom, next: 0x400 }
         }
 
