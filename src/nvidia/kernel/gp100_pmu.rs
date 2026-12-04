@@ -42,6 +42,7 @@ use crate::{
 
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
+    fn nv_rs_gp100_pmu_query() -> u32;
     fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
@@ -162,6 +163,32 @@ pub(crate) mod note {
     /// End of the queries: requests sent, firmware refusals (non-zero status), then 1 when the
     /// queries stopped early (transport timeout or refusal; the rest were not sent), else 0.
     pub const QUERY_SUMMARY: u32 = 0x4c47_038e;
+    /// Stage 2b: the `gp100_pmu_query` value, then the plan length (0xffffffff: value not
+    /// known, nothing sent). See `gp100_rtos::query_plan`.
+    pub const QUERY_SELECT: u32 = 0x4c47_038f;
+    /// After a timeout or transport refusal: the queue positions read just before the request
+    /// and again after it, six each: HPQ head 0x10a4a0, HPQ tail 0x10a4b0, LPQ head 0x10a4a4,
+    /// LPQ tail 0x10a4b4 (the request goes on the LPQ), MSGQ head 0x10a4c8, MSGQ tail
+    /// 0x10a4cc.
+    pub const QUEUES_BEFORE: u32 = 0x4c47_0390;
+    pub const QUEUES_AFTER: u32 = 0x4c47_0391;
+    /// Then the PMU falcon: CPUCTL 0x10a100, SCTL 0x10a240, MAILBOX0 0x10a040, MAILBOX1
+    /// 0x10a044, IRQSTAT 0x10a008, IRQMASK 0x10a018, IRQDEST 0x10a01c.
+    pub const FALCON: u32 = 0x4c47_0392;
+    /// Then the PC trace as Nouveau gm200_flcn_tracepc reads it: TIDX (0x10a148), then up to 8
+    /// TRACEPC entries (index written to 0x10a148, PC read from 0x10a14c).
+    pub const TRACE: u32 = 0x4c47_0393;
+    /// Then the transport's counters: messages it rejected (left in the queue), messages with
+    /// an unexpected number or checksum, events taken, and 1 if it is now failed.
+    pub const TRANSPORT: u32 = 0x4c47_0394;
+    /// Then, when the message queue is not empty, the 16 words of the element at its tail.
+    pub const MSGQ_PEEK: u32 = 0x4c47_0395;
+    /// Then the verdict (`gp100_rtos::Verdict`): 1 consumed and ignored, 2 never read, 3 a
+    /// message left in the queue, 4 halted.
+    pub const VERDICT: u32 = 0x4c47_0396;
+    /// Before each query: its number as in `gp100_pmu_query` (1..13 a copy-out, 14 rail 0,
+    /// 15 rail 1).
+    pub const QUERY: u32 = 0x4c47_0397;
 }
 
 /// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
@@ -430,6 +457,8 @@ pub(crate) struct Rtos {
     /// Mode 3: the FBQ transport on the heap, kept from the bootstrap to the queries (null
     /// otherwise; freed with the storage).
     transport: *mut pmu_fbq::Transport,
+    /// Mode 3: `gp100_pmu_query`, the stage 2 plan (`gp100_rtos::query_plan`).
+    query: u32,
 }
 
 /// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
@@ -474,6 +503,7 @@ impl RtosStorage {
             (&raw mut (*rtos).phase).write(1);
             (&raw mut (*rtos).mode).write(nv_rs_gp100_pmu_rtos());
             (&raw mut (*rtos).transport).write(core::ptr::null_mut());
+            (&raw mut (*rtos).query).write(nv_rs_gp100_pmu_query());
         }
         Ok(Self(storage))
     }
@@ -951,11 +981,16 @@ impl Rtos {
     /// Done here rather than before the FECS start so a query problem cannot be mistaken for a
     /// graphics problem, and while nothing else uses the PMU or its surface.
     ///
-    /// 1. VOLT_RAIL_GET_VOLTAGE (unit 0x0e, function 4) for rails 0 and 1, before any SET.
-    /// 2. Layout probe: note what the PMU already wrote into the surface, fill the rest (outside
-    ///    the queues and 0x10600..0x10644) with 0xa5a5a5a5, then one board-object group copy-out
-    ///    (`+0x11 = 1`, low-priority queue, GP107's scratch size) per class, each followed by a
-    ///    scan that notes and re-patterns the changed words.
+    /// The queries and their order come from `gp100_pmu_query` (`gp100_rtos::query_plan`;
+    /// default: the copy-outs, then the rail reads):
+    /// - layout probe: note what the PMU already wrote into the surface, fill the rest (outside
+    ///   the queues and 0x10600..0x10644) with 0xa5a5a5a5, then one board-object group copy-out
+    ///   (`+0x11 = 1`, low-priority queue, GP107's scratch size) per class, each followed by a
+    ///   scan that notes and re-patterns the changed words;
+    /// - VOLT_RAIL_GET_VOLTAGE (unit 0x0e, function 4) for rail 0 or 1, before any SET.
+    ///
+    /// After a timeout or transport refusal the registers that tell a halted PMU from an
+    /// ignored request are noted (`diagnose`).
     ///
     /// Nothing that sets or loads PMU state is sent. Refusals and timeouts are noted and end
     /// the queries without failing the bring-up; only a watchdog trip (or a register failure)
@@ -989,6 +1024,11 @@ impl Rtos {
         }
     }
 
+    /// The plan of `gp100_pmu_query` in order. The surface is noted and filled before the first
+    /// copy-out only. A timeout or transport refusal ends the plan: the transport is then failed
+    /// by design (it gives up the sequence and leaves the PMU's command memory allocated, as
+    /// the original does), and a late reply would carry a sequence it no longer expects. One
+    /// query per load (`gp100_pmu_query=1..15`) tests each on a fresh PMU instead.
     #[inline(never)]
     fn queries(
         &mut self,
@@ -997,20 +1037,55 @@ impl Rtos {
         snapshot: Pwm,
         summary: &mut Summary,
     ) -> Result<(), i32> {
-        for rail in 0..2u8 {
-            let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(rail);
-            let result = self.query(aperture, transport, snapshot, &mut request, 0, summary)?;
-            note(self.pci, note::VOLTAGE, u32::from(rail));
-            note(self.pci, note::VOLTAGE, result);
-            for offset in [0x10, 0x14] {
-                note(self.pci, note::VOLTAGE, word_at(&request, offset));
+        let mut plan = [gp100_rtos::Query::Rail(0); gp100_rtos::PLAN_MAX];
+        let length = gp100_rtos::query_plan(self.query, &mut plan);
+        note(self.pci, note::QUERY_SELECT, self.query);
+        note(self.pci, note::QUERY_SELECT, length.map_or(u32::MAX, |n| n as u32));
+        let Some(length) = length else {
+            return Ok(());
+        };
+        let mut boot = gp100_rtos::Ranges::default();
+        let mut filled = false;
+        for &query in plan[..length].iter() {
+            match query {
+                gp100_rtos::Query::Rail(rail) => {
+                    note(self.pci, note::QUERY, 14 + u32::from(rail));
+                    let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(rail);
+                    let result =
+                        self.query(aperture, transport, snapshot, &mut request, 0, summary)?;
+                    note(self.pci, note::VOLTAGE, u32::from(rail));
+                    note(self.pci, note::VOLTAGE, result);
+                    for offset in [0x10, 0x14] {
+                        note(self.pci, note::VOLTAGE, word_at(&request, offset));
+                    }
+                }
+                gp100_rtos::Query::CopyOut(index) => {
+                    if !filled {
+                        if !self.prepare_surface(aperture, &mut boot)? {
+                            return Ok(());
+                        }
+                        filled = true;
+                    }
+                    note(self.pci, note::QUERY, 1 + u32::from(index));
+                    self.copy_out(aperture, transport, snapshot, index, &boot, summary)?;
+                }
             }
             if summary.stopped {
                 return Ok(());
             }
         }
-        let mut boot = gp100_rtos::Ranges::default();
-        self.scan(aperture, Scan::Boot, &mut boot, &gp100_rtos::Ranges::default())?;
+        Ok(())
+    }
+
+    /// Notes what the PMU already wrote into the surface and fills the rest with the pattern.
+    /// False when the PMU wrote more separate areas than can be skipped (no copy-out then).
+    #[inline(never)]
+    fn prepare_surface(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        boot: &mut gp100_rtos::Ranges,
+    ) -> Result<bool, i32> {
+        self.scan(aperture, Scan::Boot, boot, &gp100_rtos::Ranges::default())?;
         note(self.pci, note::BOOT_AREAS, boot.count);
         note(self.pci, note::BOOT_AREAS, boot.bytes);
         for (offset, bytes) in boot.stored() {
@@ -1018,36 +1093,102 @@ impl Rtos {
             note(self.pci, note::BOOT_AREAS, *bytes);
         }
         if boot.count as usize > boot.list.len() {
-            return Ok(());
+            return Ok(false);
         }
         let mut filled = gp100_rtos::Ranges::default();
         let started = LinuxClock.monotonic_ns();
-        self.scan(aperture, Scan::Fill, &mut filled, &boot)?;
+        self.scan(aperture, Scan::Fill, &mut filled, boot)?;
         note(self.pci, note::FILL, filled.bytes / 4);
         note(self.pci, note::FILL, elapsed_ms(started));
-        for &(unit, class, scratch) in gp100_rtos::COPY_OUTS.iter() {
-            let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
-            request[1] = unit;
-            request[0x11] = 1;
-            let status =
-                self.query(aperture, transport, snapshot, &mut request, scratch, summary)?;
-            note(self.pci, note::GROUP, u32::from(unit) << 8 | u32::from(class));
-            note(self.pci, note::GROUP_STATUS, status);
-            let mut changed = gp100_rtos::Ranges::default();
-            let started = LinuxClock.monotonic_ns();
-            self.scan(aperture, Scan::Changed, &mut changed, &boot)?;
-            note(self.pci, note::GROUP_CHANGED, changed.count);
-            note(self.pci, note::GROUP_CHANGED, changed.bytes);
-            for (offset, bytes) in changed.stored().iter().take(4) {
-                note(self.pci, note::GROUP_RANGE, *offset);
-                note(self.pci, note::GROUP_RANGE, *bytes);
-            }
-            note(self.pci, note::SCAN_MS, elapsed_ms(started));
-            if summary.stopped {
-                return Ok(());
+        Ok(true)
+    }
+
+    /// One copy-out (`+0x11 = 1`) and the scan after it.
+    #[inline(never)]
+    fn copy_out(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        snapshot: Pwm,
+        index: u8,
+        boot: &gp100_rtos::Ranges,
+        summary: &mut Summary,
+    ) -> Result<(), i32> {
+        let (unit, class, scratch) = gp100_rtos::COPY_OUTS[usize::from(index)];
+        let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
+        request[1] = unit;
+        request[0x11] = 1;
+        let status = self.query(aperture, transport, snapshot, &mut request, scratch, summary)?;
+        note(self.pci, note::GROUP, u32::from(unit) << 8 | u32::from(class));
+        note(self.pci, note::GROUP_STATUS, status);
+        let mut changed = gp100_rtos::Ranges::default();
+        let started = LinuxClock.monotonic_ns();
+        self.scan(aperture, Scan::Changed, &mut changed, boot)?;
+        note(self.pci, note::GROUP_CHANGED, changed.count);
+        note(self.pci, note::GROUP_CHANGED, changed.bytes);
+        for (offset, bytes) in changed.stored().iter().take(4) {
+            note(self.pci, note::GROUP_RANGE, *offset);
+            note(self.pci, note::GROUP_RANGE, *bytes);
+        }
+        note(self.pci, note::SCAN_MS, elapsed_ms(started));
+        Ok(())
+    }
+
+    /// After a timeout or transport refusal: enough to tell a halted PMU from an ignored or
+    /// unread request, or from a reply the transport left in the queue. Reads only, except the
+    /// trace index Nouveau's gm200_flcn_tracepc also writes to walk the PC trace.
+    #[inline(never)]
+    fn diagnose(
+        &self,
+        aperture: &mut Aperture<'_>,
+        transport: &pmu_fbq::Transport,
+        before: &[u32; 6],
+    ) {
+        let pci = self.pci;
+        let guard = &mut *aperture.guard;
+        for word in before {
+            note(pci, note::QUEUES_BEFORE, *word);
+        }
+        let after = read_queues(guard);
+        for word in after {
+            note(pci, note::QUEUES_AFTER, word);
+        }
+        let mut falcon = [0u32; 7];
+        for (value, offset) in falcon
+            .iter_mut()
+            .zip([0x100, 0x240, 0x040, 0x044, 0x008, 0x018, 0x01c])
+        {
+            *value = guard.read(PMU + offset).unwrap_or(u32::MAX);
+            note(pci, note::FALCON, *value);
+        }
+        let index = guard.read(PMU + 0x148).unwrap_or(0);
+        note(pci, note::TRACE, index);
+        for entry in 0..((index >> 16) & 0xff).min(8) {
+            let _ = guard.write(PMU + 0x148, entry);
+            note(pci, note::TRACE, guard.read(PMU + 0x14c).unwrap_or(u32::MAX));
+        }
+        for value in [
+            transport.rejected_messages,
+            transport.irregular_messages,
+            transport.statistics.count as u32,
+            u32::from(transport.has_failed()),
+        ] {
+            note(pci, note::TRANSPORT, value);
+        }
+        let verdict = gp100_rtos::verdict(
+            falcon[0],
+            falcon[4],
+            (after[2], after[3]),
+            (after[4], after[5]),
+        );
+        if after[4] != after[5] && after[5] < pmu_fbq::ELEMENTS {
+            let slot = self.surface
+                + u64::from(pmu_fbq::MSGQ_OFFSET + after[5] * pmu_fbq::MESSAGE_ELEMENT);
+            for index in 0..16 {
+                note(pci, note::MSGQ_PEEK, aperture.read(slot + 4 * index).unwrap_or(u32::MAX));
             }
         }
-        Ok(())
+        note(pci, note::VERDICT, verdict as u32);
     }
 
     /// One query on the low-priority queue with the watchdog in every wait pass. Returns the
@@ -1073,11 +1214,15 @@ impl Rtos {
             clock: LinuxClock,
         };
         summary.sent += 1;
+        let before = read_queues(io.aperture.guard);
         let result =
             transport.execute_with_scratch(&mut io, pmu_fbq::Queue::Low, request, scratch);
         let tripped = io.tripped;
         if let Some((trip, now)) = tripped {
             return Err(self.trip(aperture.guard, 14, trip, now));
+        }
+        if matches!(result, Ok(pmu_fbq::TIMEOUT) | Err(_)) {
+            self.diagnose(aperture, transport, &before);
         }
         self.check(aperture.guard, 14)?;
         Ok(match result {
@@ -1202,6 +1347,20 @@ struct Summary {
     sent: u32,
     refused: u32,
     stopped: bool,
+}
+
+/// HPQ head/tail, LPQ head/tail, MSGQ head/tail (Nouveau gm200/gp102 PMU `cmdq {0x4a0, 0x4b0,
+/// 4}`, `msgq {0x4c8, 0x4cc}`); unreadable registers as 0xffffffff.
+fn read_queues(guard: &mut LockedGpuRegisters) -> [u32; 6] {
+    let mut words = [u32::MAX; 6];
+    for (word, register) in
+        words
+            .iter_mut()
+            .zip([0x10_a4a0, 0x10_a4b0, 0x10_a4a4, 0x10_a4b4, MSGQ_HEAD, MSGQ_TAIL])
+    {
+        *word = guard.read(register).unwrap_or(u32::MAX);
+    }
+    words
 }
 
 fn word_at(bytes: &[u8], offset: usize) -> u32 {

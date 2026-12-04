@@ -104,6 +104,10 @@ static unsigned int gp100_pmu_rtos;
 module_param(gp100_pmu_rtos, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_rtos, "Opt-in, Tesla P100 (GP100) only: 1 = run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), start the 580 PMU RTOS and read its first message without sending any command; 2 = the same with GPCCS/FECS marked lazy, then the PMU RTOS is asked (WPR region, then FECS and GPCCS bootstrap; no clock, voltage or other command) to load them; 3 = mode 2, then read-only PMU queries once graphics is up (rail voltage reads, board-object group copy-outs with a surface scan; nothing set or loaded); a PWM watchdog stops the PMU and restores the voltage PWM on any change; other values refuse the start (default: 0)");
 unsigned int nv_rs_gp100_pmu_rtos(void) { return gp100_pmu_rtos; }
+static unsigned int gp100_pmu_query;
+module_param(gp100_pmu_query, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_query, "With gp100_pmu_rtos=3 only, which read-only PMU queries to send: 0 = the 13 board-object group copy-outs, then the VOLT rail 0 and rail 1 voltage reads; 1..13 = copy-out n alone (VOLT 0x13, 0x12, 0x14, CLK 1..6, PERF 0x19, 0x1a, THERM 0x22, 0x23); 14 = rail 0 alone; 15 = rail 1 alone; 16 = rail 0, rail 1, then the copy-outs; other values send none (default: 0)");
+unsigned int nv_rs_gp100_pmu_query(void) { return gp100_pmu_query; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");

@@ -338,6 +338,78 @@ pub const COPY_OUTS: [(u8, u8, usize); 13] = [
     (0x14, 0x22, 0x20),
     (0x14, 0x23, 0x30),
 ];
+/// One query of the stage 2 plan: an index into `COPY_OUTS`, or a VOLT rail voltage read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    CopyOut(u8),
+    Rail(u8),
+}
+
+/// Queries one plan can hold: the 13 copy-outs and the two rails.
+pub const PLAN_MAX: usize = COPY_OUTS.len() + 2;
+
+/// The plan of the `gp100_pmu_query` module parameter (mode 3):
+/// - 0 (default): the 13 copy-outs in `COPY_OUTS` order, then rail 0, then rail 1;
+/// - 1..=13: copy-out n alone (1 = VOLT 0x13 ... 13 = THERM 0x23);
+/// - 14: rail 0 alone; 15: rail 1 alone;
+/// - 16: stage 2's first order: rail 0, rail 1, then the 13 copy-outs.
+///
+/// Returns the number of queries, or `None` for any other value (no query is sent).
+pub fn query_plan(select: u32, plan: &mut [Query; PLAN_MAX]) -> Option<usize> {
+    let copy_outs = COPY_OUTS.len() as u32;
+    let mut length = 0;
+    let mut push = |query| {
+        plan[length] = query;
+        length += 1;
+    };
+    match select {
+        0 => {
+            (0..copy_outs as u8).for_each(|index| push(Query::CopyOut(index)));
+            push(Query::Rail(0));
+            push(Query::Rail(1));
+        }
+        n if n <= copy_outs => push(Query::CopyOut((n - 1) as u8)),
+        14 => push(Query::Rail(0)),
+        15 => push(Query::Rail(1)),
+        16 => {
+            push(Query::Rail(0));
+            push(Query::Rail(1));
+            (0..copy_outs as u8).for_each(|index| push(Query::CopyOut(index)));
+        }
+        _ => return None,
+    }
+    Some(length)
+}
+
+/// What the registers say after a request got no usable reply (`note::VERDICT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Running, the command was taken (queue tail reached the head), nothing left in the
+    /// message queue: the request was consumed and no reply was posted.
+    Ignored = 1,
+    /// Running, but the command queue tail did not move: the request was never read.
+    NotRead = 2,
+    /// Running, command taken, a message still in the message queue: a reply or event the
+    /// transport left there (rejected, or posted after the deadline).
+    MessageLeft = 3,
+    /// The falcon halted (CPUCTL halted bit or the halt interrupt).
+    Halted = 4,
+}
+
+/// `cpuctl` and `irqstat` of the PMU, the low-priority command queue's head and tail, and the
+/// message queue's head and tail, all read after the request.
+pub fn verdict(cpuctl: u32, irqstat: u32, command: (u32, u32), message: (u32, u32)) -> Verdict {
+    if cpuctl & 0x10 != 0 || irqstat & 0x10 != 0 {
+        Verdict::Halted
+    } else if command.0 != command.1 {
+        Verdict::NotRead
+    } else if message.0 != message.1 {
+        Verdict::MessageLeft
+    } else {
+        Verdict::Ignored
+    }
+}
+
 pub const PATTERN: u32 = 0xa5a5_a5a5;
 /// The queues (HPQ from 0x200, LPQ, MSGQ) and the INIT area up to 0x10644, never touched.
 pub const QUEUES_END: u32 = 0x1_0644;
@@ -615,5 +687,35 @@ mod tests {
         assert!(COPY_OUTS
             .iter()
             .all(|&(_, _, scratch)| (0x14 + scratch + 0x17) & !3 < 0x800));
+    }
+
+    #[test]
+    fn query_plans_follow_the_parameter() {
+        let mut plan = [Query::Rail(9); PLAN_MAX];
+        assert_eq!(query_plan(0, &mut plan), Some(15));
+        assert_eq!(plan[0], Query::CopyOut(0));
+        assert_eq!(plan[12], Query::CopyOut(12));
+        assert_eq!(&plan[13..], &[Query::Rail(0), Query::Rail(1)]);
+        assert_eq!(query_plan(1, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::CopyOut(0));
+        assert_eq!(query_plan(13, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::CopyOut(12));
+        assert_eq!(query_plan(14, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::Rail(0));
+        assert_eq!(query_plan(15, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::Rail(1));
+        assert_eq!(query_plan(16, &mut plan), Some(15));
+        assert_eq!(&plan[..2], &[Query::Rail(0), Query::Rail(1)]);
+        assert_eq!(plan[14], Query::CopyOut(12));
+        assert_eq!(query_plan(17, &mut plan), None);
+    }
+
+    #[test]
+    fn verdicts_tell_a_halted_pmu_from_an_ignored_request() {
+        assert_eq!(verdict(0x10, 0, (1, 1), (0, 0)), Verdict::Halted);
+        assert_eq!(verdict(0x60, 0x10, (1, 1), (0, 0)), Verdict::Halted);
+        assert_eq!(verdict(0x60, 0x40, (2, 1), (0, 0)), Verdict::NotRead);
+        assert_eq!(verdict(0x60, 0x40, (2, 2), (3, 2)), Verdict::MessageLeft);
+        assert_eq!(verdict(0x60, 0x40, (2, 2), (3, 3)), Verdict::Ignored);
     }
 }
