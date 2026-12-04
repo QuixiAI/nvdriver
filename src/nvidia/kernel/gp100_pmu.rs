@@ -19,11 +19,11 @@
 //! unexplained member bytes from a private per-card image (`nvidia-rs/gp100-replay-<bus>.bin`,
 //! refused when absent). Steps 0..9 send no voltage or clock request; steps 10..12 then send
 //! step 3.4's sub-steps (`gp100_operating_point`): the first operating point at today's
-//! voltages and clocks, and in 12 one 6.25 mV step up and back, every point checked against
-//! the hard limits first. The guard window is one step above the voltage at arm (12: the PWM
-//! duty may also rise one step) and a PMU halt is a full trip.
+//! voltages with stock's first-point clocks, and in 12 one 6.25 mV step up and back, every point
+//! checked against the hard limits first. The guard window is one step above the voltage at arm
+//! (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03bf (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03c0 (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -326,7 +326,8 @@ pub(crate) mod note {
     pub const REPLAY_GPIO: u32 = 0x4c47_03b8;
     /// Step 3.4 (steps 10..12), at arm: the PWM duty steps allowed above the snapshot (12: 1).
     /// After step 9's requests: the sub-step (1 a, 2 b, 3 c), its action count, then the
-    /// highest voltage the window allows on rail 0 (GPIO-VID) and rail 1 (PWM), µV.
+    /// highest voltage the window allows on rail 0 (GPIO-VID) and rail 1 (PWM), then stock's
+    /// first-point voltage on this card for rail 0 and rail 1 (the lowest target allowed), µV.
     pub const POINT_STEP: u32 = 0x4c47_03b9;
     /// Per domain (0x1000, 0x4000, 0x2000, 0x8000): the domain, the samples taken, the kHz the
     /// counter reported (0: none within `SAMPLE_TRIES`). Each sample's request, body CRC and
@@ -348,6 +349,10 @@ pub(crate) mod note {
     pub const POINT_ACTION: u32 = 0x4c47_03be;
     /// At the end: requests sent, actions done, 1 if the sub-step completed as expected.
     pub const POINT_SUMMARY: u32 = 0x4c47_03bf;
+    /// After each point's dwell (information only): per counter of
+    /// `gp100_operating_point::RESAMPLED` (0x1000, then 0x8000), the domain, then the kHz it
+    /// reports. The sample's request, body CRC and status are noted as `REPLAY_*` (stock 154).
+    pub const POINT_RESAMPLE: u32 = 0x4c47_03c0;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1994,7 +1999,11 @@ impl Rtos {
         let Some(snapshot) = self.snapshot else {
             return Ok(false);
         };
+        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+        // An unknown address keeps the zeros, which `first_point_uv` gives the higher pair.
+        let _ = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
         let mut limits = Limits {
+            minimum_uv: point::first_point_uv(domain, bus, dev, func),
             readback_uv: readback,
             cap_uv: point::window_caps(
                 self.window.vid_floor(),
@@ -2005,6 +2014,8 @@ impl Rtos {
         };
         note(pci, note::POINT_STEP, limits.cap_uv[0]);
         note(pci, note::POINT_STEP, limits.cap_uv[1]);
+        note(pci, note::POINT_STEP, limits.minimum_uv[0]);
+        note(pci, note::POINT_STEP, limits.minimum_uv[1]);
         let mut summary = Summary::default();
         let mut expected = true;
         let mut done = 0u32;
@@ -2046,6 +2057,9 @@ impl Rtos {
                 Action::Dwell => {
                     self.dwell(aperture, point::DWELL_MS)?;
                     true
+                }
+                Action::Resample => {
+                    self.point_resample(aperture, transport, buffer, &mut summary)?
                 }
             };
             done += 1;
@@ -2136,6 +2150,28 @@ impl Rtos {
             if khz == 0 {
                 return Ok(false);
             }
+        }
+        Ok(true)
+    }
+
+    /// One sample of each `RESAMPLED` counter, noted only. True when both answered status 0.
+    #[inline(never)]
+    fn point_resample(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        for domain in point::RESAMPLED {
+            let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            if self.point_send(aperture, transport, request, 154, true, summary)? != 0 {
+                return Ok(false);
+            }
+            note(pci, note::POINT_RESAMPLE, domain);
+            note(pci, note::POINT_RESAMPLE, point::sample_khz(&buffer[..bytes], domain));
         }
         Ok(true)
     }

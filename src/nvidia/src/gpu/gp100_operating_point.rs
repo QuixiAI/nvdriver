@@ -5,12 +5,14 @@
 //!   per domain, as `nvidia-smi -q` reads them), both rails read back (VOLT_RAIL_GET_VOLTAGE),
 //!   the frequency controllers off (CLK_LOAD feature 3 action 0, stock #128's bytes), both
 //!   rails again;
-//! - b: a, then one operating point at today's voltages and clocks: VOLT_POLICY_SANITY_CHECK,
-//!   CLK set, VOLT_SET_VOLTAGE (stock #129, #130, #131), each rail's target and floor the
-//!   step 9 read-back (#21, #22), each clock the counter's value; then a dwell and both rails;
+//! - b: a, then one operating point at today's voltages: VOLT_POLICY_SANITY_CHECK, CLK set,
+//!   VOLT_SET_VOLTAGE (stock #129, #130, #131), each rail's target and floor the step 9
+//!   read-back (#21, #22), the clocks stock's own first point (`FIRST_POINT_KHZ`); then a
+//!   dwell, the 0x1000 and 0x8000 counters once more (information only) and both rails;
 //! - c: b, then the same point with both targets one 6.25 mV step up (floors and clocks
-//!   unchanged), a dwell and both rails, then the point back down in stock's descending order
-//!   (sanity check, voltage, clocks; stock #159..#161), a dwell and both rails.
+//!   unchanged), a dwell, the two counters and both rails, then the point back down in stock's
+//!   descending order (sanity check, voltage, clocks; stock #159..#161), a dwell, the two
+//!   counters and both rails.
 //!
 //! The frequency controllers stay off: in the recording every triplet runs between an action
 //! 0 and an action 2, and every regulator step the firmware takes on its own comes 100 ms or
@@ -32,8 +34,10 @@
 //!
 //! Hard limits (`check`), tested before any voltage request is built: a target at most one
 //! step (6250 µV) above the read-back, at most the voltage of the guard window in force on its
-//! regulator, never zero, never below its floor; every clock non-zero, at most NVIDIA's own
-//! highest set point plus 0.5 % (`CLOCK_CEILING_KHZ`) and equal to the counter.
+//! regulator, at or above the voltage stock used at its first point on that card
+//! (`first_point_uv`), never zero, never below its floor; every clock exactly
+//! `FIRST_POINT_KHZ`, never above `CLOCK_CEILING_KHZ`; every counter non-zero, not above the
+//! ceiling, and near the clock it is about to be given (`counter_fits`).
 
 use super::gp100_guard;
 
@@ -68,6 +72,38 @@ pub const CLOCK_CEILING_KHZ: [u32; 4] = [
 
 const fn with_headroom(khz: u32) -> u32 {
     khz + khz / 200
+}
+
+/// Stock's first operating point (#130, both cards, every start's first point): the first value
+/// of each clock domain's kHz triple in the PERF P-state member stock uploads at #1 (class 0x1c,
+/// one object), in `DOMAINS` order (report 18g). Devinit already leaves 0x4000, 0x2000 and
+/// 0x8000 there; 0x1000 is 810000 (the lowest GPC clock stock ever set) where our bring-up
+/// leaves about 480..500 000.
+pub const FIRST_POINT_KHZ: [u32; 4] = [810_000, 1_544_000, 1_544_000, 1_670_000];
+
+/// The rail voltages stock set at its first point (#129..#131, start 1) on the card at this PCI
+/// address, rail 0 then rail 1, µV: card 0a 675.0 / 681.25 mV, card 09 712.5 / 718.75 mV. A
+/// point never asks for less, since the clocks of `FIRST_POINT_KHZ` were only ever run at or
+/// above these. Any other address gets the higher pair (card 09's).
+pub fn first_point_uv(domain: u16, bus: u8, device: u8, function: u8) -> [u32; RAILS] {
+    match (domain, bus, device, function) {
+        (0, 0x0a, 0, 0) => [675_000, 681_250],
+        (0, 0x09, 0, 0) => [712_500, 718_750],
+        _ => [712_500, 718_750],
+    }
+}
+
+/// The counter of domain `index` fits the clock the point gives it: 0x1000 at or below 1.001
+/// times the clock (it may be far below, the GPC clock our bring-up leaves), the others within
+/// 0.1 % of it on either side.
+pub fn counter_fits(index: usize, counter: u32) -> bool {
+    let clock = u64::from(FIRST_POINT_KHZ[index]);
+    let counter = u64::from(counter);
+    if index == 0 {
+        counter * 1000 <= clock * 1001
+    } else {
+        counter.abs_diff(clock) * 1000 <= clock
+    }
 }
 
 /// Rail 0 is the GPIO-VID regulator (LOGIC), rail 1 the PWM regulator (SRAM).
@@ -118,6 +154,8 @@ pub struct Limits {
     pub cap_uv: [u32; RAILS],
     /// The counter's kHz per domain (`DOMAINS` order).
     pub reported_khz: [u32; 4],
+    /// Stock's first-point voltage per rail on this card (`first_point_uv`), µV.
+    pub minimum_uv: [u32; RAILS],
 }
 
 /// Why `check` refuses a point (note value: reason << 8 | rail or domain index).
@@ -133,12 +171,17 @@ pub enum Refusal {
     Zero = 4,
     /// A floor above its target.
     FloorAboveTarget = 5,
-    /// A clock the counter did not report (0 kHz).
+    /// A counter that did not report (0 kHz).
     ClockNotReported = 6,
-    /// A clock that differs from the counter's.
-    ClockMismatch = 7,
-    /// A clock above `CLOCK_CEILING_KHZ`.
+    // 7 (a clock not equal to the counter) is retired with the constant clocks.
+    /// A clock or a counter above `CLOCK_CEILING_KHZ`.
     AboveCeiling = 8,
+    /// A clock not equal to `FIRST_POINT_KHZ`.
+    ClockNotFirstPoint = 9,
+    /// A counter that does not fit its clock (`counter_fits`).
+    CounterOff = 10,
+    /// A target below stock's first-point voltage on this card.
+    BelowFirstPoint = 11,
 }
 
 /// A refusal and the rail (0, 1) or domain (0..3, `DOMAINS` order) it concerns.
@@ -184,6 +227,9 @@ pub fn check(point: &Point, limits: &Limits) -> Result<(), Refused> {
         if rail.floor_uv > rail.target_uv {
             return refuse(Refusal::FloorAboveTarget);
         }
+        if rail.target_uv < limits.minimum_uv[index] {
+            return refuse(Refusal::BelowFirstPoint);
+        }
     }
     for (index, (&clock, &reported)) in point.clocks.iter().zip(&limits.reported_khz).enumerate() {
         let refuse = |reason| {
@@ -198,8 +244,11 @@ pub fn check(point: &Point, limits: &Limits) -> Result<(), Refused> {
         if clock > CLOCK_CEILING_KHZ[index] || reported > CLOCK_CEILING_KHZ[index] {
             return refuse(Refusal::AboveCeiling);
         }
-        if clock != reported {
-            return refuse(Refusal::ClockMismatch);
+        if clock != FIRST_POINT_KHZ[index] {
+            return refuse(Refusal::ClockNotFirstPoint);
+        }
+        if !counter_fits(index, reported) {
+            return refuse(Refusal::CounterOff);
         }
     }
     Ok(())
@@ -214,11 +263,11 @@ pub fn window_caps(vid_floor: u32, pwm_cap: u32, pwm_period: u32) -> [u32; RAILS
     ]
 }
 
-/// The point at the read-back voltages (target = floor) and the reported clocks, with both
-/// targets `raise_uv` higher (floors unchanged).
+/// The point at the read-back voltages (target = floor) and stock's first-point clocks, with
+/// both targets `raise_uv` higher (floors unchanged).
 pub fn point_at(limits: &Limits, raise_uv: u32) -> Point {
     let mut point = Point {
-        clocks: limits.reported_khz,
+        clocks: FIRST_POINT_KHZ,
         ..Point::default()
     };
     for (rail, &readback) in point.rails.iter_mut().zip(&limits.readback_uv) {
@@ -356,8 +405,8 @@ impl SubStep {
     pub fn actions(self) -> &'static [Action] {
         let end = match self {
             Self::A => 4,
-            Self::B => 7,
-            Self::C => 13,
+            Self::B => 8,
+            Self::C => 16,
         };
         &PLAN[..end]
     }
@@ -385,7 +434,13 @@ pub enum Action {
     Point { raise_uv: u32, direction: Direction },
     /// `DWELL_MS` with the guard checked every pass, nothing sent.
     Dwell,
+    /// One sample of each `RESAMPLED` counter, noted only (a status other than 0 still ends the
+    /// sub-step).
+    Resample,
 }
+
+/// The counters sampled again after each point's dwell.
+pub const RESAMPLED: [u32; 2] = [0x1000, 0x8000];
 
 /// Counter samples per domain at most, `SAMPLE_GAP_MS` apart; the first non-zero answer ends the
 /// loop. Stock's first sample of a start can read 0, and sub-step a on both cards needed 19
@@ -396,7 +451,7 @@ pub const SAMPLE_GAP_MS: u32 = 100;
 /// the recording.
 pub const DWELL_MS: u32 = 400;
 
-const PLAN: [Action; 13] = [
+const PLAN: [Action; 16] = [
     Action::Sample,
     Action::Rails,
     Action::ControllersOff,
@@ -406,18 +461,21 @@ const PLAN: [Action; 13] = [
         direction: Direction::Up,
     },
     Action::Dwell,
+    Action::Resample,
     Action::Rails,
     Action::Point {
         raise_uv: STEP_UV,
         direction: Direction::Up,
     },
     Action::Dwell,
+    Action::Resample,
     Action::Rails,
     Action::Point {
         raise_uv: 0,
         direction: Direction::Down,
     },
     Action::Dwell,
+    Action::Resample,
     Action::Rails,
 ];
 
@@ -463,7 +521,9 @@ mod tests {
         Limits {
             readback_uv: [687_500, 693_750],
             cap_uv: window_caps(82, 64, 160),
-            reported_khz: [810_000, 1_544_000, 1_544_000, 1_670_000],
+            // Sub-step a on card 0a.
+            reported_khz: [499_573, 1_544_062, 1_544_062, 1_670_624],
+            minimum_uv: first_point_uv(0, 0x0a, 0, 0),
         }
     }
 
@@ -585,8 +645,10 @@ mod tests {
         let card09 = Limits {
             readback_uv: [718_750, 725_000],
             cap_uv: window_caps(76, 69, 160),
-            reported_khz: [1, 2, 3, 4],
+            reported_khz: [480_527, 1_544_062, 1_544_062, 1_670_624],
+            minimum_uv: first_point_uv(0, 0x09, 0, 0),
         };
+        assert_eq!(check(&point_at(&card09, 0), &card09), Ok(()));
         assert_eq!(check(&point_at(&card09, STEP_UV), &card09), Ok(()));
     }
 
@@ -630,10 +692,13 @@ mod tests {
             check(&point_at(&none, 0), &none).map_err(|r| r.reason),
             Err(Refusal::NoReadback)
         );
-        // Clocks: equal to the counter, and the counter must have reported.
+        // Clocks: exactly stock's first point, and the counter must have reported.
+        assert_eq!(point_at(&wide, STEP_UV).clocks, FIRST_POINT_KHZ);
         let mut point = point_at(&wide, 0);
         point.clocks[2] += 1;
-        assert_eq!(refused(&point), Err((Refusal::ClockMismatch, 2)));
+        assert_eq!(refused(&point), Err((Refusal::ClockNotFirstPoint, 2)));
+        point.clocks[2] -= 2;
+        assert_eq!(refused(&point), Err((Refusal::ClockNotFirstPoint, 2)));
         let silent = Limits {
             reported_khz: [810_000, 0, 1_544_000, 1_670_000],
             ..wide
@@ -651,10 +716,27 @@ mod tests {
             [2_670_285, 2_620_035, 2_568_780, 2_390_895]
         );
         for index in 0..4 {
-            let mut at = limits_0a();
-            at.reported_khz[index] = CLOCK_CEILING_KHZ[index];
-            assert_eq!(check(&point_at(&at, 0), &at), Ok(()));
-            let mut over = at;
+            // A clock at the ceiling is not refused as above it (it is not the first point);
+            // one kHz over is.
+            let limits = limits_0a();
+            let mut point = point_at(&limits, 0);
+            point.clocks[index] = CLOCK_CEILING_KHZ[index];
+            assert_eq!(
+                check(&point, &limits).map_err(|r| r.code()),
+                Err(0x900 | index as u32)
+            );
+            point.clocks[index] += 1;
+            assert_eq!(
+                check(&point, &limits).map_err(|r| r.code()),
+                Err(0x800 | index as u32)
+            );
+            // The same for a counter.
+            let mut over = limits;
+            over.reported_khz[index] = CLOCK_CEILING_KHZ[index];
+            assert_eq!(
+                check(&point_at(&over, 0), &over).map_err(|r| r.code()),
+                Err(0xa00 | index as u32)
+            );
             over.reported_khz[index] += 1;
             assert_eq!(
                 check(&point_at(&over, 0), &over).map_err(|r| r.code()),
@@ -667,6 +749,59 @@ mod tests {
         assert_eq!(
             check(&point_at(&garbage, 0), &garbage).map_err(|r| r.reason),
             Err(Refusal::AboveCeiling)
+        );
+    }
+
+    #[test]
+    fn counters_must_fit_the_first_point() {
+        // 0x1000: anything up to the clock + 0.1 % (810810), however low.
+        assert!(counter_fits(0, 1));
+        assert!(counter_fits(0, 499_573));
+        assert!(counter_fits(0, 810_810));
+        assert!(!counter_fits(0, 810_811));
+        // The others: within 0.1 % on either side (1544000: 1542456..1545544).
+        assert!(counter_fits(1, 1_545_544));
+        assert!(!counter_fits(1, 1_545_545));
+        assert!(counter_fits(2, 1_542_456));
+        assert!(!counter_fits(2, 1_542_455));
+        assert!(counter_fits(3, 1_671_670));
+        assert!(!counter_fits(3, 1_671_671));
+        assert!(!counter_fits(3, 1_668_329));
+        let mut off = limits_0a();
+        off.reported_khz[2] = 1_542_455;
+        assert_eq!(
+            check(&point_at(&off, 0), &off).map_err(|r| r.code()),
+            Err(0xa02)
+        );
+    }
+
+    #[test]
+    fn targets_never_below_stocks_first_point() {
+        assert_eq!(first_point_uv(0, 0x0a, 0, 0), [675_000, 681_250]);
+        assert_eq!(first_point_uv(0, 0x09, 0, 0), [712_500, 718_750]);
+        assert_eq!(first_point_uv(0, 0x41, 0, 0), [712_500, 718_750]);
+        for rail in 0..RAILS {
+            let mut at = Limits {
+                cap_uv: [1_000_000, 1_000_000],
+                ..limits_0a()
+            };
+            at.readback_uv[rail] = at.minimum_uv[rail];
+            assert_eq!(check(&point_at(&at, 0), &at), Ok(()));
+            let mut below = at;
+            below.readback_uv[rail] -= 1;
+            assert_eq!(
+                check(&point_at(&below, 0), &below).map_err(|r| r.code()),
+                Err(0xb00 | rail as u32)
+            );
+        }
+        // Card 0a's read-backs on an unknown address (card 09's pair) are refused.
+        let unknown = Limits {
+            minimum_uv: first_point_uv(0, 0x41, 0, 0),
+            ..limits_0a()
+        };
+        assert_eq!(
+            check(&point_at(&unknown, 0), &unknown).map_err(|r| r.code()),
+            Err(0xb00)
         );
     }
 
@@ -711,7 +846,8 @@ mod tests {
         for (index, action) in c.iter().enumerate() {
             if matches!(action, Action::Point { .. }) {
                 assert_eq!(c[index + 1], Action::Dwell);
-                assert_eq!(c[index + 2], Action::Rails);
+                assert_eq!(c[index + 2], Action::Resample);
+                assert_eq!(c[index + 3], Action::Rails);
             }
         }
         assert_eq!(SubStep::from_u8(0), None);
@@ -725,7 +861,8 @@ mod tests {
         );
         let readback = [687_500, 693_750];
         assert_eq!(expected_rails(SubStep::C, 1, readback), readback);
-        assert_eq!(expected_rails(SubStep::C, 9, readback), [693_750, 700_000]);
-        assert_eq!(expected_rails(SubStep::C, 12, readback), readback);
+        assert_eq!(expected_rails(SubStep::C, 11, readback), [693_750, 700_000]);
+        assert_eq!(expected_rails(SubStep::C, 15, readback), readback);
+        assert_eq!((a.len(), b.len(), c.len()), (4, 8, 16));
     }
 }
