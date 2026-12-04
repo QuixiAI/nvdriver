@@ -35,7 +35,15 @@ if [ "$UNLOAD" = "1" ]; then
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then
-      sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+      if [ "$m" = nvidia_rs ]; then
+        # GSP-RM and the runtime engines hold module references until the GPU
+        # is removed; unbinding runs that teardown (docs/GPU_BRINGUP_GUIDE.md).
+        for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+          [ -e "$d" ] || continue
+          echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null || true
+        done
+      fi
+      sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
     fi
   done
 fi
