@@ -20,6 +20,9 @@ const FBQ_MAPPED: u64 = FBQ_BYTES.div_ceil(PAGE) * PAGE;
 const PMU_CTX_REQUEST: u32 = pmu::PMU_BASE + 0x54;
 const PMU_IRQ_STATUS: u32 = pmu::PMU_BASE + 0x08;
 const POLLS: usize = 1000;
+/// Completion budget after CTXACK. Separate from `POLLS` so a request accepted on the final
+/// readiness poll is not charged double for the acknowledgement it never had to wait for.
+const COMPLETION_POLLS: usize = 1000;
 const CPUCTL_RESET_STATE: u32 = 0x20;
 const CPUCTL_HALTED_ALIAS: u32 = flcn::CPUCTL_HALTED | flcn::CPUCTL_ALIAS_EN;
 const INSTANCE_PENDING: u32 = 1 << 31;
@@ -579,18 +582,10 @@ fn bind_preserved(
     let mut acknowledged = false;
     for _ in 0..POLLS {
         if acknowledged {
-            let state = read(io, pmu::BIND_STATE)?;
-            let phase = (state >> 12) & 7;
-            if state & 2 != 0 {
-                require(phase == 0)?;
-                *stage = Stage::StockBeforeIrqClear;
-                preserved_acr_state(io)?;
-                stock_attached(io, word)?;
-                require(read(io, pmu::BIND_STATE)? & 0x7002 == 2)?;
-                *stage = Stage::StockIrqClear;
-                return io.write32(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH);
-            }
-            require(phase != 2)?;
+            // A request that was accepted on the last readiness poll still needs its own
+            // completion budget: exiting here would report a timeout for a bind the PMU has
+            // already taken, and would leave the context IRQ uncleared.
+            break;
         } else {
             // The owned request and its IRQ may appear in different reads.
             let mut checks = BindChecks { io, sample: None };
@@ -613,6 +608,26 @@ fn bind_preserved(
                 }
             }
         }
+        delay(10);
+    }
+    if !acknowledged {
+        // Never accepted: no ACK was written, so the request can still time out cleanly.
+        return Err(pmu::TIMEOUT);
+    }
+    // Accepted, so wait for completion on its own budget rather than the request's.
+    for _ in 0..COMPLETION_POLLS {
+        let state = read(io, pmu::BIND_STATE)?;
+        let phase = (state >> 12) & 7;
+        if state & 2 != 0 {
+            require(phase == 0)?;
+            *stage = Stage::StockBeforeIrqClear;
+            preserved_acr_state(io)?;
+            stock_attached(io, word)?;
+            require(read(io, pmu::BIND_STATE)? & 0x7002 == 2)?;
+            *stage = Stage::StockIrqClear;
+            return io.write32(pmu::IRQSCLR, pmu::IRQ_CONTEXT_SWITCH);
+        }
+        require(phase != 2)?;
         delay(10);
     }
     Err(pmu::TIMEOUT)

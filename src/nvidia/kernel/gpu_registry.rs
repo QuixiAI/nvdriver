@@ -42,12 +42,22 @@ impl Key {
         Self { generation, ..self }
     }
 }
+/// Chip family recorded on reservation, so a private reservation can be matched against the
+/// device it actually belongs to. A private P100 must not fence an ordinary P104.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReservedChip {
+    Other,
+    Gp100,
+    Gp104,
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     gpu: *mut KernelGpu,
     pci: *mut c_void,
     generation: u64,
     published: bool,
+    chip: ReservedChip,
 }
 impl Slot {
     const EMPTY: Self = Self {
@@ -55,6 +65,7 @@ impl Slot {
         pci: ptr::null_mut(),
         generation: 0,
         published: false,
+        chip: ReservedChip::Other,
     };
 }
 struct State {
@@ -167,10 +178,13 @@ pub(crate) extern "C" fn nv_rs_gpu_registry_private_p104(gpu_id: u32) -> bool {
         return false;
     }
     let mut lock = Locked::acquire();
+    // Match the reservation's own chip, not merely the presence of any private slot: a
+    // private P100 leaves this fence clear, and a private P104 raises it even before its
+    // scratch preflight has run.
     lock.state()
         .slots
         .iter()
-        .any(|slot| !slot.published && !slot.gpu.is_null())
+        .any(|slot| !slot.published && !slot.gpu.is_null() && slot.chip == ReservedChip::Gp104)
 }
 
 fn private_slot(lock: &mut Locked, key: Key, pci: *mut c_void) -> Result<&Slot, i32> {
@@ -339,11 +353,19 @@ unsafe fn register(gpu: *mut KernelGpu, pci: *mut c_void, out: *mut Key, publish
             return -75;
         };
         state.next_generation = next;
+        // Record the chip from the same boot registers that gated the reservation above, so
+        // `nv_rs_gpu_registry_private_p104` can answer for the device the slot really is.
+        let chip = match lease.boot().map(|boot| boot.boot0) {
+            Ok(0x1300_00a1) => ReservedChip::Gp100,
+            Ok(0x1340_00a1) => ReservedChip::Gp104,
+            _ => ReservedChip::Other,
+        };
         state.slots[index] = Slot {
             gpu,
             pci,
             generation,
             published,
+            chip,
         };
         ptr::write(
             out,
