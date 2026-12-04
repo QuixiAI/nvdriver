@@ -21,6 +21,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
     pub class: u8,
+    /// E32 `[0]/[1]` pair; the fresh stock-INIT capture shows it is per class.
+    pub header: (u8, u8),
     pub surface: u32,
     pub region: u32,
 }
@@ -29,46 +31,55 @@ pub struct Group {
 pub const GROUPS: [Group; 9] = [
     Group {
         class: 0x1c,
+        header: (0x01, 0x04),
         surface: 0x1d_1130,
         region: 0x8410,
     },
     Group {
         class: 0x1b,
+        header: (0x02, 0x03),
         surface: 0x1c_0200,
         region: 0x1_0f30,
     },
     Group {
         class: 0x19,
+        header: (0x02, 0xff),
         surface: 0x1a_23b0,
         region: 0x1_de50,
     },
     Group {
         class: 0x1a,
+        header: (0x05, 0xff),
         surface: 0x15_a2a0,
         region: 0x4_8110,
     },
     Group {
         class: 0x2a,
+        header: (0x01, 0xff),
         surface: 0x01_b6e0,
         region: 0x210,
     },
     Group {
         class: 0x26,
+        header: (0x01, 0xff),
         surface: 0x01_b0d0,
         region: 0x610,
     },
     Group {
         class: 0x27,
+        header: (0x01, 0xff),
         surface: 0x01_32b0,
         region: 0x7e20,
     },
     Group {
         class: 0x28,
+        header: (0x01, 0xff),
         surface: 0x02_03b0,
         region: 0x3240,
     },
     Group {
         class: 0x29,
+        header: (0x01, 0xff),
         surface: 0x01_bcf0,
         region: 0x46c0,
     },
@@ -197,6 +208,7 @@ impl<'a> Vbios<'a> {
 struct Out<'s, S: FnMut(u32, u8)> {
     sink: &'s mut S,
     len: u32,
+    header: (u8, u8),
 }
 impl<S: FnMut(u32, u8)> Out<'_, S> {
     fn u8(&mut self, at: usize, v: u8) -> Option<()> {
@@ -235,7 +247,10 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
         Some(())
     }
     fn e32_header(&mut self, class: u8, count: u16, mask: u32, byte6: u16) -> Option<()> {
-        self.u32(0, 0x01 | 0xff << 8 | u32::from(class) << 16)?;
+        self.u32(
+            0,
+            u32::from(self.header.0) | u32::from(self.header.1) << 8 | u32::from(class) << 16,
+        )?;
         self.u16(4, count)?;
         self.u16(6, byte6)?;
         self.u32(8, mask)
@@ -266,6 +281,7 @@ pub fn emit<S: FnMut(u32, u8)>(vb: &Vbios<'_>, index: usize, sink: &mut S) -> Op
     let mut o = Out {
         sink,
         len: g.region,
+        header: g.header,
     };
     match g.class {
         0x1c => pstate(vb, &mut o),
@@ -1099,6 +1115,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 /// (power mW at +0x1c, current mA +0x20, voltage uV +0x24 for device 0). [O]
 pub const COPY_OUT: Group = Group {
     class: 0x28,
+    header: (0x01, 0xff),
     surface: 0x3_8690,
     region: 0xe20,
 };

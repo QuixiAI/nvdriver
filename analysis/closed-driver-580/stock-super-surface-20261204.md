@@ -87,3 +87,22 @@ described. It also explains why the ROM has one `775000` constant but no
    group emitters need the constructor's `[0]/[1]` bytes.
 3. The class-5 copy-out at `0xb8c50` is the oracle for the 1380 rail on this
    board; the capture is read-only and repeatable.
+
+## Fresh INIT capture (2026-12-04, hardware window)
+
+A module reload (`nvidia` unloaded/reloaded, first open via `nvidia-smi`)
+followed by an immediate read-only capture gives the fresh INIT state:
+
+| card | sha256 |
+|---|---|
+| GPU0 | `8e25681a2bc0e455b414b49f0d7648f195c04fd6e26843ea22be954fe67e191d` |
+| GPU1 | `c0afa2da4d2360291e75535df6dc6228d31d7f22aa6807b8807d51fbb84e8c1f` |
+
+The 22 group headers are identical to the post-INIT capture, including the
+non-`ff` subtypes (`01 04` for PERF 0x1c, `02 03` for 0x1b, `02 ff` for
+0x19, `05 ff` for 0x1a, `01 01` for THERM 0x22, `02 01` for 0x23, `01 03`
+for CLK 3, `01 01` for CLK 4, `05 ff` for CLK 5). A second capture two
+seconds later has most groups zeroed, so the super-surface is transient
+after INIT: the immediate capture is the source, not a later sample.
+
+The nine `GROUPS` emitters now carry that per-class `[0]/[1]` pair.

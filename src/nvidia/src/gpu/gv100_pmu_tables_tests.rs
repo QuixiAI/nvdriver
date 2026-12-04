@@ -432,3 +432,23 @@ fn class25_short_buffers_are_refused() {
     assert_eq!(emit_class25(&mut [0u8; 0x21f], &mut [0u8; 0x410]), None);
     assert_eq!(emit_class25(&mut [0u8; 0x220], &mut [0u8; 0x40f]), None);
 }
+
+#[test]
+fn group_headers_match_the_fresh_stock_init_capture() {
+    // Fresh stock INIT (module reload, read-only capture) and the post-INIT
+    // capture agree: [0]/[1] is per class, not a constant `01 ff`.
+    let want = [
+        (0x01, 0x04),
+        (0x02, 0x03),
+        (0x02, 0xff),
+        (0x05, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+    ];
+    for (group, header) in GROUPS.iter().zip(want) {
+        assert_eq!(group.header, header, "class {:#x}", group.class);
+    }
+}
