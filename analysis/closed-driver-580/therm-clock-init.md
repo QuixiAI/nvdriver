@@ -199,16 +199,16 @@ The trace gives the class IDs but not the bytes for:
 
 - unit `0x14` funcs 6, 3, `0x0a`, 4;
 - unit `0x0d` funcs `0x0a` (two) and `0x0b` (#258);
-- the group SET entries for every class above.
+- the group SET entries for every class above (class `0x25` now has a
+  decoded layout; its remaining entry fields are still unknown).
 
-Only the group SET surfaces/classes are known. Posting empty headers is
-not the stock shape; the PMU may accept the header but the SET handler
-will not find the objects it needs.
+Only the group SET surfaces/classes and the class-0x25 geometry are
+known. Posting empty headers is not the stock shape; the PMU may accept
+the header but the SET handler will not find the objects it needs.
 
 ## Consequence
 
 Implement the confirmed THERM groups first (classes 0x25,0x22,0x23,0x24
 with the primary surfaces) behind a default-off switch. CLK classes 1-4
-and 6 are usable if their entries can be built; class 5 waits for the
-size answer. No hardware until the off-line headers are validated against
+and 6 are usable if their entries can be built; class 5 uses `0x20220`. No hardware until the off-line headers are validated against
 the VBIOS tables and the user approves a window.
