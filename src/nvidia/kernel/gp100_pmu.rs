@@ -14,7 +14,13 @@
 //! (`gm200::guard`, gp100_guard.rs) watches the PWM and the PMU about every millisecond from the
 //! CPU start until teardown resets the PMU; its latch fails every later check.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_039f (`note`).
+//! With `=4` (stage 3) mode 2 runs, then, once graphics is up, the step `gp100_pmu_step` of
+//! `gp100_replay`: NVIDIA's own requests before its first operating point, in its order, the
+//! unexplained member bytes from a private per-card image (`nvidia-rs/gp100-replay-<bus>.bin`,
+//! refused when absent). No voltage or clock request. The guard window is one step above the
+//! voltage at arm and a PMU halt is a full trip.
+//!
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03ae (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -22,6 +28,7 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
     gp100_guard::{self, Breach, Window},
+    gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
@@ -50,6 +57,7 @@ use crate::{
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
     fn nv_rs_gp100_pmu_query() -> u32;
+    fn nv_rs_gp100_pmu_step() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
@@ -72,7 +80,7 @@ pub(crate) mod note {
     /// started, 8 FBQ INIT with status 0, 9 two-second watch clean, 10 no-op write after the boot
     /// held, 11 FECS/GPCCS and the context self-test passed with the RTOS running, 12 RTOS
     /// stopped at teardown, 13 PWM equal to the snapshot after the ACR unload, 14 (mode 3, between
-    /// 11 and 12) stage 2 queries done.
+    /// 11 and 12) stage 2 queries done, 15 (mode 4) the stage 3 step completed with every reply OK.
     pub const PHASE: u32 = 0x4c47_0360;
     /// On failure: the phase that failed, then the errno.
     pub const FAILED_PHASE: u32 = 0x4c47_0361;
@@ -250,6 +258,33 @@ pub(crate) mod note {
     /// mismatch mask before any trigger (bit n = VIDn) | 0x100 if the PGPIO update trigger
     /// (0xd604) was written | mismatch mask after it << 16.
     pub const RESTORE_DETAIL: u32 = 0x4c47_03a3;
+    /// Mode 4: the `gp100_pmu_step` value, then the number of requests it sends (0xffffffff: a
+    /// value that sends none).
+    pub const REPLAY_STEP: u32 = 0x4c47_03a4;
+    /// Mode 4, at preparation: the image request result (0 loaded, -2 not installed, other
+    /// errno), then its size; at the step: the image check (0 good, else
+    /// `gp100_replay::ImageError`).
+    pub const REPLAY_IMAGE: u32 = 0x4c47_03a5;
+    /// Mode 4, at arm: the tightened PWM duty cap, then the tightened GPIO-VID code floor.
+    pub const REPLAY_TIGHT: u32 = 0x4c47_03a6;
+    /// Before each request: stock index << 16 | unit << 8 | function.
+    pub const REPLAY_REQUEST: u32 = 0x4c47_03a7;
+    /// The member written before the request: surface offset, then CRC32 of the whole region
+    /// (the decoder's member `crc32`).
+    pub const REPLAY_MEMBER_CRC: u32 = 0x4c47_03a8;
+    /// CRC32 of the request body (bytes 0x10 up to the RPC size; the decoder's `body-crc32`).
+    pub const REPLAY_BODY_CRC: u32 = 0x4c47_03a9;
+    /// The reply: firmware status (0 good), or 0x1_0000 | status for a transport refusal.
+    pub const REPLAY_STATUS: u32 = 0x4c47_03aa;
+    /// Reply values: #21/#22 the rail voltage in µV; #41 the six evaluated limits in µV.
+    pub const REPLAY_VALUE: u32 = 0x4c47_03ab;
+    /// At the end: requests sent, the stock index of the last one, 1 if the step completed.
+    pub const REPLAY_SUMMARY: u32 = 0x4c47_03ac;
+    /// The step was not started or stopped before a request: reason (1 transport not ready,
+    /// 2 no image, 3 image refused, 4 request not buildable), then the detail.
+    pub const REPLAY_REFUSED: u32 = 0x4c47_03ad;
+    /// After a copy-out (#39, #42): CRC32 of the whole member region, then its non-zero words.
+    pub const REPLAY_READBACK: u32 = 0x4c47_03ae;
 }
 
 /// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
@@ -445,6 +480,13 @@ pub(crate) unsafe fn prepare(
         lazy_graphics: mode >= 2,
     };
     let image = compose(&pack, &inputs).map_err(|(s, e)| step(s, e))?;
+    if mode == 4 {
+        // Outside the register lock (`request_firmware` may sleep); `RtosStorage::allocate`
+        // takes the copy for this device.
+        if let Some(image) = unsafe { request_replay(pci) } {
+            replay_slots::put(pci, image.bytes());
+        }
+    }
     note(pci, note::WPR_TOTAL, image.size as u32);
     let load_ucode = LoadUcode::Nvidia(acr_records(&pack).map_err(|e| step(7, e))?);
     unsafe {
@@ -479,6 +521,99 @@ pub(crate) unsafe fn prepare(
             unload,
             unload_boot,
         })
+    }
+}
+
+/// Mode 4: the stage 3 image copies between `prepare` (outside the register lock) and
+/// `RtosStorage::allocate` (under it), one per device. A heap copy holds its length in the first
+/// 8 bytes. A copy that is never taken is freed by the next `put` for the same device.
+mod replay_slots {
+    use core::{
+        ffi::c_void,
+        ptr::null_mut,
+        sync::atomic::{AtomicPtr, Ordering},
+    };
+
+    use super::super::super::{nv_rs_rom_buffer_alloc, nv_rs_rom_buffer_free};
+
+    const SLOTS: usize = 8;
+    static OWNER: [AtomicPtr<c_void>; SLOTS] = [const { AtomicPtr::new(null_mut()) }; SLOTS];
+    static COPY: [AtomicPtr<u8>; SLOTS] = [const { AtomicPtr::new(null_mut()) }; SLOTS];
+
+    fn slot(pci: *mut c_void, claim: bool) -> Option<usize> {
+        if let Some(index) = OWNER
+            .iter()
+            .position(|owner| owner.load(Ordering::Acquire) == pci)
+        {
+            return Some(index);
+        }
+        if !claim {
+            return None;
+        }
+        OWNER.iter().position(|owner| {
+            owner
+                .compare_exchange(null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+    }
+
+    /// Keeps a copy of `bytes` for `pci` (nothing when no slot or no memory is free).
+    pub(super) fn put(pci: *mut c_void, bytes: &[u8]) {
+        let Some(index) = slot(pci, true) else {
+            return;
+        };
+        let copy = unsafe { nv_rs_rom_buffer_alloc(bytes.len() + 8) }.cast::<u8>();
+        if !copy.is_null() {
+            unsafe {
+                copy.cast::<u64>().write_unaligned(bytes.len() as u64);
+                for (index, &byte) in bytes.iter().enumerate() {
+                    copy.add(8 + index).write_volatile(byte);
+                }
+            }
+        }
+        let old = COPY[index].swap(copy, Ordering::AcqRel);
+        if !old.is_null() {
+            unsafe { nv_rs_rom_buffer_free(old.cast()) };
+        }
+    }
+
+    /// Takes the copy kept for `pci`: (allocation, image bytes), or null.
+    pub(super) fn take(pci: *mut c_void) -> (*mut u8, usize) {
+        let Some(index) = slot(pci, false) else {
+            return (null_mut(), 0);
+        };
+        let copy = COPY[index].swap(null_mut(), Ordering::AcqRel);
+        OWNER[index].store(null_mut(), Ordering::Release);
+        if copy.is_null() {
+            return (null_mut(), 0);
+        }
+        (copy, unsafe { copy.cast::<u64>().read_unaligned() } as usize)
+    }
+}
+
+/// Mode 4: the private per-card stage 3 image, if installed (never part of the repository).
+/// Absent is not an error here; the step refuses to run without it.
+///
+/// # Safety
+/// As `FirmwareBytes::request` (sleepable process context, no spinlock held).
+unsafe fn request_replay(pci: *mut c_void) -> Option<FirmwareBytes> {
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        note(pci, note::REPLAY_IMAGE, (-19i32) as u32);
+        return None;
+    }
+    let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
+    let used = gp100_replay::image_name(bus, &mut name);
+    match unsafe { FirmwareBytes::request(pci, &name[..used]) } {
+        Ok(image) => {
+            note(pci, note::REPLAY_IMAGE, 0);
+            note(pci, note::REPLAY_IMAGE, image.bytes().len() as u32);
+            Some(image)
+        }
+        Err(errno) => {
+            note(pci, note::REPLAY_IMAGE, errno as u32);
+            None
+        }
     }
 }
 
@@ -543,6 +678,11 @@ pub(crate) struct Rtos {
     window: Window,
     /// The guard latch bits once a check has seen them (they stay after the guard is retired).
     latched: u32,
+    /// Mode 4: `gp100_pmu_step`, and the heap copy of the private image (null when absent;
+    /// the image starts 8 bytes in).
+    step: u32,
+    replay: *mut u8,
+    replay_bytes: usize,
 }
 
 /// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
@@ -557,6 +697,10 @@ impl Drop for RtosStorage {
             let transport = (*self.0.as_ptr()).transport;
             if !transport.is_null() {
                 nv_rs_rom_buffer_free(transport.cast());
+            }
+            let replay = (*self.0.as_ptr()).replay;
+            if !replay.is_null() {
+                nv_rs_rom_buffer_free(replay.cast());
             }
             nv_rs_rom_buffer_free(self.0.as_ptr().cast());
         }
@@ -579,6 +723,9 @@ impl RtosStorage {
         let cap = gp100_guard::pwm_cap(unsafe { nv_rs_gp100_pmu_pwm_cap() }, table);
         let storage = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Rtos>()) };
         let storage = core::ptr::NonNull::new(storage.cast::<Rtos>()).ok_or(-12)?;
+        let mode = unsafe { nv_rs_gp100_pmu_rtos() };
+        // Mode 4: the image copy `prepare` kept for this device (owned by the storage now).
+        let (copy, copy_bytes) = replay_slots::take(pci);
         // Field by field into the zeroed allocation (no value of the struct's size is moved).
         unsafe {
             let rtos = storage.as_ptr();
@@ -589,7 +736,7 @@ impl RtosStorage {
             (&raw mut (*rtos).snapshot).write(None);
             (&raw mut (*rtos).running).write(false);
             (&raw mut (*rtos).phase).write(1);
-            (&raw mut (*rtos).mode).write(nv_rs_gp100_pmu_rtos());
+            (&raw mut (*rtos).mode).write(mode);
             (&raw mut (*rtos).transport).write(core::ptr::null_mut());
             (&raw mut (*rtos).query).write(nv_rs_gp100_pmu_query());
             (&raw mut (*rtos).guard).write(None);
@@ -598,6 +745,9 @@ impl RtosStorage {
             (&raw mut (*rtos).vid_floor_parameter).write(nv_rs_gp100_pmu_vid_floor());
             // `window` stays all zero (empty) until `arm`.
             (&raw mut (*rtos).latched).write(0);
+            (&raw mut (*rtos).step).write(nv_rs_gp100_pmu_step());
+            (&raw mut (*rtos).replay).write(copy);
+            (&raw mut (*rtos).replay_bytes).write(copy_bytes);
         }
         Ok(Self(storage))
     }
@@ -648,6 +798,20 @@ impl Rtos {
         if let Err(refusal) = self.window.rails(&snapshot, self.cap, &lines, floor) {
             note(pci, note::RAILS_REFUSED, refusal as u32);
             return Err(self.fail(2, -1));
+        }
+        if self.mode == 4 {
+            // Stage 3: at most one step above the voltage at arm on either regulator, never
+            // looser than the caps in force (the per-card table or the module parameters).
+            let (cap, tight_floor) = gp100_replay::tight_limits(
+                snapshot.duty1(),
+                self.cap,
+                self.window.vid_code(),
+                floor,
+            );
+            self.window.set_pwm_cap(cap);
+            self.window.set_vid_floor(tight_floor);
+            note(pci, note::REPLAY_TIGHT, cap);
+            note(pci, note::REPLAY_TIGHT, tight_floor);
         }
         self.snapshot = Some(snapshot);
         let mask = self.noop(aperture.guard).map_err(|e| self.fail(2, e))?;
@@ -757,7 +921,8 @@ impl Rtos {
             &self.window,
             self.guard_test,
             self.guard_test_rail,
-            false,
+            // Stage 3 policy: a halted PMU is a full trip (both regulators restored).
+            self.mode == 4,
         )?;
         self.guard = Some(started);
         Ok(())
@@ -1060,7 +1225,7 @@ impl Rtos {
         }
         let pci = self.pci;
         let mut local;
-        let transport: &mut pmu_fbq::Transport = if self.mode == 3 {
+        let transport: &mut pmu_fbq::Transport = if self.mode >= 3 {
             let pointer = self.allocate_transport().map_err(|error| self.fail(11, error))?;
             // The heap transport lives as long as the storage; nothing else refers to it.
             unsafe { &mut *pointer }
@@ -1459,6 +1624,220 @@ impl Rtos {
             }
         }
         self.check(aperture.guard, 14)
+    }
+
+    /// Mode 4 (stage 3), after phase 11 and in place of the stage 2 queries: the requests of
+    /// step `gp100_pmu_step` (`gp100_replay::PLAN`) on the transport the bootstrap left ready,
+    /// in stock order, each reply checked; the first reply that is not status 0, a timeout or a
+    /// transport refusal ends the step. Members are written into the surface first (zero-filled
+    /// region, then the bytes); the CRC32 of every member and request body is noted so it can be
+    /// compared with the decoder's output for the stock recording.
+    ///
+    /// Steps 1..3 refuse to start without the private image (and with an image that fails its
+    /// checks). Refusals and stops are noted and do not fail the bring-up; a watchdog trip does
+    /// (PMU stopped, both regulators restored). The transport is shut down at the end.
+    #[inline(never)]
+    pub(crate) fn replay_board(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        if self.mode != 4 {
+            return Ok(());
+        }
+        let pci = self.pci;
+        let steps = gp100_replay::steps(self.step);
+        note(pci, note::REPLAY_STEP, self.step);
+        note(
+            pci,
+            note::REPLAY_STEP,
+            steps.map_or(u32::MAX, |steps| steps.count() as u32),
+        );
+        if self.snapshot.is_none() || self.transport.is_null() {
+            return Ok(());
+        }
+        let transport = unsafe { &mut *self.transport };
+        if !transport.is_ready() {
+            note(pci, note::REPLAY_REFUSED, 1);
+            note(pci, note::REPLAY_REFUSED, 0);
+            return Ok(());
+        }
+        let result = match steps {
+            Some(steps) if steps.count() > 0 => self.replay(aperture, transport, steps),
+            _ => Ok(true),
+        };
+        transport.shut_down();
+        match result {
+            Ok(true) => {
+                self.check(aperture.guard, 15)?;
+                self.reached(15);
+                Ok(())
+            }
+            Ok(false) => self.check(aperture.guard, 15),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The requests of `steps`. Ok(true) when every one was sent and answered with status 0.
+    #[inline(never)]
+    fn replay(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        steps: gp100_replay::Steps,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let refuse = |reason: u32, detail: u32| {
+            note(pci, note::REPLAY_REFUSED, reason);
+            note(pci, note::REPLAY_REFUSED, detail);
+            Ok(false)
+        };
+        if self.replay.is_null() {
+            return refuse(2, 0);
+        }
+        // SAFETY: the heap copy lives as long as the storage and is never written.
+        let bytes = unsafe { core::slice::from_raw_parts(self.replay.add(8), self.replay_bytes) };
+        let image = match gp100_replay::Image::parse(bytes) {
+            Ok(image) => image,
+            Err(error) => {
+                note(pci, note::REPLAY_IMAGE, error.code());
+                return refuse(3, error.code());
+            }
+        };
+        note(pci, note::REPLAY_IMAGE, 0);
+        // The request buffer on the heap (the kernel's fixed stack frame limit).
+        let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
+        if raw.is_null() {
+            return Err(self.fail(15, -12));
+        }
+        let result = self.replay_with(aperture, transport, steps, &image, unsafe {
+            &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>()
+        });
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        result
+    }
+
+    #[inline(never)]
+    fn replay_with(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        steps: gp100_replay::Steps,
+        image: &gp100_replay::Image<'_>,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let refuse = |reason: u32, detail: u32| {
+            note(pci, note::REPLAY_REFUSED, reason);
+            note(pci, note::REPLAY_REFUSED, detail);
+            Ok(false)
+        };
+        let mut summary = Summary::default();
+        let mut mask = None;
+        let mut last = 0u32;
+        for request in gp100_replay::plan().iter().filter(|request| steps.sends(request)) {
+            let stock = u32::from(request.stock);
+            note(
+                pci,
+                note::REPLAY_REQUEST,
+                stock << 16 | u32::from(request.unit) << 8 | u32::from(request.function),
+            );
+            let member = match gp100_replay::member_of(request, image) {
+                Ok(member) => member,
+                Err(error) => return refuse(4, stock << 8 | error.code()),
+            };
+            if let Some(member) = member {
+                self.write_member(aperture, &member)?;
+                note(pci, note::REPLAY_MEMBER_CRC, member.offset);
+                note(pci, note::REPLAY_MEMBER_CRC, member.crc32());
+            }
+            let built = match gp100_replay::build_request(request, image, mask, buffer) {
+                Ok(built) => built,
+                Err(error) => return refuse(4, stock << 8 | error.code()),
+            };
+            note(pci, note::REPLAY_BODY_CRC, gp100_replay::body_crc32(built));
+            if request.stock == 40 {
+                mask = Some(word_at(built, gp100_replay::HEADER_BYTES));
+            }
+            let status = self.query(
+                aperture,
+                transport,
+                built,
+                usize::from(request.scratch),
+                &mut summary,
+            )?;
+            last = stock;
+            note(pci, note::REPLAY_STATUS, status);
+            if status != 0 || summary.stopped {
+                break;
+            }
+            match request.stock {
+                21 | 22 => note(pci, note::REPLAY_VALUE, word_at(built, 0x10)),
+                41 => {
+                    for index in 0..6 {
+                        note(pci, note::REPLAY_VALUE, word_at(built, 0x10 + 4 * index));
+                    }
+                }
+                _ => {}
+            }
+            if let (gp100_replay::Source::Get { .. }, Some(member)) = (request.source, member) {
+                self.read_back(aperture, &member)?;
+            }
+        }
+        let completed = summary.sent as usize == steps.count() && summary.refused == 0 && !summary.stopped;
+        note(pci, note::REPLAY_SUMMARY, summary.sent);
+        note(pci, note::REPLAY_SUMMARY, last);
+        note(pci, note::REPLAY_SUMMARY, u32::from(completed));
+        Ok(completed)
+    }
+
+    /// One member region: zero-filled except its stored bytes, written word by word with the
+    /// watchdog every 1024 words.
+    #[inline(never)]
+    fn write_member(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        member: &gp100_replay::Member<'_>,
+    ) -> Result<(), i32> {
+        let base = self.surface + u64::from(member.offset);
+        let mut at = 0usize;
+        while at < member.size as usize {
+            aperture
+                .write(base + at as u64, member.word(at))
+                .map_err(|e| self.fail(15, e))?;
+            at += 4;
+            if (at / 4) % 1024 == 0 {
+                self.check(aperture.guard, 15)?;
+                if (at / 4) % 8192 == 0 {
+                    unsafe { nv_rs_os_schedule_tick() };
+                }
+            }
+        }
+        self.check(aperture.guard, 15)
+    }
+
+    /// After a copy-out: CRC32 of the region the firmware filled, and its non-zero words.
+    #[inline(never)]
+    fn read_back(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        member: &gp100_replay::Member<'_>,
+    ) -> Result<(), i32> {
+        let base = self.surface + u64::from(member.offset);
+        let mut crc = gp100_replay::Crc32::new();
+        let mut nonzero = 0u32;
+        let mut at = 0usize;
+        while at < member.size as usize {
+            let value = aperture.read(base + at as u64).map_err(|e| self.fail(15, e))?;
+            crc.update(&value.to_le_bytes());
+            nonzero += u32::from(value != 0);
+            at += 4;
+            if (at / 4) % 1024 == 0 {
+                self.check(aperture.guard, 15)?;
+                if (at / 4) % 8192 == 0 {
+                    unsafe { nv_rs_os_schedule_tick() };
+                }
+            }
+        }
+        note(self.pci, note::REPLAY_READBACK, crc.finish());
+        note(self.pci, note::REPLAY_READBACK, nonzero);
+        self.check(aperture.guard, 15)
     }
 
     /// Phase 11: the graphics falcons and the context self-test passed with the RTOS running.

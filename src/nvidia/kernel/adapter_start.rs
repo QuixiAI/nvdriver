@@ -2598,11 +2598,11 @@ fn try_gp100_signed_runtime(
         // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
         // own debug fuse (Nouveau gm200_pmu_flcn .debug = 0xc08, gm200_flcn_fw_signature).
         let debug = gp107_firmware::gm200_pmu_debug_fuse(&mut guard)?;
-        // Opt-in PMU RTOS (gp100_pmu_rtos 1 or 2, default 0): the PMU configuration word sizes
+        // Opt-in PMU RTOS (gp100_pmu_rtos 1 to 4, default 0): the PMU configuration word sizes
         // DMEM. Any other value refuses the start rather than guessing a mode.
         let rtos_hwcfg = match unsafe { nv_rs_gp100_pmu_rtos() } {
             0 => None,
-            1..=3 => Some(guard.read(0x10_a108)?),
+            1..=4 => Some(guard.read(0x10_a108)?),
             _ => return Err(-22),
         };
         (

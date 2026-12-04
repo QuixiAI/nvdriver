@@ -75,6 +75,7 @@ pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
 pub mod gp100_cold_post;
 pub mod gp100_guard;
+pub mod gp100_replay;
 pub mod gp100_rtos;
 pub mod gp100_vbios_devinit;
 pub mod gp106_acr;

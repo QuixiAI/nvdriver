@@ -350,6 +350,8 @@ pub(super) fn start_graphics(
         rtos.graphics_up(aperture.guard)?;
         // gp100_pmu_rtos=3 only: the stage 2 read-only queries.
         rtos.query_board(aperture)?;
+        // gp100_pmu_rtos=4 only: the stage 3 step (gp100_pmu_step).
+        rtos.replay_board(aperture)?;
     }
     Ok(())
 }
