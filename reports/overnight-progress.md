@@ -131,9 +131,20 @@ Done today:
   `0x2601b`, `0x24e94`, `0x254d6`). The `pmu_objvolt` model is confirmed
   from the firmware side.
 
+## 02:30 UTC — PMGR ucode offsets + repo move
+
+- The ucode also references `0x203b0`, `0x38690`, `0x1b6e0`, `0x132b0`,
+  `0x1bcf0` (PWR_DEVICE/PMGR copy-out/first PMGR/PWR_POLICY/
+  PWR_CHANNEL), confirming the nine-group surfaces from the firmware.
+- The GitHub repo moved to **`nvdriver/nvdriver`** (API ID
+  `1474889702`); issue #136 redirects. Use the new URL for the morning
+  post.
+- No new comments since 00:00Z.
+
 ## Next
 
-1. 05:30 wrap-up: final report, backup refresh, #136 summary.
+1. 05:30 wrap-up: final report, backup refresh, #136 summary on
+   `nvdriver/nvdriver`.
 2. Confirm the #23/#258 units with the trace; then pin the builder.
 2. Annotate the remaining copy-out class-map entries as inferred.
 3. Keep the gate green; refresh the backup at 05:30.

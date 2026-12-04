@@ -20,6 +20,10 @@ evidence and three asks: #259-261 `+0x1c` values, #257/#258 fields, and
 the unit `0x0e/0x0d/0x14` commands between #39 and #259. A follow-up
 (`7394694772`) asks for the #23/#258 unit bytes.
 
+The repository moved: `QuixiAI/nvdriver` -> **`nvdriver/nvdriver`**
+(GitHub API ID `1474889702`); the issue #136 URL redirects. Use
+`https://github.com/nvdriver/nvdriver/issues/136` for the morning post.
+
 ## Corrections
 
 - **SET is reachable**, not dead code. `_nv050320rm` stores

@@ -99,6 +99,21 @@ The firmware itself references every region the driver models:
 This independently confirms the `pmu_objvolt` five-region model and the
 `0x207a00` super-surface layout from the firmware side.
 
+## PMGR offsets in the ucode
+
+The same firmware references the nine-group surfaces:
+
+| offset | region | ucode site |
+|---|---|---|
+| `0x203b0` | PWR_DEVICE primary | `0x11aa1` |
+| `0x38690` | PMGR copy-out | `0x18037` |
+| `0x1b6e0` | first PMGR group | `0x17046` |
+| `0x132b0` | PWR_POLICY | `0x1714a` |
+| `0x1bcf0` | PWR_CHANNEL | `0x1727b` |
+
+This confirms the nine-group super-surface constants are the firmware's
+own addresses, not just the host builder's.
+
 ## Consequence
 
 - The copy-out failure is a **ucode shape/state** problem, and the
