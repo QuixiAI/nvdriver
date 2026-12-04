@@ -35,6 +35,8 @@ pub const MAX_COMMAND: u8 = 0x3f;
 pub enum Action {
     /// The callback calls `_nv053004rm(container, N)`.
     Mark(u8),
+    /// The callback marks two commands in sequence (VOLT groups then LOAD).
+    Mark2(u8, u8),
     /// The callback has no further command side effect.
     None,
 }
@@ -93,8 +95,13 @@ impl<const N: usize> InitGraph<N> {
                     continue;
                 }
                 self.fired |= bit;
-                if let Action::Mark(next) = self.nodes[index].action {
-                    self.set(next);
+                match self.nodes[index].action {
+                    Action::Mark(next) => self.set(next),
+                    Action::Mark2(first, second) => {
+                        self.set(first);
+                        self.set(second);
+                    }
+                    Action::None => {}
                 }
                 changed = true;
             }
@@ -126,6 +133,27 @@ pub const STOCK_THERM_NODES: [Node; 3] = [
 pub const CLASS25_PRIMARY: u32 = 0;
 pub const CLASS25_COPY: u32 = 1;
 pub const CLASS24_POST: u32 = 2;
+
+/// The VOLT client node is released by the client walk's command **47**
+/// (`_nv060690rm` sets bit `0x2f`), not by the nine Perf/Pmgr groups.
+pub const CMD_VOLT_NODE: u8 = 47;
+/// `_nv060700rm` marks command 6 after posting DEVICE/RAIL/POLICY.
+pub const CMD_VOLT_GROUPS_MARK: u8 = 6;
+/// The VOLT LOAD pass marks command 7.
+pub const CMD_VOLT_LOAD_MARK: u8 = 7;
+
+/// The VOLT release: one node `{47}` whose callback posts the three groups,
+/// then LOAD, and marks 6 and 7.
+///
+/// A direct post at commands 17-19 does not satisfy `{47}`, which is the
+/// executable statement of the early-VOLT ordering bug.
+pub const STOCK_VOLT_NODES: [Node; 1] = [Node {
+    deps: pmu_therm_clk::cmd_bit(CMD_VOLT_NODE),
+    action: Action::Mark2(CMD_VOLT_GROUPS_MARK, CMD_VOLT_LOAD_MARK),
+}];
+
+/// The client-walk drain that releases the VOLT node (`0x2f`).
+pub const VOLT_CLIENT_DRAIN: u8 = 0x2f;
 
 /// The kind of a client-loop command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,5 +450,41 @@ mod tests {
         }
         let fired = graph.complete(34).unwrap();
         assert_eq!(fired, 0b111, "primary, copy-out and class-0x24 all fire");
+    }
+
+    #[test]
+    fn volt_node_is_released_by_command_47_not_by_the_early_groups() {
+        let mut graph = InitGraph::new(STOCK_VOLT_NODES);
+        for cmd in 1..=46 {
+            let _ = graph.complete(cmd);
+        }
+        assert_eq!(graph.fired(), 0, "nothing before command 47");
+        let fired = graph.complete(CMD_VOLT_NODE).unwrap();
+        assert_eq!(fired, 0b1, "one node posts groups + LOAD");
+        assert_eq!(
+            graph.completed() & pmu_therm_clk::cmd_bit(CMD_VOLT_GROUPS_MARK),
+            pmu_therm_clk::cmd_bit(CMD_VOLT_GROUPS_MARK)
+        );
+        assert_eq!(
+            graph.completed() & pmu_therm_clk::cmd_bit(CMD_VOLT_LOAD_MARK),
+            pmu_therm_clk::cmd_bit(CMD_VOLT_LOAD_MARK)
+        );
+        assert_eq!(VOLT_CLIENT_DRAIN, 0x2f);
+    }
+
+    #[test]
+    fn early_volt_post_at_17_to_19_does_not_release_the_node() {
+        let mut graph = InitGraph::new(STOCK_VOLT_NODES);
+        for cmd in 1..=9 {
+            let _ = graph.complete(cmd);
+        }
+        for cmd in 17..=19 {
+            let _ = graph.complete(cmd);
+        }
+        assert_eq!(
+            graph.fired(),
+            0,
+            "direct 17-19 post is not the stock release"
+        );
     }
 }
