@@ -145,9 +145,14 @@ bytes, not this file.
 `0x12`; `_nv059439rm` -> `_nv018074rm`/`_nv058931rm`), stores a value at
 `obj+0x7730`, and registers the 0x20-slot / 0x20-stride group at
 `0x3c8c0` (`0x220` bytes). The 0x20-byte group entry is filled by the
-generic `_nv017931rm` writer from that policy object; decoding the
-0x60-byte record's fields is the next step for a full THERM group
-builder.
+generic `_nv017931rm` writer from that policy object.
+
+The object itself is built locally by `_nv059116rm`: a 0x60-byte record
+with `type = 2` at `+0` and `+0x58 = 0`, passed to `_nv059439rm`.
+`_nv018074rm` then sets `obj[0]=type`, `obj[2..4]=0xffff`,
+`obj[4]=(1<<type)|src[4]`, zeroes `+8/+0x10/+0x18`, and `_nv058931rm`
+copies `src[0x58]` to `obj[0x58]`. So the class-0x25 group's object
+type is **2**, not 0x25; the entry fields are the next decode.
 
 ## Missing payloads
 
