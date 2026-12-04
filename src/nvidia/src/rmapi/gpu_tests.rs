@@ -4838,7 +4838,8 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     // GP100 (Tesla P100): the HBM2 clock is unknown (N/A) until the telemetry tick reads the
     // PLL; the nominal 715.5 MHz stays in the arch defaults only.
     assert_eq!(gp100.live_mclk_khz, 0);
-    assert_eq!(gp100.live_gpc_khz, 1_189_500);
+    // No GP100 GPC clock is measured: N/A, not the 1189.5 MHz base placeholder.
+    assert_eq!(gp100.live_gpc_khz, 0);
     assert_eq!(
         GpuFacts::arch_clock_defaults(0x1300_00a1),
         (1_189_500, 1_328_000, 715_500)
@@ -8285,11 +8286,17 @@ impl Gp100Subdevice {
     const GPU_ID: u32 = 0xb300;
 
     fn new() -> Self {
+        Self::with_chip(0x1300_00a1, 0x15f8_10de)
+    }
+
+    /// The same node for another chip (`boot0`, PCI device/vendor word), for the
+    /// "other chips unchanged" checks.
+    fn with_chip(boot0: u32, pci: u32) -> Self {
         const BAD: u32 = 0xbadf_5040;
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
-        gpu.card.pci_info.device_id = 0x15f8;
-        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1));
         node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
         let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
@@ -8409,4 +8416,62 @@ fn gp100_ecc_counters_are_na_and_the_mode_stays_the_read_one() {
     let mut mode = std::vec![0u8; 8];
     assert_eq!(p100.control(CMD_GPU_QUERY_ECC_CONFIGURATION, &mut mode), 0);
     assert_eq!((word(&mode, 0), word(&mode, 4)), (1, 1));
+}
+
+#[test]
+fn gp100_gpc_clock_and_vpstates_are_na_other_chips_unchanged() {
+    let one_domain = |dom: u32| {
+        let mut params = std::vec![0u8; 1544];
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&dom.to_le_bytes());
+        params
+    };
+    let mut p100 = Gp100Subdevice::new();
+    for dom in [0x1, 0x2, 0x4, 0x10_0000] {
+        assert_eq!(
+            p100.control(CMD_CLK_GET_INFO_V2, &mut one_domain(dom)),
+            status::NOT_SUPPORTED.0,
+            "domain {dom:#x}"
+        );
+    }
+    // A multi-domain query still answers, with 0 for what is not measured.
+    let mut both = std::vec![0u8; 1544];
+    both[4..8].copy_from_slice(&2u32.to_le_bytes());
+    both[12..16].copy_from_slice(&0x1u32.to_le_bytes());
+    both[60..64].copy_from_slice(&0x10u32.to_le_bytes());
+    p100.facts().live_mclk_khz = 715_500;
+    assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut both), 0);
+    assert_eq!((word(&both, 16), word(&both, 64)), (0, 715_500));
+    let mut vp = std::vec![0u8; 67396];
+    assert_eq!(p100.control(0x2080_a0a4, &mut vp), status::NOT_SUPPORTED.0);
+    let mut vpc = std::vec![0u8; 34720];
+    assert_eq!(p100.control(0x2080_a0a6, &mut vpc), status::NOT_SUPPORTED.0);
+    let mut virt = std::vec![0u8; 532];
+    virt[0..4].copy_from_slice(&0x200u32.to_le_bytes());
+    assert_eq!(
+        p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt),
+        status::NOT_SUPPORTED.0
+    );
+    // A measured GP100 GPC clock would be reported.
+    p100.facts().live_gpc_khz = 1_189_500;
+    let mut gpc = one_domain(0x1);
+    assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut gpc), 0);
+    assert_eq!(word(&gpc, 16), 1_189_500);
+
+    // GV100 and GP107 keep their placeholders and the static vpstates table.
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1370_00a1, 0x1cba_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert!(!other.facts().is_gp100());
+        let mut gpc = one_domain(0x1);
+        assert_eq!(other.control(CMD_CLK_GET_INFO_V2, &mut gpc), 0);
+        assert_ne!(word(&gpc, 16), 0);
+        let mut vp = std::vec![0u8; 67396];
+        assert_eq!(other.control(0x2080_a0a4, &mut vp), 0);
+        let mut virt = std::vec![0u8; 532];
+        virt[0..4].copy_from_slice(&0x200u32.to_le_bytes());
+        assert_eq!(
+            other.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt),
+            0
+        );
+    }
 }

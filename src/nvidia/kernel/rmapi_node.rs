@@ -1963,17 +1963,25 @@ pub(crate) unsafe fn update_live_telemetry(
                 None
             }
         };
-        if let Some(khz) = read_nafll_khz(0x13_2a58) {
-            f.live_gpc_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6458) {
-            f.live_xbar_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6e58) {
-            f.live_sys_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6658) {
-            f.live_nvd_khz = khz;
+        // These are GV100 NAFLL registers. GP100's GPC clock source is not known, so its
+        // clocks are not decoded from them (they stay N/A).
+        let gp100 = {
+            let id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
+            id.boot0_arch == 0x130 && id.boot0_impl == 0x0
+        };
+        if !gp100 {
+            if let Some(khz) = read_nafll_khz(0x13_2a58) {
+                f.live_gpc_khz = khz;
+            }
+            if let Some(khz) = read_nafll_khz(0x13_6458) {
+                f.live_xbar_khz = khz;
+            }
+            if let Some(khz) = read_nafll_khz(0x13_6e58) {
+                f.live_sys_khz = khz;
+            }
+            if let Some(khz) = read_nafll_khz(0x13_6658) {
+                f.live_nvd_khz = khz;
+            }
         }
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
@@ -1983,8 +1991,7 @@ pub(crate) unsafe fn update_live_telemetry(
             // with the GP100 profile: an MDIV=1 board reads 0x13501, which is 715.5 MHz HBM2
             // behind the fixed /2, not the 1431 MHz of the generic formula. A failed read leaves
             // the last real value (or 0 = N/A before the first one).
-            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
+            if gp100 {
                 use nv_rs_core::gpu::hbm_clock::{gp100_live_mclk_khz, GP100_TELEMETRY_COEFF_REG};
                 if let Some(khz) = gp100_live_mclk_khz(rd(u64::from(GP100_TELEMETRY_COEFF_REG))) {
                     f.live_mclk_khz = khz;

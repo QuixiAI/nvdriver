@@ -2713,6 +2713,14 @@ impl GpuFacts {
         // runtime starts. Until then it is unknown (0 = N/A), not the stock 715.5 MHz.
         let gp100 = arch == 0x130 && imp == 0;
         let default_mclk_khz = if gp100 { 0 } else { default_mclk_khz };
+        // GP100: no GPC/XBAR/SYS/NVD clock or rail voltage is measured (its GPC clock source is
+        // not known, and the GV100 NAFLL registers are not read there), so they start and stay
+        // unknown instead of the arch placeholders.
+        let (base_gpc_khz, xbar_khz, sys_khz, nvd_khz, volt_uv) = if gp100 {
+            (0, 0, 0, 0, 0)
+        } else {
+            (base_gpc_khz, 0x0012_c4b0, 0x0012_4f80, 0x0011_bb10, 830_000)
+        };
         let default_pwr_mw =
             crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw;
         Self {
@@ -2742,15 +2750,15 @@ impl GpuFacts {
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             live_gpc_khz: base_gpc_khz,
-            live_xbar_khz: 0x0012_c4b0, // 1230 MHz
-            live_sys_khz: 0x0012_4f80,  // 1200 MHz
-            live_nvd_khz: 0x0011_bb10,  // 1162 MHz
+            live_xbar_khz: xbar_khz, // 1230 MHz (0 on GP100)
+            live_sys_khz: sys_khz,   // 1200 MHz (0 on GP100)
+            live_nvd_khz: nvd_khz,   // 1162 MHz (0 on GP100)
             live_mclk_khz: default_mclk_khz,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
-            live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            live_volt_uv: volt_uv, // 0.83 V VBIOS boot voltage (0 on GP100)
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
@@ -7573,6 +7581,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
             }
+            // GP100: the static tables are GV100-SXM2's (1290/877 MHz applications, 1530 MHz
+            // boost) and no GP100 table is read from the VBIOS, so there are no vpstates.
+            CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
+                status::NOT_SUPPORTED
+            }
             CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
             CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),
             CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info_with_mclk(
@@ -7852,6 +7865,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
                     return status::NOT_SUPPORTED;
                 }
+                // GP100: a single GPC/XBAR/SYS/NVD query with no measured value is N/A.
+                if count == 1 && gpu.is_gp100() {
+                    let unknown = match get(params, 12) {
+                        0x0000_0001 => gpu.live_gpc_khz == 0,
+                        0x0000_0002 => gpu.live_xbar_khz == 0,
+                        0x0000_0004 => gpu.live_sys_khz == 0,
+                        0x0010_0000 => gpu.live_nvd_khz == 0,
+                        _ => false,
+                    };
+                    if unknown {
+                        return status::NOT_SUPPORTED;
+                    }
+                }
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
@@ -7923,6 +7949,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_VIRTUAL_PSTATE_INFO => {
                 if params.len() < 20 {
                     return NvStatus(0x3a);
+                }
+                // GP100 has no vpstate table (see PERF_VPSTATES_GET_INFO).
+                if gpu.is_gp100() {
+                    return status::NOT_SUPPORTED;
                 }
                 let count = get(params, 16) as usize;
                 if count > 32 || 20 + count * 16 > params.len() {
