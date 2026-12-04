@@ -6,6 +6,15 @@ On the same boot of our R620 driver, sending Nanbeige's tensor-parallel reductio
 
 Two 16 GiB GB206 cards (`10de:2d04`) shared a PCIe host bridge (`PHB`). Proxmox VE 9.2.31 passed both cards via VFIO to one Q35/SeaBIOS guest with 52 vCPUs and 104,000 MiB RAM. The guest ran Ubuntu 26.10, Linux `7.3.0-11-generic` and NVIDIA 615.71.09 userspace. The experimental driver used signed 620.73.04 GSP/FSP firmware. The host assigned BAR1, the PCIe window into a card's memory, before starting the guest. [Configuration and module hash][configuration]
 
+The Supermicro `SYS-6028U-TRT+` uses an `X10DRU-i+` motherboard (rev. `1.02B`). Both RTX 5060 Ti cards occupied ×16 connectors on the `AOC-2UR68-i2XT` riser.
+
+| Chassis position | Riser label in host firmware | GPU address on Proxmox | Electrical slot width | Link under Qwen load |
+| --- | --- | --- | --- | --- |
+| 1 | `SLOT2` | `0000:05:00.0` | PCIe Gen3 ×16 | PCIe Gen3 ×8 |
+| 2 | `SLOT1` | `0000:03:00.0` | PCIe Gen3 ×8 | PCIe Gen3 ×8 |
+
+Supermicro’s chassis diagram and the host firmware number these two slots in opposite order. The host root-port capabilities confirm the electrical widths. Four readings during a stock-driver 64K Qwen run showed **8.0 GT/s per lane on eight lanes** at both GPUs and their root ports. [Host slot records](https://github.com/jimdawdy-hub/nvdriver/blob/bb4426b789734e0a18b8611cf663d247c2900780/reports/rtx-5060-ti/compat/bar16g/host-pcie-slots.json) · [Four under-load readings](https://github.com/jimdawdy-hub/nvdriver/blob/bb4426b789734e0a18b8611cf663d247c2900780/reports/rtx-5060-ti/compat/bar16g/stock-pcie-links.json) · [Supermicro chassis diagram](https://www.supermicro.com/manuals/superserver/2U/MNL-1641.pdf#page=81)
+
 Stock 615.71.09 reported PCIe peer reads and writes unsupported in both directions with either window size. The experimental driver used `force_p2p=0 dyn_bar1_p2p=0` for peer off and `force_p2p=0x11 dyn_bar1_p2p=1` for peer on. Enabling peer access allows direct communication. NCCL still chooses the transport for each process. [Capability queries and controls][policy]
 
 ## Window size and transfers
