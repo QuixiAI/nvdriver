@@ -16,14 +16,13 @@ def section(start, end):
 
 # Use the production phase and WPR code; only the adapter register transport
 # is mocked. The Linux module build checks the concrete owner and lock glue.
+
 fixture = """
 use std::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_core::gpu::gp104_top_reservation::{Plan, TARGET_PCI_ID};
 """ + section("const BUSY:", "const NOTE_START_MIB:").replace("pub(super) ", "") + section(
     "struct Claim", "/// A successful preflight"
-) + section("#[derive(Debug, Eq", "impl WprIo for LockedGpuRegisters") + source[
-    source.index("fn read_wpr_word") :
-] + """
+) + section("#[derive(Debug, Eq", "pub(super) fn private_wpr") + section("fn checked_word", "impl WprIo for LockedGpuRegisters") + source[source.index("fn read_wpr_word") :] + """
 #[derive(Default)]
 struct Io {
     index:u32, selects:Vec<u32>, mismatch:Option<usize>, fail:Option<usize>,
