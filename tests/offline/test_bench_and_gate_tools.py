@@ -78,6 +78,31 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             self.assertEqual(bin_path, Path("./llama-bench").resolve())
             self.assertEqual(model_path, Path("./model.gguf").resolve())
 
+    def test_llama_parity_requires_cuda_model_offload(self):
+        mod = _load_tool("llama_cpp_parity")
+        with tempfile.TemporaryDirectory() as td:
+            binary = Path(td) / "llama-completion"
+            model = Path(td) / "model.gguf"
+            binary.touch()
+            model.touch()
+            cuda = "load_tensors:        CUDA2 model buffer size =   68.25 MiB"
+            offload = "load_tensors: offloaded 25/25 layers to GPU"
+            for log, expected in (
+                ("ggml_cuda_init: found 0 CUDA devices", False),
+                ("load_tensors: offloaded 0/25 layers to GPU\n" + cuda, False),
+                (offload + "\nload_tensors: CUDA_Host model buffer size = 68.25 MiB", False),
+                (offload + "\nload_tensors: CUDA2 model buffer size = 0.00 MiB", False),
+                (offload + "\n" + cuda, True),
+            ):
+                with self.subTest(log=log):
+                    result = subprocess.CompletedProcess([], 0, "A complete deterministic answer.", log)
+                    with (mock.patch.object(mod, "resolve_llama_paths", return_value=(binary, model, "")),
+                          mock.patch.object(mod.subprocess, "run", return_value=result),
+                          mock.patch("builtins.print") as output):
+                        rc = mod.main()
+                    self.assertEqual(rc, 0 if expected else 1)
+                    self.assertIs(json.loads(output.call_args.args[0])["passed"], expected)
+
     def test_llama_parity_emits_json_when_missing(self):
         with tempfile.TemporaryDirectory() as td:
             env = os.environ.copy()
