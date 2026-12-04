@@ -32,7 +32,8 @@
 //!
 //! Hard limits (`check`), tested before any voltage request is built: a target at most one
 //! step (6250 µV) above the read-back, at most the voltage of the guard window in force on its
-//! regulator, never zero, never below its floor; every clock non-zero and equal to the counter.
+//! regulator, never zero, never below its floor; every clock non-zero, at most NVIDIA's own
+//! highest set point plus 0.5 % (`CLOCK_CEILING_KHZ`) and equal to the counter.
 
 use super::gp100_guard;
 
@@ -53,6 +54,22 @@ pub const RAIL_GET_BYTES: usize = 0x18;
 
 /// The clock domains of every stock point, in ascending order.
 pub const DOMAINS: [u32; 4] = [0x1000, 0x4000, 0x2000, 0x8000];
+/// The highest kHz NVIDIA's driver ever sent per domain (`DOMAINS` order) in a CLK set, over
+/// every point of the second stock recording (both cards, all four starts: 0x1000 2657000,
+/// 0x4000 2607000, 0x2000 2556000, 0x8000 2379000; report 18g), plus 0.5 % for a counter that
+/// reads slightly above its set point (stock measured 2657789 for a set 2657000).
+pub const STOCK_MAX_KHZ: [u32; 4] = [2_657_000, 2_607_000, 2_556_000, 2_379_000];
+pub const CLOCK_CEILING_KHZ: [u32; 4] = [
+    with_headroom(STOCK_MAX_KHZ[0]),
+    with_headroom(STOCK_MAX_KHZ[1]),
+    with_headroom(STOCK_MAX_KHZ[2]),
+    with_headroom(STOCK_MAX_KHZ[3]),
+];
+
+const fn with_headroom(khz: u32) -> u32 {
+    khz + khz / 200
+}
+
 /// Rail 0 is the GPIO-VID regulator (LOGIC), rail 1 the PWM regulator (SRAM).
 pub const RAILS: usize = 2;
 /// One regulator step on either rail.
@@ -120,6 +137,8 @@ pub enum Refusal {
     ClockNotReported = 6,
     /// A clock that differs from the counter's.
     ClockMismatch = 7,
+    /// A clock above `CLOCK_CEILING_KHZ`.
+    AboveCeiling = 8,
 }
 
 /// A refusal and the rail (0, 1) or domain (0..3, `DOMAINS` order) it concerns.
@@ -175,6 +194,9 @@ pub fn check(point: &Point, limits: &Limits) -> Result<(), Refused> {
         };
         if reported == 0 || clock == 0 {
             return refuse(Refusal::ClockNotReported);
+        }
+        if clock > CLOCK_CEILING_KHZ[index] || reported > CLOCK_CEILING_KHZ[index] {
+            return refuse(Refusal::AboveCeiling);
         }
         if clock != reported {
             return refuse(Refusal::ClockMismatch);
@@ -618,6 +640,32 @@ mod tests {
         assert_eq!(
             check(&point_at(&silent, 0), &silent).map_err(|r| (r.reason, r.index)),
             Err((Refusal::ClockNotReported, 1))
+        );
+    }
+
+    #[test]
+    fn clocks_never_above_the_stock_ceiling() {
+        assert_eq!(
+            CLOCK_CEILING_KHZ,
+            [2_670_285, 2_620_035, 2_568_780, 2_390_895]
+        );
+        for index in 0..4 {
+            let mut at = limits_0a();
+            at.reported_khz[index] = CLOCK_CEILING_KHZ[index];
+            assert_eq!(check(&point_at(&at, 0), &at), Ok(()));
+            let mut over = at;
+            over.reported_khz[index] += 1;
+            assert_eq!(
+                check(&point_at(&over, 0), &over).map_err(|r| r.code()),
+                Err(0x800 | index as u32)
+            );
+        }
+        // A garbage counter value is refused as above the ceiling, not sent.
+        let mut garbage = limits_0a();
+        garbage.reported_khz[3] = u32::MAX;
+        assert_eq!(
+            check(&point_at(&garbage, 0), &garbage).map_err(|r| r.reason),
+            Err(Refusal::AboveCeiling)
         );
     }
 
