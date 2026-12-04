@@ -150,11 +150,17 @@ Done today:
 - The handlers at those sites are the next place to decode the expected
   entry layout.
 
+## 04:00 UTC — morning comment drafted
+
+- `reports/morning-comment-draft.md` ready for the 05:30 post on
+  `nvdriver/nvdriver` (SET reachability, 18,750 uV ramp, late-SET split,
+  class/firmware map, copy-out out of scope, two open questions).
+- No new GitHub comments.
+
 ## Next
 
-1. Decode one THERM/CLK handler's expected entry layout.
-2. 05:30 wrap-up: final report, backup refresh, #136 summary on
-   `nvdriver/nvdriver`.
+1. 05:30 wrap-up: post the draft, refresh the backup, final report.
+2. Decode one THERM/CLK handler's entry layout after the wrap-up.
 2. Confirm the #23/#258 units with the trace; then pin the builder.
 2. Annotate the remaining copy-out class-map entries as inferred.
 3. Keep the gate green; refresh the backup at 05:30.
