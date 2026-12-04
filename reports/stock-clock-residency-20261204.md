@@ -70,3 +70,33 @@ A/B with three interleaved reps.
 
 `tools/bench/stock_clock_residency.py prefill` (defaults: the live route's
 upstream port 18080, 120000 prompt chars, 5 reps).
+
+## Addendum: where the 250 W cap does bind
+
+Method: 4096^3 FP16 tensor-core GEMM on GPU0 with GPU1 idle as a control,
+3700 iterations in 6.01 s, same 6 Hz sampling and the same throttle-bit query.
+Run through the SM70 wrapper (`tools/bench/stock_clock_residency.py gemm`).
+
+| metric | value |
+|---|---|
+| iterations / wall | 3700 / 6.01 s |
+| achieved | 84.5 TFLOPS (75% of the 112 TFLOPS PCIe FP16 peak) |
+| GPU0 clock | 1235 MHz mean (1222-1245) |
+| GPU0 power | 244.8 W mean, 252.0 W max |
+| GPU0 throttle bits | `0x0` 22/44, `0x4` 22/44 |
+| GPU1 control | 1230 MHz, 41.1 W, `0x0` 44/44 |
+
+## Fact
+
+Under tensor saturation the card gives up 10.5% of clock to the 250 W cap
+(1380 -> 1235 MHz), which is larger than the 6.5% the fork gives up at P0
+ndiv 172. A power-bound kernel is therefore *faster* at 1290 than at a stock
+1380 that is cap-throttled to ~1235, while a kernel below the knee loses the
+full clock ratio.
+
+The 166-189 W prefill measured above sits below the knee, so the fork's 1290
+arm will not throttle: any A/B on this route measures clock sensitivity alone.
+
+Bound: 84.5 TFLOPS is an upper bound on achievable tensor utilization, so a
+real prefill (a 31B q4_0 at ~685 tok/s is ~42 TFLOP/s) stays under the knee and
+under the cap.
