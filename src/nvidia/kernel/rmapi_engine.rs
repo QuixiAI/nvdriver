@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
+    fn nv_rs_xid_like_log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32);
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
@@ -4051,6 +4052,82 @@ impl LiveEngine {
         )
     }
 
+    /// GP100 polled path: one rate-limited `Xid-like` line per PBDMA error, MMU fault unit and
+    /// other PFIFO error, read before `clear_pfifo_pbdma_intrs` clears them. Reads only.
+    #[inline(never)]
+    fn log_gp100_fifo_faults(&self, fifo: u32) {
+        use nv_rs_core::gpu::rc_recovery::gp100_polled as p;
+        // Only the PBDMAs flagged pending in 0x25a0 (nouveau gf100_fifo_intr_pbdma), so that
+        // PRI-error reads of absent units are never logged as faults.
+        let pending = if (fifo & p::FIFO_PBDMA) != 0 {
+            p::valid_mask(self.rd32(0x25a0))
+        } else {
+            0
+        };
+        if pending != 0 {
+            for unit in 0..14u64 {
+                if (pending & (1 << unit)) == 0 {
+                    continue;
+                }
+                let base = unit * 0x2000;
+                let intr0 = p::valid_mask(self.rd32(0x4_0108 + base));
+                let intr1 = p::valid_mask(self.rd32(0x4_0148 + base));
+                if intr0 == 0 && intr1 == 0 {
+                    continue;
+                }
+                let chid = self.rd32(0x4_0120 + base) & 0xfff;
+                let addr = self.rd32(0x4_00c0 + base);
+                let data = self.rd32(0x4_00c4 + base);
+                unsafe {
+                    nv_rs_xid_like_log(
+                        self.pci, p::KIND_PBDMA, unit as u32, intr0, intr1, chid, addr, data,
+                    );
+                }
+            }
+        }
+        if (fifo & p::FIFO_MMU_FAULT) != 0 {
+            let units = p::valid_mask(self.rd32(0x259c));
+            if units != 0 {
+                for unit in 0..32u64 {
+                    if (units & (1 << unit)) == 0 {
+                        continue;
+                    }
+                    let base = 0x2800 + unit * 0x10;
+                    let inst = self.rd32(base);
+                    let va_lo = self.rd32(base + 4);
+                    let va_hi = self.rd32(base + 8);
+                    let kind = self.rd32(base + 0xc);
+                    unsafe {
+                        nv_rs_xid_like_log(
+                            self.pci, p::KIND_MMU, unit as u32, inst, va_hi, va_lo, kind, 0,
+                        );
+                    }
+                }
+            }
+        }
+        let other = p::fifo_error_bits(fifo);
+        if other != 0 {
+            unsafe { nv_rs_xid_like_log(self.pci, p::KIND_FIFO, other, fifo, 0, 0, 0, 0) };
+        }
+    }
+
+    /// GP100 polled path: one rate-limited `Xid-like gr` line for a PGRAPH interrupt other
+    /// than NOTIFY and handled software methods. Reads only.
+    #[inline(never)]
+    fn log_gp100_gr_fault(&self, gr_intr: u32, sw_method_handled: bool) {
+        use nv_rs_core::gpu::rc_recovery::gp100_polled as p;
+        let bits = p::gr_error_bits(gr_intr, sw_method_handled);
+        if bits == 0 {
+            return;
+        }
+        let trap = self.rd32(0x40_0108);
+        let code = self.rd32(0x40_0110);
+        let addr = self.rd32(0x40_0704);
+        let data = self.rd32(0x40_0708);
+        let inst = self.rd32(0x40_9b00);
+        unsafe { nv_rs_xid_like_log(self.pci, p::KIND_GR, bits, trap, code, addr, data, inst) };
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
@@ -4069,13 +4146,22 @@ impl LiveEngine {
                 self.wr32(0x2a00, rl_evt);
             }
         }
+        let gp100 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100);
         if (fifo & !0x4000_0000) != 0 {
+            if gp100 {
+                self.log_gp100_fifo_faults(fifo);
+            }
             self.clear_pfifo_pbdma_intrs();
         }
         for _ in 0..64 {
             let gr_intr = self.rd32(0x40_0100);
             if gr_intr == 0 || gr_intr == u32::MAX {
                 break;
+            }
+            if gp100 {
+                let handled = (gr_intr & 0x10) != 0
+                    && matches!(self.rd32(0x40_0704) & 0x3ffc, 0x023c | 0x0238 | 0x0250);
+                self.log_gp100_gr_fault(gr_intr, handled);
             }
             if (gr_intr & 0x10) != 0 {
                 let trap_addr = self.rd32(0x40_0704);

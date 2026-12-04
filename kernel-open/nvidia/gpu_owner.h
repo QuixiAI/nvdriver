@@ -104,6 +104,7 @@ u32 nv_rs_ga100_hbm_ndiv(void);
 size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw);
+void nv_rs_xid_like_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f);
 u32 nv_rs_force_pcie_gen(void);
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);

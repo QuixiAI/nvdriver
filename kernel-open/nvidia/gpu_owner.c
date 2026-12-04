@@ -232,6 +232,35 @@ void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_nd
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
+/* One rate-limited line per fault class seen on the GP100 polled interrupt path, in a fixed
+ * greppable format ("nvidia_rs: Xid-like <kind> <bdf> ..."). Each pr_warn_ratelimited call site
+ * has its own rate-limit state, so one noisy class does not hide another. */
+void nv_rs_xid_like_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    const char *bdf = device ? dev_name(device) : "?";
+
+    switch (kind) {
+    case 1:
+        pr_warn_ratelimited("nvidia_rs: Xid-like pbdma %s unit=%u intr0=0x%08x intr1=0x%08x "
+                            "chid=%u subc=%u mthd=0x%04x data=0x%08x\n",
+                            bdf, a, b, c, d, (e >> 16) & 7, e & 0x3ffc, f);
+        break;
+    case 2:
+        pr_warn_ratelimited("nvidia_rs: Xid-like mmu %s unit=%u inst=0x%08x va=0x%08x%08x "
+                            "type=0x%08x\n",
+                            bdf, a, b, c, d, e);
+        break;
+    case 3:
+        pr_warn_ratelimited("nvidia_rs: Xid-like gr %s intr=0x%08x trap=0x%08x code=0x%08x "
+                            "subc=%u mthd=0x%04x data=0x%08x inst=0x%08x\n",
+                            bdf, a, b, c, (d >> 16) & 7, d & 0x3ffc, e, f);
+        break;
+    default:
+        pr_warn_ratelimited("nvidia_rs: Xid-like fifo %s intr=0x%08x all=0x%08x\n", bdf, a, b);
+        break;
+    }
+}
 void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw)
 {
     pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored, not enforced "
