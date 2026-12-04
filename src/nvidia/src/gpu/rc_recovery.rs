@@ -1092,8 +1092,9 @@ pub mod gp100_polled {
     pub const FIFO_ERROR_BITS: u32 = 0x0981_0110;
     /// `NV_PGRAPH_INTR` NOTIFY (`0x1`): a normal event, never logged.
     pub const GR_NOTIFY: u32 = 0x1;
-    /// `NV_PGRAPH_INTR` ILLEGAL_MTHD (`0x10`): a software method; logged only when the
-    /// driver does not implement the method.
+    /// `NV_PGRAPH_INTR` ILLEGAL_MTHD (`0x10`): a software-method trap. libcuda sends one at
+    /// every context creation (card 0a: 8 per context, method 0x228), so it is routine and
+    /// never logged, whether or not the driver implements the method.
     pub const GR_SW_METHOD: u32 = 0x10;
 
     /// Log kinds passed to the C logger (`nv_rs_xid_like_log`).
@@ -1111,18 +1112,14 @@ pub mod gp100_polled {
         }
     }
 
-    /// The PGRAPH interrupt bits worth an Xid-like line: everything except NOTIFY, and the
-    /// software-method bit when the method was one the driver handled.
-    pub const fn gr_error_bits(stat: u32, sw_method_handled: bool) -> u32 {
-        let benign = if sw_method_handled {
-            GR_NOTIFY | GR_SW_METHOD
-        } else {
-            GR_NOTIFY
-        };
+    /// The PGRAPH interrupt bits worth an Xid-like line: everything except NOTIFY and the
+    /// software-method trap. A software method together with a real exception still logs
+    /// the exception bits.
+    pub const fn gr_error_bits(stat: u32) -> u32 {
         if stat == u32::MAX {
             0
         } else {
-            stat & !benign
+            stat & !(GR_NOTIFY | GR_SW_METHOD)
         }
     }
 
@@ -1350,12 +1347,16 @@ mod tests {
     #[test]
     fn gp100_polled_fault_classes() {
         use super::gp100_polled::*;
-        assert_eq!(gr_error_bits(GR_NOTIFY, false), 0);
-        assert_eq!(gr_error_bits(GR_SW_METHOD, true), 0);
-        assert_eq!(gr_error_bits(GR_SW_METHOD, false), GR_SW_METHOD);
-        // TRAP (0x200000) and ILLEGAL_CLASS (0x20) are errors; NOTIFY is dropped.
-        assert_eq!(gr_error_bits(0x0020_0021, true), 0x0020_0020);
-        assert_eq!(gr_error_bits(u32::MAX, false), 0);
+        assert_eq!(gr_error_bits(GR_NOTIFY), 0);
+        // The routine software-method trap of every CUDA context start is not a fault.
+        assert_eq!(gr_error_bits(GR_SW_METHOD), 0);
+        assert_eq!(gr_error_bits(GR_SW_METHOD | GR_NOTIFY), 0);
+        // With a real exception the exception bits remain.
+        assert_eq!(gr_error_bits(0x0020_0010), 0x0020_0000);
+        assert_eq!(gr_error_bits(0x0010_0000), 0x0010_0000); // DATA_ERROR
+                                                             // TRAP (0x200000) and ILLEGAL_CLASS (0x20) are errors; NOTIFY is dropped.
+        assert_eq!(gr_error_bits(0x0020_0021), 0x0020_0020);
+        assert_eq!(gr_error_bits(u32::MAX), 0);
         assert_eq!(
             fifo_error_bits(0x4000_0000 | FIFO_PBDMA | FIFO_MMU_FAULT),
             0

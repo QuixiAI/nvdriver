@@ -4112,11 +4112,11 @@ impl LiveEngine {
     }
 
     /// GP100 polled path: one rate-limited `Xid-like gr` line for a PGRAPH interrupt other
-    /// than NOTIFY and handled software methods. Reads only.
+    /// than NOTIFY and the software-method trap. Reads only.
     #[inline(never)]
-    fn log_gp100_gr_fault(&self, gr_intr: u32, sw_method_handled: bool) {
+    fn log_gp100_gr_fault(&self, gr_intr: u32) {
         use nv_rs_core::gpu::rc_recovery::gp100_polled as p;
-        let bits = p::gr_error_bits(gr_intr, sw_method_handled);
+        let bits = p::gr_error_bits(gr_intr);
         if bits == 0 {
             return;
         }
@@ -4159,9 +4159,7 @@ impl LiveEngine {
                 break;
             }
             if gp100 {
-                let handled = (gr_intr & 0x10) != 0
-                    && matches!(self.rd32(0x40_0704) & 0x3ffc, 0x023c | 0x0238 | 0x0250);
-                self.log_gp100_gr_fault(gr_intr, handled);
+                self.log_gp100_gr_fault(gr_intr);
             }
             if (gr_intr & 0x10) != 0 {
                 let trap_addr = self.rd32(0x40_0704);
