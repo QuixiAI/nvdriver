@@ -57,3 +57,24 @@ python3 tools/test_rea_findings.py
 
 `U1` is a SKIP when `/home/master/.cache/driver-qa/pmu/pmu_ls.dis` is absent;
 G1-G9/C1-C2 need only the driver object.
+
+## Gate after the checking commit
+
+`tools/validate_all.sh --offline` at HEAD `10d56b83` with the pinned toolchain
+(rustup `1.100.0`, target `x86_64-unknown-none`): 31 PASS, 3 expected SKIPs
+(`test_native_compute`, `gsp_620_headers`, `live`), **1334 tests, 0 failed**.
+Module sha256 `c9c4b584e1bca7adf60746ef90565b82db841f17707c5dc6e85da34800b08619`,
+identical to the overnight build at `70654b6d`, so the two report commits and
+the check tool changed no driver code.
+
+Host prerequisite: run the gate with the repository's pinned toolchain on
+PATH, `/home/master/.rustup-nvdriver/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin`
+(documented in `VOYAGER.md`). `validate_all.sh` prepends only `$HOME/.cargo/bin`,
+which does not contain it, and the distro `rustc 1:1.100.0-1` ships no
+`x86_64-unknown-none` target, so without that PATH the codegen/audit/guest steps
+fail while all 1334 unit tests still pass. With it, the gate is green and the
+module hash reproduces the overnight build.
+
+Negative control for the check tool: pointing `NV_RS_580_BINARY` at the
+470.256.02 object is rejected by the reference sha256 before any check runs, so
+a green result cannot come from the wrong driver.
