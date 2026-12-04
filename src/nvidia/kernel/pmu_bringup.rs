@@ -4993,6 +4993,22 @@ fn runtime_pmu_volt_set_only(
     if target_uv <= pmu_volt::BOOT_VOLT_UV || !unsafe { nv_rs_volt_groups() } {
         return (false, start_uv);
     }
+    // W2 (2026-12-04): a bare func-2 SET halted the PMU at PC15 0x2455c.
+    // Stock gates the SET with CLK 0x0a/0x0b; the 0x0b entry values are not
+    // sourced yet, so refuse the change instead of posting a bare SET.
+    let clk_entries: &[nv_rs_core::gpu::pmu_therm_clk::Clk0bEntry] = &[];
+    if clk_entries.is_empty() {
+        unsafe {
+            nv_rs_cmd_step_log(
+                gpu_id,
+                u32::from(pmu_volt::UNIT_VOLT),
+                0,
+                0x63,
+                target_uv,
+            );
+        }
+        return (false, start_uv);
+    }
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
     let pwm_before = io.registers.read32(0x0002_0344).unwrap_or(0);

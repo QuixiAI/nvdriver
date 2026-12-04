@@ -174,7 +174,10 @@ pub struct Clk0bEntry {
 /// entries; the caller supplies the values from the matched clock objects
 /// (`[obj+0x74]`, `[obj+0x50]`, `[obj+0x5b]`).
 pub fn init_clk_0b_rpc(rpc: &mut [u8; RPC_SIZE_CLK_0B], entries: &[Clk0bEntry]) -> Option<()> {
-    if entries.len() > CLK_0B_MAX_ENTRIES {
+    // A zero-entry CLK 0x0b is not the stock domain change. Refuse it so a
+    // caller that has not sourced the clock objects cannot turn the SET
+    // sequence into a bare SET (W2 halted the PMU at PC15 0x2455c that way).
+    if entries.is_empty() || entries.len() > CLK_0B_MAX_ENTRIES {
         return None;
     }
     let zero = core::hint::black_box(0u8);
@@ -562,6 +565,7 @@ mod tests {
         }
         let many = [Clk0bEntry { a: 0, b: 0, c: 0 }; CLK_0B_MAX_ENTRIES + 1];
         assert!(init_clk_0b_rpc(&mut rpc, &many).is_none());
+        assert!(init_clk_0b_rpc(&mut rpc, &[]).is_none());
     }
 
     #[test]

@@ -359,4 +359,24 @@ mod tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn set_path_never_posts_a_bare_set() {
+        // Raising puts the clock gate and the domain change before the SET.
+        assert_eq!(
+            change_steps(false)[..4],
+            [
+                ChangeStep::ClkOff,
+                ChangeStep::VoltSanity,
+                ChangeStep::ClkDomains,
+                ChangeStep::VoltSet,
+            ]
+        );
+        let mut buf = [0u8; MAX_CHANGE_RPC];
+        // An unsourced CLK 0x0b cannot be built, so the caller must stop
+        // before sending the SET alone (W2 halt at PC15 0x2455c).
+        assert!(build_step(ChangeStep::ClkDomains, 1, 781_250, 718_750, &[], &mut buf).is_none());
+        // The gate is ordering, not the SET RPC itself.
+        assert!(build_step(ChangeStep::VoltSet, 1, 781_250, 718_750, &[], &mut buf).is_some());
+    }
 }
