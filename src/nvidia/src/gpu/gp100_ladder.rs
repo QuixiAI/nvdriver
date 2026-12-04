@@ -1010,6 +1010,77 @@ impl HoldSamples {
     }
 }
 
+/// The host clock divider NVIDIA's driver raises during a load (report 18q): clock area index
+/// 8 (control word 0x137250 + 4 x 8), on the divider path from SPPLL0 (27 MHz x 60 = 1620 MHz).
+/// Its clock is 2 x 1620 / (div + 2) MHz with div the word's low 6 bits: `HUB_IDLE` (div 6)
+/// 405 MHz, `HUB_P0` (div 3) 648 MHz. Stock writes `HUB_P0` once its first load point is set
+/// and `HUB_IDLE` after the last point; these two words are the only ones written.
+pub const HUB_REGISTER: u32 = 0x13_7270;
+/// SPPLL0 behind the divider (kHz).
+pub const HUB_SOURCE_KHZ: u32 = 1_620_000;
+/// The boot word: 2 x 1620 / (6 + 2) = 405 MHz.
+pub const HUB_IDLE: u32 = 0x8710_0006;
+/// Stock's word under load: 2 x 1620 / (3 + 2) = 648 MHz.
+pub const HUB_P0: u32 = 0x8710_0003;
+
+/// The clock a divider word gives (kHz): 2 x 1620 MHz / ((word & 0x3f) + 2).
+pub const fn hub_khz(word: u32) -> u32 {
+    2 * HUB_SOURCE_KHZ / ((word & 0x3f) + 2)
+}
+
+/// `gp100_pmu_hub`: 0 off, 1 on (with the plan only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hub {
+    Off,
+    On,
+}
+
+impl Hub {
+    pub fn from_parameter(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Off),
+            1 => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+/// Why the divider was not raised, or was put back at once (`HUB_ON`'s last value; 0: raised).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubRefused {
+    /// The word read was not `HUB_IDLE`: nothing written.
+    NotIdle = 1,
+    /// The read failed: nothing written.
+    ReadFailed = 2,
+    /// The read back after the write was not `HUB_P0`: `HUB_IDLE` written back at once.
+    ReadBack = 3,
+    /// The write failed: `HUB_IDLE` written back at once (if it reads `HUB_P0`, see
+    /// `hub_restore`).
+    WriteFailed = 4,
+}
+
+/// The way up: the word to write, `HUB_P0`, only when the word read is exactly `HUB_IDLE`.
+pub fn hub_raise(read: Option<u32>) -> Result<u32, HubRefused> {
+    match read {
+        Some(HUB_IDLE) => Ok(HUB_P0),
+        Some(_) => Err(HubRefused::NotIdle),
+        None => Err(HubRefused::ReadFailed),
+    }
+}
+
+/// The read back after writing `HUB_P0`: None when it holds, otherwise the word to write back
+/// at once (`HUB_IDLE`).
+pub fn hub_checked(readback: Option<u32>) -> Option<u32> {
+    (readback != Some(HUB_P0)).then_some(HUB_IDLE)
+}
+
+/// The way out: `HUB_IDLE` only when this driver wrote `HUB_P0` and the register still reads
+/// `HUB_P0`; anything else read is left as it is.
+pub fn hub_restore(written: bool, read: Option<u32>) -> Option<u32> {
+    (written && read == Some(HUB_P0)).then_some(HUB_IDLE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1697,5 +1768,55 @@ mod tests {
         assert_eq!(&v[5..10], &[2_607_000, 1, 2_607_100, 2_607_100, 2_607_100]);
         assert_eq!(&v[10..15], &[2_556_000, 1, 1_544_062, 1_544_062, 1_544_062]);
         assert_eq!(&v[15..21], &[2_379_000, 0, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn hub_words_are_stocks_clocks() {
+        assert_eq!(hub_khz(HUB_IDLE), 405_000);
+        assert_eq!(hub_khz(HUB_P0), 648_000);
+        assert_eq!(Hub::from_parameter(0), Some(Hub::Off));
+        assert_eq!(Hub::from_parameter(1), Some(Hub::On));
+        assert_eq!(Hub::from_parameter(2), None);
+    }
+
+    #[test]
+    fn hub_writes_only_the_two_words() {
+        // Reads: both words, their neighbours, every divider under both high halves seen on
+        // the card, and a spread over the whole range.
+        let fixed = [0, u32::MAX, 0xbadf_5040, 0x8710_0000, HUB_IDLE, HUB_P0];
+        let dividers = (0..64u32).flat_map(|div| {
+            [
+                0x8710_0000 | div,
+                0x0710_0000 | div,
+                HUB_IDLE ^ (1 << (div % 32)),
+            ]
+        });
+        let spread = (0..4096u32).map(|i| i.wrapping_mul(0x9e37_79b9));
+        let reads = fixed.into_iter().chain(dividers).chain(spread).map(Some);
+        for read in reads.chain([None]) {
+            match hub_raise(read) {
+                Ok(word) => {
+                    assert_eq!(read, Some(HUB_IDLE));
+                    assert_eq!(word, HUB_P0);
+                }
+                Err(code) => {
+                    assert_ne!(read, Some(HUB_IDLE));
+                    let want = if read.is_some() {
+                        HubRefused::NotIdle
+                    } else {
+                        HubRefused::ReadFailed
+                    };
+                    assert_eq!(code, want);
+                }
+            }
+            for written in [false, true] {
+                let restore = hub_restore(written, read);
+                assert!(restore.is_none() || restore == Some(HUB_IDLE));
+                assert_eq!(restore.is_some(), written && read == Some(HUB_P0));
+            }
+            let back = hub_checked(read);
+            assert!(back.is_none() || back == Some(HUB_IDLE));
+            assert_eq!(back.is_none(), read == Some(HUB_P0));
+        }
     }
 }

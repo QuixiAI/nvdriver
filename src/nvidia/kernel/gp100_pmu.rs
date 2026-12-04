@@ -25,7 +25,7 @@
 //! at 1037000 kHz and back, all at the read-back voltages. The guard window is one step above
 //! the voltage at arm (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d3 (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d5 (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -35,8 +35,8 @@ use nv_rs_core::gpu::{
     gp100_guard::{self, Breach, Window},
     gp100_halt,
     gp100_ladder::{
-        self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Left, Outcome,
-        Perf, Plan, PlanTop, Rung,
+        self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Hub, HubRefused, Left,
+        Outcome, Perf, Plan, PlanTop, Rung,
     },
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_replay,
@@ -76,6 +76,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_plan_top() -> u32;
     fn nv_rs_gp100_pmu_sample() -> u32;
     fn nv_rs_gp100_pmu_ctrl() -> u32;
+    fn nv_rs_gp100_pmu_hub() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
@@ -463,6 +464,17 @@ pub(crate) mod note {
     pub const HOLD_DOMAINS: u32 = 0x4c47_03d2;
     /// The same 21 values once, right after the first sample (the first full round).
     pub const DOMAINS_FIRST: u32 = 0x4c47_03d3;
+    /// The host clock divider (`gp100_pmu_hub`, `gp100_ladder::HUB_REGISTER`) on the way up,
+    /// right after the plan's first point arrived, 4 values: the word read (u32::MAX: the read
+    /// failed), the word written (0: none), the word read back (0: none), 0 when raised to
+    /// `HUB_P0` (otherwise a `gp100_ladder::HubRefused` code; 5: `gp100_pmu_hub` refused). After
+    /// a bad read back `HUB_OFF` follows at once.
+    pub const HUB_ON: u32 = 0x4c47_03d4;
+    /// The divider put back (only after this driver wrote `HUB_P0`), 4 values: the word read
+    /// (u32::MAX: failed), the word written (`HUB_IDLE`; 0: none, it no longer read `HUB_P0`),
+    /// the word read back (0: none), and where: 1 the way down, 2 a guard trip, 3 a failed or
+    /// ended climb, 4 teardown, 5 at once after a bad read back.
+    pub const HUB_OFF: u32 = 0x4c47_03d5;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -937,10 +949,23 @@ pub(crate) struct Rtos {
     ctrl_parameter: u32,
     ctrl: Option<Ctrl>,
     ctrl_on: bool,
+    /// `gp100_pmu_hub` as given, and true while this driver's `HUB_P0` may be in the divider
+    /// (from the write until it is put back).
+    hub_parameter: u32,
+    hub_written: bool,
 }
 
 /// `Rtos::rung` before the ladder.
 const NO_RUNG: u32 = u32::MAX;
+
+/// Where the host clock divider is put back (`note::HUB_OFF`'s last value).
+mod hub_at {
+    pub(super) const DOWN: u32 = 1;
+    pub(super) const TRIP: u32 = 2;
+    pub(super) const CLIMB: u32 = 3;
+    pub(super) const TEARDOWN: u32 = 4;
+    pub(super) const AT_ONCE: u32 = 5;
+}
 
 /// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
 /// code generation rules forbid moving large values).
@@ -1052,6 +1077,8 @@ impl RtosStorage {
             (&raw mut (*rtos).ctrl_parameter).write(ctrl_parameter);
             (&raw mut (*rtos).ctrl).write(ctrl);
             (&raw mut (*rtos).ctrl_on).write(false);
+            (&raw mut (*rtos).hub_parameter).write(nv_rs_gp100_pmu_hub());
+            (&raw mut (*rtos).hub_written).write(false);
         }
         Ok(Self(storage))
     }
@@ -2790,7 +2817,9 @@ impl Rtos {
                 HoldEnd::Failure
             };
             let started = LinuxClock.monotonic_ns();
-            let (after, down) = self.descend(aperture, transport, buffer, rungs, rung, at)?;
+            let walked = self.descend(aperture, transport, buffer, rungs, rung, at);
+            self.hub_restore(aperture.guard, hub_at::CLIMB);
+            let (after, down) = walked?;
             self.end_hold(reason, rung, started, after, down);
         }
         Ok(completed)
@@ -2858,7 +2887,13 @@ impl Rtos {
             let moved =
                 self.rung_move(aperture, transport, buffer, rungs, from, to, &at, true, summary)?;
             match moved {
-                Moved::Arrived(point) => (at, from, reached) = (point, Some(to), Some(to)),
+                Moved::Arrived(point) => {
+                    (at, from, reached) = (point, Some(to), Some(to));
+                    if to == 0 {
+                        // Stock raises the host clock divider once its first load point is set.
+                        self.hub_raise(aperture.guard);
+                    }
+                }
                 Moved::Sent(point, _) => {
                     self.note_stage(0, Some(to), Left::NotLeft, false);
                     return Ok((Some(to), reached, point, false));
@@ -3161,7 +3196,7 @@ impl Rtos {
         }
         let failed = self.check(aperture.guard, 16).is_err();
         if self.tripped() {
-            self.end_tripped();
+            self.end_tripped(aperture.guard);
             return;
         }
         if failed {
@@ -3171,12 +3206,12 @@ impl Rtos {
             self.release(aperture, HoldEnd::TimeLimit);
         } else {
             if self.ctrl_on && self.ctrl_low(aperture.guard) {
-                self.end_tripped();
+                self.end_tripped(aperture.guard);
                 return;
             }
             self.hold_sample(aperture);
             if self.tripped() {
-                self.end_tripped();
+                self.end_tripped(aperture.guard);
             }
         }
     }
@@ -3322,10 +3357,87 @@ impl Rtos {
         Ok(())
     }
 
+    /// `gp100_pmu_hub`: right after the plan's first point arrived, the host clock divider
+    /// goes from `HUB_IDLE` (405 MHz) to `HUB_P0` (648 MHz) as stock's host does, only if it
+    /// reads exactly `HUB_IDLE` (`HUB_ON`). A read back that is not `HUB_P0` puts `HUB_IDLE`
+    /// back at once (`HUB_OFF`), and the climb goes on without.
+    fn hub_raise(&mut self, guard: &mut LockedGpuRegisters) {
+        let refused = match Hub::from_parameter(self.hub_parameter) {
+            Some(Hub::Off) => return,
+            Some(Hub::On) => None,
+            None => Some(5),
+        };
+        if self.hub_written {
+            return;
+        }
+        let pci = self.pci;
+        let read = guard.read(ladder::HUB_REGISTER).ok();
+        let (mut written, mut readback, mut code) = (0, 0, refused.unwrap_or(0));
+        if refused.is_none() {
+            match ladder::hub_raise(read) {
+                Ok(word) => {
+                    self.hub_written = true;
+                    if guard.write(ladder::HUB_REGISTER, word).is_err() {
+                        code = HubRefused::WriteFailed as u32;
+                    } else {
+                        written = word;
+                        let back = guard.read(ladder::HUB_REGISTER).ok();
+                        readback = back.unwrap_or(u32::MAX);
+                        if ladder::hub_checked(back).is_some() {
+                            code = HubRefused::ReadBack as u32;
+                        }
+                    }
+                }
+                Err(refused) => code = refused as u32,
+            }
+        }
+        for value in [read.unwrap_or(u32::MAX), written, readback, code] {
+            note(pci, note::HUB_ON, value);
+        }
+        if code == HubRefused::ReadBack as u32 || code == HubRefused::WriteFailed as u32 {
+            let at_once = code == HubRefused::ReadBack as u32;
+            self.hub_put_back(guard, hub_at::AT_ONCE, at_once);
+        }
+    }
+
+    /// Every way out: `HUB_IDLE` back into the divider if and only if this driver wrote
+    /// `HUB_P0` and it still reads `HUB_P0` (`HUB_OFF`). A plain host write; it does not need
+    /// the PMU or the transport.
+    fn hub_restore(&mut self, guard: &mut LockedGpuRegisters, at: u32) {
+        if self.hub_written {
+            self.hub_put_back(guard, at, false);
+        }
+    }
+
+    /// `at_once`: after a bad read back or a failed write, `HUB_IDLE` goes back whatever the
+    /// divider reads (`hub_checked`); otherwise only from `HUB_P0` (`hub_restore`).
+    fn hub_put_back(&mut self, guard: &mut LockedGpuRegisters, at: u32, at_once: bool) {
+        self.hub_written = false;
+        let read = guard.read(ladder::HUB_REGISTER).ok();
+        let word = if at_once {
+            ladder::hub_checked(read)
+        } else {
+            ladder::hub_restore(true, read)
+        };
+        let (mut written, mut readback) = (0, 0);
+        if let Some(word) = word {
+            if guard.write(ladder::HUB_REGISTER, word).is_ok() {
+                written = word;
+            }
+            readback = guard.read(ladder::HUB_REGISTER).unwrap_or(u32::MAX);
+        }
+        for value in [read.unwrap_or(u32::MAX), written, readback, at] {
+            note(self.pci, note::HUB_OFF, value);
+        }
+    }
+
     /// The guard latched during the hold: the PMU is stopped and the regulators are at the
     /// boot voltages, so nothing is sent (no way down).
-    fn end_tripped(&mut self) {
+    fn end_tripped(&mut self, guard: &mut LockedGpuRegisters) {
         self.holding = false;
+        // The regulators are at the hand-over voltages (about stock's first point, where stock
+        // itself runs the divider at `HUB_P0`); putting it back is a plain host write.
+        self.hub_restore(guard, hub_at::TRIP);
         // The PMU is stopped, so the controllers are too.
         self.ctrl_on = false;
         self.note_samples();
@@ -3507,6 +3619,8 @@ impl Rtos {
         let _ = self.check(aperture.guard, 16);
         let tripped = self.tripped();
         if self.transport.is_null() || tripped {
+            let at = if tripped { hub_at::TRIP } else { hub_at::DOWN };
+            self.hub_restore(aperture.guard, at);
             let reason = if tripped { HoldEnd::Trip } else { reason };
             note(self.pci, note::HOLD_END, reason as u32);
             note(self.pci, note::HOLD_END, held as u32);
@@ -3518,12 +3632,14 @@ impl Rtos {
         }
         let transport = unsafe { &mut *self.transport };
         let (Some(rungs), true) = (rungs, transport.is_ready()) else {
+            self.hub_restore(aperture.guard, hub_at::DOWN);
             transport.shut_down();
             self.end_hold(reason, held, since, held, false);
             return;
         };
         let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
         if raw.is_null() {
+            self.hub_restore(aperture.guard, hub_at::DOWN);
             transport.shut_down();
             self.end_hold(reason, held, since, held, false);
             return;
@@ -3541,6 +3657,9 @@ impl Rtos {
             Err(error) => Err(error),
         };
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        // Stock puts the divider back after its last point, before the PMU stops.
+        let at = if self.tripped() { hub_at::TRIP } else { hub_at::DOWN };
+        self.hub_restore(aperture.guard, at);
         transport.shut_down();
         match walked {
             Ok((after, down)) => self.end_hold(reason, held, since, after, down),
@@ -3638,6 +3757,9 @@ impl Rtos {
     /// Idempotent.
     #[inline(never)]
     pub(crate) fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        // Teardown: a divider still at this driver's `HUB_P0` goes back first (a plain host
+        // write, whatever the PMU or the transport are doing).
+        self.hub_restore(guard, hub_at::TEARDOWN);
         // The guard ends before the reset (after a guard trip the PMU is held in reset; the full
         // reset below makes it usable again for the ACR unload). A trip no check saw yet is
         // handled as `check` does: noted, both regulators restored once more.
@@ -3669,6 +3791,7 @@ impl Rtos {
     /// registers and pins); otherwise they are put back.
     #[inline(never)]
     pub(crate) fn finish(&mut self, guard: &mut LockedGpuRegisters) {
+        self.hub_restore(guard, hub_at::TEARDOWN);
         if self.snapshot.is_none() {
             return;
         }

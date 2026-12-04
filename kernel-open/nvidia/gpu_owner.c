@@ -149,6 +149,10 @@ static unsigned int gp100_pmu_ctrl;
 module_param(gp100_pmu_ctrl, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_ctrl, "Test mode, with gp100_pmu_perf only: 1 = once the plan holds its top stage, switch on NVIDIA's frequency controllers with NVIDIA's own two requests (CLK_LOAD feature 3 action 2, then action 2 with the master bit), and switch them off with NVIDIA's (action 0, then action 0 with the master bit) before the way down, waiting up to 1 s for both regulators to be back at the held targets; the guard window is NVIDIA's maximum under load, 850 mV on both regulators of both cards (also the outer limit of card 0a in this mode only), and a regulator below the held target trips; the plan's targets are unchanged; 0 = off; other values are refused and the controllers stay off (default: 0)");
 unsigned int nv_rs_gp100_pmu_ctrl(void) { return gp100_pmu_ctrl; }
+static unsigned int gp100_pmu_hub;
+module_param(gp100_pmu_hub, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_hub, "With gp100_pmu_perf only: 1 = once the plan's first point has arrived, raise the host clock divider at 0x137270 from 0x87100006 (405 MHz) to 0x87100003 (648 MHz) as NVIDIA's driver does during a load, only if it reads exactly 0x87100006, and write 0x87100006 back on every way out (the way down, a guard trip, a failed climb, teardown) if it still reads 0x87100003; 0 = off; other values are refused and nothing is written (default: 0)");
+unsigned int nv_rs_gp100_pmu_hub(void) { return gp100_pmu_hub; }
 static unsigned int gp100_pmu_guard_test;
 module_param(gp100_pmu_guard_test, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_guard_test, "With gp100_pmu_rtos only, the voltage guard trip test: N > 0 makes the always-on guard, N ms after the RTOS CPU start, treat the unchanged PWM duty as out of window (cap one below the duty), so the whole trip runs: PMU stopped, the same PWM value written back and verified, the device latched as failed (default: 0, off)");
