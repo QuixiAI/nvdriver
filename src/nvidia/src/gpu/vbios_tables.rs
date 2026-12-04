@@ -548,6 +548,154 @@ pub fn locate_vfe(image: &[u8]) -> Option<VfeLayout> {
     None
 }
 
+/// One entry of the VBIOS 1.x clock-programming table. A master entry names a
+/// clock source, its maximum frequency and one VF entry per voltage rail. On
+/// GV100 the GPC program is the FLL/ratio master (`freq_max_mhz = 1912`,
+/// `vfe_idx = 9`, slave ratios 95/93/90 %); the 877 MHz entry is HBM and binds
+/// `vfe_idx = 41`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockProgram {
+    pub flags: u8,
+    pub freq_max_mhz: u16,
+    pub source: u8,
+    pub slave_domains: [u8; 4],
+    pub slave_values: [u16; 4],
+    pub vfe_idx: u8,
+}
+
+impl ClockProgram {
+    /// 0 = master/ratio, 1 = master/table, 2 = slave, 0xf = disabled.
+    pub fn kind(&self) -> u8 {
+        self.flags & 0x0f
+    }
+
+    pub fn is_master(&self) -> bool {
+        matches!(self.kind(), 0 | 1)
+    }
+}
+
+/// Where the 1.x clock-programming table lives in the PROM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockProgramLayout {
+    pub header_offset: usize,
+    pub header_size: usize,
+    pub entry_size: usize,
+    pub entry_count: usize,
+    pub slave_entry_size: usize,
+    pub slave_entry_count: usize,
+    pub vf_entry_size: usize,
+    pub vf_entry_count: usize,
+}
+
+impl ClockProgramLayout {
+    fn stride(&self) -> Option<usize> {
+        self.entry_size
+            .checked_add(self.slave_entry_count.checked_mul(self.slave_entry_size)?)?
+            .checked_add(self.vf_entry_count.checked_mul(self.vf_entry_size)?)
+    }
+
+    pub fn entry(&self, image: &[u8], index: usize) -> Option<ClockProgram> {
+        if index >= self.entry_count {
+            return None;
+        }
+        let stride = self.stride()?;
+        let at = self
+            .header_offset
+            .checked_add(self.header_size)?
+            .checked_add(index.checked_mul(stride)?)?;
+        let entry = image.get(at..at.checked_add(self.entry_size)?)?;
+        if entry.len() < 3 {
+            return None;
+        }
+        let mut slave_domains = [0u8; 4];
+        let mut slave_values = [0u16; 4];
+        for j in 0..self.slave_entry_count.min(4) {
+            let s = at
+                .checked_add(self.entry_size)?
+                .checked_add(j.checked_mul(self.slave_entry_size)?)?;
+            let slave = image.get(s..s.checked_add(self.slave_entry_size)?)?;
+            if slave.len() < 3 {
+                return None;
+            }
+            slave_domains[j] = slave[0];
+            slave_values[j] = u16::from_le_bytes([slave[1], slave[2]]);
+        }
+        let vf_at = at
+            .checked_add(self.entry_size)?
+            .checked_add(self.slave_entry_count.checked_mul(self.slave_entry_size)?)?;
+        let vf = image.get(vf_at..vf_at.checked_add(self.vf_entry_size)?)?;
+        Some(ClockProgram {
+            flags: entry[0],
+            freq_max_mhz: u16::from_le_bytes([entry[1], entry[2]]),
+            source: (entry[0] >> 4) & 0x07,
+            slave_domains,
+            slave_values,
+            vfe_idx: vf[0],
+        })
+    }
+}
+
+/// Locate the 1.x clock-programming table: version `0x10`, 8-byte header,
+/// 13-byte master entries, 3-byte slaves and 2-byte VF entries. V100 has 23
+/// entries at `0x7e18`; four masters carry a VFE root (24/28/32/41) and the
+/// FLL GPC master carries root 9.
+pub fn locate_clock_programs(image: &[u8]) -> Option<ClockProgramLayout> {
+    for offset in 0..image.len().saturating_sub(7) {
+        if image[offset] != 0x10 {
+            continue;
+        }
+        let header_size = usize::from(image[offset + 1]);
+        let entry_size = usize::from(image[offset + 2]);
+        let entry_count = usize::from(image[offset + 3]);
+        let slave_entry_size = usize::from(image[offset + 4]);
+        let slave_entry_count = usize::from(image[offset + 5]);
+        let vf_entry_size = usize::from(image[offset + 6]);
+        let vf_entry_count = usize::from(image[offset + 7]);
+        if header_size != 8
+            || !(5..=13).contains(&entry_size)
+            || !(1..=32).contains(&entry_count)
+            || slave_entry_size != 3
+            || !(1..=8).contains(&slave_entry_count)
+            || !(1..=2).contains(&vf_entry_size)
+            || !(1..=8).contains(&vf_entry_count)
+        {
+            continue;
+        }
+        let layout = ClockProgramLayout {
+            header_offset: offset,
+            header_size,
+            entry_size,
+            entry_count,
+            slave_entry_size,
+            slave_entry_count,
+            vf_entry_size,
+            vf_entry_count,
+        };
+        let Some(stride) = layout.stride() else {
+            continue;
+        };
+        let Some(end) = offset
+            .checked_add(header_size)
+            .and_then(|v| v.checked_add(entry_count.checked_mul(stride)?))
+        else {
+            continue;
+        };
+        if end > image.len() {
+            continue;
+        }
+        // Require at least one enabled master with a clock and a VFE root.
+        let plausible = (0..entry_count).any(|i| {
+            layout.entry(image, i).is_some_and(|e| {
+                e.is_master() && (100..=3000).contains(&e.freq_max_mhz) && e.vfe_idx != 0xff
+            })
+        });
+        if plausible {
+            return Some(layout);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -827,5 +975,68 @@ mod tests {
         assert_eq!(voltage.max_bits, 1_068_750.0f32.to_bits());
         assert_eq!(voltage.constant_bits, 1_139_843.8f32.to_bits());
         assert_eq!(voltage.slope_bits, (-1_093.75f32).to_bits());
+    }
+
+    /// One master entry: GPC FLL/ratio, 1912 MHz max, slaves 1/3/5 at 95/93/90 %,
+    /// VF root 9.
+    fn clock_fixture() -> [u8; 8 + 27] {
+        let mut table = [0u8; 8 + 27];
+        table[..8].copy_from_slice(&[0x10, 0x08, 0x0d, 0x01, 0x03, 0x04, 0x02, 0x01]);
+        let entry = &mut table[8..];
+        entry[0] = 0x20; // master/ratio, source FLL
+        entry[1..3].copy_from_slice(&1912u16.to_le_bytes());
+        for (j, (domain, value)) in [(1u8, 95u16), (3, 93), (5, 90), (0xff, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            entry[13 + j * 3] = domain;
+            entry[14 + j * 3..16 + j * 3].copy_from_slice(&value.to_le_bytes());
+        }
+        entry[25] = 9;
+        entry[26] = 40;
+        table
+    }
+
+    #[test]
+    fn locates_clock_programs_and_reads_the_gpc_root() {
+        let image = clock_fixture();
+        let layout = locate_clock_programs(&image).expect("layout");
+        assert_eq!(layout.header_offset, 0);
+        assert_eq!(layout.entry_count, 1);
+        let gpc = layout.entry(&image, 0).expect("entry");
+        assert_eq!(gpc.kind(), 0);
+        assert!(gpc.is_master());
+        assert_eq!(gpc.freq_max_mhz, 1912);
+        assert_eq!(gpc.source, 2);
+        assert_eq!(&gpc.slave_domains[..3], &[1, 3, 5]);
+        assert_eq!(&gpc.slave_values[..3], &[95, 93, 90]);
+        assert_eq!(gpc.vfe_idx, 9);
+        assert_eq!(layout.entry(&image, 1), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn parses_the_real_clock_programs_when_nv_rs_vbios_rom_is_set() {
+        let Ok(path) = std::env::var("NV_RS_VBIOS_ROM") else {
+            return;
+        };
+        let image = std::fs::read(path).expect("rom");
+        let layout = locate_clock_programs(&image).expect("real ROM clock programs");
+        assert_eq!(layout.header_offset, 0x7e18);
+        assert_eq!(layout.entry_count, 23);
+        for (index, fmax, vfe) in [
+            (0u8, 810u16, 24u8),
+            (1, 1080, 28),
+            (2, 1325, 32),
+            (3, 877, 41),
+            (4, 1912, 9),
+        ] {
+            let entry = layout.entry(&image, usize::from(index)).expect("entry");
+            assert_eq!((entry.freq_max_mhz, entry.vfe_idx), (fmax, vfe));
+        }
+        let gpc = layout.entry(&image, 4).expect("GPC");
+        assert_eq!((gpc.kind(), gpc.source), (0, 2));
+        assert_eq!(&gpc.slave_domains[..3], &[1, 3, 5]);
+        assert_eq!(&gpc.slave_values[..3], &[95, 93, 90]);
     }
 }
