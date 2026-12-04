@@ -257,9 +257,17 @@ fn prepare_p104<'a>(
     io: &mut impl DevinitIo,
     board_rom: &'a [u8],
 ) -> Result<(u32, PascalDevinit<'a>, u32), DevinitError> {
+    prepare_board(io, board_rom, 0x1b87)
+}
+
+fn prepare_board<'a>(
+    io: &mut impl DevinitIo,
+    board_rom: &'a [u8],
+    device: u16,
+) -> Result<(u32, PascalDevinit<'a>, u32), DevinitError> {
     let boot0 = require_cold(io)?;
     io.verify_cold_board_rom(board_rom)?;
-    let program = vbios_devinit::parse_gp104_board_devinit(board_rom).map_err(DevinitError::Rom)?;
+    let program = vbios_devinit::parse_board_devinit(board_rom, device).map_err(DevinitError::Rom)?;
     let cap = validate(&program, checked_read(io, PMU + 0x108)?)?;
     if require_cold(io)? != boot0 {
         return Err(DevinitError::State);
@@ -282,8 +290,19 @@ pub fn run_p104_cold_devinit(
     io: &mut impl DevinitIo,
     board_rom: &[u8],
 ) -> Result<u32, DevinitError> {
+    run_board_cold_devinit(io, board_rom, 0x1b87)
+}
+
+/// The same cold sequence for any Pascal board, with the expected PCI device supplied by
+/// the caller. GP100 (0x15f8) and GP104 (0x1b87) share the PMU Falcon devinit protocol;
+/// only the board ROM and the FETCH geometry differ, and both come from the ROM itself.
+pub fn run_board_cold_devinit(
+    io: &mut impl DevinitIo,
+    board_rom: &[u8],
+    device: u16,
+) -> Result<u32, DevinitError> {
     io.phase(Phase::Preflight);
-    let (boot0, program, cap) = prepare_p104(io, board_rom)?;
+    let (boot0, program, cap) = prepare_board(io, board_rom, device)?;
     io.phase(Phase::Consume);
     io.quarantine_before_pmu_write()?;
     io.phase(Phase::PmuReset);
