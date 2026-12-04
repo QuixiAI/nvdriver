@@ -64,6 +64,9 @@ pub struct ObjectVersion {
 pub struct Gp100InfoRom {
     /// The file system was found.
     pub found: bool,
+    /// PROM-window offset and size of the area (0 when not found).
+    pub area: u32,
+    pub area_size: u32,
     /// `INFOROM_IMG_OBJECT_V1_00`; meaningful only when `img_valid`.
     pub img: [u8; IMG_SIZE],
     /// The IMG object was complete, with a matching header.
@@ -79,6 +82,8 @@ pub struct Gp100InfoRom {
 impl Gp100InfoRom {
     pub const EMPTY: Self = Self {
         found: false,
+        area: 0,
+        area_size: 0,
         img: [0; IMG_SIZE],
         img_valid: false,
         obd: [0; OBD_SIZE],
@@ -130,10 +135,28 @@ impl Gp100InfoRom {
         out[0] != 0
     }
 
+    /// Step code for the bring-up note: 0 everything read; 2 no area; 3 no object header
+    /// read; 4 IMG incomplete; 5 OBD incomplete. (1 is used by the caller: no slot.)
+    pub fn step_code(&self) -> u32 {
+        if !self.found {
+            2
+        } else if self.version_count == 0 {
+            3
+        } else if !self.img_valid {
+            4
+        } else if !self.obd_valid {
+            5
+        } else {
+            0
+        }
+    }
+
     /// Clears every field in place, without a bulk copy.
     #[inline(never)]
     pub fn clear(&mut self) {
         self.found = false;
+        self.area = 0;
+        self.area_size = 0;
         zero(&mut self.img);
         self.img_valid = false;
         zero(&mut self.obd);
@@ -165,6 +188,8 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 impl PartialEq for Gp100InfoRom {
     fn eq(&self, other: &Self) -> bool {
         self.found == other.found
+            && self.area == other.area
+            && self.area_size == other.area_size
             && self.img_valid == other.img_valid
             && self.obd_valid == other.obd_valid
             && self.version_count == other.version_count
@@ -434,6 +459,8 @@ pub fn read_into(rd32: impl FnMut(u64) -> u32, out: &mut Gp100InfoRom) -> bool {
         return false;
     };
     out.found = true;
+    out.area = base;
+    out.area_size = size;
     out.img_valid =
         assemble(&mut prom, base, size, b"IMG", &mut out.img) == Some(true) && out.img[3] == 1;
     if !out.img_valid {
@@ -557,6 +584,7 @@ mod tests {
     fn reads_img_obd_and_versions_from_blocks() {
         let ir = standard(0x36600).read();
         assert!(ir.found);
+        assert_eq!((ir.area, ir.area_size), (0x36600, 0x8000));
         let mut version = [0u8; 16];
         assert!(ir.image_version_into(&mut version));
         assert_eq!(&version, b"T000.0000.00.01\0");
@@ -600,6 +628,8 @@ mod tests {
         im.block(0x02, b"OBD", 0, 0, &obd()[..0x70]);
         let ir = im.read();
         assert!(ir.found && ir.obd().is_none() && ir.img().is_none());
+        assert_eq!(ir.step_code(), 4);
+        assert_eq!(standard(0x36600).read().step_code(), 0);
         // IMG whose object header says another size.
         let mut im = Image::new(0x36600);
         let mut i = img();
@@ -613,6 +643,7 @@ mod tests {
         let mut out = Gp100InfoRom::EMPTY;
         assert!(!read_into(|_| 0xbadf_1100, &mut out));
         assert_eq!(out, Gp100InfoRom::EMPTY);
+        assert_eq!((out.step_code(), out.area, out.area_size), (2, 0, 0));
         assert!(!read_into(|_| 0, &mut out));
     }
 }

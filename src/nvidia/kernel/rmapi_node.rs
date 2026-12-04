@@ -1750,12 +1750,41 @@ pub(crate) unsafe fn stop_channel_context(
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
 /// Shared scratch buffer for BAR0 PROM InfoROM scans during GPU activation (protected by
 /// the RM API lock, keeping the scan buffers and `LiveInfoRom` completely off the kernel stack).
-/// GP100 InfoROM per GPU instance (`gp100_inforom`), referenced from `GpuFacts`.
+/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
+/// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
+/// is not assigned yet when the runtime is activated.
 #[cfg(not(nv_rs_edu_guest))]
 const GP100_INFOROM_SLOTS: usize = 8;
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+
+/// Bring-up notes of the GP100 InfoROM read at activation.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_INFOROM_STEP: u32 = 0x4c47_03b0;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_INFOROM_AREA: u32 = 0x4c47_03b1;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_INFOROM_SIZE: u32 = 0x4c47_03b2;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_INFOROM_OBJECTS: u32 = 0x4c47_03b3;
+
+/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+    if gpu_id == 0 {
+        return None;
+    }
+    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+    let slot = owners
+        .iter()
+        .position(|&o| o == gpu_id)
+        .or_else(|| owners.iter().position(|&o| o == 0))?;
+    owners[slot] = gpu_id;
+    Some(slot)
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
@@ -2102,6 +2131,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -2134,7 +2164,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
-        let inforom_slot = node.gpus.instance_of(gpu_id).map(|i| i as usize);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
@@ -2167,13 +2196,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.vbios_chip_sku = sku;
                 }
                 facts.gp100_inforom = None;
-                if let Some(slot) = inforom_slot.filter(|&i| i < GP100_INFOROM_SLOTS) {
-                    // SAFETY: activation runs under the RM API lock; each slot belongs to one
-                    // GPU instance and is only written here.
-                    let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
-                    if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
-                        facts.gp100_inforom = Some(&*ir);
+                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
+                // and is only written here.
+                match unsafe { gp100_inforom_slot(gpu_id) } {
+                    Some(slot) => {
+                        let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
+                        if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
+                            facts.gp100_inforom = Some(&*ir);
+                        }
+                        let objects = u32::from(ir.version_count)
+                            | u32::from(ir.img_valid) << 8
+                            | u32::from(ir.obd_valid) << 9
+                            | (slot as u32) << 16;
+                        nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_STEP, ir.step_code());
+                        nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_AREA, ir.area);
+                        nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_SIZE, ir.area_size);
+                        nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_OBJECTS, objects);
                     }
+                    None => nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_STEP, 1),
                 }
                 facts.gp100_pdi =
                     nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses(rd(0x2_1344), rd(0x2_1358));
