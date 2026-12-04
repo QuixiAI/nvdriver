@@ -2264,6 +2264,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     if level == 0 {
         return Err(-95);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        crate::devinit_bringup::gp104_post_for_runtime(lease)?;
+    }
 
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
