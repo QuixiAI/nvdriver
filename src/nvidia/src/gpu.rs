@@ -77,8 +77,6 @@ pub mod gp100_cold_devinit_pio;
 pub mod gp100_cold_post;
 pub mod gp100_perf_tables;
 pub mod gp100_rtos;
-#[cfg(test)]
-mod gp100_survey_tmp;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;

@@ -350,6 +350,7 @@ impl VoltageTables {
 
 #[cfg(test)]
 pub(super) mod tests {
+    extern crate std;
     use super::super::gp100_vbios_tables::fixture::{table, Image};
     use super::*;
 
@@ -442,28 +443,31 @@ pub(super) mod tests {
         };
         let cases: [(&dyn Fn(&mut Image), Error); 7] = [
             // GP107-style single-rail HAL.
-            (&|i| i.rom[rail_at(i) + 4] = 0, Error::Header(Table::VoltRail)),
+            (&|i| { let p = rail_at(i); i.rom[p + 4] = 0 }, Error::Header(Table::VoltRail)),
             // An alternate reliability limit equation.
-            (&|i| i.rom[rail_at(i) + 5 + 5] = 3, Error::Record(Table::VoltRail, 0)),
+            (&|i| { let p = rail_at(i); i.rom[p + 5 + 5] = 3 }, Error::Record(Table::VoltRail, 0)),
             // An operation-type-1 (LPWR) device.
             (
-                &|i| i.rom[device_at(i) + 4 + 24 + 11] = 1,
+                &|i| { let p = device_at(i); i.rom[p + 4 + 24 + 11] = 1 },
                 Error::Record(Table::VoltDevice, 1),
             ),
             // A PWM frequency whose period overflows the 12-bit counter.
             (
-                &|i| i.rom[device_at(i) + 4 + 24 + 4..][..3].copy_from_slice(&[0x10, 0x27, 0]),
+                &|i| {
+                    let p = device_at(i);
+                    i.rom[p + 4 + 24 + 4..][..3].copy_from_slice(&[0x10, 0x27, 0])
+                },
                 Error::Record(Table::VoltDevice, 1),
             ),
             // Both devices on LOGIC.
             (
-                &|i| i.rom[device_at(i) + 4 + 24 + 1] = 0,
+                &|i| { let p = device_at(i); i.rom[p + 4 + 24 + 1] = 0 },
                 Error::Reference(Table::VoltDevice, DOMAIN_LOGIC),
             ),
             // Device stride 20.
-            (&|i| i.rom[device_at(i) + 2] = 20, Error::Header(Table::VoltDevice)),
+            (&|i| { let p = device_at(i); i.rom[p + 2] = 20 }, Error::Header(Table::VoltDevice)),
             // Unknown device type 3.
-            (&|i| i.rom[device_at(i) + 4] = 3, Error::Record(Table::VoltDevice, 0)),
+            (&|i| { let p = device_at(i); i.rom[p + 4] = 3 }, Error::Record(Table::VoltDevice, 0)),
         ];
         for (edit, error) in cases {
             let mut image = Image::new();
