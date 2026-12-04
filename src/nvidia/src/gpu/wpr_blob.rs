@@ -717,6 +717,10 @@ pub struct Gp100Inputs {
     pub pmu_debug_word: u32,
     /// Register 0x10a108, the PMU configuration word.
     pub pmu_hwcfg: u32,
+    /// Mark GPCCS and FECS for lazy bootstrap (`GP100_LAZY_GRAPHICS`): the PMU RTOS then
+    /// bootstraps them on request instead of the HS ACR, as Nouveau does whenever an LS RTOS
+    /// owns the WPR (gm200_acr_wpr_build: `lazy_bootstrap = rtos && id != rtos`).
+    pub lazy_graphics: bool,
 }
 
 /// Scratch bytes `compose_gp100_into` needs for this container.
@@ -752,13 +756,23 @@ pub fn gp100_pmu_loader(record: &[u8], image_bytes: u32) -> Result<Loader, Error
     Ok(loader)
 }
 
-/// FECS, GPCCS and the PMU are not lazily bootstrapped: the HS ACR, which runs on the PMU, copies
-/// all three itself (Nouveau gm200_acr_wpr_build: `lazy_bootstrap = rtos && id != rtos`, with no
-/// RTOS command sent while the graphics falcons come up). Bootstrap owner 0 is the PMU.
+/// No client lazily bootstrapped, bootstrap owner 0 (the PMU). This is the stage-1 form
+/// (`gp100_pmu_rtos=1`, no RTOS command): the HS ACR boots the PMU RTOS, but card run 2 showed
+/// it does not load non-lazy FECS/GPCCS when the RTOS is in the WPR. Nouveau never builds that
+/// mix: with an LS RTOS every other falcon is lazy (gm200_acr_wpr_build:
+/// `lazy_bootstrap = rtos && id != rtos`), see `GP100_LAZY_GRAPHICS`.
 pub const GP100_POLICY: Policy = Policy {
     bootstrap_owner: BootstrapOwner::None,
     falcon_3a2: false,
     owner_513: false,
+};
+
+/// GPCCS and FECS when the PMU RTOS bootstraps them: owner 0 (the PMU), lazy bootstrap set.
+/// The 580 GP100 ACR leaves non-lazy graphics falcons alone when the WPR also holds the PMU
+/// RTOS (card run 2: FECS/GPCCS SCTL 0x3000 after the ACR, not light-secure).
+pub const GP100_LAZY_GRAPHICS: Policy = Policy {
+    falcon_3a2: true,
+    ..GP100_POLICY
 };
 
 /// The GP100 image with the three clients GPCCS, FECS and the PMU, all owned by the PMU and none
@@ -873,15 +887,20 @@ fn gp100_clients<'a>(
     composed: &mut Composed,
 ) -> Result<(), Error> {
     let pmu_image = record(pack, gp100::PMU_IMAGE)?;
+    let graphics = if inputs.lazy_graphics {
+        GP100_LAZY_GRAPHICS
+    } else {
+        GP100_POLICY
+    };
     let mut gpccs = Client {
-        entry: Entry::from_plan(gpccs, GP100_POLICY),
+        entry: Entry::from_plan(gpccs, graphics),
         image: Image::Assembled(gpccs),
         dma_context: 0,
         arguments: None,
         required: true,
     };
     let mut fecs = Client {
-        entry: Entry::from_plan(fecs, GP100_POLICY),
+        entry: Entry::from_plan(fecs, graphics),
         image: Image::Assembled(fecs),
         dma_context: 0,
         arguments: None,

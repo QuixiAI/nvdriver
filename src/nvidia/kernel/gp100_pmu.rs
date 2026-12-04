@@ -3,7 +3,10 @@
 //! and PMU images, none lazy; when it halts the PMU is left light-secure with its boot loader,
 //! and the host starts it as Nouveau gm20b_pmu_init does (no reset, argument block at the end
 //! of DMEM, CPU start), here with the 580 argument layout and a surface for framebuffer queues.
-//! The first message is read and classified; no command is ever sent. A watchdog compares the
+//! The first message is read and classified. With `gp100_pmu_rtos=1` no command is ever sent;
+//! with `=2` GPCCS and FECS are lazy in the WPR and, after the first message, the RTOS's ACR
+//! unit is asked to register the WPR region and to bootstrap FECS and GPCCS (the requests of the
+//! repo's GP107 580 PMU path, `gp107_pmu`), and nothing else. A watchdog compares the
 //! voltage PWM with a snapshot taken before the ACR and stops the PMU and restores the PWM on
 //! any change. Teardown stops the RTOS before the ACR unload.
 //!
@@ -17,7 +20,7 @@ use nv_rs_core::gpu::{
     gp100_rtos::{self, Framing, Pwm, Trip, PWM},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
-    pmu_fbq, pmu_level,
+    pmu_fbq, pmu_irq_service, pmu_level,
     registers::RegisterIo,
     wpr_blob::{self, Composed, Gp100Inputs},
 };
@@ -26,7 +29,7 @@ use super::super::{
     decode_firmware_record, gp100_file, nv_rs_bringup_note, nv_rs_os_busy_us,
     nv_rs_os_schedule_tick, nv_rs_rom_buffer_alloc, nv_rs_rom_buffer_free, start_falcon,
     validate_acr_dma, Aperture, ImageBuffer, LoadUcode, PreparedFirmware, ACR_CODE_BYTES, CODE_VA,
-    PAGE, PMU,
+    PAGE, PMU, read_snapshot, wait_register, write_image,
 };
 use super::{bind_pmu_instance, reset_pmu};
 use crate::{
@@ -36,6 +39,7 @@ use crate::{
 };
 
 unsafe extern "C" {
+    fn nv_rs_gp100_pmu_rtos() -> u32;
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
         domain: *mut u16,
@@ -117,6 +121,21 @@ pub(crate) mod note {
     pub const STOP: u32 = 0x4c47_037e;
     /// End: 1 PWM equals the snapshot after the ACR unload, 0 not (a restore follows).
     pub const END_PWM: u32 = 0x4c47_037f;
+    /// The `gp100_pmu_rtos` mode at preparation: 1 no command (GPCCS/FECS not lazy), 2 GPCCS/FECS
+    /// lazy and bootstrapped by the RTOS.
+    pub const MODE: u32 = 0x4c47_0380;
+    /// Mode 2, each request's outcome (`Rtos::bootstrap_graphics`): the firmware status (0 = OK),
+    /// or 0x1_0000 | status when the transport refused or failed. First the INIT taken by the
+    /// transport, then the WPR region request (region 1, offset 0), then the bootstrap of FECS,
+    /// then that of GPCCS (`BOOTSTRAP` twice).
+    pub const TRANSPORT_INIT: u32 = 0x4c47_0381;
+    pub const REGION: u32 = 0x4c47_0382;
+    pub const BOOTSTRAP: u32 = 0x4c47_0383;
+    /// Mode 2, after the bootstrap: FECS SCTL (0x409240), then GPCCS SCTL (0x41a240); NVIDIA's
+    /// driver runs them light-secure (0x7021).
+    pub const GRAPHICS_SCTL: u32 = 0x4c47_0384;
+    /// Mode 2, an event message seen during a request: unit << 8 | type.
+    pub const EVENT: u32 = 0x4c47_0385;
 }
 
 /// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
@@ -303,10 +322,13 @@ pub(crate) unsafe fn prepare(
         crate::firmware_pack::Error::Format(_) => step(2, -22),
     })?;
     let pack = loaded.pack().map_err(|_| step(2, -22))?;
+    let mode = unsafe { nv_rs_gp100_pmu_rtos() };
+    note(pci, note::MODE, mode);
     let inputs = Gp100Inputs {
         region_base: protected,
         pmu_debug_word: if debug_device { 0x10_0000 } else { 0 },
         pmu_hwcfg,
+        lazy_graphics: mode == 2,
     };
     let image = compose(&pack, &inputs).map_err(|(s, e)| step(s, e))?;
     note(pci, note::WPR_TOTAL, image.size as u32);
@@ -376,6 +398,8 @@ pub(crate) struct Rtos {
     /// The PMU CPU was started and has not been reset since.
     running: bool,
     phase: u32,
+    /// `gp100_pmu_rtos`: 2 bootstraps GPCCS/FECS through the RTOS (`bootstrap_graphics`).
+    mode: u32,
 }
 
 /// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
@@ -412,6 +436,7 @@ impl RtosStorage {
             (&raw mut (*rtos).snapshot).write(None);
             (&raw mut (*rtos).running).write(false);
             (&raw mut (*rtos).phase).write(1);
+            (&raw mut (*rtos).mode).write(nv_rs_gp100_pmu_rtos());
         }
         Ok(Self(storage))
     }
@@ -521,7 +546,7 @@ impl Rtos {
 
     /// Phases 4 to 10, right after the HS ACR halted with MAILBOX0 0 and WPR1 matched (phase 3):
     /// check the PMU is light-secure, keep or restore the instance binding, write the argument
-    /// block and BOOTVEC, start the CPU, watch the PWM every millisecond for two seconds while
+    /// block and BOOTVEC, start the CPU, watch the PWM (1 to 4 ms apart) for two seconds while
     /// waiting for the first message, then the no-op write proof again. No command is sent.
     #[inline(never)]
     pub(crate) fn start(&mut self, aperture: &mut Aperture<'_>, instance: u64) -> Result<(), i32> {
@@ -643,8 +668,11 @@ impl Rtos {
         Ok(())
     }
 
-    /// Two seconds from the CPU start: the PWM checked about every millisecond, the message queue
-    /// positions and the surface's first message slot polled until something arrives.
+    /// Two seconds from the CPU start: one PWM check per pass, each pass a 1 ms busy wait plus a
+    /// scheduler yield (`nv_rs_os_schedule_tick`), so the cadence follows the kernel tick: card run
+    /// 2 made 665 checks with a longest gap of 4.0 ms (HZ 250), inside the 10 ms requirement. The
+    /// message queue positions and the surface's first message slot are polled until something
+    /// arrives.
     #[inline(never)]
     fn watch(&mut self, aperture: &mut Aperture<'_>) -> Result<Framing, i32> {
         let pci = self.pci;
@@ -776,6 +804,78 @@ impl Rtos {
         }
     }
 
+    /// Mode 2, after phase 10 and before the host starts FECS/GPCCS: the FBQ transport takes the
+    /// INIT the watch left in the queue (its tail was not moved), then the RTOS's ACR unit gets
+    /// the region request (region 1, offset 0) and a bootstrap request with reset for FECS and
+    /// then GPCCS, exactly as `gp107_pmu` sends them to GP107's 580 PMU (Nouveau's model when an
+    /// LS RTOS owns the WPR: gf100_gr_init_ctxctl_ext -> nvkm_acr_bootstrap_falcons ->
+    /// gm20b_pmu_acr_bootstrap_falcon). The PWM is checked at every wait pass of every request
+    /// and after each one. No other command is sent. A failure fails stage 10 (rollback stops the
+    /// RTOS as usual).
+    #[inline(never)]
+    pub(crate) fn bootstrap_graphics(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        if self.mode != 2 {
+            return Ok(());
+        }
+        let Some(snapshot) = self.snapshot else {
+            return Err(self.fail(11, -5));
+        };
+        let pci = self.pci;
+        let mut transport = pmu_fbq::Transport::for_gp107();
+        let mut io = FbqIo {
+            aperture,
+            surface: self.surface,
+            pci,
+            snapshot,
+            cap: self.cap,
+            tripped: None,
+            clock: LinuxClock,
+        };
+        let result = Self::requests(&mut io, &mut transport);
+        transport.shut_down();
+        let tripped = io.tripped;
+        let guard = &mut *io.aperture.guard;
+        if let Some((trip, now)) = tripped {
+            return Err(self.trip(guard, 11, trip, now));
+        }
+        for register in [0x40_9240, 0x41_a240] {
+            note(pci, note::GRAPHICS_SCTL, guard.read(register).unwrap_or(u32::MAX));
+        }
+        if let Err(error) = result {
+            return Err(self.fail(11, error));
+        }
+        self.check(guard, 11)
+    }
+
+    fn requests(io: &mut FbqIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), i32> {
+        let pci = io.pci;
+        let outcome = |result: Result<NvStatus, NvStatus>| match result {
+            Ok(status) => (status.0, status),
+            Err(status) => (0x1_0000 | status.0, IO_ERROR),
+        };
+        let accept = |status: NvStatus| match status {
+            NvStatus::OK => Ok(()),
+            pmu_fbq::TIMEOUT => Err(-110),
+            _ => Err(-5),
+        };
+        let (value, status) = outcome(transport.receive_init(io));
+        note(pci, note::TRANSPORT_INIT, value);
+        accept(status)?;
+        io.check()?;
+        let (value, status) = outcome(transport.register_region(io, (1, 0)));
+        note(pci, note::REGION, value);
+        accept(status)?;
+        io.check()?;
+        for falcon in [pmu_fbq::FALCON_FECS, pmu_fbq::FALCON_GPCCS] {
+            let mut request = pmu_fbq::bootstrap_request(falcon, true);
+            let (value, status) = outcome(transport.execute(io, &mut request));
+            note(pci, note::BOOTSTRAP, value);
+            accept(status)?;
+            io.check()?;
+        }
+        Ok(())
+    }
+
     /// Phase 11: the graphics falcons and the context self-test passed with the RTOS running.
     pub(crate) fn graphics_up(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         self.check(guard, 11)?;
@@ -817,5 +917,163 @@ impl Rtos {
             self.restore_pwm(guard);
         }
         self.snapshot = None;
+    }
+}
+
+/// The FBQ transport's provider for mode 2: registers through the lease, the RTOS surface
+/// through PRAMIN, and the PWM watchdog in every wait pass (a trip is kept and the request
+/// abandoned; `Rtos::bootstrap_graphics` then stops the PMU and restores the PWM).
+struct FbqIo<'a, 'b> {
+    aperture: &'a mut Aperture<'b>,
+    surface: u64,
+    pci: *mut c_void,
+    snapshot: Pwm,
+    cap: u32,
+    tripped: Option<(Trip, Pwm)>,
+    clock: LinuxClock,
+}
+
+const IO_ERROR: NvStatus = NvStatus(0xffff);
+const REQUEST_NS: u64 = 2_000_000_000;
+const BUS_FLUSH: u32 = 0x7_0000;
+
+impl FbqIo<'_, '_> {
+    /// One watchdog check; a trip is kept for the caller and ends the request.
+    fn check(&mut self) -> Result<(), i32> {
+        if self.tripped.is_some() {
+            return Err(-5);
+        }
+        let now = read_pwm(self.aperture.guard)?;
+        match self.snapshot.check(&now, self.cap) {
+            Ok(()) => Ok(()),
+            Err(trip) => {
+                self.tripped = Some((trip, now));
+                Err(-5)
+            }
+        }
+    }
+
+    fn in_surface(offset: u32, bytes: usize) -> bool {
+        offset % 4 == 0
+            && bytes % 4 == 0
+            && u64::from(offset) + bytes as u64 <= u64::from(SURFACE_BYTES)
+    }
+}
+
+impl pmu_fbq::Io for FbqIo<'_, '_> {
+    type Timeout = u64;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.aperture.guard.read(offset).map_err(|_| IO_ERROR)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.aperture.guard.write(offset, value).map_err(|_| IO_ERROR)
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        if !Self::in_surface(offset, out.len()) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        read_snapshot(self.aperture, self.surface + u64::from(offset), out).map_err(|_| IO_ERROR)
+    }
+
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        if !Self::in_surface(offset, bytes.len()) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        write_image(self.aperture, self.surface + u64::from(offset), bytes).map_err(|_| IO_ERROR)
+    }
+
+    /// Header, request and zeros written in place (no 0x800-byte element on the stack).
+    fn surface_write_command(
+        &mut self,
+        offset: u32,
+        header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
+        request: &[u8],
+    ) -> Result<(), NvStatus> {
+        let length = header.len() + request.len();
+        if length > pmu_fbq::COMMAND_ELEMENT as usize
+            || request.len() % 4 != 0
+            || !Self::in_surface(offset, pmu_fbq::COMMAND_ELEMENT as usize)
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.surface_write(offset, header)?;
+        self.surface_write(offset + header.len() as u32, request)?;
+        for remaining in (length as u32..pmu_fbq::COMMAND_ELEMENT).step_by(4) {
+            let address = self.surface + u64::from(offset + remaining);
+            self.aperture.write(address, 0).map_err(|_| IO_ERROR)?;
+        }
+        Ok(())
+    }
+
+    /// As `gp107_pmu`'s flush: drain the PRAMIN writes, then the GPU bus flush.
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.aperture.read(self.surface).map_err(|_| IO_ERROR)?;
+        self.write32(BUS_FLUSH, 1)?;
+        wait_register(self.aperture.guard, BUS_FLUSH, |value| value & 3 == 0).map_err(|error| {
+            if error == -110 {
+                pmu_fbq::TIMEOUT
+            } else {
+                IO_ERROR
+            }
+        })
+    }
+
+    fn timeout_start(&mut self) -> Result<u64, NvStatus> {
+        Ok(self.clock.monotonic_ns())
+    }
+
+    /// Every wait pass: the PWM watchdog first, then the deadline.
+    fn timeout_check(&mut self, started: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
+        if self.check().is_err() {
+            return Err(IO_ERROR);
+        }
+        unsafe { nv_rs_os_schedule_tick() };
+        Ok(if self.clock.monotonic_ns().wrapping_sub(*started) >= REQUEST_NS {
+            pmu_fbq::TIMEOUT
+        } else {
+            NvStatus::OK
+        })
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        Ok(self.read32(pmu_irq_service::IRQSTAT)?
+            & (pmu_irq_service::BIT_MESSAGE
+                | pmu_irq_service::BIT_HALT
+                | pmu_irq_service::BIT_EXTERNAL_ERROR)
+            != 0)
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn event_time(&mut self) -> Result<u32, NvStatus> {
+        Ok(self.clock.monotonic_ns() as u32)
+    }
+
+    /// Events are noted and not acted on (the RTOS has no other client here).
+    fn event(
+        &mut self,
+        _handler: Option<&'static nv_rs_core::gpu::pmu_events::Handler>,
+        message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
+    ) -> Result<NvStatus, NvStatus> {
+        note(
+            self.pci,
+            note::EVENT,
+            u32::from(message[5]) << 8 | u32::from(message[6]),
+        );
+        Ok(NvStatus::OK)
     }
 }

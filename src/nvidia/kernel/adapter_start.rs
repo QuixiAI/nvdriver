@@ -36,7 +36,7 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_gp100_cold_post() -> bool;
-    fn nv_rs_gp100_pmu_rtos() -> bool;
+    fn nv_rs_gp100_pmu_rtos() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -2598,11 +2598,12 @@ fn try_gp100_signed_runtime(
         // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
         // own debug fuse (Nouveau gm200_pmu_flcn .debug = 0xc08, gm200_flcn_fw_signature).
         let debug = gp107_firmware::gm200_pmu_debug_fuse(&mut guard)?;
-        // Opt-in PMU RTOS (gp100_pmu_rtos, default off): the PMU configuration word sizes DMEM.
-        let rtos_hwcfg = if unsafe { nv_rs_gp100_pmu_rtos() } {
-            Some(guard.read(0x10_a108)?)
-        } else {
-            None
+        // Opt-in PMU RTOS (gp100_pmu_rtos 1 or 2, default 0): the PMU configuration word sizes
+        // DMEM. Any other value refuses the start rather than guessing a mode.
+        let rtos_hwcfg = match unsafe { nv_rs_gp100_pmu_rtos() } {
+            0 => None,
+            1 | 2 => Some(guard.read(0x10_a108)?),
+            _ => return Err(-22),
         };
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,

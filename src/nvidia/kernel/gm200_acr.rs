@@ -334,6 +334,10 @@ pub(super) fn start_graphics(
         rtos.start(aperture, load.instance).map_err(failed(pci, 9))?;
     }
     step(pci, 10);
+    if let Some(rtos) = rtos.as_deref_mut() {
+        // gp100_pmu_rtos=2 only: the RTOS bootstraps the lazy GPCCS/FECS before they start.
+        rtos.bootstrap_graphics(aperture).map_err(failed(pci, 10))?;
+    }
     let main_bytes = start_falcons(aperture.guard).map_err(failed(pci, 10))?;
     let channel = state.channel.as_ref().ok_or(-5)?;
     verify_context_transfer(aperture, channel, main_bytes, graphics)?;
