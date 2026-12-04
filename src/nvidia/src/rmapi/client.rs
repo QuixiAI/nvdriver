@@ -150,6 +150,8 @@ pub struct VersionStore {
     override_buf: [AtomicU8; 64],
     override_len: AtomicUsize,
     auto_mode: AtomicBool,
+    /// An auto-mode `0xd2` negotiation has set the reported version at least once.
+    auto_negotiated: AtomicBool,
     strict_check: AtomicBool,
 }
 
@@ -169,6 +171,7 @@ impl VersionStore {
             override_buf: [const { AtomicU8::new(0) }; 64],
             override_len: AtomicUsize::new(0),
             auto_mode: AtomicBool::new(false),
+            auto_negotiated: AtomicBool::new(false),
             strict_check: AtomicBool::new(false),
         }
     }
@@ -264,10 +267,12 @@ impl VersionStore {
     /// dropped those GPUs, so the only userspace that can drive one is R580. Reports
     /// [`PRE_GSP_AUTO_DRIVER_VERSION`] instead of the `gsp_abi`-derived default, but only
     /// while nothing has been negotiated (the reported version still equals the configured
-    /// one). The configured version is left alone because it also selects GSP-RM firmware.
+    /// one and no auto-mode negotiation has run). The configured version is left alone because it also selects GSP-RM firmware.
     /// Returns whether the reported version changed.
     pub fn prefer_pre_gsp_auto_default(&self) -> bool {
-        if !self.is_auto_mode() {
+        // A negotiation that happened to pick the configured version is indistinguishable
+        // from the default by value, so it is tracked separately.
+        if !self.is_auto_mode() || self.auto_negotiated.load(Ordering::Acquire) {
             return false;
         }
         let mut cur = [0u8; 64];
@@ -415,6 +420,7 @@ impl VersionStore {
                 }
                 if self.is_auto_mode() {
                     self.set_override(neg_slice);
+                    self.auto_negotiated.store(true, Ordering::Release);
                 }
                 if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
                     return -22;
@@ -2003,6 +2009,17 @@ pub(crate) mod tests {
         assert_eq!(read(&store), b"580.178.04");
         assert_eq!(configured(&store), b"620.73.04");
         assert!(!store.prefer_pre_gsp_auto_default());
+        // auto, a client negotiated exactly the configured version: left alone.
+        {
+            let store = VersionStore::new();
+            store.set_auto_mode(true);
+            store.set_configured(b"620.73.04");
+            store.set_override(b"620.73.04");
+            let mut buf = make_version_ioctl(0, b"620.73.04");
+            assert_eq!(store.perform_version_check(&mut buf, None, |_| true), 0);
+            assert!(!store.prefer_pre_gsp_auto_default());
+            assert_eq!(read(&store), b"620.73.04");
+        }
         // auto, a client already negotiated something else: left alone.
         let store = VersionStore::new();
         store.set_auto_mode(true);
