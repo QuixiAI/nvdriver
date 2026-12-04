@@ -121,7 +121,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
-    dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");
+    dev_info(&pdev->dev,
+             nv_rs_runtime_engines()
+                 ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
+                 : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);

@@ -7,6 +7,7 @@
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 #include <linux/wait.h>
 #include <linux/mutex.h>
 #include <linux/interrupt.h>
@@ -566,6 +567,17 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 #define NV_RS_MAX_RUNTIME_OWNERS 32
 static DEFINE_MUTEX(runtime_owner_lock);
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
+static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS];
+
+bool nv_rs_is_runtime_kthread(void)
+{
+    int i;
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        if (READ_ONCE(nv_rs_runtime_tasks[i]) == current)
+            return true;
+    }
+    return false;
+}
 
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
 {
@@ -614,11 +626,11 @@ static int runtime_kthread_fn(void *data)
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
             nv_rs_runtime_owners[i] = NULL;
+            WRITE_ONCE(nv_rs_runtime_tasks[i], NULL);
             break;
         }
     }
     mutex_unlock(&runtime_owner_lock);
-    WRITE_ONCE(owner->runtime_task, NULL);
     complete(&owner->runtime_stopped);
     return 0;
 }
@@ -825,12 +837,18 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return err;
     }
+    get_task_struct(task);
+    mutex_lock(&runtime_owner_lock);
+    WRITE_ONCE(nv_rs_runtime_tasks[slot], task);
+    mutex_unlock(&runtime_owner_lock);
     WRITE_ONCE(owner->runtime_task, task);
     wake_up_process(task);
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
+        kthread_stop(task);
+        WRITE_ONCE(owner->runtime_task, NULL);
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
@@ -857,6 +875,7 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         return;
     mutex_lock(&owner->runtime_lock);
     if (READ_ONCE(owner->runtime_started)) {
+        struct task_struct *task = READ_ONCE(owner->runtime_task);
         bool stopped;
 
         /* Mark teardown in progress and drop runtime_started before waking the
@@ -869,9 +888,18 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         complete(&owner->runtime_stop);
         stopped = wait_for_completion_timeout(&owner->runtime_stopped,
                                               msecs_to_jiffies(10000)) != 0;
-        if (!stopped) {
+        if (stopped) {
+            if (task) {
+                kthread_stop(task);
+                WRITE_ONCE(owner->runtime_task, NULL);
+            }
+        } else {
             dev_warn(nv_rs_pci_device(owner->pci),
                      "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
+            if (task) {
+                put_task_struct(task);
+                WRITE_ONCE(owner->runtime_task, NULL);
+            }
         }
         owner->runtime_parked = false;
         /* Only lift the admission veto once the worker has actually retired. */

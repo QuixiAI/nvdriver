@@ -3353,12 +3353,32 @@ static struct miscdevice nv_rs_modeset_compat_misc = {
 
 static bool nv_rs_modeset_compat_registered;
 
+struct nv_rs_modeset_rm_ops_layout {
+	unsigned long version_string;
+	u8 system_info[8];
+	unsigned long alloc_stack;
+	unsigned long free_stack;
+	unsigned long enumerate_gpus;
+	unsigned long open_gpu;
+	unsigned long close_gpu;
+	unsigned long op;
+	unsigned long set_callbacks;
+};
+
+static const char nv_rs_modeset_version[] = "580.178.04";
+static struct nv_rs_modeset_rm_ops_layout nv_rs_rm_ops;
+
 static int __init nv_rs_modeset_init(void)
 {
 	int ret;
+	u32 ops_st;
 
-	/* Verify linkage with nvidia_rs.ko & register hotplug/PM callbacks. */
-	(void)nv_rs_modeset_get_rm_ops;
+	/* Verify RM ops handshake with nvidia_rs.ko & register hotplug/PM callbacks (#466). */
+	memset(&nv_rs_rm_ops, 0, sizeof(nv_rs_rm_ops));
+	nv_rs_rm_ops.version_string = (unsigned long)nv_rs_modeset_version;
+	ops_st = nv_rs_modeset_get_rm_ops(&nv_rs_rm_ops);
+	if (ops_st != 0)
+		pr_warn("nvidia_rs_modeset: nv_rs_modeset_get_rm_ops returned 0x%x\n", ops_st);
 	nv_rs_kms_wq = alloc_workqueue("nv_rs_kms_wq", WQ_HIGHPRI | WQ_UNBOUND, 0);
 	if (!nv_rs_kms_wq)
 		return -ENOMEM;

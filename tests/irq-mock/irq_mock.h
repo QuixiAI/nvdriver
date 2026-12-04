@@ -40,6 +40,7 @@ struct handler {irqreturn_t(*top)(int,void*);irqreturn_t(*thread)(int,void*);voi
 static struct handler handlers[32];
 static bool try_module_get(void*m){(void)m;if(!module_available)return false;module_refs++;return true;}
 static void module_put(void*m){(void)m;module_refs--;assert(module_refs>=0);}
+static bool nv_rs_is_runtime_kthread(void){return false;}
 static void*kzalloc(size_t n,int f){(void)f;return calloc(1,n);}
 static void kfree(void*p){free(p);}
 static unsigned int rejected_modes, attempt_count;
