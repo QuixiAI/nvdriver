@@ -2467,6 +2467,135 @@ fn try_gp107_signed_runtime(
     result.map(|()| true)
 }
 
+/// Restores any pending GP100 HBM2 baseline, then applies the opt-in clock (`p100_hbm_ndiv`,
+/// default stock) and records its baseline in `KernelGpu`. Shared by the legacy GP100 path and the
+/// GP100 signed runtime, which both call it before the ACR/FECS bring-up.
+#[inline(never)]
+fn tune_gp100_hbm(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    if let Some(pending) = lease.gp100_hbm_baseline() {
+        if restore_gp100_hbm_baseline(pci, guard, pending) {
+            lease.clear_gp100_hbm_baseline();
+        } else {
+            return Err(-5);
+        }
+    }
+    if !lease.reserve_gp100_hbm_slot() {
+        // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
+    } else {
+        match apply_opt_in_gp100_hbm(pci, guard) {
+            Gp100HbmTuneOutcome::Unchanged => {
+                lease.release_unused_gp100_hbm_slot();
+            }
+            Gp100HbmTuneOutcome::Tuned { baseline } => {
+                lease.record_gp100_hbm_baseline(baseline);
+            }
+            Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
+                lease.record_gp100_hbm_baseline(baseline);
+                if restore_gp100_hbm_baseline(pci, guard, baseline) {
+                    lease.clear_gp100_hbm_baseline();
+                }
+                return Err(-5);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Teardown counterpart of `tune_gp100_hbm` for the GP100 signed runtime: restore the recorded
+/// baseline, as the legacy path does after its runtime parks.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gp100_hbm_after_runtime(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> Result<(), i32> {
+    let Some(base) = lease.gp100_hbm_baseline() else {
+        return Ok(());
+    };
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(err) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+            return Err(err);
+        }
+    };
+    if restore_gp100_hbm_baseline(pci, &mut guard, base) {
+        lease.clear_gp100_hbm_baseline();
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+/// GP100 (Tesla P100): the signed runtime with the gm200-style ACR on the PMU and the GP100 GR
+/// tables. No PMU clock or boost path exists for this chip; the opt-in HBM2 clock (#207) is applied
+/// before the bring-up and restored after teardown, as on the legacy GP100 path. Missing
+/// nvidia/gp100 firmware (-2) falls back to the legacy path.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp100_signed_runtime(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware;
+    unsafe extern "C" {
+        fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
+    }
+    let pci = lease.pci_token();
+    if !unsafe { nv_rs_runtime_is_current(pci) } {
+        return Ok(false);
+    }
+    let (fb_bytes, debug) = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
+        // own debug fuse (Nouveau gm200_pmu_flcn .debug = 0xc08, gm200_flcn_fw_signature).
+        let debug = gp107_firmware::gm200_pmu_debug_fuse(&mut guard)?;
+        (
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
+            debug,
+        )
+    };
+    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    if fb_bytes <= 512 << 20 {
+        const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP107_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
+        };
+        return Err(-19);
+    }
+    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    if shadow <= runtime_floor {
+        return Ok(false);
+    }
+    let graphics = match unsafe { crate::gp100_gr::NonContextInit::request(pci, true) } {
+        Ok(graphics) => graphics,
+        Err(-2) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let graphics = gp107_firmware::PascalGraphics::Gp100(&graphics);
+    let firmware = match unsafe { gp107_firmware::prepare_gm200(pci, shadow, debug) } {
+        Ok(firmware) => firmware,
+        Err(-2) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    note_gp107_firmware(pci, &firmware)?;
+    {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        tune_gp100_hbm(lease, pci, &mut guard)?;
+    }
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, None)
+    });
+    note_gp107_retirement(pci);
+    let restored = restore_gp100_hbm_after_runtime(lease, pci);
+    result.and(restored).map(|()| true)
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2489,8 +2618,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         return Err(-95);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
         && try_gp107_signed_runtime(lease, profile)?
+    {
+        return Ok(());
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+        && try_gp100_signed_runtime(lease, profile)?
     {
         return Ok(());
     }
@@ -2535,32 +2672,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-        if let Some(pending) = lease.gp100_hbm_baseline() {
-            if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
-                lease.clear_gp100_hbm_baseline();
-            } else {
-                return Err(-5);
-            }
-        }
-        if !lease.reserve_gp100_hbm_slot() {
-            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
-        } else {
-            match apply_opt_in_gp100_hbm(pci, &mut guard) {
-                Gp100HbmTuneOutcome::Unchanged => {
-                    lease.release_unused_gp100_hbm_slot();
-                }
-                Gp100HbmTuneOutcome::Tuned { baseline } => {
-                    lease.record_gp100_hbm_baseline(baseline);
-                }
-                Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
-                    lease.record_gp100_hbm_baseline(baseline);
-                    if restore_gp100_hbm_baseline(pci, &mut guard, baseline) {
-                        lease.clear_gp100_hbm_baseline();
-                    }
-                    return Err(-5);
-                }
-            }
-        }
+        tune_gp100_hbm(lease, pci, &mut guard)?;
     }
     // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
     // Any pending baseline from an earlier failed restore or failed rollback lives in
@@ -3002,24 +3114,24 @@ fn apply_opt_in_gddr5x_timings(
     guard: &mut LockedGpuRegisters,
 ) -> Gddr5xApplyOutcome {
     use nv_rs_core::gpu::gddr5x_timings::{
-        Gddr5xTimingError, Gddr5xTimingProfile, apply_profile, effective_profile_for_bdf,
+        apply_profile, effective_profile_for_bdf, Gddr5xTimingError, Gddr5xTimingProfile,
     };
     let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
-    let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
-        .min(256);
+    let map_len =
+        unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target = if map_len > 0
-        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
-    {
-        let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
-        effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
-    } else {
-        Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
-    };
+    let target =
+        if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+            let map_slice =
+                unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+            effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
+        } else {
+            Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
+        };
     if target == Gddr5xTimingProfile::Stock {
         return Gddr5xApplyOutcome::Unchanged;
     }

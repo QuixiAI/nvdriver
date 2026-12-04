@@ -1250,7 +1250,10 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
-    owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137;
+    /* The signed Pascal runtime (firmware reservation, quarantine, stop on remove)
+     * runs on GP107 and, with the gm200 ACR on the PMU, on GP100. */
+    owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137 ||
+                   ((info->boot0 >> 20) & 0x1ff) == 0x130;
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->diagnostic_open_lock);
