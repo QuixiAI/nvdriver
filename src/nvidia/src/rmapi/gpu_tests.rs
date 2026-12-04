@@ -8563,3 +8563,25 @@ fn gp100_bus_info_reports_the_live_link_other_chips_unchanged() {
     let (rc, _) = bus_info_v2_query(&mut v100, &indices);
     assert_eq!(rc, status::INVALID_ARGUMENT.0);
 }
+
+#[test]
+fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(p100.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(v100.control(cmd, &mut params), status::OK.0, "{cmd:#x}");
+    }
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(p100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3, "GPU_AVG and GPU_MAX only");
+    assert_eq!(params[0x027], 0xff, "no memory primary channel");
+    assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
+    assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x1000_0003);
+    assert_eq!(params[0x027], 0x1c);
+}

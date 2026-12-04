@@ -111,6 +111,15 @@ fn check(card: &str, rom: &[u8]) -> (u8, u8) {
         (8, 7)
     );
     assert_eq!(tables.thermal.gpu_devices(), 1, "{card}");
+    // Thermal channel header: GPU average channel 0, GPU max channel 1, and no board, memory
+    // or power-supply channel (0xff). The board has no memory temperature sensor in its VBIOS,
+    // which is why the GP100 thermal channel answer lists no memory channel.
+    assert_eq!(
+        tables.thermal.channel_header,
+        [0, 1, 0xff, 0xff, 0xff],
+        "{card}"
+    );
+    assert_eq!(tables.thermal.enabled_channels(), 2, "{card}");
 
     println!(
         "{card}: domains M{} S{} F{} hal {} | programs {} (gpc source {:?}) | flls {} ({} on 0) \
