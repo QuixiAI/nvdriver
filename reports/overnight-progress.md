@@ -169,6 +169,10 @@ Done today:
 - Final backup `/v/backups/voyager-stack-20261204-0515`: 26 files,
   1,668,358,584 bytes, **0 mismatches**; manifest `70654b6d`; module
   inside. Final gate at the same HEAD: 1334/0, module `c9c4b584`.
+- The report commit `7e1be70d` (the line pointing at the 0515 snapshot)
+  is a post-backup note: the snapshot's manifest is `70654b6d`. Code and
+  analysis are complete in the snapshot; the one-line report update is
+  in the live repo and will ride the next snapshot.
 - Final report `reports/overnight-20261203.md` updated.
 
 ## Remaining
