@@ -7950,10 +7950,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 20 {
                     return NvStatus(0x3a);
                 }
-                // GP100 has no vpstate table (see PERF_VPSTATES_GET_INFO).
-                if gpu.is_gp100() {
-                    return status::NOT_SUPPORTED;
-                }
                 let count = get(params, 16) as usize;
                 if count > 32 || 20 + count * 16 > params.len() {
                     return status::INVALID_ARGUMENT;
@@ -7988,7 +7984,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     1 | 3 => boost_gpc_khz,
                     _ => base_gpc_khz,
                 };
-                let mclk_khz = if gpu.live_mclk_khz >= 400_000 {
+                // GP100: libcuda's init needs this control to succeed (card 0a, 2026-12-04: with
+                // NOT_SUPPORTED cuInit fails with "initialization error"). It answers the P100
+                // PCIe rated clocks, base 1189.5 MHz and boost 1328 MHz from
+                // `arch_clock_defaults`; those are what NVIDIA's driver shows on the card as
+                // Default Applications and Max Clocks. They are rated values, not measured ones.
+                // The memory clock is the live HBM2 PLL reading only (0 before the first read),
+                // never the 715.5 MHz default.
+                let mclk_khz = if gpu.is_gp100() || gpu.live_mclk_khz >= 400_000 {
                     gpu.live_mclk_khz
                 } else {
                     default_mclk_khz
