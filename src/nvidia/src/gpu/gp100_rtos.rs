@@ -318,6 +318,146 @@ pub fn instance_tables(
     Ok(())
 }
 
+// Stage 2 (gp100_pmu_rtos=3) layout probe: copy-out list and surface scan bookkeeping.
+
+/// Mode 3 copy-outs: (unit, class, scratch bytes), in the order of the stage 2 plan. Units and
+/// scratch sizes are the ones the repo's GP107 580 PMU path uses for the same classes
+/// (`kernel/gp107_pmu.rs`: VOLT 0x0e, CLK 0x0d, PERF 0x13, THERM 0x14).
+pub const COPY_OUTS: [(u8, u8, usize); 13] = [
+    (0x0e, 0x13, 0x40),
+    (0x0e, 0x12, 0x50),
+    (0x0e, 0x14, 0x20),
+    (0x0d, 1, 0x190),
+    (0x0d, 2, 0xb0),
+    (0x0d, 3, 0x40),
+    (0x0d, 4, 0x40),
+    (0x0d, 5, 0x110),
+    (0x0d, 6, 0xe0),
+    (0x13, 0x19, 0x1e0),
+    (0x13, 0x1a, 0x110),
+    (0x14, 0x22, 0x20),
+    (0x14, 0x23, 0x30),
+];
+/// One query of the stage 2 plan: an index into `COPY_OUTS`, or a VOLT rail voltage read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    CopyOut(u8),
+    Rail(u8),
+}
+
+/// Queries one plan can hold: the 13 copy-outs and the two rails.
+pub const PLAN_MAX: usize = COPY_OUTS.len() + 2;
+
+/// The plan of the `gp100_pmu_query` module parameter (mode 3):
+/// - 0 (default): the 13 copy-outs in `COPY_OUTS` order, then rail 0, then rail 1;
+/// - 1..=13: copy-out n alone (1 = VOLT 0x13 ... 13 = THERM 0x23);
+/// - 14: rail 0 alone; 15: rail 1 alone;
+/// - 16: stage 2's first order: rail 0, rail 1, then the 13 copy-outs.
+///
+/// Returns the number of queries, or `None` for any other value (no query is sent).
+pub fn query_plan(select: u32, plan: &mut [Query; PLAN_MAX]) -> Option<usize> {
+    let copy_outs = COPY_OUTS.len() as u32;
+    let mut length = 0;
+    let mut push = |query| {
+        plan[length] = query;
+        length += 1;
+    };
+    match select {
+        0 => {
+            (0..copy_outs as u8).for_each(|index| push(Query::CopyOut(index)));
+            push(Query::Rail(0));
+            push(Query::Rail(1));
+        }
+        n if n <= copy_outs => push(Query::CopyOut((n - 1) as u8)),
+        14 => push(Query::Rail(0)),
+        15 => push(Query::Rail(1)),
+        16 => {
+            push(Query::Rail(0));
+            push(Query::Rail(1));
+            (0..copy_outs as u8).for_each(|index| push(Query::CopyOut(index)));
+        }
+        _ => return None,
+    }
+    Some(length)
+}
+
+/// What the registers say after a request got no usable reply (`note::VERDICT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Running, the command was taken (queue tail reached the head), nothing left in the
+    /// message queue: the request was consumed and no reply was posted.
+    Ignored = 1,
+    /// Running, but the command queue tail did not move: the request was never read.
+    NotRead = 2,
+    /// Running, command taken, a message still in the message queue: a reply or event the
+    /// transport left there (rejected, or posted after the deadline).
+    MessageLeft = 3,
+    /// The falcon halted (CPUCTL halted bit or the halt interrupt).
+    Halted = 4,
+}
+
+/// `cpuctl` and `irqstat` of the PMU, the low-priority command queue's head and tail, and the
+/// message queue's head and tail, all read after the request.
+pub fn verdict(cpuctl: u32, irqstat: u32, command: (u32, u32), message: (u32, u32)) -> Verdict {
+    if cpuctl & 0x10 != 0 || irqstat & 0x10 != 0 {
+        Verdict::Halted
+    } else if command.0 != command.1 {
+        Verdict::NotRead
+    } else if message.0 != message.1 {
+        Verdict::MessageLeft
+    } else {
+        Verdict::Ignored
+    }
+}
+
+pub const PATTERN: u32 = 0xa5a5_a5a5;
+/// The queues (HPQ from 0x200, LPQ, MSGQ) and the INIT area up to 0x10644, never touched.
+pub const QUEUES_END: u32 = 0x1_0644;
+
+/// Word ranges found by a scan: the first 8 kept, all counted.
+#[derive(Default, Debug)]
+pub struct Ranges {
+    pub list: [(u32, u32); 8],
+    pub count: u32,
+    pub bytes: u32,
+    /// End of the most recent range (kept or not).
+    end: u32,
+}
+
+impl Ranges {
+    /// Adds the word at `offset`; scans add in increasing order.
+    pub fn add(&mut self, offset: u32) {
+        self.bytes += 4;
+        if self.count > 0 && self.end == offset {
+            self.end += 4;
+            if let Some(last) = self.list.get_mut(self.count as usize - 1) {
+                last.1 += 4;
+            }
+            return;
+        }
+        if let Some(slot) = self.list.get_mut(self.count as usize) {
+            *slot = (offset, 4);
+        }
+        self.count += 1;
+        self.end = offset + 4;
+    }
+
+    pub fn stored(&self) -> &[(u32, u32)] {
+        &self.list[..(self.count as usize).min(self.list.len())]
+    }
+}
+
+/// The end of the skipped range `offset` lies in, if any.
+pub fn skipped(offset: u32, skip: &Ranges) -> Option<u32> {
+    if (super::pmu_fbq::HPQ_OFFSET..QUEUES_END).contains(&offset) {
+        return Some(QUEUES_END);
+    }
+    skip.stored()
+        .iter()
+        .find(|(start, bytes)| (*start..start + bytes).contains(&offset))
+        .map(|(start, bytes)| start + bytes)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -491,5 +631,91 @@ mod tests {
             &mut overlap
         )
         .is_err());
+    }
+
+    #[test]
+    fn ranges_merge_contiguous_words_and_count_past_the_list() {
+        let mut ranges = Ranges::default();
+        for offset in [0x100, 0x104, 0x108, 0x200, 0x300, 0x304] {
+            ranges.add(offset);
+        }
+        assert_eq!(ranges.count, 3);
+        assert_eq!(ranges.bytes, 24);
+        assert_eq!(ranges.stored(), &[(0x100, 12), (0x200, 4), (0x300, 8)]);
+        let mut many = Ranges::default();
+        for index in 0..12u32 {
+            many.add(index * 0x10);
+            many.add(index * 0x10 + 4);
+        }
+        // Twelve two-word ranges: eight kept, all counted, contiguous words never miscounted.
+        assert_eq!(many.count, 12);
+        assert_eq!(many.bytes, 96);
+        assert_eq!(many.stored().len(), 8);
+        assert_eq!(many.stored()[7], (0x70, 8));
+    }
+
+    #[test]
+    fn scans_skip_the_queues_init_area_and_given_ranges() {
+        let mut skip = Ranges::default();
+        skip.add(0x2_0000);
+        skip.add(0x2_0004);
+        assert_eq!(skipped(0x1fc, &skip), None);
+        assert_eq!(skipped(0x200, &skip), Some(QUEUES_END));
+        assert_eq!(skipped(0x1_0640, &skip), Some(QUEUES_END));
+        assert_eq!(skipped(0x1_0644, &skip), None);
+        assert_eq!(skipped(0x2_0004, &skip), Some(0x2_0008));
+        assert_eq!(skipped(0x2_0008, &skip), None);
+    }
+
+    #[test]
+    fn copy_outs_cover_the_stage_two_classes_with_room_in_command_memory() {
+        let classes: std::vec::Vec<(u8, u8)> = COPY_OUTS
+            .iter()
+            .map(|&(unit, class, _)| (unit, class))
+            .collect();
+        assert_eq!(classes.len(), 13);
+        assert_eq!(&classes[..3], &[(0x0e, 0x13), (0x0e, 0x12), (0x0e, 0x14)]);
+        assert!(classes[3..9]
+            .iter()
+            .zip(1..=6)
+            .all(|(&(u, c), n)| u == 0x0d && c == n));
+        assert_eq!(
+            &classes[9..],
+            &[(0x13, 0x19), (0x13, 0x1a), (0x14, 0x22), (0x14, 0x23)]
+        );
+        // Request (0x14) plus scratch must fit a command element's heap (0x800, INIT 0x800).
+        assert!(COPY_OUTS
+            .iter()
+            .all(|&(_, _, scratch)| (0x14 + scratch + 0x17) & !3 < 0x800));
+    }
+
+    #[test]
+    fn query_plans_follow_the_parameter() {
+        let mut plan = [Query::Rail(9); PLAN_MAX];
+        assert_eq!(query_plan(0, &mut plan), Some(15));
+        assert_eq!(plan[0], Query::CopyOut(0));
+        assert_eq!(plan[12], Query::CopyOut(12));
+        assert_eq!(&plan[13..], &[Query::Rail(0), Query::Rail(1)]);
+        assert_eq!(query_plan(1, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::CopyOut(0));
+        assert_eq!(query_plan(13, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::CopyOut(12));
+        assert_eq!(query_plan(14, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::Rail(0));
+        assert_eq!(query_plan(15, &mut plan), Some(1));
+        assert_eq!(plan[0], Query::Rail(1));
+        assert_eq!(query_plan(16, &mut plan), Some(15));
+        assert_eq!(&plan[..2], &[Query::Rail(0), Query::Rail(1)]);
+        assert_eq!(plan[14], Query::CopyOut(12));
+        assert_eq!(query_plan(17, &mut plan), None);
+    }
+
+    #[test]
+    fn verdicts_tell_a_halted_pmu_from_an_ignored_request() {
+        assert_eq!(verdict(0x10, 0, (1, 1), (0, 0)), Verdict::Halted);
+        assert_eq!(verdict(0x60, 0x10, (1, 1), (0, 0)), Verdict::Halted);
+        assert_eq!(verdict(0x60, 0x40, (2, 1), (0, 0)), Verdict::NotRead);
+        assert_eq!(verdict(0x60, 0x40, (2, 2), (3, 2)), Verdict::MessageLeft);
+        assert_eq!(verdict(0x60, 0x40, (2, 2), (3, 3)), Verdict::Ignored);
     }
 }

@@ -2181,6 +2181,43 @@ impl RuntimeClockControl<'_, '_> {
     }
 }
 
+/// GP100 PMU RTOS step 15 (stage 3.6) during the runtime: the rung held since the bring-up,
+/// ticked from the park loop with the node lock held (time limit, guard latch).
+pub(crate) struct Gp100Hold<'lease, 'runtime> {
+    lease: &'lease GpuLease,
+    rtos: &'runtime mut gm200::rtos::Rtos,
+    aperture_lost: bool,
+}
+
+impl Gp100Hold<'_, '_> {
+    pub(crate) fn holding(&self) -> bool {
+        !self.aperture_lost && self.rtos.holding()
+    }
+
+    /// One tick (`Rtos::hold_tick`) under the register lock and the PRAMIN window.
+    pub(crate) fn tick(&mut self) {
+        if !self.holding() {
+            return;
+        }
+        let pci = self.lease.pci_token();
+        let Ok(mut guard) = (unsafe { self.lease.lock_register_io() }) else {
+            return;
+        };
+        let mut aperture = match Aperture::open(&mut guard) {
+            Ok(aperture) => aperture,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c9, error as u32) };
+                return;
+            }
+        };
+        self.rtos.hold_tick(&mut aperture);
+        if let Err(error) = aperture.close() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+            self.aperture_lost = true;
+        }
+    }
+}
+
 impl PreparedFirmware {
     /// Run with the verified golden context and its globals resident. The
     /// callback owns runtime BAR1 and must return only after unpublishing it.
@@ -2193,8 +2230,30 @@ impl PreparedFirmware {
         graphics: &PascalGraphics<'_>,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _| {
+        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _, _| {
             run(resources)
+        })
+        .map_err(|err| match err {
+            Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
+        })
+    }
+
+    /// `run_runtime` for GP100 with the PMU RTOS: the callback also gets the step 15 hold
+    /// (None without the RTOS).
+    #[inline(never)]
+    pub(crate) fn run_runtime_gp100(
+        self,
+        lease: &GpuLease,
+        shadow: u64,
+        fb_bytes: u64,
+        graphics: &PascalGraphics<'_>,
+        run: impl FnOnce(
+            &Gp107RuntimeResources,
+            Option<&mut Gp100Hold<'_, '_>>,
+        ) -> Result<(), Gp107RuntimeError>,
+    ) -> Result<(), i32> {
+        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _, hold| {
+            run(resources, hold)
         })
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
@@ -2220,7 +2279,9 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             Some(board),
-            |resources, control| run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?),
+            |resources, control, _| {
+                run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?)
+            },
         )
     }
 
@@ -2235,6 +2296,7 @@ impl PreparedFirmware {
         run: impl FnOnce(
             &Gp107RuntimeResources,
             Option<&mut RuntimeClockControl<'_, '_>>,
+            Option<&mut Gp100Hold<'_, '_>>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
         use Gp107ClockRunError::{Fallback, Fatal};
@@ -2320,8 +2382,14 @@ impl PreparedFirmware {
                         aperture_lost: false,
                     })
                 });
-                let result = run(&resources, control.as_mut());
-                aperture_lost = control.is_some_and(|control| control.aperture_lost);
+                let mut hold = cycle.rtos.as_mut().map(|rtos| Gp100Hold {
+                    lease,
+                    rtos: rtos.get(),
+                    aperture_lost: false,
+                });
+                let result = run(&resources, control.as_mut(), hold.as_mut());
+                aperture_lost = control.is_some_and(|control| control.aperture_lost)
+                    || hold.is_some_and(|hold| hold.aperture_lost);
                 result
             });
         if let Err(Gp107RuntimeError::Uncertain(error)) = result {
@@ -2711,8 +2779,11 @@ impl ActiveAcrCycle {
             self.pmu_running = false;
         }
 
-        // The PMU RTOS stops before the ACR unload; the PWM is compared after it.
+        // The PMU RTOS stops before the ACR unload; the PWM is compared after it. A step 15
+        // hold first walks down to the first point while the firmware still runs.
         if let Some(rtos) = self.rtos.as_mut() {
+            rtos.get()
+                .release(aperture, nv_rs_core::gpu::gp100_ladder::HoldEnd::Teardown);
             rtos.get().stop(aperture.guard)?;
         }
         let unload = AcrFirmware::parse(

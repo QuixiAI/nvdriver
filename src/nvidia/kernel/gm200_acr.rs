@@ -20,6 +20,10 @@ use crate::{firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
 #[path = "gp100_pmu.rs"]
 pub(super) mod rtos;
 
+/// The always-on voltage guard of the PMU RTOS (`rtos`).
+#[path = "gp100_guard.rs"]
+pub(super) mod guard;
+
 /// NV_PMC_ENABLE bit of the GP100 PMU (Nouveau gk104_mc_reset: PMU = bit 13).
 pub(super) const PMC_ENABLE_PMU: u32 = 1 << 13;
 /// Bytes between the ACR code address and its instance block.
@@ -344,6 +348,10 @@ pub(super) fn start_graphics(
     state.context_bytes = main_bytes;
     if let Some(rtos) = rtos {
         rtos.graphics_up(aperture.guard)?;
+        // gp100_pmu_rtos=3 only: the stage 2 read-only queries.
+        rtos.query_board(aperture)?;
+        // gp100_pmu_rtos=4 only: the stage 3 step (gp100_pmu_step).
+        rtos.replay_board(aperture)?;
     }
     Ok(())
 }

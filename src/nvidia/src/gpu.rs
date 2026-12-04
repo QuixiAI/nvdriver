@@ -75,11 +75,16 @@ pub mod gp100_clock_tables;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
 pub mod gp100_cold_post;
+pub mod gp100_guard;
+pub mod gp100_halt;
 pub mod gp100_inforom;
+pub mod gp100_ladder;
 pub mod gp100_nonstall;
+pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
+pub mod gp100_replay;
 pub mod gp100_rtos;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]

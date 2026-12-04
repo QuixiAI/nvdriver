@@ -106,8 +106,57 @@ MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI 
 unsigned int nv_rs_gp100_events(void) { return gp100_events; }
 static unsigned int gp100_pmu_rtos;
 module_param(gp100_pmu_rtos, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_rtos, "Opt-in, Tesla P100 (GP100) only: 1 = run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), start the 580 PMU RTOS and read its first message without sending any command; 2 = the same with GPCCS/FECS marked lazy, then the PMU RTOS is asked (WPR region, then FECS and GPCCS bootstrap; no clock, voltage or other command) to load them; a PWM watchdog stops the PMU and restores the voltage PWM on any change; other values refuse the start (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_rtos, "Opt-in, Tesla P100 (GP100) only: 1 = run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), start the 580 PMU RTOS and read its first message without sending any command; 2 = the same with GPCCS/FECS marked lazy, then the PMU RTOS is asked (WPR region, then FECS and GPCCS bootstrap; no clock, voltage or other command) to load them; 3 = mode 2, then read-only PMU queries once graphics is up (rail voltage reads, board-object group copy-outs with a surface scan; nothing set or loaded); 4 = mode 2, then the stage 3 step gp100_pmu_step once graphics is up (NVIDIA's own requests before its first operating point, in its order; no voltage or clock request; the guard is tightened to one step above the voltage at arm and also trips on a PMU halt); a PWM watchdog stops the PMU and restores the voltage PWM on any change; other values refuse the start (default: 0)");
 unsigned int nv_rs_gp100_pmu_rtos(void) { return gp100_pmu_rtos; }
+static unsigned int gp100_pmu_query;
+module_param(gp100_pmu_query, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_query, "With gp100_pmu_rtos=3 only, which read-only PMU queries to send: 0 = the 13 board-object group copy-outs, then the VOLT rail 0 and rail 1 voltage reads; 1..13 = copy-out n alone (VOLT 0x13, 0x12, 0x14, CLK 1..6, PERF 0x19, 0x1a, THERM 0x22, 0x23); 14 = rail 0 alone; 15 = rail 1 alone; 16 = rail 0, rail 1, then the copy-outs; other values send none (default: 0)");
+unsigned int nv_rs_gp100_pmu_query(void) { return gp100_pmu_query; }
+static unsigned int gp100_pmu_step;
+module_param(gp100_pmu_step, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_step, "With gp100_pmu_rtos=4 only, the stage 3 step: 0 = nothing sent (baseline with the tightened guard); 1 = PERF, VOLT device, rail and policy SETs; 2 = step 1, VOLT_LOAD and both rail voltage reads; 3 = step 2, THERM, CLK SETs and loads (VIN, effective average), VFE on, the rail limits and the VF curve read back; 4..8 = step 2 plus one group of NVIDIA's requests before its VOLT_LOAD, in its place: 4 the PMGR GPIO pin table, 5 unit 0x0c (needs image v2), 6 unit 0x06 (PG loading, high-priority queue), 7 the perfmon INIT, 8 all four; 9 = step 3 with the PMGR GPIO pin table; 10..12 = step 9, then the first operating point (step 3.4): 10 the clock counters, both rails and the frequency controllers off, 11 also one point at today's voltages with NVIDIA's first-point clocks, 12 also one 6.25 mV step up on both rails and back (the PWM guard then allows one duty step; pass gp100_pmu_vid_floor = snapshot code - 1 for the GPIO-VID step, else the step up is refused unsent); 13 = step 11 with read-only clock-area snapshots and a 4 s clock counter watch after the point (step 3.5a); 14 = step 13, then NVIDIA's point with the graphics clock at 1037000 kHz at today's voltages, watched, and back to the first point, watched (step 3.5c; no voltage rise allowed); 15 = step 10, then the ladder (stage 3.6): one of NVIDIA's own recorded operating points of this card at a time, from its first point up to rung gp100_pmu_point, each at NVIDIA's highest voltage for it (at most one 6.25 mV step above), voltage before clocks going up and clocks before voltage going down, watched until the graphics clock arrives; then held until unbind, remove or gp100_pmu_hold_s, and walked back down rung by rung (the guard window is gp100_pmu_pwm_cap and gp100_pmu_vid_floor as given, not tightened, and never past the card's outer limit: 0a 800 mV, 09 850 mV; or the card's built-in plan with gp100_pmu_perf); add 16 to send the PMGR SETs too; add 32, 64, 128, 256 to any step 1..15 for the pin table, unit 0x0c, unit 0x06, perfmon groups. Steps 1..15 need the private per-card image nvidia-rs/gp100-replay-<bus>.bin and refuse without it; the first unexpected reply stops the step; other values send none (default: 0)");
+unsigned int nv_rs_gp100_pmu_step(void) { return gp100_pmu_step; }
+
+static unsigned int gp100_pmu_point;
+module_param(gp100_pmu_point, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_point, "With gp100_pmu_step=15 only, the top rung of the ladder: 0 = NVIDIA's first point (graphics clock 810000 kHz), n = the n-th of this card's recorded points by graphics clock (card 0a: 0..49, card 09: 0..46; 1 = 1037000 kHz on both); a rung past the end, or one whose voltage is above the guard window, is refused before anything is sent (default: 0)");
+unsigned int nv_rs_gp100_pmu_point(void) { return gp100_pmu_point; }
+
+static unsigned int gp100_pmu_hold_s = 90;
+module_param(gp100_pmu_hold_s, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_hold_s, "With gp100_pmu_step=15 only, seconds the card stays at rung gp100_pmu_point after the bring-up before the driver walks it back down to the first point on its own (unbind or remove walks down sooner); 0 = walk down at once; at most 3600 (default: 90)");
+unsigned int nv_rs_gp100_pmu_hold_s(void) { return gp100_pmu_hold_s; }
+
+static unsigned int gp100_pmu_margin;
+module_param(gp100_pmu_margin, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_margin, "With gp100_pmu_step=15 only, steps of 6.25 mV added to both voltage targets of every rung (0..3, default 0; more is refused). The guard window (gp100_pmu_pwm_cap, gp100_pmu_vid_floor) still bounds every target.");
+unsigned int nv_rs_gp100_pmu_margin(void) { return gp100_pmu_margin; }
+
+static unsigned int gp100_pmu_perf;
+module_param(gp100_pmu_perf, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_perf, "With gp100_pmu_step=15 only, each card's built-in plan instead of gp100_pmu_point: rung 0, then NVIDIA's under-load point (graphics clock 2531000 kHz) in one move (and NVIDIA's top point after it, see gp100_pmu_plan_top), voltage first, at NVIDIA's highest voltage for it plus two 6.25 mV steps (card 0a 762.5 mV, card 09 806.25 mV), and back to rung 0 in one move, clocks first; the guard window is computed per card from the highest stage's targets and never passes the card's outer limit (0a 800 mV, 09 850 mV; gp100_pmu_pwm_cap and gp100_pmu_vid_floor can only tighten it); a top that does not arrive goes straight back to rung 0. 0 = off (the ladder); 1 = the plan, held until unbind, remove, suspend or shutdown; 2 = the plan, held for gp100_pmu_hold_s; other values are refused and nothing is sent; a card without a plan sends nothing (default: 0)");
+unsigned int nv_rs_gp100_pmu_perf(void) { return gp100_pmu_perf; }
+
+static unsigned int gp100_pmu_plan_top;
+module_param(gp100_pmu_plan_top, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_plan_top, "With gp100_pmu_perf only, how high the plan goes: 0 = stage 1 (2531000 kHz), then stage 2, NVIDIA's top point (graphics clock 2657000 kHz) in one more move, each target NVIDIA's highest voltage for it plus two 6.25 mV steps but at most the card's outer limit (card 0a 800 mV, card 09 843.75 mV); a stage 2 that does not arrive goes back to stage 1 and holds it; the guard window comes from stage 2; 1 = stage 1 only (the plan as first built); other values are refused and nothing is sent (default: 0)");
+unsigned int nv_rs_gp100_pmu_plan_top(void) { return gp100_pmu_plan_top; }
+static unsigned int gp100_pmu_guard_test;
+module_param(gp100_pmu_guard_test, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_guard_test, "With gp100_pmu_rtos only, the voltage guard trip test: N > 0 makes the always-on guard, N ms after the RTOS CPU start, treat the unchanged PWM duty as out of window (cap one below the duty), so the whole trip runs: PMU stopped, the same PWM value written back and verified, the device latched as failed (default: 0, off)");
+unsigned int nv_rs_gp100_pmu_guard_test(void) { return gp100_pmu_guard_test; }
+static unsigned int gp100_pmu_guard_test_rail;
+module_param(gp100_pmu_guard_test_rail, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_guard_test_rail, "With gp100_pmu_guard_test, which regulator's window the trip test tightens: 0 = the PWM duty cap one below the duty, 1 = the GPIO-VID code floor one above the code; both regulators are restored either way (default: 0)");
+unsigned int nv_rs_gp100_pmu_guard_test_rail(void) { return gp100_pmu_guard_test_rail; }
+static unsigned int gp100_pmu_pwm_cap;
+module_param(gp100_pmu_pwm_cap, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_pwm_cap, "With gp100_pmu_rtos only, the highest PWM duty (0x2034c) the guard allows: 0 = the per-card table (62 on 0a, 68 on 09); never above 112 (1.0 V) whatever the value (default: 0)");
+unsigned int nv_rs_gp100_pmu_pwm_cap(void) { return gp100_pmu_pwm_cap; }
+static unsigned int gp100_pmu_vid_floor;
+module_param(gp100_pmu_vid_floor, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_vid_floor, "With gp100_pmu_rtos only, the lowest GPIO-VID code (highest voltage, 1.2 V - 6.25 mV x code) the guard allows: 0 = the code at arm minus 3; never below 32 (1.0 V) whatever the value (default: 0)");
+unsigned int nv_rs_gp100_pmu_vid_floor(void) { return gp100_pmu_vid_floor; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");

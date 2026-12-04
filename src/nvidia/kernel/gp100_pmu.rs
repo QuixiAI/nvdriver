@@ -6,21 +6,41 @@
 //! The first message is read and classified. With `gp100_pmu_rtos=1` no command is ever sent;
 //! with `=2` GPCCS and FECS are lazy in the WPR and, after the first message, the RTOS's ACR
 //! unit is asked to register the WPR region and to bootstrap FECS and GPCCS (the requests of the
-//! repo's GP107 580 PMU path, `gp107_pmu`), and nothing else. A watchdog compares the
+//! repo's GP107 580 PMU path, `gp107_pmu`), and nothing else. With `=3` (stage 2) mode 2 runs,
+//! then, once graphics is up, read-only queries only (`Rtos::query_board`): VOLT rail voltage
+//! reads and board-object group copy-outs with a surface scan. A watchdog compares the
 //! voltage PWM with a snapshot taken before the ACR and stops the PMU and restores the PWM on
-//! any change. Teardown stops the RTOS before the ACR unload.
+//! any change. Teardown stops the RTOS before the ACR unload. In every mode an always-on guard
+//! (`gm200::guard`, gp100_guard.rs) watches the PWM and the PMU about every millisecond from the
+//! CPU start until teardown resets the PMU; its latch fails every later check.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_037f (`note`).
+//! With `=4` (stage 3) mode 2 runs, then, once graphics is up, the step `gp100_pmu_step` of
+//! `gp100_replay`: NVIDIA's own requests before its first operating point, in its order, the
+//! unexplained member bytes from a private per-card image (`nvidia-rs/gp100-replay-<bus>.bin`,
+//! refused when absent). Steps 0..9 send no voltage or clock request; steps 10..12 then send
+//! step 3.4's sub-steps (`gp100_operating_point`): the first operating point at today's
+//! voltages with stock's first-point clocks, and in 12 one 6.25 mV step up and back, every point
+//! checked against the hard limits first. Steps 13 and 14 (step 3.5a, 3.5c) are 11 with
+//! read-only clock-area snapshots and a 4 s counter watch, and in 14 stock's point with the GPC
+//! at 1037000 kHz and back, all at the read-back voltages. The guard window is one step above
+//! the voltage at arm (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
+//!
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03cc (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
-    gp100_rtos::{self, Framing, Pwm, Trip, PWM},
+    gp100_guard::{self, Breach, Window},
+    gp100_halt,
+    gp100_ladder::{self as ladder, AfterStage2, HoldEnd, Left, Outcome, Perf, Plan, PlanTop, Rung},
+    gp100_operating_point::{self as point, Action, Limits, SubStep},
+    gp100_replay,
+    gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
-    pmu_fbq, pmu_irq_service, pmu_level,
+    pmu_fbq, pmu_irq_service, pmu_level, pmu_reply, pmu_volt,
     registers::RegisterIo,
     wpr_blob::{self, Composed, Gp100Inputs},
 };
@@ -31,7 +51,11 @@ use super::super::{
     validate_acr_dma, Aperture, ImageBuffer, LoadUcode, PreparedFirmware, ACR_CODE_BYTES, CODE_VA,
     PAGE, PMU, read_snapshot, wait_register, write_image,
 };
-use super::{bind_pmu_instance, reset_pmu};
+use super::{
+    bind_pmu_instance,
+    guard::{Guard, Latch},
+    reset_pmu,
+};
 use crate::{
     clock::LinuxClock,
     firmware_pack::{FirmwareBytes, LoadedPack},
@@ -40,6 +64,18 @@ use crate::{
 
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
+    fn nv_rs_gp100_pmu_query() -> u32;
+    fn nv_rs_gp100_pmu_step() -> u32;
+    fn nv_rs_gp100_pmu_point() -> u32;
+    fn nv_rs_gp100_pmu_hold_s() -> u32;
+    fn nv_rs_gp100_pmu_margin() -> u32;
+    fn nv_rs_gp100_pmu_perf() -> u32;
+    fn nv_rs_gp100_pmu_plan_top() -> u32;
+    fn nv_rs_gp100_pmu_guard_test() -> u32;
+    fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
+    fn nv_rs_gp100_pmu_pwm_cap() -> u32;
+    fn nv_rs_gp100_pmu_vid_floor() -> u32;
+    fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
         domain: *mut u16,
@@ -56,7 +92,8 @@ pub(crate) mod note {
     /// halted after the ACR, 5 instance bound, 6 argument block written, 7 BOOTVEC set and CPU
     /// started, 8 FBQ INIT with status 0, 9 two-second watch clean, 10 no-op write after the boot
     /// held, 11 FECS/GPCCS and the context self-test passed with the RTOS running, 12 RTOS
-    /// stopped at teardown, 13 PWM equal to the snapshot after the ACR unload.
+    /// stopped at teardown, 13 PWM equal to the snapshot after the ACR unload, 14 (mode 3, between
+    /// 11 and 12) stage 2 queries done, 15 (mode 4) the stage 3 step completed with every reply OK.
     pub const PHASE: u32 = 0x4c47_0360;
     /// On failure: the phase that failed, then the errno.
     pub const FAILED_PHASE: u32 = 0x4c47_0361;
@@ -74,7 +111,9 @@ pub(crate) mod note {
     pub const WPR_TOTAL: u32 = 0x4c47_0366;
     /// PWM snapshot before the ACR: four notes, 0x20340, 0x20344, 0x20348, 0x2034c.
     pub const PWM_SNAPSHOT: u32 = 0x4c47_0367;
-    /// The 0x2034c duty cap in force for this card.
+    /// The 0x2034c duty cap in force for this card (after the VID line notes since stage 3.7):
+    /// the table or `gp100_pmu_pwm_cap`, or the plan's window (`gp100_pmu_perf`), never past
+    /// the card's outer limit (`gp100_ladder::outer_limit_uv`).
     pub const DUTY_CAP: u32 = 0x4c47_0368;
     /// No-op write proof before the ACR / after the RTOS boot: mask of registers whose readback
     /// differed (bit n = PWM[n]); 0x100 = refused, the duty is above the cap.
@@ -112,14 +151,19 @@ pub(crate) mod note {
     pub const INIT_MS: u32 = 0x4c47_037a;
     /// Watch: PWM checks made, then the longest gap between two checks in microseconds.
     pub const WATCH: u32 = 0x4c47_037b;
-    /// Watchdog trip: phase << 8 | trip code (1 period 0x20340, 3 period 0x20348, 2 0x20344
-    /// changed, 4 duty rose, 5 above the cap), then the four PWM words read.
+    /// In-line watchdog trip: phase << 8 | trip code (`gp100_guard::code`: 1 period 0x20340,
+    /// 3 period 0x20348, 2 0x20344 changed, 4 duty rose, 5 duty above the cap, 6 a VID line's
+    /// OE/OUT_NEG/MODE/SPECIAL_IDX changed, 7 GPIO-VID code below the floor), then the watched
+    /// words read in window order: 0x20340, 0x20348, 0x20344, 0x2034c, then the VID lines
+    /// 0xd610, 0xd614, 0xd618, 0xd628, 0xd62c, 0xd638, 0xd67c.
     pub const TRIP: u32 = 0x4c47_037c;
-    /// PWM restore: 1 written and read back equal, 2 written but differs, 3 refused (cap).
+    /// Rails restore (`gp100_guard::restore`, both regulators): 1 written, read back equal and
+    /// the VID pins following, 2 not (see `RESTORE_DETAIL`).
     pub const RESTORE: u32 = 0x4c47_037d;
     /// Teardown: PMU CPUCTL before the stop, then 1 once the PMU is reset.
     pub const STOP: u32 = 0x4c47_037e;
-    /// End: 1 PWM equals the snapshot after the ACR unload, 0 not (a restore follows).
+    /// End: 1 both regulators equal the snapshot after the ACR unload (PWM words, VID line
+    /// registers and pins), 0 not (a restore follows).
     pub const END_PWM: u32 = 0x4c47_037f;
     /// The `gp100_pmu_rtos` mode at preparation: 1 no command (GPCCS/FECS not lazy), 2 GPCCS/FECS
     /// lazy and bootstrapped by the RTOS.
@@ -136,6 +180,270 @@ pub(crate) mod note {
     pub const GRAPHICS_SCTL: u32 = 0x4c47_0384;
     /// Mode 2, an event message seen during a request: unit << 8 | type.
     pub const EVENT: u32 = 0x4c47_0385;
+    /// Mode 3 (stage 2), `Rtos::query_board`. Per VOLT_RAIL_GET_VOLTAGE (rail 0, then rail 1):
+    /// the rail, the status (firmware status; 0x1_0000 | status when the transport refused),
+    /// then reply words +0x10 (microvolts) and +0x14.
+    pub const VOLTAGE: u32 = 0x4c47_0386;
+    /// Words the PMU wrote into the surface before the probe (non-zero outside the queues and
+    /// 0x10600..0x10644; the surface was zeroed before the RTOS start): the number of ranges,
+    /// the bytes, then up to 8 (offset, bytes) pairs. These ranges are left alone. More than
+    /// 8 ranges skips the layout probe.
+    pub const BOOT_AREAS: u32 = 0x4c47_0387;
+    /// Pattern fill: words written, then milliseconds.
+    pub const FILL: u32 = 0x4c47_0388;
+    /// Per copy-out: unit << 8 | class, then its status (as `VOLTAGE`), then the changed ranges
+    /// found by the scan, the changed bytes, then up to 4 (offset, bytes) pairs in
+    /// `GROUP_RANGE`, then the scan's milliseconds in `SCAN_MS`.
+    pub const GROUP: u32 = 0x4c47_0389;
+    pub const GROUP_STATUS: u32 = 0x4c47_038a;
+    pub const GROUP_CHANGED: u32 = 0x4c47_038b;
+    pub const GROUP_RANGE: u32 = 0x4c47_038c;
+    pub const SCAN_MS: u32 = 0x4c47_038d;
+    /// End of the queries: requests sent, firmware refusals (non-zero status), then 1 when the
+    /// queries stopped early (transport timeout or refusal; the rest were not sent), else 0.
+    pub const QUERY_SUMMARY: u32 = 0x4c47_038e;
+    /// Stage 2b: the `gp100_pmu_query` value, then the plan length (0xffffffff: value not
+    /// known, nothing sent). See `gp100_rtos::query_plan`.
+    pub const QUERY_SELECT: u32 = 0x4c47_038f;
+    /// After a timeout or transport refusal: the queue positions read just before the request
+    /// and again after it, six each: HPQ head 0x10a4a0, HPQ tail 0x10a4b0, LPQ head 0x10a4a4,
+    /// LPQ tail 0x10a4b4 (the request goes on the LPQ), MSGQ head 0x10a4c8, MSGQ tail
+    /// 0x10a4cc.
+    pub const QUEUES_BEFORE: u32 = 0x4c47_0390;
+    pub const QUEUES_AFTER: u32 = 0x4c47_0391;
+    /// Then the PMU falcon: CPUCTL 0x10a100, SCTL 0x10a240, MAILBOX0 0x10a040, MAILBOX1
+    /// 0x10a044, IRQSTAT 0x10a008, IRQMASK 0x10a018, IRQDEST 0x10a01c.
+    pub const FALCON: u32 = 0x4c47_0392;
+    /// Then the PC trace as Nouveau gm200_flcn_tracepc reads it: TIDX (0x10a148), then up to 8
+    /// TRACEPC entries (index written to 0x10a148, PC read from 0x10a14c).
+    pub const TRACE: u32 = 0x4c47_0393;
+    /// Then the transport's counters: messages it rejected (left in the queue), messages with
+    /// an unexpected number or checksum, events taken, and 1 if it is now failed.
+    pub const TRANSPORT: u32 = 0x4c47_0394;
+    /// Then, when the message queue is not empty, the 16 words of the element at its tail.
+    pub const MSGQ_PEEK: u32 = 0x4c47_0395;
+    /// Then the verdict (`gp100_rtos::Verdict`): 1 consumed and ignored, 2 never read, 3 a
+    /// message left in the queue, 4 halted.
+    pub const VERDICT: u32 = 0x4c47_0396;
+    /// Before each query: its number as in `gp100_pmu_query` (1..13 a copy-out, 14 rail 0,
+    /// 15 rail 1).
+    pub const QUERY: u32 = 0x4c47_0397;
+    /// The always-on guard (`gm200::guard`), when it starts right after the RTOS CPU start:
+    /// the requested period in ns (1000000), the number of watched registers (11: 4 PWM words
+    /// and 7 VID lines), the trip test delay in ms (`gp100_pmu_guard_test`; 0 off, 0xffffffff
+    /// asked but not armed), then the test rail (`gp100_pmu_guard_test_rail`: 0 PWM, 1 VID).
+    pub const GUARD_START: u32 = 0x4c47_0398;
+    /// When the guard is retired (teardown, rollback or an in-line trip), after the timer was
+    /// joined: passes made, the longest gap between two passes in microseconds, the
+    /// milliseconds from the start to the last pass.
+    pub const GUARD_PASSES: u32 = 0x4c47_0399;
+    /// Then, after a guard trip: test << 16 | watched index << 8 | trip code (codes as
+    /// `TRIP`, plus 0x20 a halt handled as a trip; test 1 when the trip-test window was in
+    /// force), the pass number, the PMU CPUCTL at detection, then the 11 watched words read
+    /// (order as `TRIP`).
+    pub const GUARD_TRIP: u32 = 0x4c47_039a;
+    /// Then: 1 if NV_PMC_ENABLE read back with the PMU bit clear after the stop, then the
+    /// restore as `RESTORE_DETAIL` (four words), then ns from detection to the PMU stopped, ns
+    /// from detection to both regulators written back and verified.
+    pub const GUARD_RESTORE: u32 = 0x4c47_039b;
+    /// Then, after the PMU was found halted (CPUCTL bit 4) outside a planned reset: CPUCTL, the
+    /// pass number, milliseconds from the guard start.
+    pub const GUARD_HALT: u32 = 0x4c47_039c;
+    /// Then, after a guard register read failed (device removed): the errno, the pass number.
+    pub const GUARD_LOST: u32 = 0x4c47_039d;
+    /// When a check first sees the guard latched (or teardown finds a latch no check saw, phase
+    /// 12): the latch bits (1 tripped, 2 halted, 4 lost), then the phase. After a trip, both
+    /// regulators are then restored once more from process context (`RESTORE`).
+    pub const GUARD_LATCH: u32 = 0x4c47_039e;
+    /// Last guard note: the final state bits, then 0 (timer closed) or the close errno (timer,
+    /// its lease and data leaked).
+    pub const GUARD_END: u32 = 0x4c47_039f;
+    /// At arm, with the PWM snapshot: the seven VID line registers (0xd610, 0xd614, 0xd618,
+    /// 0xd628, 0xd62c, 0xd638, 0xd67c), then the GPIO-VID code (0xffffffff: a line not driven).
+    pub const VID_SNAPSHOT: u32 = 0x4c47_03a0;
+    /// The GPIO-VID code floor in force (snapshot code - 3, or `gp100_pmu_vid_floor`, or the
+    /// plan's window; never below 32 = 1.0 V nor past the card's outer limit), then the
+    /// parameter.
+    pub const VID_FLOOR: u32 = 0x4c47_03a1;
+    /// The snapshot is outside the window (`gp100_guard::Refusal`: 1 PWM duty above the cap,
+    /// 2 a VID line not a driven output, 3 code below the floor); the bring-up fails at phase 2.
+    pub const RAILS_REFUSED: u32 = 0x4c47_03a2;
+    /// After `RESTORE`: 1 if the GPIO-VID regulator was written first (its voltage had to come
+    /// down), the mask of failed writes (bit n = write n of the plan), the verify mask (bit n =
+    /// watched register n not back, order as `TRIP`; 0xffffffff unreadable), then pins:
+    /// mismatch mask before any trigger (bit n = VIDn) | 0x100 if the PGPIO update trigger
+    /// (0xd604) was written | mismatch mask after it << 16.
+    pub const RESTORE_DETAIL: u32 = 0x4c47_03a3;
+    /// Mode 4: the `gp100_pmu_step` value, then the number of requests it sends (0xffffffff: a
+    /// value that sends none).
+    pub const REPLAY_STEP: u32 = 0x4c47_03a4;
+    /// Mode 4, at preparation: the image request result (0 loaded, -2 not installed, other
+    /// errno), then its size; at the step: the image check (0 good, else
+    /// `gp100_replay::ImageError`).
+    pub const REPLAY_IMAGE: u32 = 0x4c47_03a5;
+    /// Mode 4, at arm: the tightened PWM duty cap, then the tightened GPIO-VID code floor.
+    pub const REPLAY_TIGHT: u32 = 0x4c47_03a6;
+    /// Before each request: stock index << 16 | unit << 8 | function.
+    pub const REPLAY_REQUEST: u32 = 0x4c47_03a7;
+    /// The member written before the request: surface offset, then CRC32 of the whole region
+    /// (the decoder's member `crc32`).
+    pub const REPLAY_MEMBER_CRC: u32 = 0x4c47_03a8;
+    /// CRC32 of the request body (bytes 0x10 up to the RPC size; the decoder's `body-crc32`).
+    pub const REPLAY_BODY_CRC: u32 = 0x4c47_03a9;
+    /// The reply: firmware status (0 good), or 0x1_0000 | status for a transport refusal.
+    pub const REPLAY_STATUS: u32 = 0x4c47_03aa;
+    /// Reply values: #21/#22 the rail voltage in µV; #41 the six evaluated limits in µV.
+    pub const REPLAY_VALUE: u32 = 0x4c47_03ab;
+    /// At the end: requests sent, the stock index of the last one, 1 if the step completed.
+    pub const REPLAY_SUMMARY: u32 = 0x4c47_03ac;
+    /// The step was not started or stopped before a request: reason (1 transport not ready,
+    /// 2 no image, 3 image refused, 4 request not buildable), then the detail.
+    pub const REPLAY_REFUSED: u32 = 0x4c47_03ad;
+    /// After a copy-out (#39, #42): CRC32 of the whole member region, then its non-zero words.
+    pub const REPLAY_READBACK: u32 = 0x4c47_03ae;
+    /// Halt evidence (`gp100_halt`, register list and public sources there), read before
+    /// anything disables the PMU. First the source (1: the guard, in the pass that found CPUCTL
+    /// halted, before its trip; 2: the timeout diagnosis, PMU still enabled), then the
+    /// microseconds the reads took (0 for the diagnosis). Then one code per group, words in
+    /// `gp100_halt::range` order; 0xffffffff is a word not read (condition not met, or the read
+    /// failed).
+    pub const HALT_DUMP: u32 = 0x4c47_03af;
+    /// CPUCTL, MAILBOX0, MAILBOX1, IRQSTAT, IRQMASK, IRQDEST, OS, IDLESTATE, DEBUG1, DEBUGINFO,
+    /// SCTL (PMU + 0x100, 0x040, 0x044, 0x008, 0x018, 0x01c, 0x080, 0x04c, 0x090, 0x094,
+    /// 0x240).
+    pub const HALT_FALCON: u32 = 0x4c47_03b0;
+    /// EXTERRSTAT 0x16c, EXTERRADDR 0x168 (when EXTERRSTAT bit 31), the PMU BAR0 master error
+    /// status 0x7b0, its address, data, timeout, control 0x7a0..0x7ac (when the status is
+    /// non-zero), FECS error 0x988, host error 0x990.
+    pub const HALT_ERROR: u32 = 0x4c47_03b1;
+    /// HPQ head, HPQ tail, LPQ head, LPQ tail, MSGQ head, MSGQ tail.
+    pub const HALT_QUEUES: u32 = 0x4c47_03b2;
+    /// PMU mailboxes 0..11 (PMU + 0x450 + 4 x i; nvgpu: mailbox 6 = 0xdeaddead is a mode
+    /// mismatch).
+    pub const HALT_MAILBOX: u32 = 0x4c47_03b3;
+    /// PMU debug 0..3 (PMU + 0x5c0 + 4 x i).
+    pub const HALT_DEBUG: u32 = 0x4c47_03b4;
+    /// ICD reads (halted falcon only): PC, SP, EXCI, CSW, CTX, IMB, DMB.
+    pub const HALT_ICD: u32 = 0x4c47_03b5;
+    /// TRACEIDX, then eight TRACEPC entries (most recent branch first).
+    pub const HALT_TRACE: u32 = 0x4c47_03b6;
+    /// In the diagnosis after a trip: the 16 words of the MSGQ element at the tail the guard
+    /// read before the trip, when its MSGQ was not empty (the live registers read 0xbadf1201
+    /// by then; the surface is in VRAM and still readable).
+    pub const HALT_MSGQ: u32 = 0x4c47_03b7;
+    /// Mode 4, before the first request: the 32 GPIO line registers 0xd610 + 4 x line, read
+    /// only (stock's host sets lines 3, 4, 9, 11, 12 to 0x5000 and line 28 to 0x2057 before
+    /// its RTOS start; #16's pin table names the same lines).
+    pub const REPLAY_GPIO: u32 = 0x4c47_03b8;
+    /// Step 3.4 (steps 10..12), at arm: the PWM duty steps allowed above the snapshot (12: 1).
+    /// After step 9's requests: the sub-step (1 a, 2 b, 3 c), its action count, then the
+    /// highest voltage the window allows on rail 0 (GPIO-VID) and rail 1 (PWM), then stock's
+    /// first-point voltage on this card for rail 0 and rail 1 (the lowest target allowed), µV.
+    pub const POINT_STEP: u32 = 0x4c47_03b9;
+    /// Per domain (0x1000, 0x4000, 0x2000, 0x8000): the domain, the samples taken, the kHz the
+    /// counter reported (0: none within `SAMPLE_TRIES`). Each sample's request, body CRC and
+    /// status are noted as `REPLAY_*` on the first try only (stock index 154).
+    pub const POINT_SAMPLE: u32 = 0x4c47_03ba;
+    /// Per rail read: the firmware's rail 0 and rail 1 (VOLT_RAIL_GET_VOLTAGE, stock 21 and 22
+    /// in `REPLAY_REQUEST`), then the host's reading of the GPIO-VID code and the PWM duty as
+    /// µV, then the value all four should be.
+    pub const POINT_RAILS: u32 = 0x4c47_03bb;
+    /// Before a point, once it passed the hard limits: rail 0 target, floor, rail 1 target,
+    /// floor (µV), then the direction (0 up, 1 down). The three requests follow as
+    /// `REPLAY_REQUEST` (stock 129, 130, 131 up; 159, 160, 161 down), `REPLAY_BODY_CRC`,
+    /// `REPLAY_STATUS`.
+    pub const POINT_TARGET: u32 = 0x4c47_03bc;
+    /// A point refused by the hard limits (`gp100_operating_point::Refused::code`: reason << 8
+    /// | rail or domain), then the action index. Nothing of that point was sent.
+    pub const POINT_REFUSED: u32 = 0x4c47_03bd;
+    /// After each action: action index << 8 | 1 when it went as expected (0 otherwise).
+    pub const POINT_ACTION: u32 = 0x4c47_03be;
+    /// At the end: requests sent, actions done, 1 if the sub-step completed as expected.
+    pub const POINT_SUMMARY: u32 = 0x4c47_03bf;
+    /// After each point's dwell (information only): per counter of
+    /// `gp100_operating_point::RESAMPLED` (0x1000, then 0x8000), the domain, then the kHz it
+    /// reports. The sample's request, body CRC and status are noted as `REPLAY_*` (stock 154).
+    pub const POINT_RESAMPLE: u32 = 0x4c47_03c0;
+    /// Step 3.5's watch after a point (information only): per `RESAMPLED` counter, at its first
+    /// sample and at every change of value, the domain, the ms since the point's last request
+    /// was answered, then the kHz. Samples are not noted as `REPLAY_*` unless a status is not 0.
+    pub const POINT_WATCH: u32 = 0x4c47_03c1;
+    /// At the end of each watch, per `RESAMPLED` counter: the domain, the ms since the point,
+    /// the kHz of the last sample, then the samples taken.
+    pub const POINT_WATCH_END: u32 = 0x4c47_03c2;
+    /// Step 3.5's read-only clock-area snapshot: the moment (1 before #128, then 2, 3, ... at
+    /// each snapshot after it), the 22 values in `gp100_operating_point::CLOCK_SNAPSHOT` order,
+    /// then the mask of those that differ from stock's (bit n = value n).
+    pub const POINT_SNAPSHOT: u32 = 0x4c47_03c3;
+    /// Stage 3.6 (step 15), after step 10's actions: the rung asked for (`gp100_pmu_point`, or
+    /// the plan's top rung), the ladder's length, the guard window's voltage on rail 0 and rail
+    /// 1 (µV), the hold limit (s; u32::MAX: until teardown), then 0 when every move of the climb
+    /// and the way back passed the hard limits (`gp100_ladder::check_plan`, for the plan
+    /// `check_jump_plan`; otherwise its refusal code, and nothing is sent), then the margin
+    /// added to every target (`gp100_pmu_margin` or the plan's, µV).
+    pub const LADDER_PLAN: u32 = 0x4c47_03c4;
+    /// Before each move: rung << 8 | 1 going down (0 up), rail 0 and rail 1 target (µV; floor
+    /// equal), the GPC clock (kHz), the order (0 voltage first, 1 clocks first). Then
+    /// `POINT_TARGET`, the requests as `REPLAY_REQUEST` etc. (voltage first: 129, 131, 130 then
+    /// `RUNG_ARRIVAL`; clocks first: 159, 161, `RUNG_ARRIVAL`, 160), then `POINT_RAILS`.
+    pub const RUNG: u32 = 0x4c47_03c5;
+    /// After each move's clock request (before the voltage request when the clocks go first):
+    /// the rung, the ms from the clock request's answer to the counter's arrival (u32::MAX: it
+    /// did not arrive within `ARRIVAL_MS`, and a voltage request after it is not sent), the
+    /// last 0x1000 kHz, the samples, the lowest and the highest sample within 1 % of the rung's
+    /// clock (0, 0: none).
+    pub const RUNG_ARRIVAL: u32 = 0x4c47_03c6;
+    /// A move refused by the hard limits (`gp100_ladder::Refused::code`), then the rung.
+    pub const RUNG_REFUSED: u32 = 0x4c47_03c7;
+    /// After the climb: the rung asked for (the plan: its highest stage), the highest rung
+    /// reached (u32::MAX: none), the rung the card is at now, requests sent, 1 if it reached the
+    /// rung asked for (the plan: 1 if a stage is held, `PLAN_STAGE` says which).
+    pub const LADDER_SUMMARY: u32 = 0x4c47_03c8;
+    /// The hold starts: the rung, the hold limit (s).
+    pub const HOLD: u32 = 0x4c47_03c9;
+    /// The hold ends: the reason (`gp100_ladder::HoldEnd`), the rung held, ms held (from the
+    /// hold's start to the end of the way down, so it includes the way down), the rung after the
+    /// walk down (u32::MAX: not known), 1 if the walk down reached rung 0.
+    pub const HOLD_END: u32 = 0x4c47_03ca;
+    /// Stage 3.7 (`gp100_pmu_perf`), right after `LADDER_PLAN` (alone when the card has no
+    /// plan or a value is refused), 12 values: the parameter, 0 when the plan can run
+    /// (otherwise a `gp100_ladder::Refused` code, and nothing is sent), stage 1's rung and GPC
+    /// clock (kHz), stage 2's rung and GPC clock (u32::MAX and 0: none), `gp100_pmu_plan_top`,
+    /// the margin (µV), the guard window's voltage on rail 0 and rail 1 (µV, computed from the
+    /// highest stage's targets), the card's outer limit (µV), then the hold limit (s; u32::MAX:
+    /// until teardown).
+    pub const PERF_PLAN: u32 = 0x4c47_03cb;
+    /// Stage 3.8, after the plan's climb (before `LADDER_SUMMARY`): the stage held (0 none: the
+    /// failure path follows; 1 stage 1; 2 stage 2), the rung the card is at (u32::MAX: none),
+    /// why stage 2 was left (`gp100_ladder::Left`: 0 not left or not tried, 1 did not arrive,
+    /// 2 rails or the voltage request not as expected, 3 refused unsent), then 1 if the move
+    /// back to stage 1 arrived with its rails.
+    pub const PLAN_STAGE: u32 = 0x4c47_03cc;
+}
+
+/// The halt dump as notes (`note::HALT_*`). Process context.
+pub(crate) fn note_halt_dump(
+    pci: *mut c_void,
+    source: u32,
+    microseconds: u32,
+    dump: &[u32; gp100_halt::WORDS],
+) {
+    use gp100_halt::range;
+    note(pci, note::HALT_DUMP, source);
+    note(pci, note::HALT_DUMP, microseconds);
+    for (code, words) in [
+        (note::HALT_FALCON, range::FALCON),
+        (note::HALT_ERROR, range::ERROR),
+        (note::HALT_QUEUES, range::QUEUES),
+        (note::HALT_MAILBOX, range::MAILBOX),
+        (note::HALT_DEBUG, range::DEBUG),
+        (note::HALT_ICD, range::ICD),
+        (note::HALT_TRACE, range::TRACE),
+    ] {
+        for &word in &dump[words] {
+            note(pci, code, word);
+        }
+    }
 }
 
 /// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
@@ -328,9 +636,16 @@ pub(crate) unsafe fn prepare(
         region_base: protected,
         pmu_debug_word: if debug_device { 0x10_0000 } else { 0 },
         pmu_hwcfg,
-        lazy_graphics: mode == 2,
+        lazy_graphics: mode >= 2,
     };
     let image = compose(&pack, &inputs).map_err(|(s, e)| step(s, e))?;
+    if mode == 4 {
+        // Outside the register lock (`request_firmware` may sleep); `RtosStorage::allocate`
+        // takes the copy for this device.
+        if let Some(image) = unsafe { request_replay(pci) } {
+            replay_slots::put(pci, image.bytes());
+        }
+    }
     note(pci, note::WPR_TOTAL, image.size as u32);
     let load_ucode = LoadUcode::Nvidia(acr_records(&pack).map_err(|e| step(7, e))?);
     unsafe {
@@ -368,6 +683,99 @@ pub(crate) unsafe fn prepare(
     }
 }
 
+/// Mode 4: the stage 3 image copies between `prepare` (outside the register lock) and
+/// `RtosStorage::allocate` (under it), one per device. A heap copy holds its length in the first
+/// 8 bytes. A copy that is never taken is freed by the next `put` for the same device.
+mod replay_slots {
+    use core::{
+        ffi::c_void,
+        ptr::null_mut,
+        sync::atomic::{AtomicPtr, Ordering},
+    };
+
+    use super::super::super::{nv_rs_rom_buffer_alloc, nv_rs_rom_buffer_free};
+
+    const SLOTS: usize = 8;
+    static OWNER: [AtomicPtr<c_void>; SLOTS] = [const { AtomicPtr::new(null_mut()) }; SLOTS];
+    static COPY: [AtomicPtr<u8>; SLOTS] = [const { AtomicPtr::new(null_mut()) }; SLOTS];
+
+    fn slot(pci: *mut c_void, claim: bool) -> Option<usize> {
+        if let Some(index) = OWNER
+            .iter()
+            .position(|owner| owner.load(Ordering::Acquire) == pci)
+        {
+            return Some(index);
+        }
+        if !claim {
+            return None;
+        }
+        OWNER.iter().position(|owner| {
+            owner
+                .compare_exchange(null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+    }
+
+    /// Keeps a copy of `bytes` for `pci` (nothing when no slot or no memory is free).
+    pub(super) fn put(pci: *mut c_void, bytes: &[u8]) {
+        let Some(index) = slot(pci, true) else {
+            return;
+        };
+        let copy = unsafe { nv_rs_rom_buffer_alloc(bytes.len() + 8) }.cast::<u8>();
+        if !copy.is_null() {
+            unsafe {
+                copy.cast::<u64>().write_unaligned(bytes.len() as u64);
+                for (index, &byte) in bytes.iter().enumerate() {
+                    copy.add(8 + index).write_volatile(byte);
+                }
+            }
+        }
+        let old = COPY[index].swap(copy, Ordering::AcqRel);
+        if !old.is_null() {
+            unsafe { nv_rs_rom_buffer_free(old.cast()) };
+        }
+    }
+
+    /// Takes the copy kept for `pci`: (allocation, image bytes), or null.
+    pub(super) fn take(pci: *mut c_void) -> (*mut u8, usize) {
+        let Some(index) = slot(pci, false) else {
+            return (null_mut(), 0);
+        };
+        let copy = COPY[index].swap(null_mut(), Ordering::AcqRel);
+        OWNER[index].store(null_mut(), Ordering::Release);
+        if copy.is_null() {
+            return (null_mut(), 0);
+        }
+        (copy, unsafe { copy.cast::<u64>().read_unaligned() } as usize)
+    }
+}
+
+/// Mode 4: the private per-card stage 3 image, if installed (never part of the repository).
+/// Absent is not an error here; the step refuses to run without it.
+///
+/// # Safety
+/// As `FirmwareBytes::request` (sleepable process context, no spinlock held).
+unsafe fn request_replay(pci: *mut c_void) -> Option<FirmwareBytes> {
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        note(pci, note::REPLAY_IMAGE, (-19i32) as u32);
+        return None;
+    }
+    let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
+    let used = gp100_replay::image_name(bus, &mut name);
+    match unsafe { FirmwareBytes::request(pci, &name[..used]) } {
+        Ok(image) => {
+            note(pci, note::REPLAY_IMAGE, 0);
+            note(pci, note::REPLAY_IMAGE, image.bytes().len() as u32);
+            Some(image)
+        }
+        Err(errno) => {
+            note(pci, note::REPLAY_IMAGE, errno as u32);
+            None
+        }
+    }
+}
+
 /// Register reads for `pmu_level::clock_domain_13_khz`; writes are refused.
 struct ReadOnly<'g>(&'g mut LockedGpuRegisters);
 
@@ -378,6 +786,17 @@ impl RegisterIo for ReadOnly<'_> {
     fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
+}
+
+/// The watched registers of a rails window, in its order.
+type Readings = [u32; gp100_guard::MAX_WATCHED];
+
+fn read_rails(guard: &mut LockedGpuRegisters, window: &Window) -> Result<Readings, i32> {
+    let mut now = [0; gp100_guard::MAX_WATCHED];
+    for (value, watched) in now.iter_mut().zip(window.watched()) {
+        *value = guard.read(watched.register)?;
+    }
+    Ok(now)
 }
 
 fn read_pwm(guard: &mut LockedGpuRegisters) -> Result<Pwm, i32> {
@@ -398,9 +817,63 @@ pub(crate) struct Rtos {
     /// The PMU CPU was started and has not been reset since.
     running: bool,
     phase: u32,
-    /// `gp100_pmu_rtos`: 2 bootstraps GPCCS/FECS through the RTOS (`bootstrap_graphics`).
+    /// `gp100_pmu_rtos`: 2 bootstraps GPCCS/FECS through the RTOS (`bootstrap_graphics`), 3 also
+    /// runs the stage 2 queries (`query_board`).
     mode: u32,
+    /// Mode 3: the FBQ transport on the heap, kept from the bootstrap to the queries (null
+    /// otherwise; freed with the storage).
+    transport: *mut pmu_fbq::Transport,
+    /// Mode 3: `gp100_pmu_query`, the stage 2 plan (`gp100_rtos::query_plan`).
+    query: u32,
+    /// The always-on guard, from the CPU start to the PMU reset (`retire_guard`).
+    guard: Option<Guard>,
+    /// `gp100_pmu_guard_test`: ms from the guard start to the trip test (0 off), and
+    /// `gp100_pmu_guard_test_rail`: 0 PWM, 1 GPIO-VID.
+    guard_test: u32,
+    guard_test_rail: u32,
+    /// `gp100_pmu_vid_floor` (0: snapshot code - 3; never below 32).
+    vid_floor_parameter: u32,
+    /// Both regulators' window (`gp100_guard::Window`), filled at arm with the snapshot.
+    window: Window,
+    /// The guard latch bits once a check has seen them (they stay after the guard is retired).
+    latched: u32,
+    /// Mode 4: `gp100_pmu_step`, and the heap copy of the private image (null when absent;
+    /// the image starts 8 bytes in).
+    step: u32,
+    replay: *mut u8,
+    replay_bytes: usize,
+    /// Step 15: `gp100_pmu_point` and the hold limit (`gp100_pmu_hold_s`, s).
+    point_parameter: u32,
+    hold_limit_s: u32,
+    /// Step 15: `gp100_pmu_margin` steps in µV, added to every rung's targets (`check_move_with`
+    /// refuses more than `MARGIN_MAX_STEPS`).
+    margin_uv: u32,
+    /// Step 15: the rung the card is at (`NO_RUNG` before the ladder), held until `release`.
+    rung: u32,
+    holding: bool,
+    hold_ns: u64,
+    /// The guard window's voltages the ladder was checked against.
+    ladder_cap_uv: [u32; point::RAILS],
+    /// A walk down that did not reach rung 0: `finish` leaves both regulators where they are
+    /// (at or above the voltage of the clocks last asked for) instead of the boot voltages.
+    stuck: bool,
+    /// `gp100_pmu_pwm_cap` as given (0: not given), for the plan's window, which it can only
+    /// tighten.
+    pwm_cap_parameter: u32,
+    /// `gp100_pmu_perf` (None: a value that is refused).
+    perf: Option<Perf>,
+    /// The card's built-in plan when `perf` asks for one (None otherwise, or for a card without
+    /// one). With it the climb and every way down are one move each (`Plan::check_jump`).
+    plan: Option<Plan>,
+    /// `gp100_pmu_plan_top` as given (noted in `PERF_PLAN`).
+    plan_top_parameter: u32,
+    /// The card's outer limit (µV; 0: a card without one), applied to the guard window at arm
+    /// in every mode.
+    outer_uv: u32,
 }
+
+/// `Rtos::rung` before the ladder.
+const NO_RUNG: u32 = u32::MAX;
 
 /// The `Rtos` of a cycle on the heap, so the cycle owner does not grow by its size (the kernel's
 /// code generation rules forbid moving large values).
@@ -408,7 +881,19 @@ pub(crate) struct RtosStorage(core::ptr::NonNull<Rtos>);
 
 impl Drop for RtosStorage {
     fn drop(&mut self) {
-        unsafe { nv_rs_rom_buffer_free(self.0.as_ptr().cast()) };
+        unsafe {
+            // Normally retired by `stop`; a rollback that drops the storage retires it here.
+            (*self.0.as_ptr()).retire_guard();
+            let transport = (*self.0.as_ptr()).transport;
+            if !transport.is_null() {
+                nv_rs_rom_buffer_free(transport.cast());
+            }
+            let replay = (*self.0.as_ptr()).replay;
+            if !replay.is_null() {
+                nv_rs_rom_buffer_free(replay.cast());
+            }
+            nv_rs_rom_buffer_free(self.0.as_ptr().cast());
+        }
     }
 }
 
@@ -419,13 +904,40 @@ impl RtosStorage {
         let boot_vector = gp100_rtos::pmu_boot_vector(wpr_image).ok_or(-22)?;
         let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
         let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let cap = if known {
+        let table = if known {
             gp100_rtos::duty_cap(domain, bus, dev, func)
         } else {
             gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
         };
+        let perf = Perf::from_parameter(unsafe { nv_rs_gp100_pmu_perf() });
+        let plan_top_parameter = unsafe { nv_rs_gp100_pmu_plan_top() };
+        let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
+            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if known => {
+                ladder::plan(domain, bus, dev, func, top)
+            }
+            _ => None,
+        };
+        let outer_uv = if known {
+            ladder::outer_limit_uv(domain, bus, dev, func).unwrap_or(0)
+        } else {
+            0
+        };
+        let hold_parameter = unsafe { nv_rs_gp100_pmu_hold_s() };
+        let hold_limit_s = perf.map_or(ladder::hold_limit_s(hold_parameter), |perf| {
+            perf.hold_limit_s(hold_parameter)
+        });
+        // The plan's margin is built in; `gp100_pmu_margin` is for the ladder.
+        let margin_uv = plan.map_or_else(
+            || unsafe { nv_rs_gp100_pmu_margin() }.saturating_mul(point::STEP_UV),
+            |plan| plan.margin_uv,
+        );
+        // `gp100_pmu_pwm_cap` (0: the table), never above duty 112 (1.0 V).
+        let cap = gp100_guard::pwm_cap(unsafe { nv_rs_gp100_pmu_pwm_cap() }, table);
         let storage = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Rtos>()) };
         let storage = core::ptr::NonNull::new(storage.cast::<Rtos>()).ok_or(-12)?;
+        let mode = unsafe { nv_rs_gp100_pmu_rtos() };
+        // Mode 4: the image copy `prepare` kept for this device (owned by the storage now).
+        let (copy, copy_bytes) = replay_slots::take(pci);
         // Field by field into the zeroed allocation (no value of the struct's size is moved).
         unsafe {
             let rtos = storage.as_ptr();
@@ -436,7 +948,31 @@ impl RtosStorage {
             (&raw mut (*rtos).snapshot).write(None);
             (&raw mut (*rtos).running).write(false);
             (&raw mut (*rtos).phase).write(1);
-            (&raw mut (*rtos).mode).write(nv_rs_gp100_pmu_rtos());
+            (&raw mut (*rtos).mode).write(mode);
+            (&raw mut (*rtos).transport).write(core::ptr::null_mut());
+            (&raw mut (*rtos).query).write(nv_rs_gp100_pmu_query());
+            (&raw mut (*rtos).guard).write(None);
+            (&raw mut (*rtos).guard_test).write(nv_rs_gp100_pmu_guard_test());
+            (&raw mut (*rtos).guard_test_rail).write(nv_rs_gp100_pmu_guard_test_rail());
+            (&raw mut (*rtos).vid_floor_parameter).write(nv_rs_gp100_pmu_vid_floor());
+            // `window` stays all zero (empty) until `arm`.
+            (&raw mut (*rtos).latched).write(0);
+            (&raw mut (*rtos).step).write(nv_rs_gp100_pmu_step());
+            (&raw mut (*rtos).replay).write(copy);
+            (&raw mut (*rtos).replay_bytes).write(copy_bytes);
+            (&raw mut (*rtos).point_parameter).write(nv_rs_gp100_pmu_point());
+            (&raw mut (*rtos).hold_limit_s).write(hold_limit_s);
+            (&raw mut (*rtos).margin_uv).write(margin_uv);
+            (&raw mut (*rtos).rung).write(NO_RUNG);
+            (&raw mut (*rtos).holding).write(false);
+            (&raw mut (*rtos).hold_ns).write(0);
+            (&raw mut (*rtos).ladder_cap_uv).write([0; point::RAILS]);
+            (&raw mut (*rtos).stuck).write(false);
+            (&raw mut (*rtos).pwm_cap_parameter).write(nv_rs_gp100_pmu_pwm_cap());
+            (&raw mut (*rtos).perf).write(perf);
+            (&raw mut (*rtos).plan).write(plan);
+            (&raw mut (*rtos).plan_top_parameter).write(plan_top_parameter);
+            (&raw mut (*rtos).outer_uv).write(outer_uv);
         }
         Ok(Self(storage))
     }
@@ -468,10 +1004,80 @@ impl Rtos {
         for word in snapshot.0 {
             note(pci, note::PWM_SNAPSHOT, word);
         }
+        // The GPIO-VID regulator: the seven line registers, read only.
+        let mut lines = [0u32; 7];
+        for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
+            *line = aperture.guard.read(register).map_err(|e| self.fail(2, e))?;
+            note(pci, note::VID_SNAPSHOT, *line);
+        }
+        let code = gp100_guard::vid_code(&lines);
+        let mut floor = gp100_guard::vid_floor(self.vid_floor_parameter, code.unwrap_or(0));
+        let ladder_step = gp100_replay::steps(self.step)
+            .is_some_and(|steps| steps.point == gp100_replay::LADDER_POINT);
+        let period = snapshot.0[2];
+        if let (4, true, Some(plan)) = (self.mode, ladder_step, self.plan) {
+            // Stage 3.7: the window from the plan's top target (the parameters only tighten).
+            let boot_uv = [
+                code.map_or(0, gp100_guard::vid_microvolts),
+                gp100_guard::pwm_microvolts(snapshot.duty1(), period),
+            ];
+            (self.cap, floor) = ladder::plan_window(
+                &plan,
+                boot_uv,
+                period,
+                self.pwm_cap_parameter,
+                self.vid_floor_parameter,
+            );
+        }
+        if self.outer_uv != 0 {
+            // Every mode: never past NVIDIA's own regulator maximum on this card.
+            (self.cap, floor) = ladder::within_outer(self.cap, floor, self.outer_uv, period, 0, 0);
+        }
         note(pci, note::DUTY_CAP, self.cap);
         if snapshot.duty1() > self.cap {
             note(pci, note::NOOP_BEFORE, 0x100);
             return Err(self.fail(2, -1));
+        }
+        note(pci, note::VID_SNAPSHOT, code.unwrap_or(u32::MAX));
+        note(pci, note::VID_FLOOR, floor);
+        note(pci, note::VID_FLOOR, self.vid_floor_parameter);
+        if let Err(refusal) = self.window.rails(&snapshot, self.cap, &lines, floor) {
+            note(pci, note::RAILS_REFUSED, refusal as u32);
+            return Err(self.fail(2, -1));
+        }
+        if self.mode == 4 && ladder_step {
+            // Stage 3.6: the window is the caps in force as given (`gp100_pmu_pwm_cap` and
+            // `gp100_pmu_vid_floor`: the top rung's targets), not tightened, and the PWM duty
+            // may rise up to the cap (`DUTY_ROSE` lifted; above the cap still trips).
+            let rise = self.cap.saturating_sub(snapshot.duty1());
+            self.window.allow_duty_rise(rise);
+            note(pci, note::REPLAY_TIGHT, self.cap);
+            note(pci, note::REPLAY_TIGHT, floor);
+            note(pci, note::POINT_STEP, rise);
+        } else if self.mode == 4 {
+            // Stage 3: at most one step above the voltage at arm on either regulator, never
+            // looser than the caps in force (the per-card table or the module parameters).
+            let (cap, tight_floor) = gp100_replay::tight_limits(
+                snapshot.duty1(),
+                self.cap,
+                self.window.vid_code(),
+                floor,
+            );
+            self.window.set_pwm_cap(cap);
+            self.window.set_vid_floor(tight_floor);
+            note(pci, note::REPLAY_TIGHT, cap);
+            note(pci, note::REPLAY_TIGHT, tight_floor);
+            // Step 3.4c: exactly the requested step on the PWM side too (the GPIO-VID side is
+            // the floor above, from `gp100_pmu_vid_floor`).
+            let sub =
+                gp100_replay::steps(self.step).and_then(|steps| SubStep::from_u8(steps.point));
+            if let Some(sub) = sub {
+                let rise = sub.duty_rise();
+                if rise > 0 {
+                    self.window.allow_duty_rise(rise);
+                }
+                note(pci, note::POINT_STEP, rise);
+            }
         }
         self.snapshot = Some(snapshot);
         let mask = self.noop(aperture.guard).map_err(|e| self.fail(2, e))?;
@@ -501,47 +1107,109 @@ impl Rtos {
         Ok(gp100_rtos::noop_mismatch(&before, &after))
     }
 
-    /// One watchdog check. On a trip: stop the PMU, put the snapshot back, note, fail.
+    /// One watchdog check. A latched guard fails it (the guard already stopped the PMU and
+    /// restored the PWM, or found the PMU halted). On an in-line trip: stop the PMU, put the
+    /// snapshot back, note, fail.
     pub(crate) fn check(&mut self, guard: &mut LockedGpuRegisters, phase: u32) -> Result<(), i32> {
-        let Some(snapshot) = self.snapshot else {
+        let latched = self.latched | self.latch().latched();
+        if latched != 0 {
+            if self.latched == 0 {
+                self.latched = latched;
+                note(self.pci, note::GUARD_LATCH, latched);
+                note(self.pci, note::GUARD_LATCH, phase);
+                if latched & gp100_guard::state::TRIPPED != 0 {
+                    // The guard stopped the PMU and restored both regulators in its callback.
+                    // Retire it (it no longer runs) and restore once more from here: this
+                    // undoes any write process context made between the guard's restore and
+                    // now (the phase 10 no-op write could put back a value it read before).
+                    self.retire_guard();
+                    self.restore_rails(guard);
+                }
+            }
+            return Err(self.fail(phase, -5));
+        }
+        if self.snapshot.is_none() {
             return Ok(());
-        };
-        let now = read_pwm(guard).map_err(|e| self.fail(phase, e))?;
-        match snapshot.check(&now, self.cap) {
-            Ok(()) => Ok(()),
-            Err(trip) => Err(self.trip(guard, phase, trip, now)),
+        }
+        let now = read_rails(guard, &self.window).map_err(|e| self.fail(phase, e))?;
+        match self.window.check(&now[..self.window.watched().len()]) {
+            None => Ok(()),
+            Some(breach) => Err(self.trip(guard, phase, breach, &now)),
         }
     }
 
     #[inline(never)]
-    fn trip(&mut self, guard: &mut LockedGpuRegisters, phase: u32, trip: Trip, now: Pwm) -> i32 {
+    fn trip(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        phase: u32,
+        breach: Breach,
+        now: &Readings,
+    ) -> i32 {
         let pci = self.pci;
-        note(pci, note::TRIP, phase << 8 | trip.code());
-        for word in now.0 {
+        note(pci, note::TRIP, (phase << 8) | breach.code);
+        for &word in &now[..self.window.watched().len()] {
             note(pci, note::TRIP, word);
         }
-        // Stop the PMU first so nothing drives the PWM while it is restored.
+        // Stop the PMU first so nothing drives the PWM while it is restored (the guard first, so
+        // its callback cannot run during this reset).
+        self.retire_guard();
         let _ = reset_pmu(guard);
         self.running = false;
-        self.restore_pwm(guard);
+        self.restore_rails(guard);
         self.fail(phase, -5)
     }
 
-    fn restore_pwm(&self, guard: &mut LockedGpuRegisters) {
-        let Some(snapshot) = self.snapshot else {
-            return;
-        };
-        let Some(writes) = snapshot.restore_writes(self.cap) else {
-            note(self.pci, note::RESTORE, 3);
-            return;
-        };
-        let mut written = true;
-        for (register, value) in writes {
-            written &= guard.write(register, value).is_ok();
+    fn latch(&self) -> Latch {
+        self.guard.as_ref().map_or(Latch::NONE, Guard::latch)
+    }
+
+    /// Stops the guard (joins its callback) and notes what it saw. Before every planned PMU
+    /// reset, so the guard and process context never reset the PMU at the same time.
+    /// Returns the guard's final latch bits (0 when there was none).
+    fn retire_guard(&mut self) -> u32 {
+        self.guard
+            .take()
+            .map_or(0, |guard| guard.retire() & gp100_guard::state::LATCHED)
+    }
+
+    /// Phase 7: the always-on guard, right after the CPU start. A guard that cannot start fails
+    /// the start (rollback resets the PMU).
+    #[inline(never)]
+    fn start_guard(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        if self.snapshot.is_none() {
+            return Err(-5);
         }
-        let equal = written
-            && read_pwm(guard).is_ok_and(|now| gp100_rtos::noop_mismatch(&snapshot, &now) == 0);
-        note(self.pci, note::RESTORE, if equal { 1 } else { 2 });
+        let lease = guard.lease()?;
+        let started = Guard::start(
+            lease,
+            self.pci,
+            &self.window,
+            self.guard_test,
+            self.guard_test_rail,
+            // Stage 3 policy: a halted PMU is a full trip (both regulators restored).
+            self.mode == 4,
+        )?;
+        self.guard = Some(started);
+        Ok(())
+    }
+
+    /// Both regulators back to the snapshot (`gp100_guard::restore`), the PMU already stopped.
+    fn restore_rails(&self, guard: &mut LockedGpuRegisters) {
+        if self.snapshot.is_none() {
+            return;
+        }
+        let restored = gp100_guard::restore(guard, &self.window);
+        let pci = self.pci;
+        note(pci, note::RESTORE, if restored.back() { 1 } else { 2 });
+        note(pci, note::RESTORE_DETAIL, u32::from(restored.vid_first));
+        note(pci, note::RESTORE_DETAIL, restored.failed);
+        note(pci, note::RESTORE_DETAIL, restored.verify);
+        note(
+            pci,
+            note::RESTORE_DETAIL,
+            restored.pins | (u32::from(restored.triggered) << 8) | (restored.pins_after << 16),
+        );
     }
 
     /// Phases 4 to 10, right after the HS ACR halted with MAILBOX0 0 and WPR1 matched (phase 3):
@@ -565,6 +1233,7 @@ impl Rtos {
         note(pci, note::BOOTVEC_WRITTEN, self.boot_vector);
         self.running = true;
         start_falcon(guard, PMU).map_err(|e| self.fail(7, e))?;
+        self.start_guard(aperture.guard).map_err(|e| self.fail(7, e))?;
         self.reached(7);
         let framing = self.watch(aperture)?;
         self.first_message(aperture, framing)?;
@@ -814,29 +1483,40 @@ impl Rtos {
     /// RTOS as usual).
     #[inline(never)]
     pub(crate) fn bootstrap_graphics(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
-        if self.mode != 2 {
+        if self.mode < 2 {
             return Ok(());
         }
-        let Some(snapshot) = self.snapshot else {
+        if self.snapshot.is_none() {
             return Err(self.fail(11, -5));
-        };
+        }
         let pci = self.pci;
-        let mut transport = pmu_fbq::Transport::for_gp107();
+        let mut local;
+        let transport: &mut pmu_fbq::Transport = if self.mode >= 3 {
+            let pointer = self.allocate_transport().map_err(|error| self.fail(11, error))?;
+            // The heap transport lives as long as the storage; nothing else refers to it.
+            unsafe { &mut *pointer }
+        } else {
+            local = pmu_fbq::Transport::for_gp107();
+            &mut local
+        };
+        let latch = self.latch();
         let mut io = FbqIo {
             aperture,
             surface: self.surface,
             pci,
-            snapshot,
-            cap: self.cap,
+            window: &raw const self.window,
             tripped: None,
+            latch,
             clock: LinuxClock,
         };
-        let result = Self::requests(&mut io, &mut transport);
-        transport.shut_down();
+        let result = Self::requests(&mut io, transport);
+        if self.mode == 2 || result.is_err() || io.tripped.is_some() {
+            transport.shut_down();
+        }
         let tripped = io.tripped;
         let guard = &mut *io.aperture.guard;
-        if let Some((trip, now)) = tripped {
-            return Err(self.trip(guard, 11, trip, now));
+        if let Some((breach, now)) = tripped {
+            return Err(self.trip(guard, 11, breach, &now));
         }
         for register in [0x40_9240, 0x41_a240] {
             note(pci, note::GRAPHICS_SCTL, guard.read(register).unwrap_or(u32::MAX));
@@ -876,6 +1556,1681 @@ impl Rtos {
         Ok(())
     }
 
+    /// Mode 3: the heap FBQ transport (constructed on the stack and copied, as `gp107_pmu` keeps
+    /// its session, so no value of its size is moved by compiler-generated copies).
+    fn allocate_transport(&mut self) -> Result<*mut pmu_fbq::Transport, i32> {
+        if !self.transport.is_null() {
+            return Ok(self.transport);
+        }
+        let bytes = core::mem::size_of::<pmu_fbq::Transport>();
+        let storage = unsafe { nv_rs_rom_buffer_alloc(bytes) }.cast::<pmu_fbq::Transport>();
+        if storage.is_null() {
+            return Err(-12);
+        }
+        let value = core::mem::ManuallyDrop::new(pmu_fbq::Transport::for_gp107());
+        unsafe {
+            nv_rs_copy_owned(
+                storage.cast(),
+                (&*value as *const pmu_fbq::Transport).cast(),
+                bytes,
+            );
+        }
+        self.transport = storage;
+        Ok(storage)
+    }
+
+    /// Mode 3 (stage 2), after phase 11 (graphics up, golden context and self-test passed) and
+    /// before the runtime goes on: read-only queries on the transport the bootstrap left ready.
+    /// Done here rather than before the FECS start so a query problem cannot be mistaken for a
+    /// graphics problem, and while nothing else uses the PMU or its surface.
+    ///
+    /// The queries and their order come from `gp100_pmu_query` (`gp100_rtos::query_plan`;
+    /// default: the copy-outs, then the rail reads):
+    /// - layout probe: note what the PMU already wrote into the surface, fill the rest (outside
+    ///   the queues and 0x10600..0x10644) with 0xa5a5a5a5, then one board-object group copy-out
+    ///   (`+0x11 = 1`, low-priority queue, GP107's scratch size) per class, each followed by a
+    ///   scan that notes and re-patterns the changed words;
+    /// - VOLT_RAIL_GET_VOLTAGE (unit 0x0e, function 4) for rail 0 or 1, before any SET.
+    ///
+    /// After a timeout or transport refusal the registers that tell a halted PMU from an
+    /// ignored request are noted (`diagnose`).
+    ///
+    /// Nothing that sets or loads PMU state is sent. Refusals and timeouts are noted and end
+    /// the queries without failing the bring-up; only a watchdog trip (or a register failure)
+    /// fails it. The transport is shut down at the end either way.
+    #[inline(never)]
+    pub(crate) fn query_board(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        if self.mode != 3 {
+            return Ok(());
+        }
+        if self.snapshot.is_none() || self.transport.is_null() {
+            return Ok(());
+        }
+        let transport = unsafe { &mut *self.transport };
+        if !transport.is_ready() {
+            note(self.pci, note::QUERY_SUMMARY, 0);
+            return Ok(());
+        }
+        let mut summary = Summary::default();
+        let result = self.queries(aperture, transport, &mut summary);
+        transport.shut_down();
+        for value in [summary.sent, summary.refused, u32::from(summary.stopped)] {
+            note(self.pci, note::QUERY_SUMMARY, value);
+        }
+        match result {
+            Ok(()) => {
+                self.check(aperture.guard, 14)?;
+                self.reached(14);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The plan of `gp100_pmu_query` in order. The surface is noted and filled before the first
+    /// copy-out only. A timeout or transport refusal ends the plan: the transport is then failed
+    /// by design (it gives up the sequence and leaves the PMU's command memory allocated, as
+    /// the original does), and a late reply would carry a sequence it no longer expects. One
+    /// query per load (`gp100_pmu_query=1..15`) tests each on a fresh PMU instead.
+    #[inline(never)]
+    fn queries(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        summary: &mut Summary,
+    ) -> Result<(), i32> {
+        let mut plan = [gp100_rtos::Query::Rail(0); gp100_rtos::PLAN_MAX];
+        let length = gp100_rtos::query_plan(self.query, &mut plan);
+        note(self.pci, note::QUERY_SELECT, self.query);
+        note(self.pci, note::QUERY_SELECT, length.map_or(u32::MAX, |n| n as u32));
+        let Some(length) = length else {
+            return Ok(());
+        };
+        let mut boot = gp100_rtos::Ranges::default();
+        let mut filled = false;
+        for &query in plan[..length].iter() {
+            match query {
+                gp100_rtos::Query::Rail(rail) => {
+                    note(self.pci, note::QUERY, 14 + u32::from(rail));
+                    let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(rail);
+                    let result =
+                        self.query(aperture, transport, &mut request, 0, summary)?;
+                    note(self.pci, note::VOLTAGE, u32::from(rail));
+                    note(self.pci, note::VOLTAGE, result);
+                    for offset in [0x10, 0x14] {
+                        note(self.pci, note::VOLTAGE, word_at(&request, offset));
+                    }
+                }
+                gp100_rtos::Query::CopyOut(index) => {
+                    if !filled {
+                        if !self.prepare_surface(aperture, &mut boot)? {
+                            return Ok(());
+                        }
+                        filled = true;
+                    }
+                    note(self.pci, note::QUERY, 1 + u32::from(index));
+                    self.copy_out(aperture, transport, index, &boot, summary)?;
+                }
+            }
+            if summary.stopped {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes what the PMU already wrote into the surface and fills the rest with the pattern.
+    /// False when the PMU wrote more separate areas than can be skipped (no copy-out then).
+    #[inline(never)]
+    fn prepare_surface(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        boot: &mut gp100_rtos::Ranges,
+    ) -> Result<bool, i32> {
+        self.scan(aperture, Scan::Boot, boot, &gp100_rtos::Ranges::default())?;
+        note(self.pci, note::BOOT_AREAS, boot.count);
+        note(self.pci, note::BOOT_AREAS, boot.bytes);
+        for (offset, bytes) in boot.stored() {
+            note(self.pci, note::BOOT_AREAS, *offset);
+            note(self.pci, note::BOOT_AREAS, *bytes);
+        }
+        if boot.count as usize > boot.list.len() {
+            return Ok(false);
+        }
+        let mut filled = gp100_rtos::Ranges::default();
+        let started = LinuxClock.monotonic_ns();
+        self.scan(aperture, Scan::Fill, &mut filled, boot)?;
+        note(self.pci, note::FILL, filled.bytes / 4);
+        note(self.pci, note::FILL, elapsed_ms(started));
+        Ok(true)
+    }
+
+    /// One copy-out (`+0x11 = 1`) and the scan after it.
+    #[inline(never)]
+    fn copy_out(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        index: u8,
+        boot: &gp100_rtos::Ranges,
+        summary: &mut Summary,
+    ) -> Result<(), i32> {
+        let (unit, class, scratch) = gp100_rtos::COPY_OUTS[usize::from(index)];
+        let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
+        request[1] = unit;
+        request[0x11] = 1;
+        let status = self.query(aperture, transport, &mut request, scratch, summary)?;
+        note(self.pci, note::GROUP, u32::from(unit) << 8 | u32::from(class));
+        note(self.pci, note::GROUP_STATUS, status);
+        let mut changed = gp100_rtos::Ranges::default();
+        let started = LinuxClock.monotonic_ns();
+        self.scan(aperture, Scan::Changed, &mut changed, boot)?;
+        note(self.pci, note::GROUP_CHANGED, changed.count);
+        note(self.pci, note::GROUP_CHANGED, changed.bytes);
+        for (offset, bytes) in changed.stored().iter().take(4) {
+            note(self.pci, note::GROUP_RANGE, *offset);
+            note(self.pci, note::GROUP_RANGE, *bytes);
+        }
+        note(self.pci, note::SCAN_MS, elapsed_ms(started));
+        Ok(())
+    }
+
+    /// After a timeout or transport refusal: enough to tell a halted PMU from an ignored or
+    /// unread request, or from a reply the transport left in the queue. Reads only, except the
+    /// trace index Nouveau's gm200_flcn_tracepc also writes to walk the PC trace.
+    #[inline(never)]
+    fn diagnose(
+        &self,
+        aperture: &mut Aperture<'_>,
+        transport: &pmu_fbq::Transport,
+        before: &[u32; 6],
+    ) {
+        let pci = self.pci;
+        let guard = &mut *aperture.guard;
+        for word in before {
+            note(pci, note::QUEUES_BEFORE, *word);
+        }
+        let after = read_queues(guard);
+        for word in after {
+            note(pci, note::QUEUES_AFTER, word);
+        }
+        let mut falcon = [0u32; 7];
+        for (value, offset) in falcon
+            .iter_mut()
+            .zip([0x100, 0x240, 0x040, 0x044, 0x008, 0x018, 0x01c])
+        {
+            *value = guard.read(PMU + offset).unwrap_or(u32::MAX);
+            note(pci, note::FALCON, *value);
+        }
+        let index = guard.read(PMU + 0x148).unwrap_or(0);
+        note(pci, note::TRACE, index);
+        for entry in 0..((index >> 16) & 0xff).min(8) {
+            let _ = guard.write(PMU + 0x148, entry);
+            note(pci, note::TRACE, guard.read(PMU + 0x14c).unwrap_or(u32::MAX));
+        }
+        for value in [
+            transport.rejected_messages,
+            transport.irregular_messages,
+            transport.statistics.count as u32,
+            u32::from(transport.has_failed()),
+        ] {
+            note(pci, note::TRANSPORT, value);
+        }
+        let verdict = gp100_rtos::verdict(
+            falcon[0],
+            falcon[4],
+            (after[2], after[3]),
+            (after[4], after[5]),
+        );
+        if after[4] != after[5] && after[5] < pmu_fbq::ELEMENTS {
+            let slot = self.surface
+                + u64::from(pmu_fbq::MSGQ_OFFSET + after[5] * pmu_fbq::MESSAGE_ELEMENT);
+            for index in 0..16 {
+                note(pci, note::MSGQ_PEEK, aperture.read(slot + 4 * index).unwrap_or(u32::MAX));
+            }
+        }
+        note(pci, note::VERDICT, verdict as u32);
+        self.diagnose_halt(aperture);
+    }
+
+    /// The halt evidence of a diagnosis (`note::HALT_*`): after a guard trip, the MSGQ element
+    /// at the tail the guard read before it (the guard notes its own dump at retire); with the
+    /// PMU still enabled, a full dump read now. Heap buffer: the stack stays as it was.
+    #[inline(never)]
+    fn diagnose_halt(&self, aperture: &mut Aperture<'_>) {
+        let pci = self.pci;
+        if self.latch().latched() != 0 {
+            if let Some((head, tail)) = self.latch().halt_msgq() {
+                if head != tail && tail < pmu_fbq::ELEMENTS {
+                    let slot = self.surface
+                        + u64::from(pmu_fbq::MSGQ_OFFSET + tail * pmu_fbq::MESSAGE_ELEMENT);
+                    for index in 0..16 {
+                        let word = aperture.read(slot + 4 * index).unwrap_or(u32::MAX);
+                        note(pci, note::HALT_MSGQ, word);
+                    }
+                }
+            }
+            return;
+        }
+        let bytes = core::mem::size_of::<[u32; gp100_halt::WORDS]>();
+        let raw = unsafe { nv_rs_rom_buffer_alloc(bytes) };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: zeroed allocation of the dump's size, freed below.
+        let dump = unsafe { &mut *raw.cast::<[u32; gp100_halt::WORDS]>() };
+        gp100_halt::capture(&mut *aperture.guard, dump);
+        note_halt_dump(pci, 2, 0, dump);
+        unsafe { nv_rs_rom_buffer_free(raw) };
+    }
+
+    /// One query on the low-priority queue with the watchdog in every wait pass. Returns the
+    /// value to note (firmware status, or 0x1_0000 | status for a transport refusal); a
+    /// timeout or refusal sets `stopped` (the transport takes nothing after it). Err only for
+    /// a watchdog trip (PMU stopped, PWM restored).
+    fn query(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        request: &mut [u8],
+        scratch: usize,
+        summary: &mut Summary,
+    ) -> Result<u32, i32> {
+        let plain = Posting {
+            queue: pmu_fbq::Queue::Low,
+            short: false,
+            expect: 0,
+        };
+        self.query_on(aperture, transport, request, scratch, summary, plain)
+    }
+
+    /// `query` on either queue, with the short-reply form for flag-2 requests
+    /// (`Transport::execute_short_reply`); a status equal to `posting.expect` (an `NvStatus`
+    /// value) is not counted as a refusal.
+    #[inline(never)]
+    fn query_on(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        request: &mut [u8],
+        scratch: usize,
+        summary: &mut Summary,
+        posting: Posting,
+    ) -> Result<u32, i32> {
+        let latch = self.latch();
+        let mut io = FbqIo {
+            aperture,
+            surface: self.surface,
+            pci: self.pci,
+            window: &raw const self.window,
+            tripped: None,
+            latch,
+            clock: LinuxClock,
+        };
+        summary.sent += 1;
+        let before = read_queues(io.aperture.guard);
+        let result = if posting.short {
+            transport.execute_short_reply(&mut io, posting.queue, request, scratch)
+        } else {
+            transport.execute_with_scratch(&mut io, posting.queue, request, scratch)
+        };
+        let tripped = io.tripped;
+        if let Some((breach, now)) = tripped {
+            return Err(self.trip(aperture.guard, 14, breach, &now));
+        }
+        if matches!(result, Ok(pmu_fbq::TIMEOUT) | Err(_)) {
+            self.diagnose(aperture, transport, &before);
+        }
+        self.check(aperture.guard, 14)?;
+        Ok(match result {
+            Ok(status) => {
+                if status.0 != posting.expect {
+                    summary.refused += 1;
+                }
+                if status == pmu_fbq::TIMEOUT || transport.has_failed() {
+                    summary.stopped = true;
+                }
+                status.0
+            }
+            Err(status) => {
+                summary.stopped = true;
+                0x1_0000 | status.0
+            }
+        })
+    }
+
+    /// One pass over the surface outside the queues, 0x10600..0x10644 and `skip`: `Boot` notes
+    /// non-zero words, `Fill` writes the pattern, `Changed` notes words that are not the
+    /// pattern and writes it back. The PWM is checked every 1024 words (a trip fails with the
+    /// PMU stopped and the PWM restored).
+    #[inline(never)]
+    fn scan(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        scan: Scan,
+        found: &mut gp100_rtos::Ranges,
+        skip: &gp100_rtos::Ranges,
+    ) -> Result<(), i32> {
+        let mut offset = 0u32;
+        let mut words = 0u32;
+        while offset < SURFACE_BYTES {
+            if let Some(end) = gp100_rtos::skipped(offset, skip) {
+                offset = end;
+                continue;
+            }
+            let address = self.surface + u64::from(offset);
+            match scan {
+                Scan::Boot => {
+                    if aperture.read(address)? != 0 {
+                        found.add(offset);
+                    }
+                }
+                Scan::Fill => {
+                    aperture.write(address, gp100_rtos::PATTERN)?;
+                    found.bytes += 4;
+                }
+                Scan::Changed => {
+                    if aperture.read(address)? != gp100_rtos::PATTERN {
+                        found.add(offset);
+                        aperture.write(address, gp100_rtos::PATTERN)?;
+                    }
+                }
+            }
+            offset += 4;
+            words += 1;
+            if words % 1024 == 0 {
+                self.check(aperture.guard, 14)?;
+                if words % 8192 == 0 {
+                    unsafe { nv_rs_os_schedule_tick() };
+                }
+            }
+        }
+        self.check(aperture.guard, 14)
+    }
+
+    /// Mode 4 (stage 3), after phase 11 and in place of the stage 2 queries: the requests of
+    /// step `gp100_pmu_step` (`gp100_replay::PLAN`) on the transport the bootstrap left ready,
+    /// in stock order, each reply checked; the first reply that is not status 0, a timeout or a
+    /// transport refusal ends the step. Members are written into the surface first (zero-filled
+    /// region, then the bytes); the CRC32 of every member and request body is noted so it can be
+    /// compared with the decoder's output for the stock recording.
+    ///
+    /// Steps 1..3 refuse to start without the private image (and with an image that fails its
+    /// checks). Refusals and stops are noted and do not fail the bring-up; a watchdog trip does
+    /// (PMU stopped, both regulators restored). The transport is shut down at the end.
+    #[inline(never)]
+    pub(crate) fn replay_board(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        if self.mode != 4 {
+            return Ok(());
+        }
+        let pci = self.pci;
+        let steps = gp100_replay::steps(self.step);
+        note(pci, note::REPLAY_STEP, self.step);
+        note(
+            pci,
+            note::REPLAY_STEP,
+            steps.map_or(u32::MAX, |steps| steps.count() as u32),
+        );
+        if self.snapshot.is_none() || self.transport.is_null() {
+            return Ok(());
+        }
+        for line in 0..32 {
+            let word = aperture.guard.read(0xd610 + 4 * line).unwrap_or(u32::MAX);
+            note(pci, note::REPLAY_GPIO, word);
+        }
+        let transport = unsafe { &mut *self.transport };
+        if !transport.is_ready() {
+            note(pci, note::REPLAY_REFUSED, 1);
+            note(pci, note::REPLAY_REFUSED, 0);
+            return Ok(());
+        }
+        let result = match steps {
+            Some(steps) if steps.count() > 0 => self.replay(aperture, transport, steps),
+            _ => Ok(true),
+        };
+        // Step 15 holding a rung keeps the transport for the walk down (`release`).
+        if !self.holding {
+            transport.shut_down();
+        }
+        match result {
+            Ok(true) => {
+                self.check(aperture.guard, 15)?;
+                self.reached(15);
+                Ok(())
+            }
+            Ok(false) => self.check(aperture.guard, 15),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The requests of `steps`. Ok(true) when every one was sent and answered with status 0.
+    #[inline(never)]
+    fn replay(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        steps: gp100_replay::Steps,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let refuse = |reason: u32, detail: u32| {
+            note(pci, note::REPLAY_REFUSED, reason);
+            note(pci, note::REPLAY_REFUSED, detail);
+            Ok(false)
+        };
+        if self.replay.is_null() {
+            return refuse(2, 0);
+        }
+        // SAFETY: the heap copy lives as long as the storage and is never written.
+        let bytes = unsafe { core::slice::from_raw_parts(self.replay.add(8), self.replay_bytes) };
+        let image = match gp100_replay::Image::parse(bytes) {
+            Ok(image) => image,
+            Err(error) => {
+                note(pci, note::REPLAY_IMAGE, error.code());
+                return refuse(3, error.code());
+            }
+        };
+        note(pci, note::REPLAY_IMAGE, 0);
+        // The request buffer on the heap (the kernel's fixed stack frame limit).
+        let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
+        if raw.is_null() {
+            return Err(self.fail(15, -12));
+        }
+        let result = self.replay_with(aperture, transport, steps, &image, unsafe {
+            &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>()
+        });
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        result
+    }
+
+    #[inline(never)]
+    fn replay_with(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        steps: gp100_replay::Steps,
+        image: &gp100_replay::Image<'_>,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let refuse = |reason: u32, detail: u32| {
+            note(pci, note::REPLAY_REFUSED, reason);
+            note(pci, note::REPLAY_REFUSED, detail);
+            Ok(false)
+        };
+        let mut summary = Summary::default();
+        let mut mask = None;
+        let mut last = 0u32;
+        let mut readback = [0u32; point::RAILS];
+        for request in gp100_replay::plan().iter().filter(|request| steps.sends(request)) {
+            let stock = u32::from(request.stock);
+            note(
+                pci,
+                note::REPLAY_REQUEST,
+                stock << 16 | u32::from(request.unit) << 8 | u32::from(request.function),
+            );
+            let member = match gp100_replay::member_of(request, image) {
+                Ok(member) => member,
+                Err(error) => return refuse(4, stock << 8 | error.code()),
+            };
+            if let Some(member) = member {
+                self.write_member(aperture, &member)?;
+                note(pci, note::REPLAY_MEMBER_CRC, member.offset);
+                note(pci, note::REPLAY_MEMBER_CRC, member.crc32());
+            }
+            let built = match gp100_replay::build_request(request, image, mask, buffer) {
+                Ok(built) => built,
+                Err(error) => return refuse(4, stock << 8 | error.code()),
+            };
+            note(pci, note::REPLAY_BODY_CRC, gp100_replay::body_crc32(built));
+            if request.stock == 40 {
+                mask = Some(word_at(built, gp100_replay::HEADER_BYTES));
+            }
+            let posting = Posting {
+                queue: if request.high {
+                    pmu_fbq::Queue::High
+                } else {
+                    pmu_fbq::Queue::Low
+                },
+                short: request.flags & 3 == 2,
+                expect: pmu_reply::firmware_status(request.expect).0,
+            };
+            let status = self.query_on(
+                aperture,
+                transport,
+                built,
+                usize::from(request.scratch),
+                &mut summary,
+                posting,
+            )?;
+            last = stock;
+            note(pci, note::REPLAY_STATUS, status);
+            if posting.short {
+                // The 16-byte reply header the firmware sent instead of the whole request.
+                for index in 0..4 {
+                    note(pci, note::REPLAY_VALUE, word_at(&transport.short_reply, 4 * index));
+                }
+            }
+            if status != posting.expect || summary.stopped {
+                break;
+            }
+            match request.stock {
+                21 | 22 => {
+                    let microvolts = word_at(built, 0x10);
+                    note(pci, note::REPLAY_VALUE, microvolts);
+                    readback[usize::from(request.stock - 21)] = microvolts;
+                }
+                41 => {
+                    for index in 0..6 {
+                        note(pci, note::REPLAY_VALUE, word_at(built, 0x10 + 4 * index));
+                    }
+                }
+                _ => {}
+            }
+            if let (gp100_replay::Source::Get { .. }, Some(member)) = (request.source, member) {
+                self.read_back(aperture, &member)?;
+            }
+        }
+        let completed = summary.sent as usize == steps.count() && summary.refused == 0 && !summary.stopped;
+        note(pci, note::REPLAY_SUMMARY, summary.sent);
+        note(pci, note::REPLAY_SUMMARY, last);
+        note(pci, note::REPLAY_SUMMARY, u32::from(completed));
+        match SubStep::from_u8(steps.point) {
+            Some(sub) if completed => {
+                self.operating_point(aperture, transport, sub, readback, buffer)
+            }
+            None if completed && steps.point == gp100_replay::LADDER_POINT => {
+                self.climb(aperture, transport, readback, buffer)
+            }
+            _ => Ok(completed),
+        }
+    }
+
+    /// Step 3.4 sub-step `sub` after step 9's requests (`gp100_operating_point`), `readback` the
+    /// #21/#22 rail voltages. Ok(true) when every action went as expected. A point that fails
+    /// the hard limits is not sent and ends the sub-step; so does any status other than 0, a
+    /// counter that never reports, or a rail read that is not the expected value (except after
+    /// the raised point of c: the point back down is still sent, the sub-step is then not
+    /// complete).
+    #[inline(never)]
+    fn operating_point(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        sub: SubStep,
+        readback: [u32; point::RAILS],
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let actions = sub.actions();
+        note(pci, note::POINT_STEP, sub as u32);
+        note(pci, note::POINT_STEP, actions.len() as u32);
+        let Some(snapshot) = self.snapshot else {
+            return Ok(false);
+        };
+        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+        // An unknown address keeps the zeros, which `first_point_uv` gives the higher pair.
+        let _ = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
+        let mut limits = Limits {
+            minimum_uv: point::first_point_uv(domain, bus, dev, func),
+            second_minimum_uv: point::second_point_uv(domain, bus, dev, func),
+            readback_uv: readback,
+            cap_uv: point::window_caps(
+                self.window.vid_floor(),
+                self.window.pwm_cap(),
+                snapshot.0[2],
+            ),
+            reported_khz: [0; 4],
+        };
+        note(pci, note::POINT_STEP, limits.cap_uv[0]);
+        note(pci, note::POINT_STEP, limits.cap_uv[1]);
+        note(pci, note::POINT_STEP, limits.minimum_uv[0]);
+        note(pci, note::POINT_STEP, limits.minimum_uv[1]);
+        let mut summary = Summary::default();
+        let mut expected = true;
+        let mut done = 0u32;
+        // Away from the first point at the read-backs (c's raised point, 3.5c's second point):
+        // a later failure still sends the point back down.
+        let mut away = false;
+        let mut point_ns = LinuxClock.monotonic_ns();
+        // The last point sent (None: the state step 9 left, the read-backs and the counters).
+        let mut previous: Option<point::Point> = None;
+        let mut moment = 0u32;
+        let mut index = 0usize;
+        while let Some(&action) = actions.get(index) {
+            let ok = match action {
+                Action::Sample => {
+                    self.point_samples(aperture, transport, buffer, &mut limits, &mut summary)?
+                }
+                Action::Rails => {
+                    let want = point::expected_rails(sub, index, readback);
+                    self.point_rails(aperture, transport, buffer, want, &mut summary)?
+                }
+                Action::ControllersOff => {
+                    let bytes = point::controllers_off(buffer).unwrap_or(0);
+                    let request = &mut buffer[..bytes];
+                    self.point_send(aperture, transport, request, 128, true, &mut summary)? == 0
+                }
+                Action::Point {
+                    raise_uv,
+                    direction: _,
+                    clocks,
+                } => {
+                    let target = point::point_with(&limits, raise_uv, clocks);
+                    let from = previous.unwrap_or(point::Point {
+                        rails: readback.map(|uv| point::Rail {
+                            target_uv: uv,
+                            floor_uv: uv,
+                        }),
+                        clocks: limits.reported_khz,
+                    });
+                    // The order follows from the move itself (`point::order`); the action's
+                    // direction only marks the point back down.
+                    let checked = point::check_point(&target, &limits, clocks, sub.exact())
+                        .and_then(|()| {
+                            point::order(&from, &target).ok_or(point::Refused {
+                                reason: point::Refusal::Mixed,
+                                index: 0,
+                            })
+                        });
+                    match checked {
+                        Ok(order) => {
+                            let (posted, sent, _) = self.point_triplet(
+                                aperture,
+                                transport,
+                                buffer,
+                                &target,
+                                order,
+                                None,
+                                &mut summary,
+                            )?;
+                            point_ns = LinuxClock.monotonic_ns();
+                            if posted {
+                                previous = Some(target);
+                            }
+                            if sent {
+                                away = raise_uv > 0 || clocks != point::Clocks::First;
+                            }
+                            sent
+                        }
+                        Err(refused) => {
+                            note(pci, note::POINT_REFUSED, refused.code());
+                            note(pci, note::POINT_REFUSED, index as u32);
+                            false
+                        }
+                    }
+                }
+                Action::Dwell => {
+                    self.dwell(aperture, point::DWELL_MS)?;
+                    true
+                }
+                Action::Resample => {
+                    self.point_resample(aperture, transport, buffer, &mut summary)?
+                }
+                Action::Snapshot => {
+                    moment += 1;
+                    self.point_snapshot(aperture, moment)?;
+                    true
+                }
+                Action::Watch => {
+                    self.point_watch(aperture, transport, buffer, point_ns, &mut summary)?
+                }
+            };
+            done += 1;
+            note(pci, note::POINT_ACTION, (index as u32) << 8 | u32::from(ok));
+            index += 1;
+            if !ok {
+                expected = false;
+                // A point that failed ends the sub-step; anything else after a point that left
+                // the first point jumps to the point back down, unless the transport stopped.
+                let back = actions[index..]
+                    .iter()
+                    .position(|action| {
+                        matches!(
+                            action,
+                            Action::Point {
+                                direction: point::Direction::Down,
+                                ..
+                            }
+                        )
+                    })
+                    .map(|offset| index + offset);
+                match back {
+                    Some(down)
+                        if away
+                            && !summary.stopped
+                            && !matches!(action, Action::Point { .. }) =>
+                    {
+                        index = down;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        note(pci, note::POINT_SUMMARY, summary.sent);
+        note(pci, note::POINT_SUMMARY, done);
+        let completed = expected && done as usize == actions.len();
+        note(pci, note::POINT_SUMMARY, u32::from(completed));
+        Ok(completed)
+    }
+
+    /// One step 3.4 request on the low-priority queue (no scratch): `REPLAY_REQUEST` with the
+    /// stock index it stands for, its body CRC and its status when `loud`. Returns the status
+    /// (0 good; a transport refusal or timeout also ends the sub-step through `stopped`).
+    #[inline(never)]
+    fn point_send(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        request: &mut [u8],
+        stock: u32,
+        loud: bool,
+        summary: &mut Summary,
+    ) -> Result<u32, i32> {
+        let pci = self.pci;
+        if request.len() <= gp100_replay::HEADER_BYTES {
+            summary.stopped = true;
+            return Ok(u32::MAX);
+        }
+        if loud {
+            let call = stock << 16 | u32::from(request[1]) << 8 | u32::from(request[2]);
+            note(pci, note::REPLAY_REQUEST, call);
+            note(pci, note::REPLAY_BODY_CRC, gp100_replay::body_crc32(request));
+        }
+        let status = self.query(aperture, transport, request, 0, summary)?;
+        if loud || status != 0 {
+            note(pci, note::REPLAY_STATUS, status);
+        }
+        Ok(if summary.stopped && status == 0 {
+            u32::MAX
+        } else {
+            status
+        })
+    }
+
+    /// The counters of every domain: up to `SAMPLE_TRIES` samples `SAMPLE_GAP_MS` apart until
+    /// one reports. True when all four reported.
+    #[inline(never)]
+    fn point_samples(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        limits: &mut Limits,
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        for (slot, &domain) in point::DOMAINS.iter().enumerate() {
+            let mut khz = 0;
+            let mut tries = 0;
+            while tries < point::SAMPLE_TRIES && khz == 0 {
+                if tries > 0 {
+                    self.dwell(aperture, point::SAMPLE_GAP_MS)?;
+                }
+                let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+                let request = &mut buffer[..bytes];
+                let loud = tries == 0;
+                let status = self.point_send(aperture, transport, request, 154, loud, summary)?;
+                tries += 1;
+                if status != 0 {
+                    break;
+                }
+                khz = point::sample_khz(&buffer[..bytes], domain);
+            }
+            note(pci, note::POINT_SAMPLE, domain);
+            note(pci, note::POINT_SAMPLE, tries);
+            note(pci, note::POINT_SAMPLE, khz);
+            limits.reported_khz[slot] = khz;
+            if khz == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One sample of each `RESAMPLED` counter, noted only. True when both answered status 0.
+    #[inline(never)]
+    fn point_resample(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        for domain in point::RESAMPLED {
+            let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            if self.point_send(aperture, transport, request, 154, true, summary)? != 0 {
+                return Ok(false);
+            }
+            note(pci, note::POINT_RESAMPLE, domain);
+            note(pci, note::POINT_RESAMPLE, point::sample_khz(&buffer[..bytes], domain));
+        }
+        Ok(true)
+    }
+
+    /// Step 3.5's clock-area snapshot (`POINT_SNAPSHOT`): one 32-bit read of each
+    /// `CLOCK_SNAPSHOT` register, nothing written; then the guard.
+    #[inline(never)]
+    fn point_snapshot(&mut self, aperture: &mut Aperture<'_>, moment: u32) -> Result<(), i32> {
+        let pci = self.pci;
+        note(pci, note::POINT_SNAPSHOT, moment);
+        let mut mismatch = 0;
+        for (index, &(register, _)) in point::CLOCK_SNAPSHOT.iter().enumerate() {
+            let value = aperture.guard.read(register).map_err(|e| self.fail(15, e))?;
+            note(pci, note::POINT_SNAPSHOT, value);
+            mismatch |= point::snapshot_bit(index, value);
+        }
+        note(pci, note::POINT_SNAPSHOT, mismatch);
+        self.check(aperture.guard, 15)
+    }
+
+    /// Step 3.5's watch: `WATCH_MS`, each `RESAMPLED` counter every `WATCH_GAP_MS` with the
+    /// guard checked on every pass (`dwell`); first samples and changes as `POINT_WATCH`, the
+    /// last as `POINT_WATCH_END`. True when every sample answered status 0.
+    #[inline(never)]
+    fn point_watch(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        point_ns: u64,
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let started = LinuxClock.monotonic_ns();
+        let mut last = [None::<u32>; point::RESAMPLED.len()];
+        let mut samples = 0u32;
+        let mut ok = true;
+        'watch: loop {
+            for (slot, &domain) in point::RESAMPLED.iter().enumerate() {
+                let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+                let request = &mut buffer[..bytes];
+                if self.point_send(aperture, transport, request, 154, false, summary)? != 0 {
+                    ok = false;
+                    break 'watch;
+                }
+                let khz = point::sample_khz(&buffer[..bytes], domain);
+                if last[slot] != Some(khz) {
+                    note(pci, note::POINT_WATCH, domain);
+                    note(pci, note::POINT_WATCH, elapsed_ms(point_ns));
+                    note(pci, note::POINT_WATCH, khz);
+                    last[slot] = Some(khz);
+                }
+            }
+            samples += 1;
+            if elapsed_ms(started) >= point::WATCH_MS {
+                break;
+            }
+            self.dwell(aperture, point::WATCH_GAP_MS)?;
+        }
+        let at = elapsed_ms(point_ns);
+        for (&domain, khz) in point::RESAMPLED.iter().zip(last) {
+            note(pci, note::POINT_WATCH_END, domain);
+            note(pci, note::POINT_WATCH_END, at);
+            note(pci, note::POINT_WATCH_END, khz.unwrap_or(0));
+            note(pci, note::POINT_WATCH_END, samples);
+        }
+        Ok(ok)
+    }
+
+    /// Both rails as the firmware reports them and as the host reads the regulators. True when
+    /// all four equal `want`.
+    #[inline(never)]
+    fn point_rails(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        want: [u32; point::RAILS],
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let mut firmware = [0u32; point::RAILS];
+        for (rail, value) in firmware.iter_mut().enumerate() {
+            let bytes = point::rail_request(rail as u8, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            let stock = 21 + rail as u32;
+            if self.point_send(aperture, transport, request, stock, true, summary)? != 0 {
+                return Ok(false);
+            }
+            *value = point::rail_uv(&buffer[..bytes]);
+        }
+        let pwm = read_pwm(aperture.guard).map_err(|e| self.fail(15, e))?;
+        let mut lines = [0u32; 7];
+        for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
+            *line = aperture.guard.read(register).map_err(|e| self.fail(15, e))?;
+        }
+        let host = [
+            gp100_guard::vid_code(&lines).map_or(0, gp100_guard::vid_microvolts),
+            gp100_guard::pwm_microvolts(pwm.duty1(), pwm.0[2]),
+        ];
+        for value in [firmware[0], firmware[1], host[0], host[1]] {
+            note(pci, note::POINT_RAILS, value);
+        }
+        note(pci, note::POINT_RAILS, want[0]);
+        note(pci, note::POINT_RAILS, want[1]);
+        self.check(aperture.guard, 15)?;
+        Ok(firmware == want && host == want)
+    }
+
+    /// One point that passed its hard limits, in the `order` `gp100_operating_point::order`
+    /// gave for it (the only way a point is sent): sanity check, voltage, clocks when a target
+    /// rises; sanity check, clocks, voltage when one falls. With `rung` (the ladder) the GPC
+    /// clock's arrival is watched right after the clock request (`rung_arrival`): with the
+    /// clocks first the voltage request waits for it and is not sent if the clock does not
+    /// arrive. Returns (posted: the sanity check answered 0 so a setting request went out, all
+    /// three answered status 0, the clock arrived (false without `rung`)).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn point_triplet(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        target: &point::Point,
+        order: point::Order,
+        rung: Option<usize>,
+        summary: &mut Summary,
+    ) -> Result<(bool, bool, bool), i32> {
+        let pci = self.pci;
+        for rail in &target.rails {
+            note(pci, note::POINT_TARGET, rail.target_uv);
+            note(pci, note::POINT_TARGET, rail.floor_uv);
+        }
+        let down = matches!(order, point::Order::ClockFirst);
+        note(pci, note::POINT_TARGET, u32::from(down));
+        let mut arrived = false;
+        for (index, (unit, function, stock)) in point::triplet(order).into_iter().enumerate() {
+            let bytes = if unit == point::VOLT_UNIT {
+                point::volt_request(target, function, buffer)
+            } else {
+                point::clock_request(target, order.domains(), buffer)
+            };
+            let request = &mut buffer[..bytes.unwrap_or(0)];
+            let stock = u32::from(stock);
+            if self.point_send(aperture, transport, request, stock, true, summary)? != 0 {
+                return Ok((index > 0, false, arrived));
+            }
+            if let (point::CLK_UNIT, Some(rung)) = (unit, rung) {
+                arrived = self.rung_arrival(aperture, transport, buffer, rung, target, summary)?;
+                if !arrived {
+                    return Ok((true, false, false));
+                }
+            }
+        }
+        Ok((true, true, arrived))
+    }
+
+    /// This card's ladder (`gp100_ladder::ladder`; None for any other address).
+    fn card_ladder(&self) -> Option<&'static [Rung]> {
+        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+        let known = unsafe { nv_rs_pci_bdf(self.pci, &mut domain, &mut bus, &mut dev, &mut func) };
+        if !known {
+            return None;
+        }
+        ladder::ladder(domain, bus, dev, func)
+    }
+
+    /// Stage 3.6 (step 15) after step 9's requests, `readback` the #21/#22 rail voltages: step
+    /// 10's actions (counters, rails, frequency controllers off, rails), the whole plan checked
+    /// (`gp100_ladder::check_plan`), then one rung at a time from rung 0 to `gp100_pmu_point`,
+    /// each move checked again (`check_move`), sent in its order, watched until the GPC clock
+    /// arrives, and its rails read back. Any status other than 0, a counter that does not
+    /// arrive or rails that are not the targets walk back down to rung 0 at once. At the top
+    /// the card stays (`holding`) until `release` (teardown) or `hold_tick` (time limit, guard
+    /// trip); with `gp100_pmu_hold_s` 0 it walks down at once. Ok(true) when the rung asked for
+    /// was reached.
+    ///
+    /// Stage 3.7 (`gp100_pmu_perf`): the card's built-in plan instead (`gp100_ladder::plan`):
+    /// rung 0, then its top rung in one move (`check_jump`; voltage first), held until teardown
+    /// (or `gp100_pmu_hold_s` with `gp100_pmu_perf=2`), and back to rung 0 in one move (clocks
+    /// first). A top that does not arrive goes back to rung 0 in one move at once.
+    #[inline(never)]
+    fn climb(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        readback: [u32; point::RAILS],
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let Some(snapshot) = self.snapshot else {
+            return Ok(false);
+        };
+        // Stage 3.7: the plan replaces `gp100_pmu_point` and the rung-by-rung moves.
+        let plan = self.plan;
+        if plan.is_none() && self.perf != Some(Perf::Off) {
+            let refused = ladder::Refused {
+                reason: ladder::Reason::NoPlan,
+                index: 0,
+            };
+            self.note_perf(refused.code(), [0; point::RAILS]);
+            return Ok(false);
+        }
+        let top = plan.map_or(self.point_parameter as usize, |plan| plan.aim());
+        let Some(rungs) = plan.map(|plan| plan.rungs).or_else(|| self.card_ladder()) else {
+            let refused = ladder::Refused {
+                reason: ladder::Reason::NoLadder,
+                index: 0,
+            };
+            note(pci, note::RUNG_REFUSED, refused.code());
+            note(pci, note::RUNG_REFUSED, top as u32);
+            return Ok(false);
+        };
+        let cap_uv = point::window_caps(
+            self.window.vid_floor(),
+            self.window.pwm_cap(),
+            snapshot.0[2],
+        );
+        self.ladder_cap_uv = cap_uv;
+        note(pci, note::POINT_STEP, gp100_replay::LADDER_POINT.into());
+        let mut summary = Summary::default();
+        let mut limits = Limits {
+            readback_uv: readback,
+            ..Limits::default()
+        };
+        let mut ready = self.point_samples(aperture, transport, buffer, &mut limits, &mut summary)?
+            && self.point_rails(aperture, transport, buffer, readback, &mut summary)?;
+        if ready {
+            let bytes = point::controllers_off(buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            ready = self.point_send(aperture, transport, request, 128, true, &mut summary)? == 0
+                && self.point_rails(aperture, transport, buffer, readback, &mut summary)?;
+        }
+        let current = point::Point {
+            rails: readback.map(|uv| point::Rail {
+                target_uv: uv,
+                floor_uv: uv,
+            }),
+            clocks: limits.reported_khz,
+        };
+        let checked = match plan {
+            Some(plan) => plan.check(&current, cap_uv),
+            None => ladder::check_plan_with(rungs, top, &current, cap_uv, self.margin_uv),
+        };
+        let perf_code = plan.is_some().then(|| checked.err().map_or(0, ladder::Refused::code));
+        for value in [
+            top as u32,
+            rungs.len() as u32,
+            cap_uv[0],
+            cap_uv[1],
+            self.hold_limit_s,
+            checked.err().map_or(0, ladder::Refused::code),
+            self.margin_uv,
+        ] {
+            note(pci, note::LADDER_PLAN, value);
+        }
+        if let Some(code) = perf_code {
+            self.note_perf(code, cap_uv);
+        }
+        if !ready || checked.is_err() {
+            note(pci, note::LADDER_SUMMARY, top as u32);
+            note(pci, note::LADDER_SUMMARY, NO_RUNG);
+            note(pci, note::LADDER_SUMMARY, NO_RUNG);
+            note(pci, note::LADDER_SUMMARY, summary.sent);
+            note(pci, note::LADDER_SUMMARY, 0);
+            return Ok(false);
+        }
+        let (from, reached, at, completed) = match plan {
+            Some(plan) => {
+                let summary = &mut summary;
+                self.plan_climb(aperture, transport, buffer, &plan, current, summary)?
+            }
+            None => {
+                let summary = &mut summary;
+                let (from, reached, at) =
+                    self.ladder_climb(aperture, transport, buffer, rungs, top, current, summary)?;
+                (from, reached, at, reached == Some(top))
+            }
+        };
+        self.rung = from.map_or(NO_RUNG, |rung| rung as u32);
+        note(pci, note::LADDER_SUMMARY, top as u32);
+        note(pci, note::LADDER_SUMMARY, reached.map_or(NO_RUNG, |rung| rung as u32));
+        note(pci, note::LADDER_SUMMARY, self.rung);
+        note(pci, note::LADDER_SUMMARY, summary.sent);
+        note(pci, note::LADDER_SUMMARY, u32::from(completed));
+        if completed && self.hold_limit_s > 0 {
+            self.holding = true;
+            self.hold_ns = LinuxClock.monotonic_ns();
+            note(pci, note::HOLD, self.rung);
+            note(pci, note::HOLD, self.hold_limit_s);
+            return Ok(true);
+        }
+        if let Some(rung) = from {
+            let reason = if completed {
+                HoldEnd::NoHold
+            } else {
+                HoldEnd::Failure
+            };
+            let started = LinuxClock.monotonic_ns();
+            let (after, down) = self.descend(aperture, transport, buffer, rungs, rung, at)?;
+            self.end_hold(reason, rung, started, after, down);
+        }
+        Ok(completed)
+    }
+
+    /// The ladder's climb: rung 0, 1, ... `top`, one rung at a time, stopping at the first move
+    /// that does not arrive. Returns (the rung the card is at, the highest rung reached, the
+    /// point the card is at).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn ladder_climb(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rungs: &'static [Rung],
+        top: usize,
+        current: point::Point,
+        summary: &mut Summary,
+    ) -> Result<(Option<usize>, Option<usize>, point::Point), i32> {
+        let mut at = current;
+        let mut from: Option<usize> = None;
+        let mut reached: Option<usize> = None;
+        for to in 0..=top {
+            let moved =
+                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, false, summary)?;
+            match moved {
+                Moved::Arrived(point) => {
+                    at = point;
+                    from = Some(to);
+                    reached = Some(to);
+                }
+                Moved::Sent(point, _) => {
+                    // Not arrived or not at its targets: back down from this rung.
+                    at = point;
+                    from = Some(to);
+                    break;
+                }
+                Moved::NotSent => break,
+            }
+        }
+        Ok((from, reached, at))
+    }
+
+    /// The plan's climb (`gp100_pmu_perf`): rung 0, stage 1 in one move, and with a stage 2 one
+    /// more move up to it. A stage 2 that does not arrive or does not read back its rails goes
+    /// back to stage 1 in one move (clocks first, `AfterStage2`), which is held if it arrives;
+    /// a stage 2 refused unsent leaves the card at stage 1, which is held. `PLAN_STAGE` says
+    /// which. Returns (the rung the card is at, the highest rung reached, the point the card is
+    /// at, true when a stage is to be held).
+    #[inline(never)]
+    fn plan_climb(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        plan: &Plan,
+        current: point::Point,
+        summary: &mut Summary,
+    ) -> Result<(Option<usize>, Option<usize>, point::Point, bool), i32> {
+        let rungs = plan.rungs;
+        let (mut at, mut from, mut reached) = (current, None, None);
+        let first = if plan.top == 0 { &[0][..] } else { &[0, plan.top][..] };
+        for &to in first {
+            let moved =
+                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, true, summary)?;
+            match moved {
+                Moved::Arrived(point) => (at, from, reached) = (point, Some(to), Some(to)),
+                Moved::Sent(point, _) => {
+                    self.note_stage(0, Some(to), Left::NotLeft, false);
+                    return Ok((Some(to), reached, point, false));
+                }
+                Moved::NotSent => {
+                    self.note_stage(0, from, Left::NotLeft, false);
+                    return Ok((from, reached, at, false));
+                }
+            }
+        }
+        let Some(high) = plan.high.filter(|_| plan.top > 0) else {
+            self.note_stage(1, from, Left::NotLeft, false);
+            return Ok((from, reached, at, true));
+        };
+        let top = plan.top;
+        let to_two = Some(top);
+        let moved =
+            self.rung_move(aperture, transport, buffer, rungs, to_two, high, &at, true, summary)?;
+        let (two, outcome) = moved.outcome(at);
+        let left = match AfterStage2::of(outcome) {
+            AfterStage2::Hold => {
+                self.note_stage(2, Some(high), Left::NotLeft, false);
+                return Ok((Some(high), Some(high), two, true));
+            }
+            AfterStage2::StayAtStage1 => {
+                self.note_stage(1, Some(top), Left::NotSent, false);
+                return Ok((Some(top), reached, at, true));
+            }
+            AfterStage2::BackToStage1(left) => left,
+        };
+        let from_two = Some(high);
+        let back =
+            self.rung_move(aperture, transport, buffer, rungs, from_two, top, &two, true, summary)?;
+        let (one, outcome) = back.outcome(two);
+        if ladder::hold_after_fallback(outcome) {
+            self.note_stage(1, Some(top), left, true);
+            return Ok((Some(top), reached, one, true));
+        }
+        // The failure path goes down to rung 0 from where the card is: stage 1 once the move
+        // back was sent, stage 2 when nothing of it was set.
+        let rung = if outcome == Outcome::NotSent { high } else { top };
+        self.note_stage(0, Some(rung), left, false);
+        Ok((Some(rung), reached, one, false))
+    }
+
+    /// `PLAN_STAGE` (see there).
+    fn note_stage(&self, stage: u32, rung: Option<usize>, left: Left, back: bool) {
+        for value in [
+            stage,
+            rung.map_or(NO_RUNG, |rung| rung as u32),
+            left as u32,
+            u32::from(back),
+        ] {
+            note(self.pci, note::PLAN_STAGE, value);
+        }
+    }
+
+    /// One move of the ladder, from rung `from` (None: the state step 9 left) to rung `to`,
+    /// `at` the point the card is at: `check_move` (`check_jump` for the plan's one move,
+    /// `jump`), the three requests in its order, the arrival watch after the clock request
+    /// (`point_triplet`), the rails.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn rung_move(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rungs: &'static [Rung],
+        from: Option<usize>,
+        to: usize,
+        at: &point::Point,
+        jump: bool,
+        summary: &mut Summary,
+    ) -> Result<Moved, i32> {
+        let pci = self.pci;
+        let (cap_uv, margin_uv) = (self.ladder_cap_uv, self.margin_uv);
+        let checked = match (jump, self.plan) {
+            (true, Some(plan)) => plan.check_jump(from, to, at, cap_uv),
+            (true, None) => Err(ladder::Refused {
+                reason: ladder::Reason::NoPlan,
+                index: 0,
+            }),
+            (false, _) => ladder::check_move_with(rungs, from, to, at, cap_uv, margin_uv),
+        };
+        let (target, order) = match checked {
+            Ok(checked) => checked,
+            Err(refused) => {
+                note(pci, note::RUNG_REFUSED, refused.code());
+                note(pci, note::RUNG_REFUSED, to as u32);
+                return Ok(Moved::NotSent);
+            }
+        };
+        let down = from.is_some_and(|from| to < from);
+        note(pci, note::RUNG, (to as u32) << 8 | u32::from(down));
+        note(pci, note::RUNG, target.rails[0].target_uv);
+        note(pci, note::RUNG, target.rails[1].target_uv);
+        note(pci, note::RUNG, target.clocks[0]);
+        note(pci, note::RUNG, u32::from(matches!(order, point::Order::ClockFirst)));
+        let (posted, sent, arrived) =
+            self.point_triplet(aperture, transport, buffer, &target, order, Some(to), summary)?;
+        if !posted {
+            return Ok(Moved::NotSent);
+        }
+        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
+        let rails = sent && self.point_rails(aperture, transport, buffer, want, summary)?;
+        Ok(match (arrived, rails) {
+            (true, true) => Moved::Arrived(target),
+            (false, _) => Moved::Sent(target, Outcome::NotArrived),
+            (true, false) => Moved::Sent(target, Outcome::Rails),
+        })
+    }
+
+    /// Samples the 0x1000 counter every `ARRIVAL_GAP_MS` (guard checked on every pass) until it
+    /// shows the rung's GPC clock (`gp100_ladder::Arrival`) or `ARRIVAL_MS` pass.
+    #[inline(never)]
+    fn rung_arrival(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rung: usize,
+        target: &point::Point,
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let pci = self.pci;
+        let started = LinuxClock.monotonic_ns();
+        let mut arrival = ladder::Arrival::default();
+        let (mut samples, mut khz, mut at) = (0u32, 0u32, None);
+        // The lowest and highest sample within 1 % of the rung's clock (how far the counter wanders).
+        let (mut low, mut high) = (u32::MAX, 0u32);
+        loop {
+            let domain = point::DOMAINS[0];
+            let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            if self.point_send(aperture, transport, request, 154, false, summary)? != 0 {
+                break;
+            }
+            khz = point::sample_khz(&buffer[..bytes], domain);
+            samples += 1;
+            let now = elapsed_ms(started);
+            let clock = target.clocks[0];
+            if khz != 0 && u64::from(khz.abs_diff(clock)) * 100 <= u64::from(clock) {
+                low = low.min(khz);
+                high = high.max(khz);
+            }
+            if khz != 0 && arrival.feed(target.clocks[0], khz, now) {
+                at = Some(now);
+                break;
+            }
+            if elapsed_ms(started) >= ladder::ARRIVAL_MS {
+                break;
+            }
+            self.dwell(aperture, ladder::ARRIVAL_GAP_MS)?;
+        }
+        note(pci, note::RUNG_ARRIVAL, rung as u32);
+        note(pci, note::RUNG_ARRIVAL, at.unwrap_or(u32::MAX));
+        note(pci, note::RUNG_ARRIVAL, khz);
+        note(pci, note::RUNG_ARRIVAL, samples);
+        note(pci, note::RUNG_ARRIVAL, if high == 0 { 0 } else { low });
+        note(pci, note::RUNG_ARRIVAL, high);
+        Ok(at.is_some())
+    }
+
+    /// Rung by rung from `rung` (the card at `at`) down to rung 0, clocks first. A move that
+    /// was sent but did not arrive or read back its targets does not stop the walk; one that
+    /// was refused or not sent, or a stopped transport, does. Returns (the rung the card is
+    /// at, true when that is rung 0 and every move went as expected).
+    #[inline(never)]
+    fn walk_down(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rungs: &'static [Rung],
+        rung: usize,
+        at: point::Point,
+    ) -> Result<(usize, bool), i32> {
+        let mut summary = Summary::default();
+        let (mut rung, mut at, mut clean) = (rung, at, true);
+        while rung > 0 && !summary.stopped {
+            let to = rung - 1;
+            let moved = self.rung_move(
+                aperture,
+                transport,
+                buffer,
+                rungs,
+                Some(rung),
+                to,
+                &at,
+                false,
+                &mut summary,
+            )?;
+            match moved {
+                Moved::Arrived(point) => (rung, at) = (to, point),
+                Moved::Sent(point, _) => (rung, at, clean) = (to, point, false),
+                Moved::NotSent => {
+                    clean = false;
+                    break;
+                }
+            }
+        }
+        self.rung = rung as u32;
+        Ok((rung, clean && rung == 0))
+    }
+
+    /// Back to rung 0 from `rung` (the card at `at`): with the plan in one move, clocks first
+    /// (`check_jump`), otherwise rung by rung (`walk_down`). Returns as `walk_down`.
+    #[inline(never)]
+    fn descend(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rungs: &'static [Rung],
+        rung: usize,
+        at: point::Point,
+    ) -> Result<(usize, bool), i32> {
+        if self.plan.is_none() || rung == 0 {
+            return self.walk_down(aperture, transport, buffer, rungs, rung, at);
+        }
+        let mut summary = Summary::default();
+        let moved = self.rung_move(
+            aperture,
+            transport,
+            buffer,
+            rungs,
+            Some(rung),
+            0,
+            &at,
+            true,
+            &mut summary,
+        )?;
+        let (after, clean) = match moved {
+            Moved::Arrived(_) => (0, true),
+            Moved::Sent(..) => (0, false),
+            Moved::NotSent => (rung, false),
+        };
+        self.rung = after as u32;
+        Ok((after, clean))
+    }
+
+    /// `PERF_PLAN` (see there).
+    fn note_perf(&self, code: u32, cap_uv: [u32; point::RAILS]) {
+        let perf = match self.perf {
+            Some(Perf::Off) => 0,
+            Some(Perf::UntilTeardown) => 1,
+            Some(Perf::TimeLimit) => 2,
+            None => u32::MAX,
+        };
+        let plan = self.plan;
+        let khz = |rung: Option<usize>| {
+            plan.zip(rung)
+                .and_then(|(plan, rung)| plan.rungs.get(rung))
+                .map_or(0, |rung| rung.clocks[0])
+        };
+        let (top, high) = (plan.map(|plan| plan.top), plan.and_then(|plan| plan.high));
+        for value in [
+            perf,
+            code,
+            top.map_or(NO_RUNG, |rung| rung as u32),
+            khz(top),
+            high.map_or(NO_RUNG, |rung| rung as u32),
+            khz(high),
+            self.plan_top_parameter,
+            plan.map_or(0, |plan| plan.margin_uv),
+            cap_uv[0],
+            cap_uv[1],
+            self.outer_uv,
+            self.hold_limit_s,
+        ] {
+            note(self.pci, note::PERF_PLAN, value);
+        }
+    }
+
+    /// `HOLD_END`; a walk down that did not reach rung 0 cleanly (`down` false) marks the
+    /// regulators to be left as they are (`stuck`, see `finish`).
+    fn end_hold(&mut self, reason: HoldEnd, held: usize, since_ns: u64, after: usize, down: bool) {
+        let pci = self.pci;
+        note(pci, note::HOLD_END, reason as u32);
+        note(pci, note::HOLD_END, held as u32);
+        note(pci, note::HOLD_END, elapsed_ms(since_ns));
+        note(pci, note::HOLD_END, after as u32);
+        note(pci, note::HOLD_END, u32::from(down));
+        self.stuck = !down;
+    }
+
+    /// Step 15 holds a rung (runtime ticks and teardown call `hold_tick` and `release`).
+    pub(crate) fn holding(&self) -> bool {
+        self.holding
+    }
+
+    /// Runtime tick while holding (process context, the node lock held, about once a second):
+    /// a latched guard ends the hold (the guard already stopped the PMU and put both regulators
+    /// back to the boot voltages, so nothing is sent); `gp100_pmu_hold_s` passed walks down.
+    #[inline(never)]
+    pub(crate) fn hold_tick(&mut self, aperture: &mut Aperture<'_>) {
+        if !self.holding {
+            return;
+        }
+        let failed = self.check(aperture.guard, 16).is_err();
+        if self.tripped() {
+            self.holding = false;
+            let rung = self.rung as usize;
+            // The PMU is stopped: no walk down; the regulators are at the boot voltages.
+            if !self.transport.is_null() {
+                unsafe { &mut *self.transport }.shut_down();
+            }
+            note(self.pci, note::HOLD_END, HoldEnd::Trip as u32);
+            note(self.pci, note::HOLD_END, rung as u32);
+            note(self.pci, note::HOLD_END, elapsed_ms(self.hold_ns));
+            note(self.pci, note::HOLD_END, NO_RUNG);
+            note(self.pci, note::HOLD_END, 0);
+            return;
+        }
+        if failed {
+            // A register read failed without a trip: try to walk down now.
+            self.release(aperture, HoldEnd::Failure);
+        } else if elapsed_ms(self.hold_ns) / 1000 >= self.hold_limit_s {
+            self.release(aperture, HoldEnd::TimeLimit);
+        }
+    }
+
+    /// A guard trip stopped the PMU: the guard's callback (latched) or a process-context check
+    /// (`trip`, which resets the PMU). Both put the regulators back to the boot voltages.
+    fn tripped(&self) -> bool {
+        self.latched != 0 || !self.running
+    }
+
+    /// Ends a hold: walks down rung by rung to rung 0 with the firmware still running (teardown
+    /// calls this before `stop`). With a stopped transport or a tripped guard nothing is sent.
+    #[inline(never)]
+    pub(crate) fn release(&mut self, aperture: &mut Aperture<'_>, reason: HoldEnd) {
+        if !self.holding {
+            return;
+        }
+        self.holding = false;
+        let held = self.rung as usize;
+        let since = self.hold_ns;
+        let rungs = self.card_ladder();
+        let _ = self.check(aperture.guard, 16);
+        let tripped = self.tripped();
+        if self.transport.is_null() || tripped {
+            let reason = if tripped { HoldEnd::Trip } else { reason };
+            note(self.pci, note::HOLD_END, reason as u32);
+            note(self.pci, note::HOLD_END, held as u32);
+            note(self.pci, note::HOLD_END, elapsed_ms(since));
+            note(self.pci, note::HOLD_END, NO_RUNG);
+            note(self.pci, note::HOLD_END, 0);
+            self.stuck = !tripped && held != 0;
+            return;
+        }
+        let transport = unsafe { &mut *self.transport };
+        let (Some(rungs), true) = (rungs, transport.is_ready()) else {
+            transport.shut_down();
+            self.end_hold(reason, held, since, held, false);
+            return;
+        };
+        let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
+        if raw.is_null() {
+            transport.shut_down();
+            self.end_hold(reason, held, since, held, false);
+            return;
+        }
+        let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
+        let margin_uv = self.margin_uv;
+        let at = match self.plan {
+            Some(plan) => plan.point(held),
+            None => rungs.get(held).map(|rung| rung.point_with(margin_uv)),
+        }
+        .unwrap_or_default();
+        let walked = self.descend(aperture, transport, buffer, rungs, held, at);
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        transport.shut_down();
+        match walked {
+            Ok((after, down)) => self.end_hold(reason, held, since, after, down),
+            Err(_) => {
+                // The guard latched or tripped during the walk (it restored the boot voltages
+                // and stopped the PMU), or a register access failed.
+                let tripped = self.tripped();
+                let reason = if tripped { HoldEnd::Trip } else { reason };
+                note(self.pci, note::HOLD_END, reason as u32);
+                note(self.pci, note::HOLD_END, held as u32);
+                note(self.pci, note::HOLD_END, elapsed_ms(since));
+                note(self.pci, note::HOLD_END, self.rung);
+                note(self.pci, note::HOLD_END, 0);
+                self.stuck = !tripped && self.rung != 0;
+            }
+        }
+    }
+
+    /// `ms` milliseconds with the guard checked on every pass (about 1 to 4 ms apart, as
+    /// `watch`); nothing is sent.
+    #[inline(never)]
+    fn dwell(&mut self, aperture: &mut Aperture<'_>, ms: u32) -> Result<(), i32> {
+        let started = LinuxClock.monotonic_ns();
+        loop {
+            self.check(aperture.guard, 15)?;
+            if elapsed_ms(started) >= ms {
+                return Ok(());
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+    }
+
+    /// One member region: zero-filled except its stored bytes, written word by word with the
+    /// watchdog every 1024 words.
+    #[inline(never)]
+    fn write_member(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        member: &gp100_replay::Member<'_>,
+    ) -> Result<(), i32> {
+        let base = self.surface + u64::from(member.offset);
+        let mut at = 0usize;
+        while at < member.size as usize {
+            aperture
+                .write(base + at as u64, member.word(at))
+                .map_err(|e| self.fail(15, e))?;
+            at += 4;
+            if (at / 4) % 1024 == 0 {
+                self.check(aperture.guard, 15)?;
+                if (at / 4) % 8192 == 0 {
+                    unsafe { nv_rs_os_schedule_tick() };
+                }
+            }
+        }
+        self.check(aperture.guard, 15)
+    }
+
+    /// After a copy-out: CRC32 of the region the firmware filled, and its non-zero words.
+    #[inline(never)]
+    fn read_back(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        member: &gp100_replay::Member<'_>,
+    ) -> Result<(), i32> {
+        let base = self.surface + u64::from(member.offset);
+        let mut crc = gp100_replay::Crc32::new();
+        let mut nonzero = 0u32;
+        let mut at = 0usize;
+        while at < member.size as usize {
+            let value = aperture.read(base + at as u64).map_err(|e| self.fail(15, e))?;
+            crc.update(&value.to_le_bytes());
+            nonzero += u32::from(value != 0);
+            at += 4;
+            if (at / 4) % 1024 == 0 {
+                self.check(aperture.guard, 15)?;
+                if (at / 4) % 8192 == 0 {
+                    unsafe { nv_rs_os_schedule_tick() };
+                }
+            }
+        }
+        note(self.pci, note::REPLAY_READBACK, crc.finish());
+        note(self.pci, note::REPLAY_READBACK, nonzero);
+        self.check(aperture.guard, 15)
+    }
+
     /// Phase 11: the graphics falcons and the context self-test passed with the RTOS running.
     pub(crate) fn graphics_up(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         self.check(guard, 11)?;
@@ -883,10 +3238,23 @@ impl Rtos {
         Ok(())
     }
 
-    /// Teardown and rollback, before the ACR unload: a last check (a trip restores the PWM but
-    /// does not fail the teardown), then the PMU reset that stops the RTOS. Idempotent.
+    /// Teardown and rollback, before the ACR unload: the guard retired, a last check (a trip
+    /// restores the PWM but does not fail the teardown), then the PMU reset that stops the RTOS.
+    /// Idempotent.
     #[inline(never)]
     pub(crate) fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        // The guard ends before the reset (after a guard trip the PMU is held in reset; the full
+        // reset below makes it usable again for the ACR unload). A trip no check saw yet is
+        // handled as `check` does: noted, both regulators restored once more.
+        let bits = self.retire_guard();
+        if bits != 0 && self.latched == 0 {
+            self.latched = bits;
+            note(self.pci, note::GUARD_LATCH, bits);
+            note(self.pci, note::GUARD_LATCH, 12);
+            if bits & gp100_guard::state::TRIPPED != 0 {
+                self.restore_rails(guard);
+            }
+        }
         if !self.running {
             return Ok(());
         }
@@ -902,22 +3270,99 @@ impl Rtos {
         Ok(())
     }
 
-    /// After the ACR unload: the PWM must equal the snapshot; otherwise it is put back.
+    /// After the ACR unload: both regulators must equal the snapshot (PWM words, VID line
+    /// registers and pins); otherwise they are put back.
     #[inline(never)]
     pub(crate) fn finish(&mut self, guard: &mut LockedGpuRegisters) {
-        let Some(snapshot) = self.snapshot else {
+        if self.snapshot.is_none() {
             return;
-        };
-        let equal =
-            read_pwm(guard).is_ok_and(|now| gp100_rtos::noop_mismatch(&snapshot, &now) == 0);
-        note(self.pci, note::END_PWM, u32::from(equal));
+        }
+        let equal = read_rails(guard, &self.window).is_ok_and(|now| {
+            let now = &now[..self.window.watched().len()];
+            self.window.verify(now) == 0 && self.window.pins(now) == 0
+        });
+        // A step 15 walk down that ended above rung 0 (transport dead or a move refused): the
+        // GPC clock may still be above the boot clock, so the regulators stay at the voltage of
+        // the last rung asked for (stock's own, within the guard window) instead of going back
+        // to the boot voltages under it. A tripped guard already restored them.
+        let leave = self.stuck && self.latched == 0;
+        note(self.pci, note::END_PWM, if leave && !equal { 2 } else { u32::from(equal) });
         if equal {
             self.reached(13);
-        } else {
-            self.restore_pwm(guard);
+        } else if !leave {
+            self.restore_rails(guard);
         }
         self.snapshot = None;
     }
+}
+
+/// What one move of the ladder did (`Rtos::rung_move`).
+enum Moved {
+    /// Sent, the counter arrived, both rails read back their targets.
+    Arrived(point::Point),
+    /// A setting request went out but something after it did not go as expected
+    /// (`Outcome::NotArrived` or `Outcome::Rails`).
+    Sent(point::Point, Outcome),
+    /// Refused by the hard limits, or the sanity check did not answer 0: nothing set.
+    NotSent,
+}
+
+impl Moved {
+    /// (the point the card is at, `at` when nothing was set; the outcome).
+    fn outcome(self, at: point::Point) -> (point::Point, Outcome) {
+        match self {
+            Self::Arrived(point) => (point, Outcome::Arrived),
+            Self::Sent(point, outcome) => (point, outcome),
+            Self::NotSent => (at, Outcome::NotSent),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scan {
+    Boot,
+    Fill,
+    Changed,
+}
+
+#[derive(Default)]
+struct Summary {
+    sent: u32,
+    refused: u32,
+    stopped: bool,
+}
+
+/// How `query_on` posts a request: the queue, the short-reply form (flag 2) and the status
+/// (`NvStatus` value) that is not a refusal.
+#[derive(Clone, Copy)]
+struct Posting {
+    queue: pmu_fbq::Queue,
+    short: bool,
+    expect: u32,
+}
+
+/// HPQ head/tail, LPQ head/tail, MSGQ head/tail (Nouveau gm200/gp102 PMU `cmdq {0x4a0, 0x4b0,
+/// 4}`, `msgq {0x4c8, 0x4cc}`); unreadable registers as 0xffffffff.
+fn read_queues(guard: &mut LockedGpuRegisters) -> [u32; 6] {
+    let mut words = [u32::MAX; 6];
+    for (word, register) in
+        words
+            .iter_mut()
+            .zip([0x10_a4a0, 0x10_a4b0, 0x10_a4a4, 0x10_a4b4, MSGQ_HEAD, MSGQ_TAIL])
+    {
+        *word = guard.read(register).unwrap_or(u32::MAX);
+    }
+    words
+}
+
+fn word_at(bytes: &[u8], offset: usize) -> u32 {
+    bytes
+        .get(offset..offset + 4)
+        .map_or(u32::MAX, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+}
+
+fn elapsed_ms(started: u64) -> u32 {
+    (LinuxClock.monotonic_ns().wrapping_sub(started) / 1_000_000) as u32
 }
 
 /// The FBQ transport's provider for mode 2: registers through the lease, the RTOS surface
@@ -927,9 +3372,11 @@ struct FbqIo<'a, 'b> {
     aperture: &'a mut Aperture<'b>,
     surface: u64,
     pci: *mut c_void,
-    snapshot: Pwm,
-    cap: u32,
-    tripped: Option<(Trip, Pwm)>,
+    /// The rails window (`Rtos::window`, in the RTOS storage, which outlives the provider).
+    window: *const Window,
+    tripped: Option<(Breach, Readings)>,
+    /// The guard's latch: once set, every wait pass fails and nothing more is sent.
+    latch: Latch,
     clock: LinuxClock,
 }
 
@@ -940,14 +3387,16 @@ const BUS_FLUSH: u32 = 0x7_0000;
 impl FbqIo<'_, '_> {
     /// One watchdog check; a trip is kept for the caller and ends the request.
     fn check(&mut self) -> Result<(), i32> {
-        if self.tripped.is_some() {
+        if self.tripped.is_some() || self.latch.latched() != 0 {
             return Err(-5);
         }
-        let now = read_pwm(self.aperture.guard)?;
-        match self.snapshot.check(&now, self.cap) {
-            Ok(()) => Ok(()),
-            Err(trip) => {
-                self.tripped = Some((trip, now));
+        // SAFETY: see `window`.
+        let window = unsafe { &*self.window };
+        let now = read_rails(self.aperture.guard, window)?;
+        match window.check(&now[..window.watched().len()]) {
+            None => Ok(()),
+            Some(breach) => {
+                self.tripped = Some((breach, now));
                 Err(-5)
             }
         }
