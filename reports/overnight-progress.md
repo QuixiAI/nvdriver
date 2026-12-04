@@ -141,9 +141,19 @@ Done today:
   post.
 - No new comments since 00:00Z.
 
+## 03:15 UTC — all THERM/CLK surfaces confirmed in the ucode
+
+- Every primary surface is referenced by the firmware: THERM
+  `0x3c8c0/0x3c4b0/0x394b0/0x3cae0` (sites `0x9454/0x8eaa/0x8f7f/0x90a4`)
+  and CLK `0x79d30/0x7f3f0/0x79500/0x7ebc0/0x8a370/0x7cfa0` (sites
+  `0x26b9b/0x26c71/0x26ae7/0x26a58/0x26d3a/0x26df1`).
+- The handlers at those sites are the next place to decode the expected
+  entry layout.
+
 ## Next
 
-1. 05:30 wrap-up: final report, backup refresh, #136 summary on
+1. Decode one THERM/CLK handler's expected entry layout.
+2. 05:30 wrap-up: final report, backup refresh, #136 summary on
    `nvdriver/nvdriver`.
 2. Confirm the #23/#258 units with the trace; then pin the builder.
 2. Annotate the remaining copy-out class-map entries as inferred.

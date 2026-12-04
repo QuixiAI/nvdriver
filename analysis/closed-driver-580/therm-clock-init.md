@@ -72,6 +72,28 @@ called from all three config branches of `_nv020032rm` (`+0x518`,
 `+0x516`, `+0x514`). The class-5 group size is therefore `0x20220` for
 this driver; variant B should not be used.
 
+## Firmware-side confirmation (2026-12-04)
+
+The PMU ucode (local `pmu_ls.clean`) references every primary surface
+in the class map:
+
+| class | surface | ucode site |
+|---|---|---|
+| THERM `0x25` | `0x3c8c0` | `0x9454` |
+| THERM `0x22` | `0x3c4b0` | `0x8eaa` |
+| THERM `0x23` | `0x394b0` | `0x8f7f` |
+| THERM `0x24` | `0x3cae0` | `0x90a4` |
+| CLK 1 | `0x79d30` | `0x26b9b` |
+| CLK 2 | `0x7f3f0` | `0x26c71` |
+| CLK 3 | `0x79500` | `0x26ae7` |
+| CLK 4 | `0x7ebc0` | `0x26a58` |
+| CLK 5 | `0x8a370` | `0x26d3a` |
+| CLK 6 | `0x7cfa0` | `0x26df1` |
+
+This independently confirms the class/surface map from the firmware
+side. The ucode handlers at these addresses are the place to decode the
+expected entry layout.
+
 ## Recovered RPC builders (2026-12-04)
 
 The non-group THERM/CLK commands are simple parameterized RPCs, not
