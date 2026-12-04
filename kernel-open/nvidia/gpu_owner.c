@@ -141,6 +141,10 @@ static unsigned int gp100_pmu_plan_top;
 module_param(gp100_pmu_plan_top, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_plan_top, "With gp100_pmu_perf only, how high the plan goes: 0 = stage 1 (2531000 kHz), then stage 2, NVIDIA's top point (graphics clock 2657000 kHz) in one more move, each target NVIDIA's highest voltage for it plus two 6.25 mV steps but at most the card's outer limit (card 0a 800 mV, card 09 843.75 mV); a stage 2 that does not arrive goes back to stage 1 and holds it; the guard window comes from stage 2; 1 = stage 1 only (the plan as first built); other values are refused and nothing is sent (default: 0)");
 unsigned int nv_rs_gp100_pmu_plan_top(void) { return gp100_pmu_plan_top; }
+static unsigned int gp100_pmu_sample = 1;
+module_param(gp100_pmu_sample, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_sample, "While gp100_pmu_step=15 holds a rung (the plan or the ladder), about every 2 s and only when the RM API lock is free, read the graphics clock counter and both rails' sensed voltage from the PMU (read-only requests, nothing set); count, lowest, highest and last are noted at the end of the hold, and the first sample more than 0.2 % under the held clock is noted; a failed sample is counted, not retried, and never ends the hold. 0 = off (default: 1)");
+unsigned int nv_rs_gp100_pmu_sample(void) { return gp100_pmu_sample; }
 static unsigned int gp100_pmu_guard_test;
 module_param(gp100_pmu_guard_test, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_guard_test, "With gp100_pmu_rtos only, the voltage guard trip test: N > 0 makes the always-on guard, N ms after the RTOS CPU start, treat the unchanged PWM duty as out of window (cap one below the duty), so the whole trip runs: PMU stopped, the same PWM value written back and verified, the device latched as failed (default: 0, off)");

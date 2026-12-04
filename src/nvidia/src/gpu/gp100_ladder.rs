@@ -775,6 +775,105 @@ pub const LADDER_09: [Rung; 47] = [
     rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [831_250, 831_250], [831_250, 831_250], 6),
 ];
 
+/// Hold sampling (`gp100_pmu_sample`): ms between two samples of the held clock and both rails.
+pub const SAMPLE_PERIOD_MS: u32 = 2000;
+
+/// True when `khz` is more than 0.2 % under the held clock `held` (the tolerance `within` and
+/// `Arrival` use for a rung's clock).
+pub const fn sample_low(held: u32, khz: u32) -> bool {
+    khz < held && (held - khz) as u64 * 500 > held as u64
+}
+
+/// Count, lowest, highest and last of one sampled value (lowest and highest 0 with no value).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spread {
+    pub count: u32,
+    pub min: u32,
+    pub max: u32,
+    pub last: u32,
+}
+
+impl Spread {
+    pub fn feed(&mut self, value: u32) {
+        if self.count == 0 {
+            (self.min, self.max) = (value, value);
+        } else {
+            self.min = self.min.min(value);
+            self.max = self.max.max(value);
+        }
+        self.count = self.count.saturating_add(1);
+        self.last = value;
+    }
+
+    /// count, min, max, last.
+    pub const fn values(&self) -> [u32; 4] {
+        [self.count, self.min, self.max, self.last]
+    }
+}
+
+/// What the hold's samples saw. A sample is one clock counter request then one sensed-voltage
+/// request per rail; the first request that fails ends that sample (no retry), and a failed
+/// sample never ends the hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldSamples {
+    /// Samples started, and those that ended with a failed or timed-out request.
+    pub started: u32,
+    pub failed: u32,
+    /// The 0x1000 counter (kHz; a 0 answer counts as failed and is not fed).
+    pub clock: Spread,
+    /// Each rail's voltage as the firmware senses it (µV).
+    pub firmware: [Spread; 2],
+    /// Each rail's voltage from the host's PWM and VID registers (µV), read with the sample.
+    pub host: [Spread; 2],
+    /// ms into the hold of the first sample more than 0.2 % under the held clock (None: none).
+    pub first_low_ms: Option<u32>,
+    /// The longest and the total time of a sample, µs (what a sample costs under the node lock).
+    pub longest_us: u32,
+    pub total_us: u32,
+    /// Sampling stopped for the rest of the hold: the transport failed (a timeout leaves it
+    /// failed, so no later request can be sent).
+    pub stopped: bool,
+    /// ms into the hold of the last sample started.
+    pub last_ms: Option<u32>,
+}
+
+impl HoldSamples {
+    /// True when a sample is due at `now_ms` into the hold: the first `SAMPLE_PERIOD_MS` in,
+    /// then every `SAMPLE_PERIOD_MS`, never after sampling stopped.
+    pub fn due(&self, now_ms: u32) -> bool {
+        if self.stopped {
+            return false;
+        }
+        match self.last_ms {
+            None => now_ms >= SAMPLE_PERIOD_MS,
+            Some(last) => now_ms.saturating_sub(last) >= SAMPLE_PERIOD_MS,
+        }
+    }
+
+    pub fn start(&mut self, now_ms: u32) {
+        self.started = self.started.saturating_add(1);
+        self.last_ms = Some(now_ms);
+    }
+
+    /// A clock answer; true the first time it is more than 0.2 % under `held`.
+    pub fn clock(&mut self, held: u32, khz: u32, now_ms: u32) -> bool {
+        self.clock.feed(khz);
+        if self.first_low_ms.is_none() && sample_low(held, khz) {
+            self.first_low_ms = Some(now_ms);
+            return true;
+        }
+        false
+    }
+
+    pub fn finish(&mut self, failed: bool, us: u32) {
+        if failed {
+            self.failed = self.failed.saturating_add(1);
+        }
+        self.longest_us = self.longest_us.max(us);
+        self.total_us = self.total_us.saturating_add(us);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,5 +1434,35 @@ mod tests {
         assert_eq!(hold_limit_s(HOLD_DEFAULT_S), 90);
         assert_eq!(hold_limit_s(0), 0);
         assert_eq!(hold_limit_s(100_000), HOLD_MAX_S);
+    }
+
+    #[test]
+    fn hold_samples() {
+        assert!(!sample_low(2_657_000, 2_657_000));
+        assert!(!sample_low(2_657_000, 2_700_000));
+        // 0.2 % of 2657000 is 5314 kHz.
+        assert!(!sample_low(2_657_000, 2_657_000 - 5_314));
+        assert!(sample_low(2_657_000, 2_657_000 - 5_315));
+        let mut s = HoldSamples::default();
+        assert!(!s.due(1_999));
+        assert!(s.due(2_000));
+        s.start(2_000);
+        assert!(!s.due(3_999));
+        assert!(!s.clock(2_657_000, 2_657_800, 2_010));
+        assert!(s.clock(2_657_000, 2_600_000, 2_020));
+        // Only the first low sample says so.
+        assert!(!s.clock(2_657_000, 2_500_000, 4_020));
+        assert_eq!(s.first_low_ms, Some(2_020));
+        assert_eq!(s.clock.values(), [3, 2_500_000, 2_657_800, 2_500_000]);
+        s.finish(false, 900);
+        s.finish(true, 2_000_100);
+        assert_eq!(
+            (s.failed, s.longest_us, s.total_us),
+            (1, 2_000_100, 2_001_000)
+        );
+        assert!(s.due(4_000));
+        s.stopped = true;
+        assert!(!s.due(100_000));
+        assert_eq!(Spread::default().values(), [0; 4]);
     }
 }

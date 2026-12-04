@@ -25,7 +25,7 @@
 //! at 1037000 kHz and back, all at the read-back voltages. The guard window is one step above
 //! the voltage at arm (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03cc (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03ce (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -34,7 +34,10 @@ use nv_rs_core::gpu::{
     firmware_unpack::Workspace,
     gp100_guard::{self, Breach, Window},
     gp100_halt,
-    gp100_ladder::{self as ladder, AfterStage2, HoldEnd, Left, Outcome, Perf, Plan, PlanTop, Rung},
+    gp100_ladder::{
+        self as ladder, AfterStage2, HoldEnd, HoldSamples, Left, Outcome, Perf, Plan, PlanTop,
+        Rung,
+    },
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
@@ -71,6 +74,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_perf() -> u32;
     fn nv_rs_gp100_pmu_plan_top() -> u32;
+    fn nv_rs_gp100_pmu_sample() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
@@ -419,6 +423,19 @@ pub(crate) mod note {
     /// 2 rails or the voltage request not as expected, 3 refused unsent), then 1 if the move
     /// back to stage 1 arrived with its rails.
     pub const PLAN_STAGE: u32 = 0x4c47_03cc;
+    /// Hold sampling (`gp100_pmu_sample`), at the end of every hold before the way down (and at
+    /// a guard trip), 24 values: the parameter, samples started, samples failed, 1 if sampling
+    /// stopped (the transport failed), the held GPC clock (kHz), the 0x1000 counter's count,
+    /// lowest, highest and last (kHz), rail 0's then rail 1's sensed voltage from the firmware
+    /// (count, lowest, highest, last; µV), rail 0's then rail 1's voltage from the host's VID
+    /// and PWM registers (lowest, highest; µV), ms into the hold of the first sample more than
+    /// 0.2 % under the held clock (u32::MAX: none), the longest and the total time of a
+    /// sample (µs, under the node lock).
+    pub const HOLD_SAMPLES: u32 = 0x4c47_03cd;
+    /// The first sample more than 0.2 % under the held clock: ms into the hold, the counter
+    /// (kHz), the held clock (kHz), rail 0 and rail 1 as the firmware senses them (µV; 0: not
+    /// read).
+    pub const SAMPLE_LOW: u32 = 0x4c47_03ce;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -870,6 +887,10 @@ pub(crate) struct Rtos {
     /// The card's outer limit (µV; 0: a card without one), applied to the guard window at arm
     /// in every mode.
     outer_uv: u32,
+    /// `gp100_pmu_sample` (0: off) and what the hold's samples saw; `HOLD_SAMPLES` noted once.
+    sample_parameter: u32,
+    samples: HoldSamples,
+    samples_noted: bool,
 }
 
 /// `Rtos::rung` before the ladder.
@@ -973,6 +994,9 @@ impl RtosStorage {
             (&raw mut (*rtos).plan).write(plan);
             (&raw mut (*rtos).plan_top_parameter).write(plan_top_parameter);
             (&raw mut (*rtos).outer_uv).write(outer_uv);
+            (&raw mut (*rtos).sample_parameter).write(nv_rs_gp100_pmu_sample());
+            (&raw mut (*rtos).samples).write(HoldSamples::default());
+            (&raw mut (*rtos).samples_noted).write(false);
         }
         Ok(Self(storage))
     }
@@ -3075,17 +3099,7 @@ impl Rtos {
         }
         let failed = self.check(aperture.guard, 16).is_err();
         if self.tripped() {
-            self.holding = false;
-            let rung = self.rung as usize;
-            // The PMU is stopped: no walk down; the regulators are at the boot voltages.
-            if !self.transport.is_null() {
-                unsafe { &mut *self.transport }.shut_down();
-            }
-            note(self.pci, note::HOLD_END, HoldEnd::Trip as u32);
-            note(self.pci, note::HOLD_END, rung as u32);
-            note(self.pci, note::HOLD_END, elapsed_ms(self.hold_ns));
-            note(self.pci, note::HOLD_END, NO_RUNG);
-            note(self.pci, note::HOLD_END, 0);
+            self.end_tripped();
             return;
         }
         if failed {
@@ -3093,6 +3107,158 @@ impl Rtos {
             self.release(aperture, HoldEnd::Failure);
         } else if elapsed_ms(self.hold_ns) / 1000 >= self.hold_limit_s {
             self.release(aperture, HoldEnd::TimeLimit);
+        } else {
+            self.hold_sample(aperture);
+            if self.tripped() {
+                self.end_tripped();
+            }
+        }
+    }
+
+    /// The guard latched during the hold: the PMU is stopped and the regulators are at the
+    /// boot voltages, so nothing is sent (no way down).
+    fn end_tripped(&mut self) {
+        self.holding = false;
+        self.note_samples();
+        let rung = self.rung as usize;
+        if !self.transport.is_null() {
+            unsafe { &mut *self.transport }.shut_down();
+        }
+        note(self.pci, note::HOLD_END, HoldEnd::Trip as u32);
+        note(self.pci, note::HOLD_END, rung as u32);
+        note(self.pci, note::HOLD_END, elapsed_ms(self.hold_ns));
+        note(self.pci, note::HOLD_END, NO_RUNG);
+        note(self.pci, note::HOLD_END, 0);
+    }
+
+    /// The point of the rung held (the plan's, or the ladder's with the margin).
+    fn held_point(&self) -> Option<point::Point> {
+        let held = self.rung as usize;
+        match self.plan {
+            Some(plan) => plan.point(held),
+            None => self.card_ladder()?.get(held).map(|rung| rung.point_with(self.margin_uv)),
+        }
+    }
+
+    /// Hold sampling (`gp100_pmu_sample`), from `hold_tick` (node lock held): when due, one
+    /// clock counter request (0x1000) and one sensed-voltage request per rail, the requests
+    /// the arrival check and the rails check send, then the host's VID and PWM registers.
+    /// Nothing is set. The first request that fails ends the sample; it is not retried. A
+    /// failed transport (a timeout) stops sampling for the rest of the hold. A guard trip
+    /// inside a request is left to the caller (`tripped`).
+    #[inline(never)]
+    fn hold_sample(&mut self, aperture: &mut Aperture<'_>) {
+        let now = elapsed_ms(self.hold_ns);
+        if self.sample_parameter == 0 || self.transport.is_null() || !self.samples.due(now) {
+            return;
+        }
+        let transport = unsafe { &mut *self.transport };
+        if !transport.is_ready() || transport.has_failed() {
+            self.samples.stopped = true;
+            return;
+        }
+        let Some(held) = self.held_point() else {
+            return;
+        };
+        let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
+        if raw.is_null() {
+            return;
+        }
+        let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
+        self.samples.start(now);
+        let started = LinuxClock.monotonic_ns();
+        let sampled = self.sample_once(aperture, transport, buffer, held.clocks[0], now);
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        let us = (LinuxClock.monotonic_ns().wrapping_sub(started) / 1000) as u32;
+        self.samples.finish(!matches!(sampled, Ok(true)), us);
+        if transport.has_failed() || !transport.is_ready() {
+            self.samples.stopped = true;
+        }
+    }
+
+    /// One sample (see `hold_sample`). Ok(true) when every request answered and every read
+    /// worked.
+    #[inline(never)]
+    fn sample_once(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        held_khz: u32,
+        now: u32,
+    ) -> Result<bool, i32> {
+        let mut summary = Summary::default();
+        let domain = point::DOMAINS[0];
+        let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+        let request = &mut buffer[..bytes];
+        if self.point_send(aperture, transport, request, 154, false, &mut summary)? != 0 {
+            return Ok(false);
+        }
+        let khz = point::sample_khz(&buffer[..bytes], domain);
+        if khz == 0 {
+            return Ok(false);
+        }
+        let low = self.samples.clock(held_khz, khz, now);
+        let mut firmware = [0u32; point::RAILS];
+        let mut complete = true;
+        for (rail, value) in firmware.iter_mut().enumerate() {
+            let bytes = point::rail_request(rail as u8, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            let stock = 21 + rail as u32;
+            if self.point_send(aperture, transport, request, stock, false, &mut summary)? != 0 {
+                complete = false;
+                break;
+            }
+            *value = point::rail_uv(&buffer[..bytes]);
+            self.samples.firmware[rail].feed(*value);
+        }
+        if complete {
+            let mut lines = [0u32; 7];
+            let mut read = read_pwm(aperture.guard).ok();
+            for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
+                match aperture.guard.read(register) {
+                    Ok(value) => *line = value,
+                    Err(_) => read = None,
+                }
+            }
+            match read {
+                Some(pwm) => {
+                    let vid = gp100_guard::vid_code(&lines).map_or(0, gp100_guard::vid_microvolts);
+                    self.samples.host[0].feed(vid);
+                    let duty = pwm.duty1();
+                    self.samples.host[1].feed(gp100_guard::pwm_microvolts(duty, pwm.0[2]));
+                }
+                None => complete = false,
+            }
+        }
+        if low {
+            for value in [now, khz, held_khz, firmware[0], firmware[1]] {
+                note(self.pci, note::SAMPLE_LOW, value);
+            }
+        }
+        Ok(complete)
+    }
+
+    /// `HOLD_SAMPLES` (see there), once per hold.
+    fn note_samples(&mut self) {
+        if self.samples_noted {
+            return;
+        }
+        self.samples_noted = true;
+        let s = self.samples;
+        let held = self.held_point().map_or(0, |point| point.clocks[0]);
+        let head = [self.sample_parameter, s.started, s.failed, u32::from(s.stopped), held];
+        let host = [s.host[0].min, s.host[0].max, s.host[1].min, s.host[1].max];
+        let tail = [s.first_low_ms.unwrap_or(u32::MAX), s.longest_us, s.total_us];
+        let values = head
+            .into_iter()
+            .chain(s.clock.values())
+            .chain(s.firmware[0].values())
+            .chain(s.firmware[1].values())
+            .chain(host)
+            .chain(tail);
+        for value in values {
+            note(self.pci, note::HOLD_SAMPLES, value);
         }
     }
 
@@ -3110,6 +3276,7 @@ impl Rtos {
             return;
         }
         self.holding = false;
+        self.note_samples();
         let held = self.rung as usize;
         let since = self.hold_ns;
         let rungs = self.card_ladder();
