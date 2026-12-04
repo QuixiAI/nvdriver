@@ -382,7 +382,8 @@ pub(crate) mod note {
     /// After each move's clock request (before the voltage request when the clocks go first):
     /// the rung, the ms from the clock request's answer to the counter's arrival (u32::MAX: it
     /// did not arrive within `ARRIVAL_MS`, and a voltage request after it is not sent), the
-    /// last 0x1000 kHz, the samples.
+    /// last 0x1000 kHz, the samples, the lowest and the highest sample within 1 % of the rung's
+    /// clock (0, 0: none).
     pub const RUNG_ARRIVAL: u32 = 0x4c47_03c6;
     /// A move refused by the hard limits (`gp100_ladder::Refused::code`), then the rung.
     pub const RUNG_REFUSED: u32 = 0x4c47_03c7;
@@ -2668,6 +2669,8 @@ impl Rtos {
         let started = LinuxClock.monotonic_ns();
         let mut arrival = ladder::Arrival::default();
         let (mut samples, mut khz, mut at) = (0u32, 0u32, None);
+        // The lowest and highest sample within 1 % of the rung's clock (how far the counter wanders).
+        let (mut low, mut high) = (u32::MAX, 0u32);
         loop {
             let domain = point::DOMAINS[0];
             let bytes = point::sample_request(domain, buffer).unwrap_or(0);
@@ -2678,6 +2681,11 @@ impl Rtos {
             khz = point::sample_khz(&buffer[..bytes], domain);
             samples += 1;
             let now = elapsed_ms(started);
+            let clock = target.clocks[0];
+            if khz != 0 && u64::from(khz.abs_diff(clock)) * 100 <= u64::from(clock) {
+                low = low.min(khz);
+                high = high.max(khz);
+            }
             if khz != 0 && arrival.feed(target.clocks[0], khz, now) {
                 at = Some(now);
                 break;
@@ -2691,6 +2699,8 @@ impl Rtos {
         note(pci, note::RUNG_ARRIVAL, at.unwrap_or(u32::MAX));
         note(pci, note::RUNG_ARRIVAL, khz);
         note(pci, note::RUNG_ARRIVAL, samples);
+        note(pci, note::RUNG_ARRIVAL, if high == 0 { 0 } else { low });
+        note(pci, note::RUNG_ARRIVAL, high);
         Ok(at.is_some())
     }
 

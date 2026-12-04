@@ -22,7 +22,7 @@
 //! The GPC clock is open loop at or below `FFR_LIMIT_KHZ` (the fixed-frequency regime limit of
 //! all nine FLLs in stock's CLK SET class 4, 810 MHz): at the first rung it stays at the boot
 //! value, so arrival there only means "at or below the rung"; above it the counter must reach
-//! the rung within 0.1 % on two successive updates (`Arrival`).
+//! the rung within 0.2 % for `ARRIVAL_STABLE_MS` (`Arrival`).
 
 use super::gp100_operating_point::{order, Order, Point, Rail, CLOCK_CEILING_KHZ, RAILS, STEP_UV};
 
@@ -207,17 +207,19 @@ pub fn guard_parameters(rung: &Rung, boot_uv: [u32; RAILS]) -> (u32, u32) {
     (duty, code)
 }
 
-/// The 0x1000 counter is within 0.1 % of `clock`.
+/// The 0x1000 counter is within 0.2 % of `clock`. The counter reads up to 0.1 % above the clock
+/// asked for (card 0a at 987000 wandered between 987890 and above 987987, the 0.1 % edge); the
+/// nearest rungs are 0.99 % apart.
 pub fn within(clock: u32, khz: u32) -> bool {
-    u64::from(khz.abs_diff(clock)) * 1000 <= u64::from(clock)
+    u64::from(khz.abs_diff(clock)) * 500 <= u64::from(clock)
 }
 
 /// Waits for the 0x1000 counter to show a rung's GPC clock. At or below `FFR_LIMIT_KHZ` any
 /// sample at or below 1.001 times the clock arrives (open loop there). Above it every sample
-/// must stay within 0.1 % of the clock for `ARRIVAL_STABLE_MS`: the counter updates about once
+/// must stay within 0.2 % of the clock for `ARRIVAL_STABLE_MS`: the counter updates about once
 /// a second, so that spans a whole counting window at the clock. New values are not required,
 /// because a steady clock repeats one value (card 09 at 1037000 read 1037810 for 7 s). A sample
-/// outside 0.1 % starts the wait again.
+/// outside 0.2 % starts the wait again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Arrival {
     since_ms: Option<u32>,
@@ -238,7 +240,7 @@ impl Arrival {
     }
 }
 
-/// How long the counter must stay within 0.1 % of a rung's clock, ms (more than one counter
+/// How long the counter must stay within 0.2 % of a rung's clock, ms (more than one counter
 /// update, which come about 1020 ms apart).
 pub const ARRIVAL_STABLE_MS: u32 = 1300;
 /// Longest wait for `Arrival`, ms: the counter reached 1037000 about 1.9 s after the point in
@@ -613,7 +615,7 @@ mod tests {
         assert!(!steady.feed(1_037_000, 1_037_810, 100));
         assert!(!steady.feed(1_037_000, 1_037_810, 1399));
         assert!(steady.feed(1_037_000, 1_037_810, 1400));
-        // A value outside 0.1 % starts the wait again.
+        // A value outside 0.2 % starts the wait again.
         let mut again = Arrival::default();
         for (khz, ms, arrived) in [
             (1_037_811, 0, false),
@@ -625,7 +627,9 @@ mod tests {
             assert_eq!(again.feed(1_037_000, khz, ms), arrived, "{khz} at {ms}");
         }
         assert!(within(2_657_000, 2_657_789));
-        assert!(!within(2_657_000, 2_659_658));
+        assert!(within(987_000, 988_010));
+        assert!(!within(2_657_000, 2_662_315));
+        assert!(!within(1_037_000, 1_063_000));
     }
 
     #[test]
