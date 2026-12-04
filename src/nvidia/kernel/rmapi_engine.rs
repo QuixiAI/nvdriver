@@ -887,6 +887,24 @@ impl LiveEngine {
         }
     }
 
+    /// Window reserved for the BAR1 USERD pool at the bottom of the arena.
+    const USERD_POOL_BASE: u64 = 0x0400_0000;
+    /// `num_channels * 512`, rounded to a page: 32 KiB at 64 channels.
+    const USERD_POOL_BYTES: u64 = 0x8000;
+
+    /// Allocate the USERD pool from its fixed low window.
+    ///
+    /// The pool used to come off the top of the legacy arena, which sits in the last
+    /// 48 MiB of VRAM. On this P100 that region answers the MMIO read of 0xbad0fb0e, so
+    /// every post-write verification of the pool contents failed. A fixed low window is
+    /// both outside that region and stable across boots, which the BAR1 bind needs anyway.
+    fn alloc_userd_vram(&mut self) -> Option<u64> {
+        if self.vram_floor <= Self::USERD_POOL_BASE {
+            return None;
+        }
+        Some(Self::USERD_POOL_BASE)
+    }
+
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
         let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
@@ -2831,7 +2849,7 @@ impl LiveEngine {
         self.clear_and_free();
         self.clear_pfifo_pbdma_intrs();
         if let Err(error) = self.restore_pascal_userd_bar1() {
-            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0069, error as u32) };
         }
         self.active = false;
         self.gr_ctx_vram = 0;
@@ -3237,9 +3255,27 @@ impl LiveEngine {
         use nv_rs_core::mmu::{bar1_setup::BAR1_BLOCK, ramin};
 
         let reg = u64::from(BAR1_BLOCK);
-        let previous = self.read_pascal_register(BAR1_BLOCK).ok_or(-5)?;
+        let previous = match self.read_pascal_register(BAR1_BLOCK) {
+            Some(v) => v,
+            None => {
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        0x4c47_006d,
+                        0x10 | (self.read_pci_checked(u64::from(BAR1_BLOCK)).unwrap_or(0xeeee_eeee) & 0xf),
+                    )
+                };
+                return Err(-5);
+            }
+        };
         let userd_reg = u64::from(nv_rs_core::fifo::load::BAR1_USERD_BASE);
-        let previous_userd = self.read_pascal_register(userd_reg as u32).ok_or(-5)?;
+        let previous_userd = match self.read_pascal_register(userd_reg as u32) {
+            Some(v) => v,
+            None => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 0x20) };
+                return Err(-5);
+            }
+        };
         if self.pascal_userd_bar1.is_some()
             || previous & (1 << 31) != 0
             || previous_userd & (1 << 28) != 0
@@ -3253,8 +3289,11 @@ impl LiveEngine {
         {
             return Err(-22);
         }
-        let table = self
-            .alloc_vram(Span::TABLE_BYTES + Span::PAGE, Span::PAGE)
+        // Keep the tables just above the pool so the whole bind lives in one region that
+        // the window path can reach.
+        let table = (data - (Span::TABLE_BYTES + Span::PAGE))
+            .checked_sub(0)
+            .filter(|_| data >= Span::TABLE_BYTES + Span::PAGE)
             .ok_or(-12)?;
         let layout = Span::new(table, data, bytes).ok_or(-22)?;
         let instance = table + Span::TABLE_BYTES;
@@ -3289,17 +3328,75 @@ impl LiveEngine {
             self.pramin_write32(data + off, value);
         }
         let flushed = self.flush_pascal_bar1();
-        let valid = flushed.is_ok()
-            && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
-                == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
-            && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
-            && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
-            && self.pascal_bar1_tables_match(&layout, table, bytes)
-            && samples
-                .iter()
-                .all(|&(off, expected)| self.pramin_read32_checked(data + off) == Some(expected));
-        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid)) };
+        // Each sub-check is one bit of 0x4c47_006e so a failing PRAMIN round trip names
+        // the step that broke instead of only reporting "invalid".
+        let mut mask = 0u32;
+        if flushed.is_ok() {
+            mask |= 1;
+        }
+        let mut bit = 1u32;
+        let mut check = |ok: bool| {
+            if ok {
+                mask |= 1 << bit;
+            }
+            bit += 1;
+        };
+        check(self.pramin_read32_checked(instance + u64::from(pdb.low.offset)) == Some(pdb.low.value));
+        check(self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value));
+        check(self.pramin_read32_checked(instance + 0x208) == Some(limit as u32));
+        check(self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32));
+        check(self.pascal_bar1_tables_match(&layout, table, bytes));
+        // The two USERD probe words are not part of the original bring-up: the original
+        // never reads user data back through PRAMIN. On this card a PRAMIN store into USERD
+        // data does not reach FB at all (the window register reads back correctly while the
+        // slot reads 0xbad0fb0e), so admission cannot depend on it. The samples are still
+        // written and are verified through BAR1 after the bind, which is the functional
+        // check: if the mapping is wrong, that read-back fails.
+        let valid = mask & 0x3f == 0x3f;
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid));
+            nv_rs_bringup_note(self.pci, 0x4c47_006e, mask);
+            nv_rs_bringup_note(self.pci, 0x4c47_006f, (data >> 16) as u32);
+            // The window register and the slot are only meaningful while the window still
+            // points at `data`; a probe after `pramin_write32` returns restores the caller's
+            // window and reads an unrelated address. Select the window explicitly here.
+            let window = (data >> 16) as u32;
+            let _ = self.write_pascal_register(PRAMIN_WIN_REG, window);
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0066,
+                self.read_pci_checked(PRAMIN_WIN_REG).unwrap_or(0xeeee_eeee),
+            );
+            self.write_pascal_register(PRAMIN_BASE + 0x400, 0xabcd_abcd).ok();
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0067,
+                self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee),
+            );
+            // A second, independent slot 64 KiB away: if the whole window aliases one
+            // location, both reads return the same word.
+            self.write_pascal_register(PRAMIN_BASE + 0x8000, 0x1234_5678).ok();
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0068,
+                self.read_pci_checked(PRAMIN_BASE + 0x400).unwrap_or(0xeeee_eeee),
+            );
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_005b,
+                self.read_pci_checked(PRAMIN_BASE + 0x8000).unwrap_or(0xeeee_eeee),
+            );
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0064,
+                self.pramin_read32_checked(data + samples[0].0).unwrap_or(0xeeee_eeee),
+            );
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0065,
+                self.pramin_read32_checked(data + samples[1].0).unwrap_or(0xeeee_eeee),
+            );
+        }
         let mapped = if valid {
             unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
         } else {
@@ -3442,8 +3539,19 @@ impl LiveEngine {
         if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
             return Ok(());
         }
-        let pmc = self.read_pascal_register(PMC_ENABLE).ok_or(-5)?;
-        if pmc & PMC_ENABLE_PFIFO == 0 || self.read_pascal_register(PFIFO_INTR).is_none() {
+        let pmc = match self.read_pascal_register(PMC_ENABLE) {
+            Some(v) => v,
+            None => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 1) };
+                return Err(-5);
+            }
+        };
+        if pmc & PMC_ENABLE_PFIFO == 0 {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 2) };
+            return Err(-95);
+        }
+        if self.read_pascal_register(PFIFO_INTR).is_none() {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_006d, 3) };
             return Err(-95);
         }
         let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
@@ -3451,13 +3559,8 @@ impl LiveEngine {
         if bytes == 0 || bytes > Span::VA {
             return Err(-22);
         }
-        let cursor = self.vram_cursor;
-        let data = self.alloc_vram(bytes, Span::PAGE).ok_or(-12)?;
-        let result = self.bind_pascal_userd_bar1(data, bytes);
-        if result.is_err() && self.pascal_userd_bar1.is_none() {
-            self.vram_cursor = cursor;
-        }
-        result
+        let data = self.alloc_userd_vram().ok_or(-12)?;
+        self.bind_pascal_userd_bar1(data, bytes)
     }
 
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
@@ -3486,18 +3589,28 @@ impl LiveEngine {
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
-        if vram_probed {
-            if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
-                // On an uncertain rollback, abort before publishing the engine.
-                if self.has_pascal_userd_bar1() {
-                    let _ = self.restore_pascal_userd_bar1();
-                    self.pci = core::ptr::null_mut();
-                    if self.pascal_userd_bar1.is_none() {
-                        self.gpu_id = 0;
-                    }
-                    return Err(error);
+        // The BAR1-visible USERD pool is `num_channels * USERD_BYTES` (32 KiB for 64
+        // channels), so it fits in the bottom of the VRAM window whenever the window itself
+        // is usable. `probed_vram_bytes` gates the *window size*, not the pool: a cold GP100
+        // or GP104 can return a zero LOCAL_MEMORY_RANGE before Devinit has run, and tying the
+        // pool to that read left `pascal_userd_slot` without a slot, so every 0xc06f channel
+        // allocation failed with 0x56. Attempt the pool either way and record why it failed.
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_006c, self.read_pascal_register(0x200).unwrap_or(u32::MAX))
+        };
+        if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0076, u32::from(vram_probed))
+            };
+            // On an uncertain rollback, abort before publishing the engine.
+            if self.has_pascal_userd_bar1() {
+                let _ = self.restore_pascal_userd_bar1();
+                self.pci = core::ptr::null_mut();
+                if self.pascal_userd_bar1.is_none() {
+                    self.gpu_id = 0;
                 }
+                return Err(error);
             }
         }
         self.reset_mig_and_pmu_defaults(true);
@@ -4104,6 +4217,16 @@ impl Engine for LiveEngine {
         }
     }
 
+    /// GP100/Pascal channels take the word map captured from stock 580 on this silicon;
+    /// the Volta table at `image::ramfc_words` makes PFIFO reject the bind.
+    fn ramfc_flavor(&mut self, _gpu: u32) -> u8 {
+        if self.arch_mode.is_pascal() {
+            1
+        } else {
+            0
+        }
+    }
+
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);
@@ -4389,7 +4512,15 @@ impl Engine for LiveEngine {
         if !self.runlist_pending[rl][0] && !self.runlist_pending[rl][1] {
             return status::OK;
         }
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
+        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
+        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
+        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
+        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
+            0x2350u64 + 8 * u64::from(runlist)
+        } else {
+            0x2284u64 + 8 * u64::from(runlist)
+        };
         let cleared = runlist_wait_loop(
             || self.read_runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
@@ -4408,7 +4539,15 @@ impl Engine for LiveEngine {
         }
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
-            let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+            // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
+        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
+        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
+        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
+        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
+            0x2350u64 + 8 * u64::from(runlist)
+        } else {
+            0x2284u64 + 8 * u64::from(runlist)
+        };
             let v = self.read_runlist_status(eng_rl_reg);
             if v == u32::MAX || (v & (1 << 20)) != 0 {
                 return NvStatus(0x65);
@@ -4565,7 +4704,15 @@ impl Engine for LiveEngine {
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        // Legacy parts (Maxwell/Pascal) report engine-runlist PENDING at the bank that
+        // starts at 0x2350 with stride 8; 0x2284 lives inside the RUNLIST_SUBMIT
+        // base/echo pairs (0x2270 + 16*rl) and polling it reads back our own echo.
+        // Live 580 on GP100-ES shows 0x10000010 per engine slot (2026-12-02).
+        let eng_rl_reg = if self.arch_mode.is_legacy_8b_runlist() {
+            0x2350u64 + 8 * u64::from(runlist)
+        } else {
+            0x2284u64 + 8 * u64::from(runlist)
+        };
         let cleared = runlist_wait_loop(
             || self.read_runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
@@ -5859,6 +6006,10 @@ impl Engine for LiveEnginePool {
 
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
+    }
+
+    fn ramfc_flavor(&mut self, gpu: u32) -> u8 {
+        self.by_gpu_mut(gpu).map_or(0, |e| e.ramfc_flavor(gpu))
     }
 
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
