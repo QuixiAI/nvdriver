@@ -456,6 +456,28 @@ impl P2pPeerSlot {
 }
 
 /// Active hardware architecture HAL mode for one `LiveEngine` instance.
+/// Whether this Pascal chip allocates its channels' USERD from the BAR1 pool.
+///
+/// The pool is a Pascal design, not a GP100/GP104 one. Gating it to those two parts sent
+/// every other Pascal channel to the internal fallback at `id * 0x200`, where ChID 0 yields
+/// `userd == 0` and `Kind::Channel` refuses it as NOT_SUPPORTED (upstream #427).
+pub(crate) const fn pascal_owns_bar1_userd(chip: ChipId) -> bool {
+    chip.is_pascal()
+}
+
+// A regression here is silent on a single card and fatal on GP102/106/107: the channel falls
+// back to internal USERD, ChID 0 computes offset 0, and the channel map answers 0x56 (#427).
+const _: () = {
+    assert!(pascal_owns_bar1_userd(ChipId::Gp100));
+    assert!(pascal_owns_bar1_userd(ChipId::Gp102));
+    assert!(pascal_owns_bar1_userd(ChipId::Gp104));
+    assert!(pascal_owns_bar1_userd(ChipId::Gp106));
+    assert!(pascal_owns_bar1_userd(ChipId::Gp107));
+    assert!(pascal_owns_bar1_userd(ChipId::Gp108));
+    assert!(!pascal_owns_bar1_userd(ChipId::Gm107));
+    assert!(!pascal_owns_bar1_userd(ChipId::Gm200));
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineArchMode {
     Maxwell(ChipId),
@@ -3627,7 +3649,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
+        if !chip.is_pascal() {
             return Ok(());
         }
         let pmc = match self.read_pascal_register(PMC_ENABLE) {
@@ -4484,7 +4506,8 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(chip) if pascal_owns_bar1_userd(chip))
+        {
             return Ok(None);
         }
         let Some(binding) = self.live_pascal_userd() else {

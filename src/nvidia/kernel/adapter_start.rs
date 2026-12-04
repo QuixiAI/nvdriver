@@ -2672,7 +2672,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    let has_pascal_userd = matches!(profile.id, ChipId::Gp100 | ChipId::Gp104);
+    // Every Pascal part uses BAR1 USERD: the pool is a Pascal design, not a GP100/GP104 one.
+    // The narrow gate left GP102/GP106/GP107 on `internal_userd`, where ChID 0 computes a zero
+    // offset that `Kind::Channel` refuses as NOT_SUPPORTED (upstream #427, same cause).
+    let has_pascal_userd = profile.id.is_pascal();
     if runtime && has_pascal_userd {
         report_pascal_register(
             &mut guard,
