@@ -139,7 +139,10 @@ static int nv_rs_hwmon_read(struct device *dev,
         return -EOPNOTSUPP;
     case hwmon_in:
         if (attr == hwmon_in_input) {
-            *val = atomic_read(&slot->volt_mv);
+            int mv = atomic_read(&slot->volt_mv);
+            if (mv <= 0)
+                return -ENODATA;
+            *val = mv;
             return 0;
         }
         return -EOPNOTSUPP;
@@ -180,9 +183,13 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
                                   char *buf)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    int mhz;
     (void)attr;
     nv_rs_hwmon_maybe_poll(slot);
-    return sysfs_emit(buf, "%d\n", atomic_read(&slot->gpc_mhz));
+    mhz = atomic_read(&slot->gpc_mhz);
+    if (mhz <= 0)
+        return -ENODATA;
+    return sysfs_emit(buf, "%d\n", mhz);
 }
 static DEVICE_ATTR_RO(gpc_clock_mhz);
 
@@ -257,7 +264,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     atomic_set(&slot->temp_mc, 35000);
     atomic_set(&slot->temp_max_mc, 83000);
     atomic_set(&slot->temp_crit_mc, 90000);
-    atomic64_set(&slot->power_uw, 39500000LL);
+    atomic64_set(&slot->power_uw, 0LL);
     atomic64_set(&slot->power_cap_uw, 300000000LL);
     atomic_set(&slot->volt_mv, 800);
     atomic_set(&slot->gpc_mhz, 555);
@@ -341,6 +348,21 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
             atomic_set(&slot->fan_pwm, clamped);
+            return;
+        }
+    }
+}
+
+void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz)
+{
+    int i;
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            atomic64_set(&slot->power_uw, (s64)power_mw * 1000LL);
+            atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
+            if (gpc_mhz != U32_MAX)
+                atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
             return;
         }
     }
