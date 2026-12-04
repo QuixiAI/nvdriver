@@ -14,7 +14,9 @@
 //! process-context path sees the latch at its next check, sends nothing more and fails; teardown
 //! then retires the guard (cancel joins the callback) and completes the PMU reset as before.
 //!
-//! A PMU found halted (CPUCTL bit 4) latches `HALTED` and the guard goes on watching the PWM
+//! A PMU found halted (CPUCTL bit 4) is first dumped (`gp100_halt::capture` through the same
+//! lock-free accessors, into the record: falcon registers, error registers, queue positions,
+//! ICD registers, PC trace), then latches `HALTED` and the guard goes on watching the PWM
 //! (`restore_on_halt` makes it a full trip instead, the stage 3 policy). A failed register read
 //! (device removed) latches `LOST` and ends the passes.
 //!
@@ -32,6 +34,7 @@ use core::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gp100_guard::{self, state, Breach, Restored, Window, CPUCTL_HALTED, MAX_WATCHED},
+    gp100_halt,
     registers::RegisterIo,
 };
 
@@ -78,6 +81,10 @@ struct Record {
     halt_cpuctl: u32,
     halt_pass: u32,
     halt_ns: u64,
+    /// The halt dump (`gp100_halt`), read before the trip; valid once `Data::dumped` is set.
+    dump: [u32; gp100_halt::WORDS],
+    /// Time the dump took.
+    dump_ns: u64,
     lost_error: i32,
     lost_pass: u32,
 }
@@ -97,6 +104,8 @@ struct Data {
     test_at_ns: u64,
     restore_on_halt: bool,
     started_ns: u64,
+    /// Set (Release) once the halt dump is complete; the dump is never written again.
+    dumped: AtomicBool,
     record: UnsafeCell<Record>,
 }
 
@@ -177,6 +186,11 @@ unsafe impl nano_timer::Callback for Shared {
             record.halt_cpuctl = cpuctl;
             record.halt_pass = record.passes;
             record.halt_ns = now.wrapping_sub(data.started_ns);
+            // The evidence first: the trip below disables the PMU, after which its registers
+            // read 0xbadf1201. The PMU is halted, so it drives nothing meanwhile.
+            gp100_halt::capture(&mut IrqIo(pci), &mut record.dump);
+            record.dump_ns = now_ns().wrapping_sub(now);
+            data.dumped.store(true, Ordering::Release);
             data.state.fetch_or(state::HALTED, Ordering::Release);
             if data.restore_on_halt {
                 let breach = Breach {
@@ -245,6 +259,16 @@ impl Latch {
         self.0.map_or(0, |data| unsafe {
             data.as_ref().state.load(Ordering::Acquire) & state::LATCHED
         })
+    }
+
+    /// MSGQ head and tail as the guard read them when it found the PMU halted (before the
+    /// trip), if it did. The dump is complete before `dumped` is set and never written again.
+    pub(crate) fn halt_msgq(&self) -> Option<(u32, u32)> {
+        let data = unsafe { self.0?.as_ref() };
+        if !data.dumped.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(gp100_halt::msgq(unsafe { &(*data.record.get()).dump }))
     }
 }
 
@@ -421,6 +445,9 @@ fn note_end(data: &Data) {
         emit(note::GUARD_HALT, record.halt_cpuctl);
         emit(note::GUARD_HALT, record.halt_pass);
         emit(note::GUARD_HALT, (record.halt_ns / 1_000_000) as u32);
+    }
+    if data.dumped.load(Ordering::Acquire) {
+        super::rtos::note_halt_dump(pci, 1, us(record.dump_ns), &record.dump);
     }
     if bits & state::LOST != 0 {
         emit(note::GUARD_LOST, record.lost_error as u32);

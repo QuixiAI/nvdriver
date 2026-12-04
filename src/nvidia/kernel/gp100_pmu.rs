@@ -28,11 +28,12 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
     gp100_guard::{self, Breach, Window},
+    gp100_halt,
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
-    pmu_fbq, pmu_irq_service, pmu_level, pmu_volt,
+    pmu_fbq, pmu_irq_service, pmu_level, pmu_reply, pmu_volt,
     registers::RegisterIo,
     wpr_blob::{self, Composed, Gp100Inputs},
 };
@@ -285,6 +286,65 @@ pub(crate) mod note {
     pub const REPLAY_REFUSED: u32 = 0x4c47_03ad;
     /// After a copy-out (#39, #42): CRC32 of the whole member region, then its non-zero words.
     pub const REPLAY_READBACK: u32 = 0x4c47_03ae;
+    /// Halt evidence (`gp100_halt`, register list and public sources there), read before
+    /// anything disables the PMU. First the source (1: the guard, in the pass that found CPUCTL
+    /// halted, before its trip; 2: the timeout diagnosis, PMU still enabled), then the
+    /// microseconds the reads took (0 for the diagnosis). Then one code per group, words in
+    /// `gp100_halt::range` order; 0xffffffff is a word not read (condition not met, or the read
+    /// failed).
+    pub const HALT_DUMP: u32 = 0x4c47_03af;
+    /// CPUCTL, MAILBOX0, MAILBOX1, IRQSTAT, IRQMASK, IRQDEST, OS, IDLESTATE, DEBUG1, DEBUGINFO,
+    /// SCTL (PMU + 0x100, 0x040, 0x044, 0x008, 0x018, 0x01c, 0x080, 0x04c, 0x090, 0x094,
+    /// 0x240).
+    pub const HALT_FALCON: u32 = 0x4c47_03b0;
+    /// EXTERRSTAT 0x16c, EXTERRADDR 0x168 (when EXTERRSTAT bit 31), the PMU BAR0 master error
+    /// status 0x7b0, its address, data, timeout, control 0x7a0..0x7ac (when the status is
+    /// non-zero), FECS error 0x988, host error 0x990.
+    pub const HALT_ERROR: u32 = 0x4c47_03b1;
+    /// HPQ head, HPQ tail, LPQ head, LPQ tail, MSGQ head, MSGQ tail.
+    pub const HALT_QUEUES: u32 = 0x4c47_03b2;
+    /// PMU mailboxes 0..11 (PMU + 0x450 + 4 x i; nvgpu: mailbox 6 = 0xdeaddead is a mode
+    /// mismatch).
+    pub const HALT_MAILBOX: u32 = 0x4c47_03b3;
+    /// PMU debug 0..3 (PMU + 0x5c0 + 4 x i).
+    pub const HALT_DEBUG: u32 = 0x4c47_03b4;
+    /// ICD reads (halted falcon only): PC, SP, EXCI, CSW, CTX, IMB, DMB.
+    pub const HALT_ICD: u32 = 0x4c47_03b5;
+    /// TRACEIDX, then eight TRACEPC entries (most recent branch first).
+    pub const HALT_TRACE: u32 = 0x4c47_03b6;
+    /// In the diagnosis after a trip: the 16 words of the MSGQ element at the tail the guard
+    /// read before the trip, when its MSGQ was not empty (the live registers read 0xbadf1201
+    /// by then; the surface is in VRAM and still readable).
+    pub const HALT_MSGQ: u32 = 0x4c47_03b7;
+    /// Mode 4, before the first request: the 32 GPIO line registers 0xd610 + 4 x line, read
+    /// only (stock's host sets lines 3, 4, 9, 11, 12 to 0x5000 and line 28 to 0x2057 before
+    /// its RTOS start; #16's pin table names the same lines).
+    pub const REPLAY_GPIO: u32 = 0x4c47_03b8;
+}
+
+/// The halt dump as notes (`note::HALT_*`). Process context.
+pub(crate) fn note_halt_dump(
+    pci: *mut c_void,
+    source: u32,
+    microseconds: u32,
+    dump: &[u32; gp100_halt::WORDS],
+) {
+    use gp100_halt::range;
+    note(pci, note::HALT_DUMP, source);
+    note(pci, note::HALT_DUMP, microseconds);
+    for (code, words) in [
+        (note::HALT_FALCON, range::FALCON),
+        (note::HALT_ERROR, range::ERROR),
+        (note::HALT_QUEUES, range::QUEUES),
+        (note::HALT_MAILBOX, range::MAILBOX),
+        (note::HALT_DEBUG, range::DEBUG),
+        (note::HALT_ICD, range::ICD),
+        (note::HALT_TRACE, range::TRACE),
+    ] {
+        for &word in &dump[words] {
+            note(pci, code, word);
+        }
+    }
 }
 
 /// The ACR header words the descriptor gate relies on, as `note::ACR_HEADER` in this order:
@@ -1524,6 +1584,38 @@ impl Rtos {
             }
         }
         note(pci, note::VERDICT, verdict as u32);
+        self.diagnose_halt(aperture);
+    }
+
+    /// The halt evidence of a diagnosis (`note::HALT_*`): after a guard trip, the MSGQ element
+    /// at the tail the guard read before it (the guard notes its own dump at retire); with the
+    /// PMU still enabled, a full dump read now. Heap buffer: the stack stays as it was.
+    #[inline(never)]
+    fn diagnose_halt(&self, aperture: &mut Aperture<'_>) {
+        let pci = self.pci;
+        if self.latch().latched() != 0 {
+            if let Some((head, tail)) = self.latch().halt_msgq() {
+                if head != tail && tail < pmu_fbq::ELEMENTS {
+                    let slot = self.surface
+                        + u64::from(pmu_fbq::MSGQ_OFFSET + tail * pmu_fbq::MESSAGE_ELEMENT);
+                    for index in 0..16 {
+                        let word = aperture.read(slot + 4 * index).unwrap_or(u32::MAX);
+                        note(pci, note::HALT_MSGQ, word);
+                    }
+                }
+            }
+            return;
+        }
+        let bytes = core::mem::size_of::<[u32; gp100_halt::WORDS]>();
+        let raw = unsafe { nv_rs_rom_buffer_alloc(bytes) };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: zeroed allocation of the dump's size, freed below.
+        let dump = unsafe { &mut *raw.cast::<[u32; gp100_halt::WORDS]>() };
+        gp100_halt::capture(&mut *aperture.guard, dump);
+        note_halt_dump(pci, 2, 0, dump);
+        unsafe { nv_rs_rom_buffer_free(raw) };
     }
 
     /// One query on the low-priority queue with the watchdog in every wait pass. Returns the
@@ -1538,6 +1630,27 @@ impl Rtos {
         scratch: usize,
         summary: &mut Summary,
     ) -> Result<u32, i32> {
+        let plain = Posting {
+            queue: pmu_fbq::Queue::Low,
+            short: false,
+            expect: 0,
+        };
+        self.query_on(aperture, transport, request, scratch, summary, plain)
+    }
+
+    /// `query` on either queue, with the short-reply form for flag-2 requests
+    /// (`Transport::execute_short_reply`); a status equal to `posting.expect` (an `NvStatus`
+    /// value) is not counted as a refusal.
+    #[inline(never)]
+    fn query_on(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        request: &mut [u8],
+        scratch: usize,
+        summary: &mut Summary,
+        posting: Posting,
+    ) -> Result<u32, i32> {
         let latch = self.latch();
         let mut io = FbqIo {
             aperture,
@@ -1550,8 +1663,11 @@ impl Rtos {
         };
         summary.sent += 1;
         let before = read_queues(io.aperture.guard);
-        let result =
-            transport.execute_with_scratch(&mut io, pmu_fbq::Queue::Low, request, scratch);
+        let result = if posting.short {
+            transport.execute_short_reply(&mut io, posting.queue, request, scratch)
+        } else {
+            transport.execute_with_scratch(&mut io, posting.queue, request, scratch)
+        };
         let tripped = io.tripped;
         if let Some((breach, now)) = tripped {
             return Err(self.trip(aperture.guard, 14, breach, &now));
@@ -1562,7 +1678,7 @@ impl Rtos {
         self.check(aperture.guard, 14)?;
         Ok(match result {
             Ok(status) => {
-                if status != NvStatus::OK {
+                if status.0 != posting.expect {
                     summary.refused += 1;
                 }
                 if status == pmu_fbq::TIMEOUT || transport.has_failed() {
@@ -1651,6 +1767,10 @@ impl Rtos {
         );
         if self.snapshot.is_none() || self.transport.is_null() {
             return Ok(());
+        }
+        for line in 0..32 {
+            let word = aperture.guard.read(0xd610 + 4 * line).unwrap_or(u32::MAX);
+            note(pci, note::REPLAY_GPIO, word);
         }
         let transport = unsafe { &mut *self.transport };
         if !transport.is_ready() {
@@ -1755,16 +1875,32 @@ impl Rtos {
             if request.stock == 40 {
                 mask = Some(word_at(built, gp100_replay::HEADER_BYTES));
             }
-            let status = self.query(
+            let posting = Posting {
+                queue: if request.high {
+                    pmu_fbq::Queue::High
+                } else {
+                    pmu_fbq::Queue::Low
+                },
+                short: request.flags & 3 == 2,
+                expect: pmu_reply::firmware_status(request.expect).0,
+            };
+            let status = self.query_on(
                 aperture,
                 transport,
                 built,
                 usize::from(request.scratch),
                 &mut summary,
+                posting,
             )?;
             last = stock;
             note(pci, note::REPLAY_STATUS, status);
-            if status != 0 || summary.stopped {
+            if posting.short {
+                // The 16-byte reply header the firmware sent instead of the whole request.
+                for index in 0..4 {
+                    note(pci, note::REPLAY_VALUE, word_at(&transport.short_reply, 4 * index));
+                }
+            }
+            if status != posting.expect || summary.stopped {
                 break;
             }
             match request.stock {
@@ -1912,6 +2048,15 @@ struct Summary {
     sent: u32,
     refused: u32,
     stopped: bool,
+}
+
+/// How `query_on` posts a request: the queue, the short-reply form (flag 2) and the status
+/// (`NvStatus` value) that is not a refusal.
+#[derive(Clone, Copy)]
+struct Posting {
+    queue: pmu_fbq::Queue,
+    short: bool,
+    expect: u32,
 }
 
 /// HPQ head/tail, LPQ head/tail, MSGQ head/tail (Nouveau gm200/gp102 PMU `cmdq {0x4a0, 0x4b0,

@@ -23,9 +23,18 @@
 //!   SET 6 (#30..#37), VFE active (#38), the VFE variable copy-out (#39), the rail limit
 //!   evaluation (#40, #41) and the VF curve copy-out (#42).
 //!
-//! Left out on purpose: stock #10..#16 (unit 0x0c, 0x06, 0x04, 0x11 and PMGR function 4). They
-//! carry what look like stock's own memory addresses and handle numbers, or request flags our
-//! transport refuses, and nothing in #17..#42 is shown to depend on them.
+//! Steps 4 to 8 (report 18d, the VOLT_LOAD halt of step 3.2): step 3.2 plus one group of the
+//! stock requests #10..#16 that steps 0..3 leave out, each in its stock place before #17:
+//! - 4: #16, PMGR function 4, the GPIO pin table (`GPIO_PINS`, built here);
+//! - 5: #10 and #11, unit 0x0c (a one-object class 0 SET and a 12-byte body; image v2 only);
+//! - 6: #12 and #13, unit 0x06 (PMU_UNIT_PG_LOADING in nvgpu) functions 1 and 0x20 on the
+//!   high-priority queue, #12 with request flag 2 (stock answers it with status 1);
+//! - 7: #15, unit 0x11 (PMU_UNIT_PERFMON_T18X) function 0 (NV_PMU_RPC_ID_PERFMON_T18X_INIT),
+//!   flag 2, the perfmon parameters built here (`PERFMON_*`);
+//! - 8: all four groups together, in stock order.
+//!
+//! Never sent: #14 (unit 0x04), whose body is the PMU address of a 0x19d0-byte system-memory
+//! buffer the stock driver maps at 0x4208000 and we do not map.
 
 /// Request header bytes before the body (the RPC header of every unit).
 pub const HEADER_BYTES: usize = 0x10;
@@ -36,8 +45,11 @@ pub const MAX_REQUEST: usize = 0x214;
 pub const KIND_MEMBER: u8 = 1;
 pub const KIND_BODY: u8 = 2;
 
-/// Image file magic and header size.
+/// Image file magic (v1: the first `IMAGE_V1_RECORDS` entries; v2: all of `IMAGE_ENTRIES`)
+/// and header size.
 pub const IMAGE_MAGIC: [u8; 8] = *b"GP1RPLY1";
+pub const IMAGE_MAGIC_V2: [u8; 8] = *b"GP1RPLY2";
+pub const IMAGE_V1_RECORDS: usize = 23;
 pub const IMAGE_HEADER_BYTES: usize = 16;
 pub const RECORD_HEADER_BYTES: usize = 20;
 
@@ -83,7 +95,8 @@ const fn body(stock: u8, unit: u8, function: u8, size: u32) -> ImageEntry {
 
 /// Every record of the image, in image order (`scratchpad/scripts/p100-replay-cut.py` writes
 /// the same list). The offsets and sizes are the member regions the stock driver zero-fills.
-pub const IMAGE_ENTRIES: [ImageEntry; 23] = [
+/// Version 2 appends #10 and #11 (unit 0x0c) after the v1 records.
+pub const IMAGE_ENTRIES: [ImageEntry; 25] = [
     member(1, 0x13, 0x1c, 0x1d_1130, 0x8410),
     member(2, 0x13, 0x1b, 0x1c_0200, 0x1_0f30),
     member(3, 0x13, 0x19, 0x1a_23b0, 0x1_de50),
@@ -107,6 +120,8 @@ pub const IMAGE_ENTRIES: [ImageEntry; 23] = [
     member(34, 0x0d, 0x05, 0x8_a370, 0x1_0110),
     member(37, 0x0d, 0x06, 0x7_cfa0, 0x1c20),
     body(40, 0x13, 0x0d, 0x204),
+    member(10, 0x0c, 0x00, 0x4_3a60, 0x410),
+    body(11, 0x0c, 0x01, 12),
 ];
 
 /// Where a request's bytes come from.
@@ -121,6 +136,10 @@ pub enum Source {
     Body,
     /// Every byte built here (`pokes`).
     Built,
+    /// #16: the GPIO pin table built from `GPIO_PINS`.
+    GpioPins,
+    /// #15: the perfmon INIT parameters built from `PERFMON_*`.
+    Perfmon,
     /// #41: the body is zero except the evaluation mask at +0x50, which is #40's first word.
     Evaluate,
 }
@@ -142,7 +161,76 @@ pub struct Request {
     pub source: Source,
     /// Body bytes for `Built` (offset, value); for BOARDOBJGRP requests +0x10 class, +0x11 GET.
     pub pokes: &'static [(u8, u8)],
+    /// 0 for the requests of steps 1..3; otherwise the `EXTRA_*` group of steps 4..8.
+    pub extra: u8,
+    /// Request byte 0 (control flags): 0, or 2 for the short-reply requests (#12, #15).
+    pub flags: u8,
+    /// Sent on the high-priority queue (#12, #13), else the low-priority one.
+    pub high: bool,
+    /// The firmware status byte stock got back (1 for #12, else 0).
+    pub expect: u8,
 }
+
+/// `Request::extra` groups (steps 4..8).
+pub const EXTRA_GPIO: u8 = 1;
+pub const EXTRA_0C: u8 = 2;
+pub const EXTRA_PG: u8 = 4;
+pub const EXTRA_PERFMON: u8 = 8;
+pub const EXTRA_ALL: u8 = EXTRA_GPIO | EXTRA_0C | EXTRA_PG | EXTRA_PERFMON;
+
+/// #16's GPIO pin table: (line, kind, function, line register low byte), the lines not listed
+/// are all zero. Body: byte 0 the line count (32, Pascal's GPIO lines 0..31), then three bytes
+/// per line from body byte 1 + 3 x line. The same 196 body bytes on both cards (body CRC32
+/// 571878d2, the decoder's). What is explained:
+/// - kind 4 marks the seven GPIO-VID lines of VOLT device 0 (lines 0, 1, 2, 6, 7, 10, 27, the
+///   device's line list in stock #17) and line 28;
+/// - kind 0x0b marks the five lines the stock host sets to 0x5000 before the RTOS start
+///   (0xd61c, 0xd620, 0xd634, 0xd63c, 0xd640: lines 3, 4, 9, 11, 12);
+/// - the third byte of line 28, 0x57, is the low byte the stock host writes to its line
+///   register (0xd680 = 0x2057: OE, MODE 1, SPECIAL_IDX 0x17; envytools PGPIO, Nouveau
+///   gf119_gpio_reset `unk0`).
+///
+/// Not explained: the function bytes 0x16 (line 9) and 0x17 (line 11).
+pub const GPIO_PINS: [(u8, u8, u8, u8); 13] = [
+    (0, 4, 0, 0),
+    (1, 4, 0, 0),
+    (2, 4, 0, 0),
+    (3, 0x0b, 0, 0),
+    (4, 0x0b, 0, 0),
+    (6, 4, 0, 0),
+    (7, 4, 0, 0),
+    (9, 0x0b, 0x16, 0),
+    (10, 4, 0, 0),
+    (11, 0x0b, 0x17, 0),
+    (12, 0x0b, 0, 0),
+    (27, 4, 0, 0),
+    (28, 4, 0, 0x57),
+];
+pub const GPIO_LINES: u8 = 32;
+
+/// #15's perfmon INIT body, nvgpu `nv_pmu_rpc_struct_perfmon_init` (pmuif/perfmon.h) after its
+/// RPC header: sample period in microseconds, decrease count, base counter, moving-average
+/// samples, counter count, then 14 counters of 12 bytes (`pmu_perfmon_counter_v3`: index,
+/// group, flags u16, thresholds and scale zero). nvgpu's own values differ (16700 us, 15, 6,
+/// 17, one counter); these are stock's, the same on both cards (body CRC32 40887e00).
+pub const PERFMON_SAMPLE_US: u32 = 0x2_8c58;
+pub const PERFMON_DECREASE: u8 = 15;
+pub const PERFMON_BASE_COUNTER: u8 = 0;
+pub const PERFMON_MOVING_AVERAGE: u8 = 17;
+/// (index, group, flags) of the counters in use.
+pub const PERFMON_COUNTERS: [(u8, u8, u16); 9] = [
+    (0, 1, 0x20),
+    (1, 1, 0),
+    (3, 1, 4),
+    (4, 0, 8),
+    (5, 1, 0x80),
+    (6, 1, 0x10),
+    (7, 1, 0x100),
+    (0xff, 0, 2),
+    (0xff, 0, 0x40),
+];
+pub const PERFMON_COUNTER_BYTES: usize = 12;
+pub const PERFMON_MAX_COUNTERS: usize = 14;
 
 const fn set(stock: u8, step: u8, pmgr: bool, unit: u8, class: u8, scratch: u16) -> Request {
     Request {
@@ -154,6 +242,10 @@ const fn set(stock: u8, step: u8, pmgr: bool, unit: u8, class: u8, scratch: u16)
         bytes: 0x14,
         scratch,
         source: Source::Set,
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
         pokes: match class {
             0x01 => &[(0x10, 0x01)],
             0x02 => &[(0x10, 0x02)],
@@ -199,11 +291,23 @@ const fn built(
         scratch: 0,
         source: Source::Built,
         pokes,
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
     }
 }
 
-/// Stock #1..#42 without #10..#16, in stock order.
-pub const PLAN: [Request; 35] = [
+/// A request of the `extra` group (steps 4..8).
+const fn extra(request: Request, group: u8) -> Request {
+    Request {
+        extra: group,
+        ..request
+    }
+}
+
+/// Stock #1..#42 without #14, in stock order (#10..#13, #15, #16 only in steps 4..8).
+pub const PLAN: [Request; 41] = [
     set(1, 1, false, 0x13, 0x1c, 1056),
     set(2, 1, false, 0x13, 0x1b, 272),
     set(3, 1, false, 0x13, 0x19, 480),
@@ -213,6 +317,60 @@ pub const PLAN: [Request; 35] = [
     set(7, 1, true, 0x18, 0x27, 1008),
     set(8, 1, true, 0x18, 0x28, 336),
     set(9, 1, true, 0x18, 0x29, 480),
+    // Unit 0x0c: a class 0 SET, then function 1 with the image body (both from image v2).
+    extra(set(10, 1, false, 0x0c, 0x00, 32), EXTRA_0C),
+    extra(
+        Request {
+            stock: 11,
+            step: 1,
+            pmgr: false,
+            unit: 0x0c,
+            function: 0x01,
+            bytes: 0x1c,
+            scratch: 0,
+            source: Source::Body,
+            pokes: &[],
+            extra: 0,
+            flags: 0,
+            high: false,
+            expect: 0,
+        },
+        EXTRA_0C,
+    ),
+    // Unit 0x06 on the high-priority queue: function 1 (flag 2, 40 zero bytes after the header,
+    // stock status 1), function 0x20 (12 zero bytes).
+    extra(
+        Request {
+            flags: 2,
+            high: true,
+            expect: 1,
+            ..built(12, 1, 0x06, 0x01, 0x38, &[])
+        },
+        EXTRA_PG,
+    ),
+    extra(
+        Request {
+            high: true,
+            ..built(13, 1, 0x06, 0x20, 0x1c, &[])
+        },
+        EXTRA_PG,
+    ),
+    // Unit 0x11 PERFMON_T18X INIT (flag 2), unit 0x18 function 4 (GPIO pin table).
+    extra(
+        Request {
+            flags: 2,
+            source: Source::Perfmon,
+            ..built(15, 1, 0x11, 0x00, 0xc0, &[])
+        },
+        EXTRA_PERFMON,
+    ),
+    extra(
+        Request {
+            source: Source::GpioPins,
+            ..built(16, 1, 0x18, 0x04, 0xd4, &[])
+        },
+        EXTRA_GPIO,
+    ),
     set(17, 1, false, 0x0e, 0x13, 0x40),
     set(18, 1, false, 0x0e, 0x12, 0x50),
     set(19, 1, false, 0x0e, 0x14, 0x20),
@@ -232,6 +390,10 @@ pub const PLAN: [Request; 35] = [
         scratch: 0,
         source: Source::Body,
         pokes: &[],
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
     },
     set(25, 3, false, 0x14, 0x22, 32),
     set(26, 3, false, 0x14, 0x23, 48),
@@ -263,6 +425,10 @@ pub const PLAN: [Request; 35] = [
             size: 0x3000,
         },
         pokes: &[(0x10, 0x19), (0x11, 1)],
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
     },
     Request {
         stock: 40,
@@ -274,6 +440,10 @@ pub const PLAN: [Request; 35] = [
         scratch: 0,
         source: Source::Body,
         pokes: &[],
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
     },
     Request {
         stock: 41,
@@ -285,6 +455,10 @@ pub const PLAN: [Request; 35] = [
         scratch: 0,
         source: Source::Evaluate,
         pokes: &[],
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
     },
     Request {
         stock: 42,
@@ -300,6 +474,10 @@ pub const PLAN: [Request; 35] = [
             size: 0x5_0110,
         },
         pokes: &[(0x10, 0x05), (0x11, 1)],
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
     },
 ];
 
@@ -313,33 +491,44 @@ pub fn plan() -> &'static [Request] {
 /// The offset of #41's evaluation mask.
 pub const EVALUATE_MASK_OFFSET: usize = 0x50;
 
-/// `gp100_pmu_step`: bits 0..3 the step (0..3), bit 4 adds the PMGR SETs to step 3.1 and later.
+/// `gp100_pmu_step`: bits 0..3 the step (0..8), bit 4 adds the PMGR SETs to step 3.1 and later.
+/// Steps 4..8 are step 3.2 (`step` 2) plus the `extra` groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Steps {
     pub step: u8,
     pub pmgr: bool,
+    pub extra: u8,
 }
 
 pub const STEP_PMGR: u32 = 0x10;
 
-/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but 0..3 with or
+/// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but 0..8 with or
 /// without `STEP_PMGR`.
 #[inline(never)]
 pub fn steps(parameter: u32) -> Option<Steps> {
-    let step = parameter & !STEP_PMGR;
-    if step > 3 {
-        return None;
-    }
+    let value = parameter & !STEP_PMGR;
+    let (step, extra) = match value {
+        0..=3 => (value as u8, 0),
+        4 => (2, EXTRA_GPIO),
+        5 => (2, EXTRA_0C),
+        6 => (2, EXTRA_PG),
+        7 => (2, EXTRA_PERFMON),
+        8 => (2, EXTRA_ALL),
+        _ => return None,
+    };
     Some(Steps {
-        step: step as u8,
+        step,
         pmgr: parameter & STEP_PMGR != 0,
+        extra,
     })
 }
 
 impl Steps {
     #[inline(never)]
     pub fn sends(&self, request: &Request) -> bool {
-        request.step <= self.step && (!request.pmgr || self.pmgr)
+        request.step <= self.step
+            && (!request.pmgr || self.pmgr)
+            && (request.extra == 0 || request.extra & self.extra != 0)
     }
 
     /// The number of requests these steps send.
@@ -466,6 +655,15 @@ pub struct Image<'a> {
     bytes: &'a [u8],
 }
 
+/// The entries of an image by its magic (v1 or v2).
+fn entries(bytes: &[u8]) -> Option<&'static [ImageEntry]> {
+    match bytes.get(..8)? {
+        magic if magic == IMAGE_MAGIC => Some(&IMAGE_ENTRIES[..IMAGE_V1_RECORDS]),
+        magic if magic == IMAGE_MAGIC_V2 => Some(&IMAGE_ENTRIES),
+        _ => None,
+    }
+}
+
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
     let slice = bytes.get(at..at + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
@@ -494,19 +692,17 @@ impl Record<'_> {
 impl<'a> Image<'a> {
     #[inline(never)]
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ImageError> {
-        if bytes.get(..8) != Some(&IMAGE_MAGIC[..]) {
-            return Err(ImageError::Magic);
-        }
+        let entries = entries(bytes).ok_or(ImageError::Magic)?;
         let count = word(bytes, 8).ok_or(ImageError::Length)?;
         let total = word(bytes, 12).ok_or(ImageError::Length)?;
         if total as usize != bytes.len() {
             return Err(ImageError::Length);
         }
-        if count as usize != IMAGE_ENTRIES.len() {
+        if count as usize != entries.len() {
             return Err(ImageError::Count);
         }
         let mut at = IMAGE_HEADER_BYTES;
-        for entry in IMAGE_ENTRIES.iter() {
+        for entry in entries.iter() {
             let head = bytes
                 .get(at..at + RECORD_HEADER_BYTES)
                 .ok_or(ImageError::Length)?;
@@ -546,7 +742,7 @@ impl<'a> Image<'a> {
     #[inline(never)]
     pub fn record(&self, stock: u8) -> Option<Record<'a>> {
         let mut at = IMAGE_HEADER_BYTES;
-        for entry in IMAGE_ENTRIES.iter() {
+        for entry in entries(self.bytes)?.iter() {
             let head = self.bytes.get(at..at + RECORD_HEADER_BYTES)?;
             let crc = word(head, 12)?;
             let used = word(head, 16)? as usize;
@@ -608,6 +804,7 @@ pub fn build_request<'o>(
     for byte in out.iter_mut() {
         *byte = core::hint::black_box(0);
     }
+    out[0] = request.flags;
     out[1] = request.unit;
     out[2] = request.function;
     for &(offset, value) in request.pokes {
@@ -615,6 +812,32 @@ pub fn build_request<'o>(
     }
     match request.source {
         Source::Set | Source::Get { .. } | Source::Built => {}
+        Source::GpioPins => {
+            out[HEADER_BYTES] = GPIO_LINES;
+            for &(line, kind, function, special) in &GPIO_PINS {
+                let at = HEADER_BYTES + 1 + 3 * usize::from(line);
+                out[at] = kind;
+                out[at + 1] = function;
+                out[at + 2] = special;
+            }
+        }
+        Source::Perfmon => {
+            let body = HEADER_BYTES;
+            for (index, byte) in PERFMON_SAMPLE_US.to_le_bytes().into_iter().enumerate() {
+                out[body + index] = byte;
+            }
+            out[body + 4] = PERFMON_DECREASE;
+            out[body + 5] = PERFMON_BASE_COUNTER;
+            out[body + 6] = PERFMON_MOVING_AVERAGE;
+            out[body + 7] = PERFMON_COUNTERS.len() as u8;
+            for (slot, &(index, group, flags)) in PERFMON_COUNTERS.iter().enumerate() {
+                let at = body + 8 + PERFMON_COUNTER_BYTES * slot;
+                out[at] = index;
+                out[at + 1] = group;
+                out[at + 2] = flags as u8;
+                out[at + 3] = (flags >> 8) as u8;
+            }
+        }
         Source::Body => {
             let record = image.record(request.stock).ok_or(BuildError::Missing)?;
             if record.entry.kind != KIND_BODY || record.entry.size as usize != bytes - HEADER_BYTES
@@ -701,7 +924,9 @@ pub fn member_of<'a>(
                 head: &record.data[..header.min(record.data.len())],
             }))
         }
-        Source::Body | Source::Built | Source::Evaluate => Ok(None),
+        Source::Body | Source::Built | Source::Evaluate | Source::GpioPins | Source::Perfmon => {
+            Ok(None)
+        }
     }
 }
 
@@ -719,11 +944,19 @@ mod tests {
     /// A synthetic image: each member holds a small header of its group type (E32 unless the
     /// SET is the source of a GET), each body counts up. No recorded bytes.
     fn synthetic() -> Vec<u8> {
+        synthetic_version(2)
+    }
+
+    fn synthetic_version(version: u8) -> Vec<u8> {
+        let (magic, entries) = match version {
+            1 => (IMAGE_MAGIC, &IMAGE_ENTRIES[..IMAGE_V1_RECORDS]),
+            _ => (IMAGE_MAGIC_V2, &IMAGE_ENTRIES[..]),
+        };
         let mut out = Vec::new();
-        out.extend_from_slice(&IMAGE_MAGIC);
-        out.extend_from_slice(&(IMAGE_ENTRIES.len() as u32).to_le_bytes());
+        out.extend_from_slice(&magic);
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        for entry in IMAGE_ENTRIES {
+        for &entry in entries {
             let mut data = vec![0u8; entry.size as usize];
             if entry.kind == KIND_MEMBER {
                 let (group_type, count) = match entry.stock {
@@ -781,10 +1014,15 @@ mod tests {
         }
         for request in PLAN {
             assert!(usize::from(request.bytes) <= MAX_REQUEST);
-            assert!(!(10..=16).contains(&request.stock));
+            // #10..#16 only as extra groups, never #14; every extra request precedes #17.
+            assert_eq!((10..=16).contains(&request.stock), request.extra != 0);
+            assert_ne!(request.stock, 14);
+            assert_eq!(request.flags != 0, matches!(request.stock, 12 | 15));
+            assert_eq!(request.high, matches!(request.stock, 12 | 13));
+            assert_eq!(request.expect != 0, request.stock == 12);
             // The transport's element limit (request + scratch + 0x17 below 0x800).
             assert!(usize::from(request.bytes) + usize::from(request.scratch) + 0x17 < 0x800);
-            if request.function == 0 {
+            if request.function == 0 && request.extra == 0 {
                 assert_eq!(request.bytes, 0x14);
                 assert_eq!(
                     request.pokes.len(),
@@ -867,18 +1105,49 @@ mod tests {
             steps(0),
             Some(Steps {
                 step: 0,
-                pmgr: false
+                pmgr: false,
+                extra: 0
             })
         );
         assert_eq!(
             steps(3 | STEP_PMGR),
             Some(Steps {
                 step: 3,
-                pmgr: true
+                pmgr: true,
+                extra: 0
             })
         );
-        assert_eq!(steps(4), None);
+        assert_eq!(steps(9), None);
         assert_eq!(steps(0x20), None);
+        assert_eq!(steps(0xf), None);
+        // Steps 4..8: step 3.2 plus one group (8: all), PMGR still optional.
+        let sent = |parameter: u32| -> Vec<u8> {
+            let steps = steps(parameter).unwrap();
+            PLAN.iter()
+                .filter(|request| steps.sends(request))
+                .map(|request| request.stock)
+                .collect()
+        };
+        let base: Vec<u8> = std::vec![1, 2, 3, 4, 17, 18, 19, 20, 21, 22];
+        let with = |extra: &[u8]| -> Vec<u8> {
+            let mut list = base.clone();
+            list.extend_from_slice(extra);
+            list.sort();
+            list
+        };
+        assert_eq!(sent(2), base);
+        assert_eq!(sent(4), with(&[16]));
+        assert_eq!(sent(5), with(&[10, 11]));
+        assert_eq!(sent(6), with(&[12, 13]));
+        assert_eq!(sent(7), with(&[15]));
+        assert_eq!(sent(8), with(&[10, 11, 12, 13, 15, 16]));
+        assert_eq!(sent(4 | STEP_PMGR).len(), 16);
+        // Steps 1..3 never send an extra request.
+        for parameter in [1, 2, 3, 1 | STEP_PMGR, 3 | STEP_PMGR] {
+            assert!(sent(parameter)
+                .iter()
+                .all(|stock| !(10..=16).contains(stock)));
+        }
         assert_eq!(steps(0).map(|s| s.count()), Some(0));
         assert_eq!(steps(1).map(|s| s.count()), Some(7));
         assert_eq!(steps(1 | STEP_PMGR).map(|s| s.count()), Some(12));
@@ -952,8 +1221,76 @@ mod tests {
                 Source::Evaluate => {
                     assert_eq!(word(built, EVALUATE_MASK_OFFSET), mask);
                 }
-                Source::Built => assert!(member.is_none()),
+                Source::Built | Source::GpioPins | Source::Perfmon => {
+                    assert!(member.is_none())
+                }
             }
+            assert_eq!(built[0], request.flags);
+        }
+        // A v1 image builds everything but unit 0x0c (#10, #11).
+        let bytes = synthetic_version(1);
+        let image = Image::parse(&bytes).expect("v1 image");
+        for request in PLAN {
+            let built = member_of(&request, &image)
+                .and_then(|_| build_request(&request, &image, Some(1), &mut out).map(|_| ()));
+            if matches!(request.stock, 10 | 11) {
+                assert_eq!(built, Err(BuildError::Missing), "#{}", request.stock);
+            } else {
+                assert_eq!(built, Ok(()), "#{}", request.stock);
+            }
+        }
+    }
+
+    #[test]
+    fn extra_requests_match_stock_bodies() {
+        let bytes = synthetic();
+        let image = Image::parse(&bytes).unwrap();
+        let mut out = [0u8; MAX_REQUEST];
+        let find = |stock| {
+            PLAN.iter()
+                .find(|request| request.stock == stock)
+                .copied()
+                .unwrap()
+        };
+        // Body CRC32s of the stock recording (same on both cards): #12 40 zero bytes, #13 12,
+        // #15 the perfmon parameters, #16 the GPIO pin table.
+        for (stock, length, crc) in [
+            (12u8, 0x38usize, 0xe9ec_3db1u32),
+            (13, 0x1c, 0x7bd5_c66f),
+            (15, 0xc0, 0x4088_7e00),
+            (16, 0xd4, 0x5718_78d2),
+        ] {
+            let request = find(stock);
+            let built = build_request(&request, &image, None, &mut out).unwrap();
+            assert_eq!(built.len(), length, "#{stock}");
+            assert_eq!(body_crc32(built), crc, "#{stock}");
+            assert_eq!(built[..3], [request.flags, request.unit, request.function]);
+            // The heap the transport reserves equals stock's element header.
+            let heap = (length + usize::from(request.scratch) + 0x17) & !3;
+            let stock_heap = match stock {
+                12 => 76,
+                13 => 48,
+                15 => 212,
+                _ => 232,
+            };
+            assert_eq!(heap, stock_heap, "#{stock}");
+        }
+        let pins = build_request(&find(16), &image, None, &mut out)
+            .unwrap()
+            .to_vec();
+        // The seven GPIO-VID lines of VOLT device 0 are kind 4.
+        for line in [0usize, 1, 2, 6, 7, 10, 27] {
+            assert_eq!(pins[0x11 + 3 * line], 4, "line {line}");
+        }
+        assert_eq!(pins[0x10], 32);
+        assert_eq!(pins[0x11 + 3 * 28 + 2], 0x57);
+        // #10, #11: heaps 72 and 48 as stock.
+        for (stock, heap) in [(10u8, 72usize), (11, 48)] {
+            let request = find(stock);
+            assert_eq!(
+                (usize::from(request.bytes) + usize::from(request.scratch) + 0x17) & !3,
+                heap
+            );
         }
     }
 
@@ -1017,6 +1354,11 @@ mod tests {
         let mut bad = good.clone();
         bad[8] = 22;
         assert_eq!(Image::parse(&bad), Err(ImageError::Count));
+        // A v2 image under the v1 magic has two records too many.
+        let mut bad = good.clone();
+        bad[..8].copy_from_slice(&IMAGE_MAGIC);
+        assert_eq!(Image::parse(&bad), Err(ImageError::Count));
+        assert!(Image::parse(&synthetic_version(1)).is_ok());
         // First record: offset moved (a member must land where the table says).
         let mut bad = good.clone();
         bad[IMAGE_HEADER_BYTES + 4] ^= 0x10;
