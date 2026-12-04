@@ -410,6 +410,20 @@ impl PowerPolicyState {
     }
 }
 
+/// The governor's power ceiling: the board envelope parsed from the VBIOS,
+/// or the committed 250 W profile when it could not be parsed.
+///
+/// 300,000 mW is the generic GV100 maximum, not a board value. Using it here
+/// makes the open-loop path throttle at the board's own limit (with 250,000
+/// mW only 75% of the NAFLL span is allowed).
+pub const fn board_ceiling_mw(parsed_mw: u32) -> u32 {
+    if parsed_mw == 0 {
+        250_000
+    } else {
+        parsed_mw
+    }
+}
+
 /// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`).
 ///
 /// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 1 Hz governor loop:
@@ -725,6 +739,20 @@ mod tests {
         assert_eq!(FanPolicyState::decode_mode_0x20802608(1, 0, 0), Ok(1));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(2, 0, 1), Ok(0));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(0, 0x56, 0), Ok(2));
+    }
+
+    #[test]
+    fn board_ceiling_and_the_open_loop_regression() {
+        assert_eq!(board_ceiling_mw(0), 250_000);
+        assert_eq!(board_ceiling_mw(250_000), 250_000);
+        assert_eq!(board_ceiling_mw(300_000), 300_000);
+
+        // A 300 W ceiling with a 250 W limit throttles the open-loop path.
+        let mut generic = PowerCapGovernor::new(300_000, 74, 172);
+        assert!(generic.tick(250_000, 172, None) < 172);
+        // The board's own ceiling leaves the target untouched at that limit.
+        let mut board = PowerCapGovernor::new(board_ceiling_mw(250_000), 74, 172);
+        assert_eq!(board.tick(250_000, 172, None), 172);
     }
 
     #[test]

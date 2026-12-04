@@ -3139,9 +3139,13 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
                                 let mut last_activity_epoch =
                                     crate::rmapi_node::gpu_activity_epoch(init_gpu_id);
+                                let board_mw =
+                                    nv_rs_core::gpu::thermal_power::board_ceiling_mw(
+                                        crate::rmapi_node::gpu_board_power_limit_mw(init_gpu_id),
+                                    );
                                 let mut power_cap_gov =
                                     nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
-                                        300_000,
+                                        board_mw,
                                         74,
                                         applied_gpc_ndiv,
                                     );
@@ -4416,6 +4420,12 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
         unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, 1, 0) };
         return;
     };
+    // The board envelope is the type-0x01 policy entry (100/250/250 W on the
+    // reference card), not the generic 300 W GV100 maximum. The governor's
+    // open-loop path needs the board value to avoid throttling at the limit.
+    if let Some(limit) = gv100_pmu_tables::board_power_limit(&vb) {
+        crate::rmapi_node::set_gpu_board_power_limit_mw(gpu_id, limit.max_mw);
+    }
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
     let limit = unsafe { nv_rs_v100_pmu_groups() }.clamp(1, 9) as usize;

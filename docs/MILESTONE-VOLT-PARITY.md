@@ -57,6 +57,68 @@ All gates are binary.
 - [ ] `reports/volt-parity-*.md`; PR #534 body update (optionally mark ready for review).
 - [ ] Results in #353, #367 and this issue.
 
+## Next gates (offline-first, 2026-12-04)
+
+Three findings narrow workstream B. First, the THERM `0x22/0x23/0x24`
+primaries and all six CLK groups are already populated in the W1
+`fresh-init-gpu0` capture (`0x3c4b0` count 16, `0x394b0` count 29,
+`0x3cae0` count 2; CLK 1-6 counts 10/23/7/9/132/9), so their emitters can
+be built and byte-tested against an existing oracle. Only the copy
+buffers (`0x43850`, `0x41d20`, `0x42130`) are zero and need a timed
+capture. Second, the board power triplet `100,000 / 250,000 / 250,000` mW
+exists both in the capture (class-`0x29` entry 2, `0x1c158`) and in the
+VBIOS policy table (slot `0x2c`, type-`0x01` entry at live `0x32a1f`),
+so no window is needed to source it. Third, `PowerCapGovernor`'s
+`max_tdp_mw = 300_000` is a live open-loop bug: with the real 250 W
+limit it allows only 75% of the NAFLL span.
+
+Each gate is binary and leaves the full gate green.
+
+- [ ] **G1 board power limit.** Parse the VBIOS policy type-`0x01` entry
+  (`board_power_limit`), store it per GPU, and construct
+  `PowerCapGovernor` from it instead of `300_000`; fall back to 250,000
+  only when the table is absent. Tests:
+  `board_power_limit_matches_the_reference_vbios_when_fixture_present`
+  (and the capture at `0x1c158` when both fixtures are present),
+  `board_power_limit_refuses_a_malformed_policy`,
+  `open_loop_at_the_board_limit_keeps_the_target`.
+- [ ] **G2 halt watchdog.** Classify the recorded halt signatures
+  (`IRQSTAT`/`CPUCTL`/`EXCI`/`DBG`, PC `0x0e`/`0x15`, `$r12` word) and
+  forbid rebind on `dead0007`. Tests:
+  `classifies_the_recorded_halt_signatures`,
+  `dead0007_forbids_rebind_and_warm_reset`,
+  `unknown_signature_fails_closed`,
+  `halt_clear_stays_off_by_default`.
+- [ ] **G3 THERM `0x22/0x23/0x24` emitters.** Build each group from the
+  VBIOS; copies stay driver-side. Tests:
+  `therm_groups_match_the_fresh_capture_when_fixture_present` (byte
+  compare at `0x3c4b0`, `0x394b0`, `0x3cae0`),
+  `therm_group_emitters_refuse_missing_tables`,
+  `therm_copy_regions_are_not_written`.
+- [ ] **G4 CLK 1-6 emitters.** Same oracle at
+  `0x79d30/0x7f3f0/0x79500/0x7ebc0/0x8a370/0x7cfa0`. Tests:
+  `clk_groups_match_the_fresh_capture_when_fixture_present`,
+  `clk_regions_do_not_overlap`,
+  `clk_emitters_write_only_inside_their_region`.
+- [ ] **G5 fan controller.** Parse P-slot `0x48` (tag `0x10`, header 9,
+  entry 5, count 32; channels 1-6, `0x13C0`) and wire the tick with the
+  committed profile (100% at >=45 C, not the module's generic
+  45/55/83 curve). Tests:
+  `fan_config_matches_the_p48_slot_when_fixture_present`,
+  `host_profile_is_full_at_45c`,
+  `fan_tick_sets_new_bit_and_scales_hi_time`,
+  `tach_zero_under_load_forces_full`.
+- [ ] **G6 class-`0x25` request + VOLT client walk.** Post `0x3c8c0` /
+  `0x220` (+ copy `0x41d20` / `0x410`), drain `0x2f`, release node
+  `{47}`. Tests: `class25_post_matches_request_shape`,
+  `client_walk_drains_2f_before_47`,
+  `early_volt_post_does_not_release_47` on the emitter path,
+  `tail_is_dispatched_only_through_the_client`.
+
+Order: G1 -> G2 -> (G3 || G4) -> G5 -> G6 -> C. G1-G6 are offline; C
+still needs the owner window. Workstream B shrinks to the copy-out
+timing capture only.
+
 ## Sequencing
 
 A -> gate -> B -> gate -> C -> gate -> D. B is pointless before A (bytes with no
