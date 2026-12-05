@@ -8731,3 +8731,385 @@ fn gv11b_virtual_pstate_reports_dvfs_clocks_without_borrowed_mclk() {
     assert_eq!(read(0x0000_0800), (base, 0)); // FULL_DEFLECTION
     assert_eq!(read(0x0000_0400), (boost, 0)); // INFLECTION0
 }
+
+#[test]
+fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    struct DummyOs {
+        next_tok: u64,
+    }
+    impl OsMemory for DummyOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.next_tok += 1;
+            Ok(self.next_tok)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut os = DummyOs { next_tok: 0 };
+    let mut engine = NoEngine;
+    let mut writes = UserWrites::default();
+    let user = caller(11, true, 1);
+    let client = root(&mut node, &user);
+    let exec = |n: &mut Node,
+                o: &mut DummyOs,
+                e: &mut NoEngine,
+                esc: u32,
+                top: &mut [u8],
+                p: &mut [u8],
+                w: &mut UserWrites| {
+        let call = Call {
+            caller: user,
+            escape: esc,
+            control_node: true,
+        };
+        assert_eq!(n.execute_full(o, e, &call, top, p, &mut [], w), 0);
+    };
+
+    let mut dev_p = device_block(client);
+    let mut dev_top = [0u8; 48];
+    dev_top[0..4].copy_from_slice(&client.to_le_bytes());
+    dev_top[4..8].copy_from_slice(&client.to_le_bytes());
+    dev_top[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    dev_top[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev_top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    dev_top[24..28].copy_from_slice(&(dev_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut dev_top,
+        &mut dev_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(dev_top[40..44].try_into().unwrap()), 0);
+
+    // Allocate three system-memory handles (`0x201`: 128 KiB, `0x202`: 128 KiB, `0x203`: 256 KiB)
+    // via RM_VID_HEAP_CONTROL (LOCATION_PCI).
+    for (h_mem, sz) in [
+        (0x201u32, 0x0002_0000u64),
+        (0x202u32, 0x0002_0000u64),
+        (0x203u32, 0x0004_0000u64),
+    ] {
+        let mut sys = [0u8; 0xb8];
+        sys[0..4].copy_from_slice(&client.to_le_bytes());
+        sys[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+        sys[8..12].copy_from_slice(&2u32.to_le_bytes());
+        sys[0x28..0x2c].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        sys[0x2c..0x30].copy_from_slice(&h_mem.to_le_bytes());
+        sys[0x34..0x38].copy_from_slice(&0x400du32.to_le_bytes());
+        sys[0x38..0x3c].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        sys[0x58..0x60].copy_from_slice(&sz.to_le_bytes());
+        exec(
+            &mut node,
+            &mut os,
+            &mut engine,
+            escape::RM_VID_HEAP_CONTROL,
+            &mut sys,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(u32::from_le_bytes(sys[20..24].try_into().unwrap()), 0);
+    }
+
+    let mut do_map_dma =
+        |node: &mut Node, h_mem: u32, req_len: u64, flags: u32, in_va: u64| -> (u32, u64) {
+            let mut top = [0u8; 0x40];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+            top[8..12].copy_from_slice(&0x0070u32.to_le_bytes());
+            top[12..16].copy_from_slice(&h_mem.to_le_bytes());
+            top[0x18..0x20].copy_from_slice(&req_len.to_le_bytes());
+            top[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+            top[0x30..0x38].copy_from_slice(&in_va.to_le_bytes());
+            exec(
+                node,
+                &mut os,
+                &mut engine,
+                0x57,
+                &mut top,
+                &mut [],
+                &mut writes,
+            );
+            (
+                u32::from_le_bytes(top[0x38..0x3c].try_into().unwrap()),
+                u64::from_le_bytes(top[0x30..0x38].try_into().unwrap()),
+            )
+        };
+
+    use crate::rmapi::memory::MapDmaRollback;
+    const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
+
+    // 1. Dynamic VA allocation rolled back before any GPU PTE was touched (`RestoreAll`)
+    //    releases the VA range immediately so the next allocation reuses the exact same VA (#624).
+    let (st1, va1) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    assert_eq!(st1, 0);
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::RestoreAll),
+        Some(0)
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::RestoreAll),
+        None
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x201, va1, 0),
+        Ok(None)
+    );
+
+    let (st2, va2) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    assert_eq!(st2, 0);
+    assert_eq!(
+        va2, va1,
+        "rolled-back dynamic VA must be reusable immediately"
+    );
+    node.classes.memory.clear_last_map_dma_rollback();
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::RestoreAll),
+        None
+    );
+
+    // 2. Fixed-VA overwrite failing before touching PTEs (`RestoreAll`) restores the previous
+    //    `DmaMapping` intact and returns the caller's original `dmaOffset`.
+    let (st3, va3) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va2);
+    assert_eq!(st3, 0);
+    assert_eq!(va3, va2);
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::RestoreAll),
+        Some(va2)
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x202, va2, 0),
+        Ok(None)
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x201, va2, 0),
+        Ok(Some(0x0002_0000))
+    );
+
+    // 3. `DropCleared` on a fresh dynamic VA releases the VA cleanly for immediate reuse.
+    let (st_c0, va_c0) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    assert_eq!(st_c0, 0);
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::DropCleared {
+                cleared_bytes: 0x0001_0000,
+            }),
+        Some(0)
+    );
+    let (st_c1, va_c1) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
+    assert_eq!(st_c1, 0);
+    assert_eq!(va_c1, va_c0);
+
+    // 4. `DropCleared` on a fixed-VA overwrite after modifying + clearing a 64 KiB prefix
+    //    must NOT reinstate the cleared prefix of `0x203`, and must retain its untouched
+    //    192 KiB suffix (`va_c1 + 0x10000 ..`) while preserving the original `va_c1` cleanup
+    //    identity so a full unmap at `va_c1` clears only the surviving 192 KiB suffix.
+    let (st_ov1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_c1);
+    assert_eq!(st_ov1, 0);
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::DropCleared {
+                cleared_bytes: 0x0001_0000,
+            }),
+        Some(va_c1)
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x202, va_c1, 0),
+        Ok(None)
+    );
+    // Verify the surviving record's slice at `va_c1` starts at `va_c1 + 0x10000` for 192 KiB
+    // (never touching the already-cleared `[va_c1 .. va_c1 + 0x10000)` prefix).
+    let surviving = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .find(|m| m.client == client && m.memory == 0x203 && m.orig_base() == va_c1)
+        .copied()
+        .expect("surviving 0x203 suffix must remain tracked under orig_base");
+    assert_eq!(surviving.base, va_c1 + 0x0001_0000);
+    assert_eq!(surviving.cleared_prefix, 0x0001_0000);
+    assert_eq!(
+        surviving.unmap_slice_for(va_c1, 0),
+        Some((va_c1 + 0x0001_0000, 0x0003_0000))
+    );
+    assert_eq!(
+        surviving.unmap_slice_for(va_c1, 0x0001_0000),
+        Some((va_c1 + 0x0001_0000, 0))
+    );
+    // Partial unmap of the already-cleared prefix is a no-op; full unmap at `va_c1` removes the tail.
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x203, va_c1, 0x0001_0000),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x203, va_c1, 0),
+        Ok(Some(0x0003_0000))
+    );
+
+    // 5. `DropCleared` covering the full replaced mapping drops both new and old records.
+    let (st_f0, va_f0) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    assert_eq!(st_f0, 0);
+    let (st_f1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_f0);
+    assert_eq!(st_f1, 0);
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::DropCleared {
+                cleared_bytes: 0x0002_0000,
+            }),
+        Some(va_f0)
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x201, va_f0, 0),
+        Ok(None)
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x202, va_f0, 0),
+        Ok(None)
+    );
+
+    // 6. Unconfirmed cleanup failure (`retain_dirty_last_map_dma`) on a shorter fixed-VA
+    //    replacement of a different handle keeps BOTH ranges reserved against dynamic VA reuse
+    //    AND separates their cleanup identities: unmapping `0x202` covers only `0x202`'s 128 KiB,
+    //    leaving `0x203`'s untouched 128 KiB tail independently unmappable via `va_d0`.
+    let (st_d0, va_d0) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
+    assert_eq!(st_d0, 0);
+    let (st_d1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_d0);
+    assert_eq!(st_d1, 0);
+    assert!(node.classes.memory.retain_dirty_last_map_dma());
+    assert!(!node.classes.memory.retain_dirty_last_map_dma());
+    let (st_d2, va_d2) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    assert_eq!(st_d2, 0);
+    assert!(
+        va_d2 >= va_d0 + 0x0004_0000,
+        "dirty VA reservation must stay reserved across the full replaced 256 KiB span"
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x202, va_d0, 0),
+        Ok(Some(0x0002_0000))
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x203, va_d0, 0),
+        Ok(Some(0x0002_0000))
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x201, va_d2, 0),
+        Ok(Some(0x0002_0000))
+    );
+
+    // 7. A failing `0x57` clears any pending rollback token so an earlier mapping cannot be
+    //    rolled back later.
+    let (st4, va4) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    assert_eq!(st4, 0);
+    let (st_missing, _) = do_map_dma(&mut node, 0xdead_beef, 0x0002_0000, 0, 0);
+    assert_ne!(st_missing, 0);
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma(MapDmaRollback::RestoreAll),
+        None
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x201, va4, 0),
+        Ok(Some(0x0002_0000))
+    );
+}

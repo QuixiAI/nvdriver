@@ -249,6 +249,11 @@ fn wr(b: &mut [u8], off: usize, v: u32) {
     let _ = fw::wr32(b, off, v);
 }
 
+fn wr64(b: &mut [u8], off: usize, v: u64) {
+    wr(b, off, v as u32);
+    wr(b, off + 4, (v >> 32) as u32);
+}
+
 /// Host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance state, matching 580.196.07
 /// `memmapperConstruct_IMPL` (`0x250830`), `memmapperCtrlCmdSubmitOperations_IMPL` (`0x250f60`),
 /// `memmapperCtrlCmdResizeQueue_IMPL` (`0x251360`), and `memoryMapperWorker` (`0x24fdf0`).
@@ -2511,12 +2516,35 @@ pub(crate) fn post(
         }
         0x57 if top.len() >= 0x40 => {
             if rd(top, 0x38) == 0 {
-                if let Some(st) = post_map_memory_dma(node, top) {
+                if let Some(err) = post_map_memory_dma(node, top) {
+                    let st = err.status();
                     if st != 0 {
+                        match err {
+                            MapDmaErr::Untouched(_) => {
+                                if let Some(prev_va) = node.classes.memory.rollback_last_map_dma(
+                                    nv_rs_core::rmapi::memory::MapDmaRollback::RestoreAll,
+                                ) {
+                                    wr64(top, 0x30, prev_va);
+                                }
+                            }
+                            MapDmaErr::Cleaned { cleared_bytes, .. } => {
+                                if let Some(prev_va) = node.classes.memory.rollback_last_map_dma(
+                                    nv_rs_core::rmapi::memory::MapDmaRollback::DropCleared {
+                                        cleared_bytes,
+                                    },
+                                ) {
+                                    wr64(top, 0x30, prev_va);
+                                }
+                            }
+                            MapDmaErr::Dirty(_) => {
+                                node.classes.memory.retain_dirty_last_map_dma();
+                            }
+                        }
                         wr(top, 0x38, st);
                     }
                 }
             }
+            node.classes.memory.clear_last_map_dma_rollback();
         }
         0x58 if top.len() >= 0x30 => {
             // GA10x `NV_ESC_RM_UNMAP_MEMORY_DMA` is handled in `pre` (`pre_unmap_memory_dma`)
@@ -2620,6 +2648,23 @@ fn post_bind_ctxdma(node: &Node, top: &[u8]) -> Option<u32> {
 /// Maps `hMemory` pages (contiguous or scatter-gather VRAM, or coherent sysmem) into the
 /// GA10x kernel-managed `0x90f1` VA space (or implicit device default VAS) on
 /// `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) using 2 MiB / 64 KiB / 4 KiB BAR1 WC bulk writers.
+/// Outcome of a failed [`map_dma_ga10x_no_flush`] call, distinguishing whether GPU PTEs
+/// were untouched, modified and confirmed cleaned, or left in an unconfirmed dirty state.
+#[derive(Clone, Copy)]
+enum MapDmaErr {
+    Untouched(u32),
+    Cleaned { status: u32, cleared_bytes: u64 },
+    Dirty(u32),
+}
+
+impl MapDmaErr {
+    fn status(self) -> u32 {
+        match self {
+            Self::Untouched(st) | Self::Cleaned { status: st, .. } | Self::Dirty(st) => st,
+        }
+    }
+}
+
 /// Maps `[mem_offset .. mem_offset + req_len)` of `h_mem` into the GA10x page tables at `raw_va`
 /// without flushing FB / invalidating TLB; returns `Ok(Some(root))` when PTEs were modified so the
 /// caller can batch `fb_flush()` + `tlb_invalidate(root)`.
@@ -2637,25 +2682,25 @@ fn map_dma_ga10x_no_flush(
     flags: u32,
     kind_override: u32,
     raw_va: u64,
-) -> Result<Option<u64>, u32> {
+) -> Result<Option<u64>, MapDmaErr> {
     let (resolved_mem, ctx_off) = node.classes.resolve_memory_with_offset(client, h_mem);
     let Some(mem_offset) = mem_offset.checked_add(ctx_off) else {
-        return Err(ST_INVALID_ARGUMENT);
+        return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     };
     let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
-        return Err(ST_INVALID_ARGUMENT);
+        return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     };
     if mem_offset > mem.size {
-        return Err(ST_INVALID_ARGUMENT);
+        return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     }
     let page_off = mem_offset & 0xfff;
     let aligned_off = mem_offset & !0xfff;
     if (raw_va & 0xfff) != 0 && (raw_va & 0xfff) != page_off {
-        return Err(ST_INVALID_ARGUMENT);
+        return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     }
     let va = raw_va & !0xfff;
     if (flags & 0x0008_0008) == 0x0008_0008 {
-        return Err(ST_INVALID_ARGUMENT);
+        return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     }
     let (explicit_vas, dma_pte_kind, dma_sparse) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
@@ -2686,8 +2731,8 @@ fn map_dma_ga10x_no_flush(
                 };
                 match objs::ensure_device_vas_kernel_side(g, client, device) {
                     Ok((0, _)) => device,
-                    Ok((st, _)) => return Err(st),
-                    Err(e) => return Err(status(Err(e))),
+                    Ok((st, _)) => return Err(MapDmaErr::Untouched(st)),
+                    Err(e) => return Err(MapDmaErr::Untouched(status(Err(e)))),
                 }
             } else {
                 0
@@ -2709,11 +2754,11 @@ fn map_dma_ga10x_no_flush(
         .saturating_mul(0x1000)
         .min(mem.size - aligned_off);
     let Some(va_end_excl) = va.checked_add(map_len) else {
-        return Err(ST_INVALID_ARGUMENT);
+        return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     };
     // Never allow user DMA mappings to overwrite kernel-reserved GR context-buffer PTEs.
     if map_len != 0 && va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
-        return Err(ST_INVALID_ARGUMENT);
+        return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     }
     let pages_n = map_len >> 12;
     if pages_n == 0 {
@@ -2793,13 +2838,21 @@ fn map_dma_ga10x_no_flush(
     };
     if let Err(st) = res {
         if attempted_pages != 0 {
-            let _ = g
+            let unmap_ok = g
                 .mem
-                .unmap4k_range_opt(root, va, attempted_pages, dma_sparse);
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+                .unmap4k_range_opt(root, va, attempted_pages, dma_sparse)
+                .is_ok();
+            let flush_ok = g.mem.fb_flush().is_ok();
+            let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+            if unmap_ok && flush_ok && tlb_ok {
+                return Err(MapDmaErr::Cleaned {
+                    status: st,
+                    cleared_bytes: attempted_pages.saturating_mul(0x1000),
+                });
+            }
+            return Err(MapDmaErr::Dirty(st));
         }
-        return Err(st);
+        return Err(MapDmaErr::Untouched(st));
     }
     trace(
         b"map_dma -> GA10x PT (mem, va_page, pages, space)\0",
@@ -2812,7 +2865,7 @@ fn map_dma_ga10x_no_flush(
 }
 
 #[inline(never)]
-fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
+fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<MapDmaErr> {
     let client = rd(top, 0);
     let raw_dev = rd(top, 4);
     let h_dma = rd(top, 8);
@@ -2841,10 +2894,10 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
         Ok(Some(root)) => {
             let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
-            Some(0)
+            None
         }
-        Ok(None) => Some(0),
-        Err(st) => Some(st),
+        Ok(None) => None,
+        Err(err) => Some(err),
     }
 }
 
@@ -2969,23 +3022,43 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let va_aligned = raw_va & !0xfff;
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
-    let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
-    }) else {
+    // Match an exact `m.base == va_aligned` first, falling back to `m.orig_base() == va_aligned`
+    // for surviving tails whose leading prefix was cleared/split by a failed fixed-VA overwrite.
+    let dm = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .find(|m| {
+            m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
+        })
+        .or_else(|| {
+            node.classes.memory.dma_mappings.iter().flatten().find(|m| {
+                m.client == client
+                    && m.dma == h_dma
+                    && m.memory == h_mem
+                    && m.cleared_prefix != 0
+                    && m.orig_base() == va_aligned
+            })
+        });
+    let Some(dm) = dm else {
         return None;
     };
-    // Match `Node::unmap_memory_dma` + `take_dma_va`: full `mapped_size` when `req_sz == 0`,
-    // otherwise page-rounded `page_off + req_sz` capped at `mapped_size`. Passing `va_aligned`
-    // ensures `unmap_dma_ga10x_no_flush` sees `page_off == 0` and does not add `page_off` twice.
-    let effective_sz = if req_sz == 0 {
-        dm.mapped_size
+    let aligned_req = if req_sz == 0 {
+        0
     } else {
         page_off
             .saturating_add(req_sz)
             .div_ceil(0x1000)
             .saturating_mul(0x1000)
-            .min(dm.mapped_size)
     };
+    let Some((unmap_va, effective_sz)) = dm.unmap_slice_for(va_aligned, aligned_req) else {
+        return None;
+    };
+    if effective_sz == 0 {
+        return None;
+    }
     match unmap_dma_ga10x_no_flush(
         node,
         g,
@@ -2993,7 +3066,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         raw_dev,
         h_dma,
         h_mem,
-        va_aligned,
+        unmap_va,
         effective_sz,
     ) {
         Ok(Some(root)) => {
@@ -3224,7 +3297,7 @@ fn exec_mm_op(
                     Ok(true)
                 }
                 Ok(None) => Ok(true),
-                Err(st) => Err(st),
+                Err(err) => Err(err.status()),
             }
         }
         // 2: UNMAP

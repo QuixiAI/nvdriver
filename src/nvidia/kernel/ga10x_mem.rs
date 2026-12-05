@@ -435,20 +435,21 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn zero_ptes(&self, pt: u64, start_idx: u64, count: u64) {
+    fn zero_ptes(&self, pt: u64, start_idx: u64, count: u64) -> Result<(), i32> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         let dst = pt + start_idx * 8;
         if let Some(rel) = self.pt_wc_off(dst, count * 8) {
             if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, 0, (count as u32) * 2) } == 0 {
-                return;
+                return Ok(());
             }
         }
         let pt_bar0 = self.window(pt);
         let a = pt_bar0 + (start_idx as u32) * 8;
-        let _ =
+        let rc =
             unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), 0, (count as u32) * 2) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----
@@ -876,27 +877,28 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn fill_ptes(&self, pt: u64, start_idx: u64, count: u64, val: u64) {
+    fn fill_ptes(&self, pt: u64, start_idx: u64, count: u64, val: u64) -> Result<(), i32> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         if val == 0 {
-            self.zero_ptes(pt, start_idx, count);
+            self.zero_ptes(pt, start_idx, count)
         } else {
-            let _ = self.write_vram_ptes(pt, start_idx, 0, 0, val, count);
+            self.write_vram_ptes(pt, start_idx, 0, 0, val, count)
         }
     }
 
     #[inline(never)]
-    fn fill_sparse_table(&self, table: u64, is_pd0: bool) {
+    fn fill_sparse_table(&self, table: u64, is_pd0: bool) -> Result<(), i32> {
         if is_pd0 {
             // PD0 holds 256 × 16-byte DUAL_PDE entries; sparse pattern is (low = 0x8, high = 0x0)
             // (`kgmmuFmtFamiliesInit_GM200` 0x2905be..0x290624). `table` is zeroed by `alloc`.
             for i in 0..256u64 {
                 self.wr64(table + i * 16, SPARSE_PDE);
             }
+            Ok(())
         } else {
-            self.fill_ptes(table, 0, 512, SPARSE_PDE);
+            self.fill_ptes(table, 0, 512, SPARSE_PDE)
         }
     }
 
@@ -909,8 +911,9 @@ impl Ga10xMem {
             return Some(((e >> 8) & ((1 << 46) - 1)) << 12);
         }
         let child = self.alloc(0x1000, 0x1000)?;
-        if e == SPARSE_PDE {
-            self.fill_sparse_table(child, child_is_pd0);
+        if e == SPARSE_PDE && self.fill_sparse_table(child, child_is_pd0).is_err() {
+            self.free(child, 0x1000);
+            return None;
         }
         self.wr64(table + off, pde_vid(child));
         Some(child)
@@ -1068,7 +1071,7 @@ impl Ga10xMem {
         }
         if low == SPARSE_PDE {
             let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
-            self.fill_ptes(small_pt, 0, 512, SPARSE_PTE);
+            self.fill_ptes(small_pt, 0, 512, SPARSE_PTE)?;
             self.wr64(pd0 + slot_off, 0);
             return Ok(small_pt);
         }
@@ -1082,7 +1085,7 @@ impl Ga10xMem {
                 if (entry & 1) != 0 {
                     self.demote_64k_to_4k(big_pt, small_pt, bi)?;
                 } else if entry == SPARSE_PTE {
-                    self.fill_ptes(small_pt, bi * 16, 16, SPARSE_PTE);
+                    self.fill_ptes(small_pt, bi * 16, 16, SPARSE_PTE)?;
                     self.wr64(big_pt + bi * 8, 0);
                 }
             }
@@ -1215,14 +1218,17 @@ impl Ga10xMem {
                 } else {
                     let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
                     if low == SPARSE_PDE && high == 0 {
-                        self.fill_ptes(p, 0, 32, SPARSE_PTE);
+                        if let Err(e) = self.fill_ptes(p, 0, 32, SPARSE_PTE) {
+                            self.free(p, 0x1000);
+                            return Err(e);
+                        }
                     }
                     self.wr64(pd0 + slot_off, pde_vid(p));
                     p
                 };
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
-                    self.zero_ptes(small_pt, pt_idx, n_big * 16);
+                    self.zero_ptes(small_pt, pt_idx, n_big * 16)?;
                 }
                 self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)?;
                 done += n_big * 16;
@@ -1427,7 +1433,7 @@ impl Ga10xMem {
                             (cur_va >> 12) & 0x1ff,
                             step >> 12,
                         )?;
-                        self.zero_ptes(small_pt, (cur_va >> 12) & 0x1ff, step >> 12);
+                        self.zero_ptes(small_pt, (cur_va >> 12) & 0x1ff, step >> 12)?;
                     }
                     cur_va += step;
                     rem -= step;
@@ -1480,7 +1486,7 @@ impl Ga10xMem {
                         self.wr64(pd0 + slot_off, fill_val);
                     } else {
                         let small_pt = self.demote_2m_to_4k(pd0, slot_off)?;
-                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
+                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val)?;
                     }
                 } else {
                     let mut created_small = false;
@@ -1502,14 +1508,14 @@ impl Ga10xMem {
                                         self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
                                     created_small = true;
                                     self.demote_64k_to_4k(big_pt, small_pt, bi)?;
-                                    self.fill_ptes(small_pt, u_start, u_end - u_start, fill_val);
+                                    self.fill_ptes(small_pt, u_start, u_end - u_start, fill_val)?;
                                 } else if entry == SPARSE_PTE && !restore_sparse {
                                     let small_pt =
                                         self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
                                     created_small = true;
-                                    self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE);
+                                    self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE)?;
                                     self.wr64(big_pt + bi * 8, 0);
-                                    self.zero_ptes(small_pt, u_start, u_end - u_start);
+                                    self.zero_ptes(small_pt, u_start, u_end - u_start)?;
                                 }
                             }
                         }
@@ -1523,7 +1529,7 @@ impl Ga10xMem {
                     };
                     if (cur_high >> 1) & 3 != 0 {
                         let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;
-                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
+                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val)?;
                     }
                 }
             }

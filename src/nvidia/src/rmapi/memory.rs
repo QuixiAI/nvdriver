@@ -2072,13 +2072,80 @@ pub struct DmaMapping {
     /// Actual installed DMA byte span (may be smaller than `last - base + 1` when clamped
     /// to a ranged virtual object or padded for VA reservation alignment).
     pub mapped_size: u64,
+    /// Leading bytes `[base - cleared_prefix .. base)` that were cleared or split off by a
+    /// failed fixed-VA overwrite while the surviving tail `[base ..= last]` stays live under
+    /// the original mapping identity (`orig_base = base - cleared_prefix`).
+    pub cleared_prefix: u64,
     /// True when this dynamic DMA mapping owns/reserves VA space directly (e.g. un-ranged `0x70`
     /// `NV01_MEMORY_VIRTUAL`); false for sub-mappings inside an already-ranged `Backing::Virtual`.
     pub reserves_va: bool,
 }
 
+impl DmaMapping {
+    /// Original client-registered `dmaOffset` base before any leading prefix was cleared or
+    /// split off by a failed fixed-VA overwrite.
+    pub const fn orig_base(self) -> u64 {
+        self.base.saturating_sub(self.cleared_prefix)
+    }
+
+    /// Computes the `(unmap_va, unmap_size)` slice of `self` targeted by an unmap request at
+    /// page-aligned `va` for `aligned_req` bytes (`0` = full unmap).
+    pub const fn unmap_slice_for(self, va: u64, aligned_req: u64) -> Option<(u64, u64)> {
+        if va == self.base {
+            let len = if aligned_req == 0 || aligned_req >= self.mapped_size {
+                self.mapped_size
+            } else {
+                aligned_req
+            };
+            Some((self.base, len))
+        } else if self.cleared_prefix != 0 && va == self.orig_base() {
+            if aligned_req == 0 {
+                return Some((self.base, self.mapped_size));
+            }
+            let req_end = va.saturating_add(aligned_req);
+            if req_end <= self.base {
+                Some((self.base, 0))
+            } else {
+                let len = req_end - self.base;
+                Some((
+                    self.base,
+                    if len >= self.mapped_size {
+                        self.mapped_size
+                    } else {
+                        len
+                    },
+                ))
+            }
+        } else {
+            None
+        }
+    }
+}
+
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LastMapDmaRollback {
+    slot: usize,
+    installed: DmaMapping,
+    prev: Option<DmaMapping>,
+    prev_top_va: u64,
+}
+
+/// How [`Table::rollback_last_map_dma`] should reconcile the RMAPI DMA VA table after a
+/// post-hook failure (e.g. GA10x page-table population in `gsp_route::post_map_memory_dma`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapDmaRollback {
+    /// Hardware page tables were not modified before the error (`attempted_pages == 0`):
+    /// remove the new record and reinstate any replaced mapping intact.
+    RestoreAll,
+    /// Hardware page tables for `[base .. base + cleared_bytes)` were modified and then
+    /// confirmed unmapped/sparse with FB flush and TLB invalidation: remove the new record
+    /// without reinstating the overwritten prefix of any replaced mapping (retaining only
+    /// an untouched suffix when `cleared_bytes < prev.mapped_size`).
+    DropCleared { cleared_bytes: u64 },
+}
 
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -2094,6 +2161,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `dma_mappings` keyed by `(client, dma_base_key(base))`.
     dma_index: HandleIndex<A>,
     pub last_unmap_dma_size: u64,
+    /// Transactional rollback token for the DMA VA record installed by the most recent
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`), consumed by post-hooks such as GA10x GSP-RM
+    /// page-table population when hardware mapping fails (#624).
+    last_map_dma_rollback: Option<LastMapDmaRollback>,
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
@@ -2164,6 +2235,7 @@ impl<A: RmAlloc> Table<A> {
             dma_mappings: Slab::new(),
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
+            last_map_dma_rollback: None,
             export_pins: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
@@ -2947,6 +3019,7 @@ impl<A: RmAlloc> Table<A> {
             base,
             last,
             mapped_size,
+            cleared_prefix: 0,
             reserves_va: true,
         })?;
         Some((base, slot))
@@ -3019,6 +3092,7 @@ impl<A: RmAlloc> Table<A> {
             base,
             last,
             mapped_size,
+            cleared_prefix: 0,
             reserves_va,
         };
         match self.insert_dma_mapping(new_mapping) {
@@ -3037,6 +3111,111 @@ impl<A: RmAlloc> Table<A> {
         if let Some(old) = prev {
             let _ = self.insert_dma_mapping(old);
         }
+    }
+    /// Clears any pending post-hook rollback token from an earlier `NV_ESC_RM_MAP_MEMORY_DMA`.
+    pub fn clear_last_map_dma_rollback(&mut self) {
+        self.last_map_dma_rollback = None;
+    }
+    /// Records the transactional `(slot, prev)` pair and caller-supplied `prev_top_va`
+    /// installed by `map_memory_dma` so a post-hook (e.g. GA10x host-memory DMA mapping in
+    /// `gsp_route::post_map_memory_dma`) can roll back the VA record and restore `dmaOffset`
+    /// if hardware mapping fails (#624).
+    pub fn set_last_map_dma_rollback(
+        &mut self,
+        slot: usize,
+        prev: Option<DmaMapping>,
+        prev_top_va: u64,
+    ) {
+        self.last_map_dma_rollback =
+            self.dma_mappings
+                .get(slot)
+                .copied()
+                .flatten()
+                .map(|installed| LastMapDmaRollback {
+                    slot,
+                    installed,
+                    prev,
+                    prev_top_va,
+                });
+    }
+    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
+    /// according to `mode`, if the slot still holds the exact installed record.
+    /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
+    pub fn rollback_last_map_dma(&mut self, mode: MapDmaRollback) -> Option<u64> {
+        let rb = self.last_map_dma_rollback.take()?;
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return None;
+        }
+        match mode {
+            MapDmaRollback::RestoreAll => {
+                self.rollback_dma_va(rb.slot, rb.prev);
+            }
+            MapDmaRollback::DropCleared { cleared_bytes } => {
+                let _ = self.remove_dma_mapping_at(rb.slot);
+                if let Some(old) = rb.prev {
+                    let cleared = cleared_bytes.div_ceil(0x1000).saturating_mul(0x1000);
+                    if cleared < old.mapped_size {
+                        if let Some(new_base) = old.base.checked_add(cleared) {
+                            if new_base <= old.last {
+                                let mut remaining = old;
+                                remaining.base = new_base;
+                                remaining.mapped_size = old.mapped_size - cleared;
+                                remaining.cleared_prefix =
+                                    old.cleared_prefix.saturating_add(cleared);
+                                let _ = self.insert_dma_mapping(remaining);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(rb.prev_top_va)
+    }
+    /// Retains the VA reservation after a post-hook failure whose GPU page-table/TLB cleanup
+    /// could not be confirmed, preventing subsequent dynamic allocations from reusing a VA
+    /// with potentially live translations. If the failed map replaced a larger mapping:
+    /// - for the same `(dma, memory)` pair, widens the retained record across the union span;
+    /// - for a different `(dma, memory)` pair, keeps the replacement record at its own mapped
+    ///   span and reinserts the old mapping's untouched tail under the old `(dma, memory)`
+    ///   identity so an unmap of the failed replacement cannot clear the old mapping's tail.
+    pub fn retain_dirty_last_map_dma(&mut self) -> bool {
+        let Some(rb) = self.last_map_dma_rollback.take() else {
+            return false;
+        };
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return false;
+        }
+        if let Some(old) = rb.prev {
+            if old.dma == rb.installed.dma && old.memory == rb.installed.memory {
+                let need_update = old.last > rb.installed.last
+                    || old.mapped_size > rb.installed.mapped_size
+                    || old.cleared_prefix != rb.installed.cleared_prefix
+                    || (old.reserves_va && !rb.installed.reserves_va);
+                if need_update {
+                    let mut retained = rb.installed;
+                    retained.last = retained.last.max(old.last);
+                    retained.mapped_size = retained.mapped_size.max(old.mapped_size);
+                    retained.cleared_prefix = old.cleared_prefix;
+                    retained.reserves_va = retained.reserves_va || old.reserves_va;
+                    let _ = self.remove_dma_mapping_at(rb.slot);
+                    if self.insert_dma_mapping(retained).is_none() {
+                        let _ = self.insert_dma_mapping(rb.installed);
+                    }
+                }
+            } else if old.last > rb.installed.last {
+                if let Some(tail_base) = rb.installed.last.checked_add(1) {
+                    let delta = tail_base.saturating_sub(old.base);
+                    if tail_base <= old.last && delta < old.mapped_size {
+                        let mut tail = old;
+                        tail.base = tail_base;
+                        tail.mapped_size = old.mapped_size - delta;
+                        tail.cleared_prefix = old.cleared_prefix.saturating_add(delta);
+                        let _ = self.insert_dma_mapping(tail);
+                    }
+                }
+            }
+        }
+        true
     }
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`
@@ -3101,6 +3280,18 @@ impl<A: RmAlloc> Table<A> {
                 })
             })
         };
+        let slot = slot.or_else(|| {
+            self.dma_mappings.iter().position(|slot| {
+                slot.is_some_and(|m| {
+                    m.client == client
+                        && m.space == space
+                        && m.dma == dma
+                        && m.memory == memory
+                        && m.cleared_prefix != 0
+                        && m.orig_base() == va
+                })
+            })
+        });
         let Some(slot) = slot else {
             let interior = self.dma_mappings.iter().flatten().any(|m| {
                 m.client == client
@@ -3118,13 +3309,18 @@ impl<A: RmAlloc> Table<A> {
         let Some(current) = self.dma_mappings[slot] else {
             return Ok(None);
         };
-        let mapped_size = current.mapped_size;
         let aligned_req = if req_size == 0 {
             0
         } else {
             req_size.div_ceil(0x1000).saturating_mul(0x1000)
         };
-        if aligned_req == 0 || aligned_req >= mapped_size {
+        let Some((unmap_va, eff_len)) = current.unmap_slice_for(va, aligned_req) else {
+            return Ok(None);
+        };
+        if eff_len == 0 {
+            return Ok(Some(0));
+        }
+        if eff_len >= current.mapped_size {
             let Some(removed) = self.remove_dma_mapping_at(slot) else {
                 return Ok(None);
             };
@@ -3133,7 +3329,7 @@ impl<A: RmAlloc> Table<A> {
         }
         // Prefix partial unmap: keep the remaining `[new_base ..= last]` VA range reserved
         // and publish only the requested unmap span.
-        let Some(new_base) = current.base.checked_add(aligned_req) else {
+        let Some(new_base) = unmap_va.checked_add(eff_len) else {
             return Err(status::INVALID_ARGUMENT);
         };
         if new_base > current.last {
@@ -3144,13 +3340,18 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut remaining = removed;
         remaining.base = new_base;
-        remaining.mapped_size = mapped_size - aligned_req;
+        remaining.mapped_size = current.mapped_size - eff_len;
+        remaining.cleared_prefix = if va == current.base {
+            0
+        } else {
+            new_base.saturating_sub(current.orig_base())
+        };
         if self.insert_dma_mapping(remaining).is_none() {
             let _ = self.insert_dma_mapping(removed);
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        self.last_unmap_dma_size = aligned_req;
-        Ok(Some(aligned_req))
+        self.last_unmap_dma_size = eff_len;
+        Ok(Some(eff_len))
     }
     fn obj_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.obj_index.is_active() {
