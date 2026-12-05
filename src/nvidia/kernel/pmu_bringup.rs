@@ -3174,6 +3174,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     *field!(tmp_io, budget) = saved_budget;
                                     hshub_ok && seq_ok
                                 };
+                                let mut ce_ready = true;
                                 if nvlink_ready {
                                     // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
                                     // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
@@ -3197,8 +3198,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     )
                                     .is_err()
                                     {
-                                        // Do not continue bring-up with CE0..CE8 left disabled.
-                                        return;
+                                        // Do not enter runtime hold with CE0..CE8 left disabled;
+                                        // fall through to normal teardown so clocks/SEC2 unwind.
+                                        ce_ready = false;
                                     }
                                 } else if unsafe { nv_rs_nvlink_enabled() }
                                     && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
@@ -3211,35 +3213,37 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         io.registers,
                                     );
                                 }
-                                // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
-                                // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
-                                if let Ok(vrep) =
-                                    nv_rs_core::gpu::video_falcon::boot_video_engines(io.registers)
-                                {
-                                    io.parts.notes.note(0x5649_0001, vrep.ready_mask);
-                                }
-                                {
-                                    let mut pmu_stack =
-                                        nv_rs_core::gpu::pmu_task_stack::PmuTaskStack::new();
-                                    let _ = pmu_stack.mark_stage_loaded(
-                                        nv_rs_core::gpu::pmu_task_stack::PmuTaskStage::Vfe,
+                                if ce_ready {
+                                    // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
+                                    // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
+                                    if let Ok(vrep) =
+                                        nv_rs_core::gpu::video_falcon::boot_video_engines(io.registers)
+                                    {
+                                        io.parts.notes.note(0x5649_0001, vrep.ready_mask);
+                                    }
+                                    {
+                                        let mut pmu_stack =
+                                            nv_rs_core::gpu::pmu_task_stack::PmuTaskStack::new();
+                                        let _ = pmu_stack.mark_stage_loaded(
+                                            nv_rs_core::gpu::pmu_task_stack::PmuTaskStage::Vfe,
+                                        );
+                                        io.parts
+                                            .notes
+                                            .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
+                                    }
+                                    crate::bar1_bringup::run_runtime_hold(
+                                        io.registers,
+                                        plan,
+                                        computed,
+                                        default_us,
+                                        main_ctx_size,
+                                        nvlink_ready,
+                                        &loaded.golden,
+                                        &mut on_gr_reset,
+                                        &mut on_tick,
+                                        &mut on_hshub_update,
                                     );
-                                    io.parts
-                                        .notes
-                                        .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
                                 }
-                                crate::bar1_bringup::run_runtime_hold(
-                                    io.registers,
-                                    plan,
-                                    computed,
-                                    default_us,
-                                    main_ctx_size,
-                                    nvlink_ready,
-                                    &loaded.golden,
-                                    &mut on_gr_reset,
-                                    &mut on_tick,
-                                    &mut on_hshub_update,
-                                );
                                 if nvlink_ready {
                                     nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
                                         io.registers,
