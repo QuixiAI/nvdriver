@@ -418,9 +418,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
         /* GP107/GP100 keep their own 10 s stop, which reports a worker that
-         * did not retire; other architectures use the bounded stop. */
+         * did not retire, with the wait for runtime_lock also bounded;
+         * other architectures use the bounded stop. */
         if (nv_rs_gpu_owner_is_gp107(owner))
-            retired = nv_rs_gpu_owner_runtime_stop(owner);
+            retired = nv_rs_gpu_owner_runtime_stop_aer(owner);
         else
             worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }

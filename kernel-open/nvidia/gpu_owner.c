@@ -1423,6 +1423,40 @@ bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     return stop_runtime(owner, false);
 }
 
+/* GP107/GP100 PCIe error handlers. runtime_start holds runtime_lock for the
+ * whole bring-up, so wait for it no longer than master's bounded stop does
+ * (nv_rs_gpu_owner_runtime_stop_impl). False when it was not taken: the
+ * caller disconnects the device. */
+static bool lock_runtime_for_aer(struct nv_rs_gpu_owner *owner)
+{
+    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+
+    while (!mutex_trylock(&owner->runtime_lock)) {
+        if (time_after_eq(jiffies, deadline)) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: AER runtime stop timed out after 10000ms waiting for runtime_lock\n");
+            return false;
+        }
+        msleep(10);
+    }
+    return true;
+}
+
+/* GP107/GP100 AER with the link still usable (pci_channel_io_normal):
+ * nv_rs_gpu_owner_runtime_stop with the wait for runtime_lock bounded. */
+bool nv_rs_gpu_owner_runtime_stop_aer(struct nv_rs_gpu_owner *owner)
+{
+    int status;
+
+    if (!owner || !owner->gp107)
+        return stop_runtime(owner, false);
+    if (!lock_runtime_for_aer(owner))
+        return false;
+    status = stop_runtime_locked(owner, false, false);
+    mutex_unlock(&owner->runtime_lock);
+    return status == 0;
+}
+
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false);
@@ -1455,12 +1489,15 @@ bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool per
 {
     bool stopped;
 
-    mutex_lock(&owner->runtime_lock);
+    /* Set before runtime_lock, which a bring-up may hold: a start in flight
+     * then sees them once its bring-up ends, even if this handler gives up. */
     if (permanent) {
         smp_store_release(&owner->runtime_draining, true);
         WRITE_ONCE(owner->runtime_lost, true);
     }
     WRITE_ONCE(owner->runtime_abandon, true);
+    if (!lock_runtime_for_aer(owner))
+        return false;
     stop_runtime_locked(owner, false, false);
     stopped = !READ_ONCE(owner->runtime_task) && !READ_ONCE(owner->runtime_stopping);
     mutex_unlock(&owner->runtime_lock);
