@@ -643,21 +643,29 @@ impl SysmemPageTree {
     }
 
     /// `uvm_sysmem_gpu_cache`: records `object`, already pinned, behind a cached mapping of
-    /// `[base, end)`, before any PTE of it is written. False when there is no room: the
-    /// caller unpins it and maps uncached.
-    fn add_cached_sysmem(&mut self, base: u64, end: u64, object: MemoryObject) -> bool {
+    /// `[base, end)`, before any PTE of it is written. `None` when there is no room: the
+    /// caller unpins it and maps uncached. `Some` is the slot of the record, which
+    /// [`Self::drop_failed_cached_sysmem`] takes: two records can cover the same range (one
+    /// kept after a failed eviction, one new), so a range does not name a record.
+    fn add_cached_sysmem(&mut self, base: u64, end: u64, object: MemoryObject) -> Option<usize> {
         let entry = CachedSysmem {
             base,
             end,
             object: Some(object),
         };
-        if let Some(slot) = self.cached_sysmem.iter_mut().find(|c| c.object.is_none()) {
-            *slot = entry;
-        } else if self.cached_sysmem.push(entry).is_none() {
-            return false;
-        }
+        let free = self
+            .cached_sysmem
+            .iter_mut()
+            .enumerate()
+            .find(|(_, c)| c.object.is_none());
+        let slot = if let Some((index, record)) = free {
+            *record = entry;
+            index
+        } else {
+            self.cached_sysmem.push(entry)?
+        };
         self.sysmem_cached = true;
-        true
+        Some(slot)
     }
 
     /// `uvm_sysmem_gpu_cache`: after the PTEs of `range` (`[base, end)`; `None` for the whole
@@ -702,12 +710,12 @@ impl SysmemPageTree {
         }
     }
 
-    /// `uvm_sysmem_gpu_cache`: undoes [`Self::add_cached_sysmem`] for a mapping of
-    /// `[base, end)` that failed and was rolled back. When PTEs of it were written (`wrote`),
+    /// `uvm_sysmem_gpu_cache`: undoes [`Self::add_cached_sysmem`] for the mapping recorded in
+    /// `slot`, which failed and was rolled back. When PTEs of it were written (`wrote`),
     /// the object is only unpinned once their clearing reached the GPU (`cleared`) and the L2
     /// was evicted; otherwise its record stays, and a later unmap of the range or the end of
     /// the tree unpins it ([`Self::evict_cached_sysmem`]).
-    fn drop_failed_cached_sysmem(&mut self, base: u64, end: u64, wrote: bool, cleared: bool) {
+    fn drop_failed_cached_sysmem(&mut self, slot: usize, wrote: bool, cleared: bool) {
         if wrote {
             if !cleared {
                 unsafe { rmapi_node::uvm_pt_note(self.gpu_id, NOTE_SYSMEM_KEPT, 0) };
@@ -718,12 +726,8 @@ impl SysmemPageTree {
                 return;
             }
         }
-        if let Some(slot) = self
-            .cached_sysmem
-            .iter_mut()
-            .find(|c| c.object.is_some() && c.base == base && c.end == end)
-        {
-            if let Some(object) = slot.object.take() {
+        if let Some(record) = self.cached_sysmem.as_mut_slice().get_mut(slot) {
+            if let Some(object) = record.object.take() {
                 unsafe { rmapi_node::uvm_unpin_memory(&object) };
             }
         }
@@ -1057,8 +1061,8 @@ fn map_peer_bar1(
 }
 
 /// `uvm_sysmem_gpu_cache` for an external mapping of local system memory, `cached` as
-/// [`mmu_v2::decode_external_attrs`] decided it: true when uncached PTEs are to be cached
-/// instead. That needs the parameter, caching type Default, a GPU-cacheable allocation
+/// [`mmu_v2::decode_external_attrs`] decided it: `Some` when uncached PTEs are to be cached
+/// instead, with the slot of the cached-range record. That needs the parameter, caching type Default, a GPU-cacheable allocation
 /// ([`mmu_v2::external_cached`]), an engine that can evict the L2, and a pin that keeps the
 /// pages allocated until the range is unmapped and the L2 evicted, recorded in `tree` before
 /// the first PTE is written. Writes the notes that tell which mappings libcuda asked to be
@@ -1071,7 +1075,7 @@ fn sysmem_gpu_cache(
     length: u64,
     caching_type: u32,
     cached: bool,
-) -> bool {
+) -> Option<usize> {
     let option = unsafe { nv_rs_uvm_sysmem_gpu_cache() };
     let gpu_cacheable = unsafe { rmapi_node::memory_gpu_cacheable(memory.client, memory.object) };
     if gpu_cacheable {
@@ -1083,24 +1087,24 @@ fn sysmem_gpu_cache(
         }
     }
     if cached || !mmu_v2::external_cached(caching_type, false, gpu_cacheable, option == 1) {
-        return false;
+        return None;
     }
     if !unsafe { RM_LOCKED && rmapi_node::uvm_l2_evict_ready(tree.gpu_id) } {
         unsafe { rmapi_node::uvm_pt_note(tree.gpu_id, NOTE_SYSMEM_UNCACHED, 1) };
-        return false;
+        return None;
     }
     let Some(object) = (unsafe { rmapi_node::uvm_pin_memory(memory.client, memory.object) }) else {
         unsafe { rmapi_node::uvm_pt_note(tree.gpu_id, NOTE_SYSMEM_UNCACHED, 2) };
-        return false;
+        return None;
     };
-    if tree.add_cached_sysmem(base, base.saturating_add(length), object) {
-        return true;
+    if let Some(slot) = tree.add_cached_sysmem(base, base.saturating_add(length), object) {
+        return Some(slot);
     }
     unsafe {
         rmapi_node::uvm_unpin_memory(&object);
         rmapi_node::uvm_pt_note(tree.gpu_id, NOTE_SYSMEM_UNCACHED, 3);
     }
-    false
+    None
 }
 
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
@@ -1658,8 +1662,9 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ARGUMENT);
         }
         // after the argument checks, so a refused mapping never pins its object
-        let evict_after_map =
+        let cached_slot =
             sysmem_gpu_cache(tree, memory, base, length, attributes.caching_type, cached);
+        let evict_after_map = cached_slot.is_some();
         cached |= evict_after_map;
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
@@ -1682,14 +1687,9 @@ impl Backend for KernelUvmBackend {
                 // cleared entries must reach the video-memory copy of the tree first
                 cleared = tree.flush();
             }
-            if evict_after_map {
+            if let Some(slot) = cached_slot {
                 // the pin and the cached-range record of this rolled-back mapping go with it
-                tree.drop_failed_cached_sysmem(
-                    base,
-                    base.saturating_add(length),
-                    failure.mapped_bytes > 0,
-                    cleared,
-                );
+                tree.drop_failed_cached_sysmem(slot, failure.mapped_bytes > 0, cleared);
             }
             self.diagnostic = ExternalMapDiagnostic {
                 stage: failure.stage.as_ptr(),
