@@ -3741,6 +3741,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if st != status::OK {
             return Err(st);
         }
+        // Reject cross-GPU memory imports so a client on GPU B can never import GPU A's
+        // VRAM offset into GPU B's device and scan out/map another GPU's memory.
+        if let Some(mem) = exp.mem {
+            if let Some(dst_dev) = self.classes.find(dst_client, dst_parent) {
+                if dst_dev.gpu_id != 0 && mem.gpu != 0 && dst_dev.gpu_id != mem.gpu {
+                    return Err(status::INVALID_PARAMETER);
+                }
+            }
+        }
         let obj = self.server.import_resource(
             caller,
             dst_client,
