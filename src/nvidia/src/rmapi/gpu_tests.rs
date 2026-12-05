@@ -2082,6 +2082,11 @@ fn nvml_complete_parity_controls() {
         u32::from_le_bytes(ginfo[16..20].try_into().unwrap()),
         0xd2c3
     );
+    // DMABUF_CAPABILITY (0x3d) is YES: nvdriver exports dma-bufs.
+    ginfo[0..4].copy_from_slice(&1u32.to_le_bytes());
+    ginfo[4..8].copy_from_slice(&0x3du32.to_le_bytes());
+    assert_eq!(gpu_info_v2(&mut ginfo), status::OK);
+    assert_eq!(u32::from_le_bytes(ginfo[8..12].try_into().unwrap()), 1);
 
     // 4. 0x20801303 FB_GET_INFO_V2 indices 0x1d (BAR1 avail) & 0x33 (CC protected)
     let mut fb = [0u8; 1028];
