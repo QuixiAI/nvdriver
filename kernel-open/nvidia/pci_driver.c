@@ -174,10 +174,16 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
+    if (!lost) {
+        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)) {
+            dev_warn(dev, "nvidia_rs: runtime worker did not retire during PM suspend; aborting suspend\n");
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
+            nv_rs_modeset_notify_resume(gpu_id);
+            return -EBUSY;
+        }
+    } else {
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -303,7 +309,10 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
+        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)) {
+            nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
+            return -EBUSY;
+        }
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -363,8 +372,10 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 #endif /* CONFIG_PM */
 
 /* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): clear Bus
- * Master Enable first for immediate DMA containment, then attempt a bounded
- * runtime-worker stop so a stalled worker cannot wedge shutdown or kexec. */
+ * Master Enable first for immediate DMA containment, attempt a bounded
+ * runtime-worker stop so a stalled worker cannot wedge shutdown or kexec, and
+ * reassert Bus Master clear after the stop attempt in case an in-flight
+ * bring-up re-enabled bus mastering during the window. */
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
@@ -372,6 +383,8 @@ static void nv_rs_shutdown(struct pci_dev *pdev)
     udelay(1);
     if (owner)
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+    pci_clear_master(pdev);
+    udelay(1);
 }
 
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
@@ -379,13 +392,15 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
-    /* Contain DMA immediately before waiting on the runtime worker, and bound
-     * the wait so PCIe AER always receives the recovery decision promptly. */
+    /* Contain DMA immediately before waiting on the runtime worker, bound the
+     * wait so PCIe AER receives the recovery decision promptly, and reassert
+     * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
     pci_clear_master(pdev);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
+    pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     return PCI_ERS_RESULT_NEED_RESET;
@@ -402,8 +417,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 static void nv_rs_aer_resume(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner)
+    if (owner) {
+        /* Reclaim any runtime worker whose stop timed out during error_detected
+         * and retired while the PCIe slot was being reset. */
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
+    }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 
