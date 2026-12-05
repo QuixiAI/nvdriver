@@ -20,6 +20,10 @@ if sudo -n dmesg | grep -q "414300ff dead0007"; then
   mark "DEAD0007 ALREADY SET: refuse"
   exit 2
 fi
+if lsmod | grep -q "^nvidia_rs"; then
+  mark "nvidia_rs already loaded from a previous window: cold power off required; refuse"
+  exit 4
+fi
 sudo -n dmesg -C >/dev/null 2>&1
 mark "dmesg ring cleared after prewindow snapshot"
 
