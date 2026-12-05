@@ -3187,9 +3187,13 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     } else {
                                         &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[4]
                                     };
-                                    let _ = nv_rs_core::gpu::nvlink_gv100::configure_gv100_ce_pce2lce_for_topology(
+                                    // Hold the CEs in reset if the map changes: a GPU handed over
+                                    // warm from stock nvidia.ko has PCE 8 unassigned, and it only
+                                    // joins LCE 3 if bonded while its CE is in reset (#134).
+                                    let _ = nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
                                         io.registers,
                                         topo,
+                                        |us| unsafe { nv_rs_os_busy_us(us) },
                                     );
                                 }
                                 // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
