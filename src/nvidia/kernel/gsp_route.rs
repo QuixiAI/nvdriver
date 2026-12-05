@@ -1236,7 +1236,10 @@ pub(crate) fn pre(
                 let end = (start + r620::GR_INFO_MAX_580).min(total_fwd);
                 let v2 = scratch(r620::SIZE_580_GR_INFO_V2);
                 r620::gr_info_encode_batch(&plan, start, end, nested, &params[16..32], v2);
-                let r = g.rm_control(client, object, 0x2080_1228, v2);
+                // Decode only a complete 488-byte reply: `rm_control` returns `Ok(0)` without
+                // replacing `v2` on a short copyback, which would decode the zeroed request.
+                let r =
+                    require_copyback(g.rm_control_with_copyback(client, object, 0x2080_1228, v2));
                 if r != Ok(0) {
                     let st = status(r);
                     wr(top, 28, st);
@@ -6235,11 +6238,38 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
+/// Turns a `rm_control_with_copyback` result into an RM status only when a `status == 0`
+/// reply actually copied back the full parameter buffer; a short copyback returns
+/// `ST_INVALID_STATE` so callers never decode stale/zeroed request bytes.
+fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
+    match r {
+        Ok((0, true)) => Ok(0),
+        Ok((0, false)) => Ok(ST_INVALID_STATE),
+        Ok((st, _)) => Ok(st),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    #[test]
+    fn require_copyback_rejects_short_zero_status_reply() {
+        assert_eq!(require_copyback(Ok((0, true))), Ok(0));
+        assert_eq!(require_copyback(Ok((0, false))), Ok(ST_INVALID_STATE));
+        assert_eq!(
+            require_copyback(Ok((ST_INVALID_ARGUMENT, false))),
+            Ok(ST_INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            require_copyback(Ok((ST_NOT_SUPPORTED, true))),
+            Ok(ST_NOT_SUPPORTED)
+        );
+        assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
+    }
 
     #[test]
     fn staged_error_distinguishes_stopped_transport_from_post_publish_enodev() {
