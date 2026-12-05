@@ -264,6 +264,117 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+#[test]
+fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
+    use crate::gpu::chip_arch::ArchFamily;
+
+    // Owner PH400 field evidence: after VFIO reset + R580 cold init the working
+    // driver reads CSTATUS (0x100ce0) as 0x209 on the 16 GiB P100. Base 32,
+    // exponent 9: 32 << 29 == 16 GiB, ECC bit (30) clear.
+    assert_eq!(usable_bytes(0x209), 16 * 1024 * 1024 * 1024);
+    // Same board with ECC enabled (bit 30) reserves one sixteenth: 15 GiB.
+    assert_eq!(usable_bytes(0x4000_0209), 15 * 1024 * 1024 * 1024);
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Pascal, |reg| (reg == 0x100ce0).then_some(0x209)),
+        Some(16 * 1024 * 1024 * 1024)
+    );
+    // nvdriver's observed pre-DEVINIT cold read: CSTATUS zero. This must reject
+    // VRAM admission, never fall through to a synthetic size.
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Pascal, |reg| (reg == 0x100ce0).then_some(0)),
+        None
+    );
+    // A lost BAR0 must reject admission as well.
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Pascal, |_| Some(u32::MAX)),
+        None
+    );
+}
+
+/// Admit a measured legacy capacity before applying an administrative limit.
+///
+/// A cold GP100 (CSTATUS not yet established by DEVINIT) must never have the
+/// synthetic 16 GiB fallback published as its framebuffer size, so GP100 is
+/// admitted only with a physical probe of at least 256 MiB. The configured
+/// `vram_limit_mb`/`vram_limit_map` clamp is applied after admission, so a
+/// probed 16 GiB board with a small administrative limit stays admitted and
+/// is clamped, never rejected. Non-GP100 chips keep the historical fallback.
+pub fn legacy_runtime_capacity(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    probed: bool,
+    bytes: u64,
+    limit_mb: u32,
+) -> Option<u64> {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    if chip == ChipId::Gp100 && (!probed || bytes < 256 << 20) {
+        return None;
+    }
+    let raw = if bytes < 256 << 20 { 16 << 30 } else { bytes };
+    Some(clamp_vram_bytes(raw, limit_mb))
+}
+
+#[test]
+fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    assert_eq!(legacy_runtime_capacity(Gp100, false, 16 << 30, 0), None);
+    assert_eq!(legacy_runtime_capacity(Gp100, true, 0, 0), None);
+    assert_eq!(legacy_runtime_capacity(Gp100, true, 128 << 20, 0), None);
+    assert_eq!(
+        legacy_runtime_capacity(Gp100, true, 16 << 30, 128),
+        Some(128 << 20)
+    );
+    for chip in [Gm200, Gp102, Gp106] {
+        assert_eq!(legacy_runtime_capacity(chip, false, 0, 0), Some(16 << 30));
+        assert_eq!(
+            legacy_runtime_capacity(chip, true, 8 << 30, 0),
+            Some(8 << 30)
+        );
+    }
+}
+
+/// Select the raw framebuffer size published to the RM node and UVM.
+///
+/// GP100 sizes arrive already admitted and clamped by the caller and are
+/// passed through unchanged - the synthetic 16 GiB fallback must never
+/// re-promote them. Every other legacy chip keeps the historical fallback
+/// for sizes below 256 MiB.
+pub fn legacy_raw_vram(chip: crate::gpu::legacy_hal::chip::ChipId, bytes: u64) -> u64 {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    if chip == ChipId::Gp100 || bytes >= 256 << 20 {
+        bytes
+    } else {
+        16 << 30
+    }
+}
+
+/// Legacy USERD-BAR1 initialization eligibility (base semantics).
+///
+/// The Pascal USERD array is placed in BAR1 only when the size was
+/// physically probed and the clamped size is at least 256 MiB. GP100
+/// capacity admission is a separate gate (see legacy_runtime_capacity);
+/// this predicate is unchanged from the base driver for every legacy chip.
+pub const fn legacy_userd_eligible(probed: bool, clamped_bytes: u64) -> bool {
+    probed && clamped_bytes >= 256 << 20
+}
+
+#[test]
+fn legacy_raw_vram_never_re_promotes_an_admitted_gp100_size() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    assert_eq!(legacy_raw_vram(Gp100, 128 << 20), 128 << 20);
+    assert_eq!(legacy_raw_vram(Gp100, 16 << 30), 16 << 30);
+    assert_eq!(legacy_raw_vram(Gp104, 128 << 20), 16 << 30);
+    assert_eq!(legacy_raw_vram(Gp104, 8 << 30), 8 << 30);
+    assert_eq!(legacy_raw_vram(Gm200, 0), 16 << 30);
+}
+
+#[test]
+fn legacy_userd_eligibility_keeps_base_semantics() {
+    assert!(legacy_userd_eligible(true, 16 << 30));
+    assert!(!legacy_userd_eligible(true, 128 << 20));
+    assert!(!legacy_userd_eligible(false, 16 << 30));
+    assert!(!legacy_userd_eligible(false, 0));
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
