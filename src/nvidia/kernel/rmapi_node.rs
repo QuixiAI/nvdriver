@@ -3567,7 +3567,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
+                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
@@ -3768,7 +3769,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    if (&*node).server.client_owner(h_client) == Some(owner)
+                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
