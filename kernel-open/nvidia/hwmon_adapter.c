@@ -240,10 +240,13 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
      * publication ordering by per-channel publication sequence: any
      * publication that touched a channel while the poll was in flight
      * (including in the same jiffy as the poll start) wins for that
-     * channel. Channels absent from a successful result, and every
-     * live channel of a failed result, are invalidated unless such a
-     * concurrent publication refreshed them. Provider sample contents
-     * are never consulted on failure. Static limit attributes are
+     * channel. A failed result invalidates every live channel it
+     * covers. A successful result applies the channels it carries;
+     * channels it did not acquire are left alone while their cached
+     * value is still within the served age (a partial batch must not
+     * erase a fresh mirror value), and are cleared only once that
+     * cached value is already stale. Provider sample contents are
+     * never consulted on failure. Static limit attributes are
      * preserved across failures and are applied from successful poll
      * results as before. */
     spin_lock_irqsave(&slot->sample_lock, flags);
@@ -258,7 +261,13 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
             s.valid_mask = bit;
             nv_rs_hwmon_apply_sample(slot, &s);
             slot->live_stamps[i] = jiffies;
-        } else {
+        } else if (rc != 0) {
+            atomic_andnot(bit, &slot->valid_mask);
+        } else if (!nv_rs_hwmon_age_fresh(slot, slot->live_stamps[i])) {
+            /* Successful poll that did not acquire this channel:
+             * distinguish "not acquired" from "determined invalid"
+             * and clear the cached value only when it is already
+             * past its served age. */
             atomic_andnot(bit, &slot->valid_mask);
         }
     }
@@ -318,12 +327,14 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     unsigned long stamp;
     unsigned long flags;
     u32 mask;
+    u64 seq;
     long value = 0;
 
     nv_rs_hwmon_maybe_refresh(slot);
     spin_lock_irqsave(&slot->sample_lock, flags);
     mask = (u32)atomic_read(&slot->valid_mask);
     stamp = slot->live_stamps[idx];
+    seq = slot->pub_seq[idx];
     switch (idx) {
     case NV_RS_HWMON_LIVE_TEMP:
         value = atomic_read(&slot->temp_mc);
@@ -352,8 +363,19 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 
-    if (!(mask & bit) || !nv_rs_hwmon_age_fresh(slot, stamp))
+    if (!(mask & bit))
         return -ENODATA;
+    if (!nv_rs_hwmon_age_fresh(slot, stamp)) {
+        /* A stale channel stays invalid: clear its valid bit so a
+         * jiffies wraparound cannot revive an ancient reading. Only
+         * clear if no publication refreshed the channel since the
+         * snapshot. */
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        if (slot->pub_seq[idx] == seq)
+            atomic_andnot(bit, &slot->valid_mask);
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return -ENODATA;
+    }
     if (bit == NV_RS_HWMON_VALID_POWER && value <= 0)
         return -ENODATA;
     *val = value;
@@ -440,10 +462,12 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    long v;
+    int rc;
+
     if (!slot)
         return -EINVAL;
-    long v;
-    int rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPC_CLK, &v);
+    rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPC_CLK, &v);
     if (rc)
         return rc;
     return sysfs_emit(buf, "%d\n", (int)v);
@@ -456,10 +480,12 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    long v;
+    int rc;
+
     if (!slot)
         return -EINVAL;
-    long v;
-    int rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_CLK, &v);
+    rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_CLK, &v);
     if (rc)
         return rc;
     return sysfs_emit(buf, "%d\n", (int)v);
@@ -472,10 +498,12 @@ static ssize_t gpu_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    long v;
+    int rc;
+
     if (!slot)
         return -EINVAL;
-    long v;
-    int rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPU_UTIL, &v);
+    rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPU_UTIL, &v);
     if (rc)
         return rc;
     return sysfs_emit(buf, "%d\n", (int)v);
@@ -488,10 +516,12 @@ static ssize_t mem_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    long v;
+    int rc;
+
     if (!slot)
         return -EINVAL;
-    long v;
-    int rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_UTIL, &v);
+    rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_UTIL, &v);
     if (rc)
         return rc;
     return sysfs_emit(buf, "%d\n", (int)v);
@@ -504,10 +534,12 @@ static ssize_t pstate_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    long v;
+    int rc;
+
     if (!slot)
         return -EINVAL;
-    long v;
-    int rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_PSTATE, &v);
+    rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_PSTATE, &v);
     if (rc)
         return rc;
     return sysfs_emit(buf, "P%d\n", (int)v);
@@ -671,6 +703,7 @@ void nv_rs_hwmon_update(u32 gpu_id,
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
 {
     int i;
+    int c;
 
     if (!sample || !sample->valid_mask)
         return;
@@ -686,10 +719,10 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                  * they never invalidate channels they do not carry,
                  * so an unrelated field update cannot age out a fresh
                  * temperature. */
-                for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++)
-                    if (sample->valid_mask & nv_rs_hwmon_live_bits[i]) {
-                        slot->live_stamps[i] = jiffies;
-                        slot->pub_seq[i]++;
+                for (c = 0; c < NV_RS_HWMON_LIVE_COUNT; c++)
+                    if (sample->valid_mask & nv_rs_hwmon_live_bits[c]) {
+                        slot->live_stamps[c] = jiffies;
+                        slot->pub_seq[c]++;
                     }
                 slot->mirror_seq++;
                 nv_rs_hwmon_apply_sample(slot, sample);
