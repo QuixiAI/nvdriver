@@ -152,7 +152,7 @@ extern int nv_rs_nvkms_validate_get_disp_attribute_valid_values(u64 address, u32
                                                                 u32 disp_handle);
 extern int nv_rs_nvkms_validate_set_framelock_attribute(u64 address, u32 size, u32 framelock_handle);
 extern int nv_rs_nvkms_validate_get_framelock_attribute(u64 address, u32 size, u32 framelock_handle);
-extern int nv_rs_nvkms_validate_get_framelock_attribute_valid_values(u64 address, u32 size,
+extern int nv_rs_nvkms_validate_get_framelock_attr_valid_values(u64 address, u32 size,
                                                                      u32 framelock_handle);
 extern int nv_rs_nvkms_validate_clear_unicast_event(u64 address, u32 size, s32 event_fd);
 extern int nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(u64 address, u32 size,
@@ -356,7 +356,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_validate_get_disp_attribute);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_get_disp_attribute_valid_values);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_set_framelock_attribute);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_get_framelock_attribute);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_get_framelock_attribute_valid_values);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_get_framelock_attr_valid_values);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_clear_unicast_event);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_set_3dvision_aegis_params);
