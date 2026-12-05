@@ -3563,27 +3563,31 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     return;
                 }
             }
-            let local_mem_op = ((escape == 0x29 && top.len() >= 12)
-                || (escape == 0x57 && top.len() >= 16))
-                && {
-                    let h_off = if escape == 0x29 { 8 } else { 12 };
-                    (&*node)
-                        .classes
-                        .memory
-                        .find(
-                            u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                            u32::from_le_bytes([
-                                top[h_off],
-                                top[h_off + 1],
-                                top[h_off + 2],
-                                top[h_off + 3],
-                            ]),
-                        )
-                        .is_some_and(|m| {
-                            matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
-                        })
-                };
-            if !local_mem_op
+            if escape == 0x57 && top.len() >= 60 {
+                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
+                    if matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && crate::gsp_bringup::has_session_for(m.gpu)
+                    {
+                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
+                        return;
+                    }
+                }
+            }
+            let local_mem_free = escape == 0x29
+                && top.len() >= 12
+                && (&*node)
+                    .classes
+                    .memory
+                    .find(
+                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
+                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
+                    )
+                    .is_some_and(|m| {
+                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    });
+            if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
@@ -3760,27 +3764,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`),
             // routed strictly per-GPU so mixed Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts
             // never misroute Pre-GSP escapes into a GSP-RM session (#127).
-            let local_mem_op = ((escape == 0x29 && top.len() >= 12)
-                || (escape == 0x57 && top.len() >= 16))
-                && {
-                    let h_off = if escape == 0x29 { 8 } else { 12 };
-                    (&*node)
-                        .classes
-                        .memory
-                        .find(
-                            u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                            u32::from_le_bytes([
-                                top[h_off],
-                                top[h_off + 1],
-                                top[h_off + 2],
-                                top[h_off + 3],
-                            ]),
-                        )
-                        .is_some_and(|m| {
-                            matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
-                        })
-                };
-            if !local_mem_op
+            if escape == 0x57 && top.len() >= 60 {
+                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
+                    if matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && crate::gsp_bringup::has_session_for(m.gpu)
+                    {
+                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
+                        return 0;
+                    }
+                }
+            }
+            let local_mem_free = escape == 0x29
+                && top.len() >= 12
+                && (&*node)
+                    .classes
+                    .memory
+                    .find(
+                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
+                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
+                    )
+                    .is_some_and(|m| {
+                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    });
+            if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
