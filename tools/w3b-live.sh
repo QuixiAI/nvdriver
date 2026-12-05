@@ -74,6 +74,10 @@ fi
 timeout 60 sh -c "echo $BDF > /sys/bus/pci/drivers/nvidia_rs/unbind" 2>/dev/null
 mark "unbind rs rc=$?"
 rmmod nvidia_rs 2>/dev/null; mark "rmmod rs rc=$?"
+if dmesg | grep -q "414300ff dead0007"; then
+  mark "DEAD0007 after rs unload: no stock rebind, no warm reboot; leaving GPU1 unbound"
+  exit 3
+fi
 echo "$BDF" > /sys/bus/pci/drivers/nvidia/bind 2>/dev/null; mark "rebind stock rc=$?"
 sleep 2
 modprobe nvidia_modeset 2>/dev/null; modprobe nvidia_drm modeset=1 2>/dev/null
