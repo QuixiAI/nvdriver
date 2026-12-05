@@ -548,6 +548,14 @@ struct Persist {
     /// #136 (`v100_pmu_power`): this GPU's request buffer for the built PMU commands.
     #[cfg(not(nv_rs_edu_guest))]
     power_req_buf: [u8; POWER_REQ_BYTES],
+    /// The INIT-client seed replay landed; the post-FECS path only reads the
+    /// curve and applies the point.
+    #[cfg(not(nv_rs_edu_guest))]
+    stock_vf_started: bool,
+    /// The INIT-client seed replay was attempted and failed; keep the host
+    /// NAFLL path closed over the half-loaded PMU state.
+    #[cfg(not(nv_rs_edu_guest))]
+    stock_vf_init_failed: bool,
     /// #136: PWR_DEVICE (mask, sub-group count) for the power copy-out, set only once
     /// this session's boot sequence completed; cleared again by `cleanup` and after the
     /// first failed power read.
@@ -599,6 +607,8 @@ impl Persist {
             {
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
+                (&raw mut (*place).stock_vf_started).write(false);
+                (&raw mut (*place).stock_vf_init_failed).write(false);
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -1429,7 +1439,10 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         #[cfg(not(nv_rs_edu_guest))]
         {
             let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
-            if override_uv != 0
+            let seed_present =
+                unsafe { crate::pmu_seed::bytes(self.registers.pci_token()) }.is_some();
+            if !seed_present
+                && override_uv != 0
                 && !*field!(self, volt_attempted)
                 && unsafe { nv_rs_runtime_engines() }
                 && unsafe { nv_rs_volt_groups() }
@@ -2861,10 +2874,33 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                     live_volt_uv = *field!(io, live_volt_uv);
                     volt_attempted = *field!(io, volt_attempted);
                 }
+                // A seeded card replays the stock INIT-client sequence here,
+                // while the command-memory pool is still fresh and before
+                // SEC2/FECS. The post-FECS path then only reads the curve and
+                // applies the operating point.
+                #[cfg(not(nv_rs_edu_guest))]
+                let seed_engaged =
+                    unsafe { crate::pmu_seed::bytes(io.registers.pci_token()) }.is_some();
+                #[cfg(not(nv_rs_edu_guest))]
+                if seed_engaged {
+                    let saved_budget = *field!(io, budget);
+                    *field!(io, budget) = None;
+                    let started =
+                        match unsafe { crate::pmu_seed::bytes(io.registers.pci_token()) } {
+                            Some(seed) => stock_vf_init_start(&mut io, seed),
+                            None => Err(NvStatus::INVALID_ARGUMENT),
+                        };
+                    *field!(io, stock_vf_started) = started.is_ok();
+                    *field!(io, stock_vf_init_failed) = started.is_err();
+                    if let Err(status) = started {
+                        io.parts.notes.note(NOTE_STOCK_VF + 0xe4, status.0);
+                    }
+                    *field!(io, budget) = saved_budget;
+                }
                 // _nv016598rm: the client groups are posted after the PMU
                 // is initialized. A failure keeps the VOLT ramp closed.
                 #[cfg(not(nv_rs_edu_guest))]
-                if unsafe { nv_rs_volt_probe() } {
+                if !seed_engaged && unsafe { nv_rs_volt_probe() } {
                     // Decisive diagnostic: a read-only VOLT command with no
                     // group surface. Success means the transport and unit
                     // 0x0e are live and the group format is the problem; a
@@ -2875,7 +2911,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                 #[cfg(not(nv_rs_edu_guest))]
                 let mut init_groups_failed = false;
                 #[cfg(not(nv_rs_edu_guest))]
-                if unsafe { nv_rs_init_groups() } {
+                if !seed_engaged && unsafe { nv_rs_init_groups() } {
                     let transport = field!(io, transport);
                     init_groups_failed =
                         runtime_pmu_init_groups(&mut io, transport) != 0;
@@ -2884,7 +2920,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                 // commands, posted before SEC2/FECS. This early fallback
                 // remains for volt_early only.
                 #[cfg(not(nv_rs_edu_guest))]
-                if !volt_attempted
+                if !seed_engaged
+                    && !volt_attempted
                     && !init_groups_failed
                     && unsafe { nv_rs_runtime_engines() }
                     && unsafe { nv_rs_volt_groups() }
@@ -2920,7 +2957,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                             // pre-SEC2 placement is a candidate for the
                             // `414300ff dead0007` ACR-region alarm.
                             #[cfg(not(nv_rs_edu_guest))]
-                            if !volt_attempted
+                            if !seed_engaged
+                                && !volt_attempted
                                 && !init_groups_failed
                                 && unsafe { nv_rs_runtime_engines() }
                             {
@@ -2990,14 +3028,21 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 // point: the host-side NAFLL path must not run over
                                 // half-loaded PMU state.
                                 let mut stock_vf: Option<StockVf> = None;
-                                let mut stock_vf_failed = false;
+                                let mut stock_vf_failed = *field!(io, stock_vf_init_failed);
+                                if !stock_vf_failed {
                                 if let Some(seed) =
                                     unsafe { crate::pmu_seed::bytes(io.registers.pci_token()) }
                                 {
                                     let saved_budget = *field!(io, budget);
                                     *field!(io, budget) = None;
                                     let want_khz = stock_vf_target_khz(io.registers.pci_token());
-                                    match stock_vf_begin(&mut io, seed, want_khz) {
+                                    let started = *field!(io, stock_vf_started);
+                                    let begin = stock_vf_begin(
+                                        &mut io,
+                                        if started { None } else { Some(seed) },
+                                        want_khz,
+                                    );
+                                    match begin {
                                         Ok(state) => {
                                             unsafe {
                                                 nv_rs_stock_vf_log(
@@ -3019,6 +3064,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                     *field!(io, budget) = saved_budget;
                                 }
+                                }
                                 let stock_vf_engaged = stock_vf.is_some() || stock_vf_failed;
                                 let mut stock_vf_dead = false;
 
@@ -3027,7 +3073,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let ina3221_loc = runtime_ina3221_init(io.registers);
                                 // #136: PMU-owned board power (opt-in, `v100_pmu_power`).
                                 #[cfg(not(nv_rs_edu_guest))]
-                                if unsafe { nv_rs_v100_pmu_power() } {
+                                if unsafe { nv_rs_v100_pmu_power() } && !seed_engaged {
                                     runtime_pmu_power_bringup(&mut io);
                                 }
                                 // `voyager_stock_turbo` lifts the 172/1290 MHz cap for
@@ -5517,6 +5563,17 @@ fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     Ok(())
 }
 
+/// The OEM INIT-client half of the stock path: parse the seed, clear the 22
+/// windows, upload it, and send the start sequence before SEC2/FECS.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stock_vf_init_start(io: &mut PmuIo<'_, '_>, seed: &[u8]) -> Result<(), NvStatus> {
+    let seed = nv_rs_core::gpu::gv100_pmu_stock::Seed::parse(seed)
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    stock_vf_prepare(io, &seed)?;
+    stock_vf_start(io)
+}
+
 /// Read the PMU's limits and its evaluated V/F curve and choose the point for
 /// `target_khz`. The first curve entry is invalidated first, so a curve the
 /// PMU did not rewrite cannot be taken for a fresh one.
@@ -5620,20 +5677,25 @@ fn stock_vf_change(
 #[inline(never)]
 fn stock_vf_begin(
     io: &mut PmuIo<'_, '_>,
-    seed: &[u8],
+    seed: Option<&[u8]>,
     target_khz: u32,
 ) -> Result<StockVf, NvStatus> {
     use nv_rs_core::gpu::gv100_pmu_stock as stock;
     let bad = NvStatus::INVALID_ARGUMENT;
-    let seed = stock::Seed::parse(seed).map_err(|_| bad)?;
     let period = io.registers.read32(0x0002_0340)?;
     let duty = io.registers.read32(0x0002_0344)?;
     if duty & 0x8000_0000 != 0 {
         return Err(bad);
     }
     let initial_uv = stock::duty_uv(period, duty & 0x0fff).ok_or(bad)?;
-    stock_vf_prepare(io, &seed)?;
-    stock_vf_start(io)?;
+    // `Some` is the post-FECS fallback (a card whose INIT hook did not run);
+    // `None` means `stock_vf_init_start` already replayed the seed and the
+    // start sequence in the INIT client loop.
+    if let Some(seed) = seed {
+        let seed = stock::Seed::parse(seed).map_err(|_| bad)?;
+        stock_vf_prepare(io, &seed)?;
+        stock_vf_start(io)?;
+    }
     // The firmware's own reading of the rail must agree with the boot PWM.
     if runtime_pmu_volt_query_logic_rail(io)? != initial_uv {
         return Err(bad);
