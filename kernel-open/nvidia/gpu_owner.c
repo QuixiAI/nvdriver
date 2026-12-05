@@ -877,7 +877,6 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     mutex_lock(&owner->runtime_lock);
     if (READ_ONCE(owner->runtime_started)) {
         struct task_struct *task = READ_ONCE(owner->runtime_task);
-        bool stopped;
 
         /* Mark teardown in progress and drop runtime_started before waking the
          * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
@@ -887,26 +886,21 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        stopped = wait_for_completion_timeout(&owner->runtime_stopped,
-                                              msecs_to_jiffies(10000)) != 0;
-        if (stopped) {
-            if (task) {
-                kthread_stop(task);
-                put_task_struct(task);
-                WRITE_ONCE(owner->runtime_task, NULL);
-            }
-        } else {
+        /* The runtime worker does not pin THIS_MODULE (to avoid the #491/#528
+         * rmmod self-pin deadlock), so we must wait for it to retire and join
+         * via kthread_stop() before returning to PCI removal / module exit. */
+        while (!wait_for_completion_timeout(&owner->runtime_stopped,
+                                            msecs_to_jiffies(10000))) {
             dev_warn(nv_rs_pci_device(owner->pci),
-                     "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
-            if (task) {
-                put_task_struct(task);
-                WRITE_ONCE(owner->runtime_task, NULL);
-            }
+                     "nvidia_rs: runtime stop still waiting for worker exit\n");
+        }
+        if (task) {
+            kthread_stop(task);
+            put_task_struct(task);
+            WRITE_ONCE(owner->runtime_task, NULL);
         }
         owner->runtime_parked = false;
-        /* Only lift the admission veto once the worker has actually retired. */
-        if (stopped)
-            smp_store_release(&owner->runtime_stopping, false);
+        smp_store_release(&owner->runtime_stopping, false);
     }
     mutex_unlock(&owner->runtime_lock);
 }

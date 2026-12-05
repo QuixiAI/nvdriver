@@ -319,7 +319,32 @@ int nv_rs_irq_close(struct nv_rs_irq *owner)
     bool pinned_module;
     if (!owner) return -EINVAL;
     error = nv_rs_irq_quiesce(owner);
-    if (error) return error;
+    if (error) {
+        bool forced_teardown = false;
+        mutex_lock(&owner->transition);
+        if (!owner->pinned_module) {
+            if (try_module_get(THIS_MODULE)) {
+                owner->pinned_module = true;
+            } else {
+                /* Module is already unloading so a pin cannot be acquired;
+                 * force-disable lines and free handlers so no callback can
+                 * outlive module text. */
+                unsigned int i;
+                WRITE_ONCE(owner->armed, false);
+                if (owner->lines_enabled) {
+                    for (i = 0; i < owner->count; i++)
+                        disable_irq(owner->vectors[i].linux_irq);
+                    owner->lines_enabled = false;
+                }
+                for (i = 0; i < owner->count; i++)
+                    synchronize_irq(owner->vectors[i].linux_irq);
+                forced_teardown = true;
+            }
+        }
+        mutex_unlock(&owner->transition);
+        if (!forced_teardown)
+            return error;
+    }
     pinned_module = owner->pinned_module;
     nv_rs_irq_free_handlers(owner);
     pci_free_irq_vectors(owner->pdev);
