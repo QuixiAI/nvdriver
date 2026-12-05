@@ -36,19 +36,55 @@ pub const NVKMS_EVENT_INTEREST_VALID_MASK: u32 = 0x3f;
 // Permissions Registry (cmds 40, 41, 42 + DRM GRANT/REVOKE_PERMISSIONS)
 // =========================================================================
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Exact size of the 580.178.04 `NvKmsPermissions` union payload following the `type` u32
+/// (`sizeof(NvKmsPermissions) = 132 = 4 + 128`).
+pub const PERM_PAYLOAD_BYTES: usize = 128;
+
+fn payload_is_zero(p: &[u8; PERM_PAYLOAD_BYTES]) -> bool {
+    let mut acc = 0u8;
+    let mut i = 0;
+    while i < PERM_PAYLOAD_BYTES {
+        acc |= p[i];
+        i += 1;
+    }
+    acc == 0
+}
+
+fn copy_payload(dst: &mut [u8; PERM_PAYLOAD_BYTES], src: &[u8; PERM_PAYLOAD_BYTES]) {
+    let mut i = 0;
+    while i < PERM_PAYLOAD_BYTES {
+        dst[i] = core::hint::black_box(src[i]);
+        i += 1;
+    }
+}
+
+fn subtract_payload(dst: &mut [u8; PERM_PAYLOAD_BYTES], mask: &[u8; PERM_PAYLOAD_BYTES]) -> bool {
+    let mut rem = 0u8;
+    let mut i = 0;
+    while i < PERM_PAYLOAD_BYTES {
+        let v = dst[i] & !mask[i];
+        dst[i] = v;
+        rem |= v;
+        i += 1;
+    }
+    rem == 0
+}
+
+#[derive(Debug, Clone, Copy)]
 struct PermGrantEntry {
     in_use: bool,
+    /// True while an `acquire()` has copied out this grant and is waiting for
+    /// userspace reply copyout to commit or roll back; keeps the slot reserved.
+    pending_commit: bool,
     grant_file_id: u64,
     owner_file_id: u64,
     owner_device_handle: u32,
     rm_device_id: u32,
     perm_type: u32,
-    head_mask: u32,
-    dpy_mask: u32,
+    payload: [u8; PERM_PAYLOAD_BYTES],
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct PermAcquireEntry {
     in_use: bool,
     acquirer_file_id: u64,
@@ -58,8 +94,7 @@ struct PermAcquireEntry {
     grant_file_id: u64,
     rm_device_id: u32,
     perm_type: u32,
-    head_mask: u32,
-    dpy_mask: u32,
+    payload: [u8; PERM_PAYLOAD_BYTES],
 }
 
 pub struct PermissionTable {
@@ -78,13 +113,13 @@ impl PermissionTable {
         Self {
             grants: [PermGrantEntry {
                 in_use: false,
+                pending_commit: false,
                 grant_file_id: 0,
                 owner_file_id: 0,
                 owner_device_handle: 0,
                 rm_device_id: 0,
                 perm_type: 0,
-                head_mask: 0,
-                dpy_mask: 0,
+                payload: [0u8; PERM_PAYLOAD_BYTES],
             }; MAX_PERM_GRANTS],
             acquires: [PermAcquireEntry {
                 in_use: false,
@@ -95,8 +130,7 @@ impl PermissionTable {
                 grant_file_id: 0,
                 rm_device_id: 0,
                 perm_type: 0,
-                head_mask: 0,
-                dpy_mask: 0,
+                payload: [0u8; PERM_PAYLOAD_BYTES],
             }; MAX_PERM_ACQUIRES],
         }
     }
@@ -108,8 +142,7 @@ impl PermissionTable {
         rm_device_id: u32,
         grant_file_id: u64,
         perm_type: u32,
-        head_mask: u32,
-        dpy_mask: u32,
+        payload: &[u8; PERM_PAYLOAD_BYTES],
     ) -> Result<(), i32> {
         if owner_file_id == 0
             || owner_device_handle == 0
@@ -132,16 +165,15 @@ impl PermissionTable {
             }
         }
         let idx = free_idx.ok_or(ENOSPC)?;
-        self.grants[idx] = PermGrantEntry {
-            in_use: true,
-            grant_file_id,
-            owner_file_id,
-            owner_device_handle,
-            rm_device_id,
-            perm_type,
-            head_mask,
-            dpy_mask,
-        };
+        let g = &mut self.grants[idx];
+        g.in_use = true;
+        g.pending_commit = false;
+        g.grant_file_id = grant_file_id;
+        g.owner_file_id = owner_file_id;
+        g.owner_device_handle = owner_device_handle;
+        g.rm_device_id = rm_device_id;
+        g.perm_type = perm_type;
+        copy_payload(&mut g.payload, payload);
         Ok(())
     }
 
@@ -150,7 +182,7 @@ impl PermissionTable {
             return Err(EINVAL);
         }
         for g in &self.grants {
-            if g.in_use && g.grant_file_id == grant_file_id {
+            if g.in_use && !g.pending_commit && g.grant_file_id == grant_file_id {
                 return Ok(g.rm_device_id);
             }
         }
@@ -163,13 +195,14 @@ impl PermissionTable {
         acquirer_device_handle: u32,
         acquirer_rm_device_id: u32,
         grant_file_id: u64,
-    ) -> Result<(u32, u32, u32), i32> {
+        out_payload: &mut [u8; PERM_PAYLOAD_BYTES],
+    ) -> Result<u32, i32> {
         if acquirer_file_id == 0 || acquirer_device_handle == 0 || grant_file_id == 0 {
             return Err(EINVAL);
         }
         let mut grant_idx = None;
         for (idx, g) in self.grants.iter().enumerate() {
-            if g.in_use && g.grant_file_id == grant_file_id {
+            if g.in_use && !g.pending_commit && g.grant_file_id == grant_file_id {
                 if g.rm_device_id != acquirer_rm_device_id {
                     return Err(EINVAL);
                 }
@@ -178,7 +211,6 @@ impl PermissionTable {
             }
         }
         let gi = grant_idx.ok_or(EINVAL)?;
-        let g = self.grants[gi];
 
         let mut free_idx = None;
         for (idx, a) in self.acquires.iter().enumerate() {
@@ -187,86 +219,89 @@ impl PermissionTable {
             }
         }
         let ai = free_idx.ok_or(ENOSPC)?;
-        self.acquires[ai] = PermAcquireEntry {
-            in_use: true,
-            acquirer_file_id,
-            acquirer_device_handle,
-            owner_file_id: g.owner_file_id,
-            owner_device_handle: g.owner_device_handle,
-            grant_file_id: g.grant_file_id,
-            rm_device_id: g.rm_device_id,
-            perm_type: g.perm_type,
-            head_mask: g.head_mask,
-            dpy_mask: g.dpy_mask,
-        };
-        // Consume one-shot grant fd once acquired.
-        self.grants[gi].in_use = false;
-        Ok((g.perm_type, g.head_mask, g.dpy_mask))
+        let g = &mut self.grants[gi];
+        let a = &mut self.acquires[ai];
+        a.in_use = true;
+        a.acquirer_file_id = acquirer_file_id;
+        a.acquirer_device_handle = acquirer_device_handle;
+        a.owner_file_id = g.owner_file_id;
+        a.owner_device_handle = g.owner_device_handle;
+        a.grant_file_id = g.grant_file_id;
+        a.rm_device_id = g.rm_device_id;
+        a.perm_type = g.perm_type;
+        copy_payload(&mut a.payload, &g.payload);
+        copy_payload(out_payload, &g.payload);
+        // Reserve the grant slot until reply copyout commits or rolls back.
+        g.pending_commit = true;
+        Ok(g.perm_type)
+    }
+
+    /// Finalizes `ACQUIRE_PERMISSIONS` after reply copyout succeeds, releasing the reserved
+    /// one-shot grant slot.
+    pub fn commit_acquire(&mut self, grant_file_id: u64) {
+        for g in &mut self.grants {
+            if g.in_use && g.pending_commit && g.grant_file_id == grant_file_id {
+                g.in_use = false;
+                g.pending_commit = false;
+                break;
+            }
+        }
     }
 
     /// Transactional rollback for `ACQUIRE_PERMISSIONS` if reply copyout faults:
-    /// removes the acquired row and restores the exact one-shot grant so retry succeeds.
+    /// removes the acquired row and un-reserves the grant slot so retry succeeds even
+    /// when the grant table is full.
     pub fn rollback_acquire(
         &mut self,
         acquirer_file_id: u64,
         acquirer_device_handle: u32,
         grant_file_id: u64,
     ) {
-        let mut target = None;
-        for (idx, a) in self.acquires.iter().enumerate() {
+        for a in &mut self.acquires {
             if a.in_use
                 && a.acquirer_file_id == acquirer_file_id
                 && a.acquirer_device_handle == acquirer_device_handle
                 && a.grant_file_id == grant_file_id
             {
-                target = Some((idx, *a));
+                a.in_use = false;
                 break;
             }
         }
-        let Some((ai, a)) = target else {
-            return;
-        };
-        self.acquires[ai].in_use = false;
         for g in &mut self.grants {
-            if !g.in_use {
-                *g = PermGrantEntry {
-                    in_use: true,
-                    grant_file_id: a.grant_file_id,
-                    owner_file_id: a.owner_file_id,
-                    owner_device_handle: a.owner_device_handle,
-                    rm_device_id: a.rm_device_id,
-                    perm_type: a.perm_type,
-                    head_mask: a.head_mask,
-                    dpy_mask: a.dpy_mask,
-                };
+            if g.in_use && g.pending_commit && g.grant_file_id == grant_file_id {
+                g.pending_commit = false;
                 break;
             }
         }
     }
 
     /// Selective revocation for `REVOKE_PERMISSIONS` when `typeMask == 0` (explicit
-    /// `NvKmsPermissions` record matching `perm_type`, `head_mask`, and `dpy_mask`).
+    /// `NvKmsPermissions` record matching stock 580 `RevokePermissionsSet`):
+    /// only FLIPPING (1) and MODESET (2) are accepted for explicit subtraction;
+    /// SUB_OWNER (3) is rejected with `EINVAL` without mutating state.
     pub fn revoke_explicit(
         &mut self,
         owner_file_id: u64,
         rm_device_id: u32,
         perm_type: u32,
-        head_mask: u32,
-        dpy_mask: u32,
+        revoke_payload: &[u8; PERM_PAYLOAD_BYTES],
     ) -> Result<(), i32> {
         if owner_file_id == 0
             || rm_device_id >= MAX_RM_DEVICES
-            || !(PERM_TYPE_FLIPPING..=PERM_TYPE_SUB_OWNERSHIP).contains(&perm_type)
+            || (perm_type != PERM_TYPE_FLIPPING && perm_type != PERM_TYPE_MODESET)
         {
             return Err(EINVAL);
         }
+        if payload_is_zero(revoke_payload) {
+            return Ok(());
+        }
         for g in &mut self.grants {
             if g.in_use
+                && !g.pending_commit
                 && g.owner_file_id == owner_file_id
                 && g.rm_device_id == rm_device_id
                 && g.perm_type == perm_type
-                && (head_mask == 0 || (g.head_mask & head_mask) != 0)
-                && (dpy_mask == 0 || (g.dpy_mask & dpy_mask) != 0)
+                && subtract_payload(&mut g.payload, revoke_payload)
             {
                 g.in_use = false;
             }
@@ -276,8 +311,7 @@ impl PermissionTable {
                 && a.owner_file_id == owner_file_id
                 && a.rm_device_id == rm_device_id
                 && a.perm_type == perm_type
-                && (head_mask == 0 || (a.head_mask & head_mask) != 0)
-                && (dpy_mask == 0 || (a.dpy_mask & dpy_mask) != 0)
+                && subtract_payload(&mut a.payload, revoke_payload)
             {
                 a.in_use = false;
             }
@@ -298,14 +332,26 @@ impl PermissionTable {
         if type_mask == 0 || (type_mask & !PERM_REVOKE_VALID_MASK) != 0 {
             return Err(EINVAL);
         }
+        let mut dpy_sub = [0u8; PERM_PAYLOAD_BYTES];
+        if dpy_mask != 0 {
+            let b = dpy_mask.to_le_bytes();
+            dpy_sub[0] = b[0];
+            dpy_sub[1] = b[1];
+            dpy_sub[2] = b[2];
+            dpy_sub[3] = b[3];
+        }
         for g in &mut self.grants {
             if g.in_use
                 && g.owner_file_id == owner_file_id
                 && g.rm_device_id == rm_device_id
                 && ((type_mask & (1u32 << g.perm_type)) != 0)
-                && (dpy_mask == 0 || (g.dpy_mask & dpy_mask) != 0)
             {
-                g.in_use = false;
+                if dpy_mask == 0 {
+                    g.in_use = false;
+                    g.pending_commit = false;
+                } else if !g.pending_commit && subtract_payload(&mut g.payload, &dpy_sub) {
+                    g.in_use = false;
+                }
             }
         }
         for a in &mut self.acquires {
@@ -313,9 +359,10 @@ impl PermissionTable {
                 && a.owner_file_id == owner_file_id
                 && a.rm_device_id == rm_device_id
                 && ((type_mask & (1u32 << a.perm_type)) != 0)
-                && (dpy_mask == 0 || (a.dpy_mask & dpy_mask) != 0)
             {
-                a.in_use = false;
+                if dpy_mask == 0 || subtract_payload(&mut a.payload, &dpy_sub) {
+                    a.in_use = false;
+                }
             }
         }
         Ok(())
@@ -334,34 +381,11 @@ impl PermissionTable {
         false
     }
 
-    pub fn has_head_permission(
-        &self,
-        file_id: u64,
-        rm_device_id: u32,
-        perm_type: u32,
-        head: u32,
-    ) -> bool {
-        if head >= MAX_HEADS_PER_DISP {
-            return false;
-        }
-        let bit = 1u32 << head;
-        for a in &self.acquires {
-            if a.in_use
-                && a.acquirer_file_id == file_id
-                && a.rm_device_id == rm_device_id
-                && a.perm_type == perm_type
-                && (a.head_mask == 0 || (a.head_mask & bit) != 0)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn release_device(&mut self, file_id: u64, device_handle: u32) {
         for g in &mut self.grants {
             if g.in_use && g.owner_file_id == file_id && g.owner_device_handle == device_handle {
                 g.in_use = false;
+                g.pending_commit = false;
             }
         }
         for a in &mut self.acquires {
@@ -538,6 +562,7 @@ struct SwapGroupEntry {
 #[derive(Debug, Clone, Copy, Default)]
 struct SwapGroupGrantEntry {
     in_use: bool,
+    pending_commit: bool,
     grant_file_id: u64,
     group_id: u32,
 }
@@ -594,6 +619,7 @@ impl SwapGroupRegistry {
             }; MAX_SWAP_GROUPS],
             grants: [SwapGroupGrantEntry {
                 in_use: false,
+                pending_commit: false,
                 grant_file_id: 0,
                 group_id: 0,
             }; MAX_SWAP_GROUP_GRANTS],
@@ -718,6 +744,7 @@ impl SwapGroupRegistry {
         for gr in &mut self.grants {
             if gr.in_use && gr.group_id == gid {
                 gr.in_use = false;
+                gr.pending_commit = false;
             }
         }
         for ac in &mut self.acquires {
@@ -767,6 +794,7 @@ impl SwapGroupRegistry {
         let idx = free_idx.ok_or(ENOSPC)?;
         self.grants[idx] = SwapGroupGrantEntry {
             in_use: true,
+            pending_commit: false,
             grant_file_id,
             group_id: gid,
         };
@@ -775,7 +803,7 @@ impl SwapGroupRegistry {
 
     pub fn grant_rm_device(&self, grant_file_id: u64) -> Result<u32, i32> {
         for gr in &self.grants {
-            if gr.in_use && gr.grant_file_id == grant_file_id {
+            if gr.in_use && !gr.pending_commit && gr.grant_file_id == grant_file_id {
                 for g in &self.groups {
                     if g.in_use && g.group_id == gr.group_id {
                         return Ok(g.rm_device_id);
@@ -799,7 +827,7 @@ impl SwapGroupRegistry {
         let mut grant_idx = None;
         let mut gid = 0u32;
         for (idx, gr) in self.grants.iter().enumerate() {
-            if gr.in_use && gr.grant_file_id == grant_file_id {
+            if gr.in_use && !gr.pending_commit && gr.grant_file_id == grant_file_id {
                 grant_idx = Some(idx);
                 gid = gr.group_id;
                 break;
@@ -832,12 +860,26 @@ impl SwapGroupRegistry {
             group_id: gid,
             grant_file_id,
         };
-        self.grants[gi].in_use = false;
+        // Reserve the grant slot until reply copyout commits or rolls back.
+        self.grants[gi].pending_commit = true;
         Ok(handle)
     }
 
+    /// Finalizes `ACQUIRE_SWAP_GROUP` after reply copyout succeeds, releasing the reserved
+    /// one-shot grant slot.
+    pub fn commit_acquire(&mut self, grant_file_id: u64) {
+        for gr in &mut self.grants {
+            if gr.in_use && gr.pending_commit && gr.grant_file_id == grant_file_id {
+                gr.in_use = false;
+                gr.pending_commit = false;
+                break;
+            }
+        }
+    }
+
     /// Transactional rollback for `ACQUIRE_SWAP_GROUP` if reply copyout faults:
-    /// removes the acquired handle and restores the exact one-shot grant fd.
+    /// removes the acquired handle and un-reserves the grant slot only if the underlying
+    /// swap group is still live (never restoring a dangling grant for a freed group).
     pub fn rollback_acquire(&mut self, acquirer_file_id: u64, device_handle: u32, handle: u32) {
         let mut target = None;
         for (idx, ac) in self.acquires.iter().enumerate() {
@@ -854,13 +896,21 @@ impl SwapGroupRegistry {
             return;
         };
         self.acquires[ai].in_use = false;
+        let mut group_alive = false;
+        for g in &self.groups {
+            if g.in_use && g.group_id == ac.group_id {
+                group_alive = true;
+                break;
+            }
+        }
         for gr in &mut self.grants {
-            if !gr.in_use {
-                *gr = SwapGroupGrantEntry {
-                    in_use: true,
-                    grant_file_id: ac.grant_file_id,
-                    group_id: ac.group_id,
-                };
+            if gr.in_use && gr.pending_commit && gr.grant_file_id == ac.grant_file_id {
+                if group_alive {
+                    gr.pending_commit = false;
+                } else {
+                    gr.in_use = false;
+                    gr.pending_commit = false;
+                }
                 break;
             }
         }
@@ -1875,39 +1925,96 @@ mod tests {
     #[test]
     fn permissions_grant_acquire_revoke_lifecycle() {
         let mut pt = PermissionTable::new();
-        assert_eq!(pt.grant(10, 1, 0, 20, PERM_TYPE_MODESET, 0x1, 0x1), Ok(()));
+        let mut ms_payload = [0u8; PERM_PAYLOAD_BYTES];
+        ms_payload[0] = 0x03; // two dpy/head bits set, rest zero
+        let mut out_payload = [0u8; PERM_PAYLOAD_BYTES];
+
+        assert_eq!(
+            pt.grant(10, 1, 0, 20, PERM_TYPE_MODESET, &ms_payload),
+            Ok(())
+        );
         assert_eq!(pt.grant_rm_device(20), Ok(0));
         // Duplicate grant on same fd rejected.
         assert_eq!(
-            pt.grant(10, 1, 0, 20, PERM_TYPE_FLIPPING, 0x1, 0x1),
+            pt.grant(10, 1, 0, 20, PERM_TYPE_FLIPPING, &ms_payload),
             Err(EINVAL)
         );
         // Wrong device fails acquire.
-        assert_eq!(pt.acquire(30, 2, 1, 20), Err(EINVAL));
-        // Matching device succeeds and consumes grant fd.
-        assert_eq!(pt.acquire(30, 2, 0, 20), Ok((PERM_TYPE_MODESET, 0x1, 0x1)));
+        assert_eq!(pt.acquire(30, 2, 1, 20, &mut out_payload), Err(EINVAL));
+        // Matching device succeeds, preserves exact 128-byte union payload, and reserves slot.
+        assert_eq!(
+            pt.acquire(30, 2, 0, 20, &mut out_payload),
+            Ok(PERM_TYPE_MODESET)
+        );
+        assert_eq!(out_payload, ms_payload);
         assert!(pt.has_permission(30, 0, PERM_TYPE_MODESET));
-        assert_eq!(pt.acquire(30, 2, 0, 20), Err(EINVAL));
-        // Transactional rollback restores exact grant for retry.
+        // Reserved slot cannot be re-acquired while copyout is in progress.
+        assert_eq!(pt.acquire(30, 2, 0, 20, &mut out_payload), Err(EINVAL));
+        // Transactional rollback un-reserves exact slot even if other grants fill the table.
         pt.rollback_acquire(30, 2, 20);
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
-        assert_eq!(pt.acquire(30, 2, 0, 20), Ok((PERM_TYPE_MODESET, 0x1, 0x1)));
-        // Freeing grantor device clears acquired permissions from that device handle only.
-        assert_eq!(pt.grant(10, 2, 0, 21, PERM_TYPE_FLIPPING, 0x1, 0x1), Ok(()));
-        assert_eq!(pt.acquire(31, 3, 0, 21), Ok((PERM_TYPE_FLIPPING, 0x1, 0x1)));
+        assert_eq!(
+            pt.acquire(30, 2, 0, 20, &mut out_payload),
+            Ok(PERM_TYPE_MODESET)
+        );
+        pt.commit_acquire(20);
+        assert_eq!(pt.acquire(30, 2, 0, 20, &mut out_payload), Err(EINVAL));
+
+        // FLIPPING byte-level layer mask (e.g. head 0 layer 0 = 0x01, head 1 layer 0 = 0x01,
+        // upper words zero) preserved verbatim and subtracted bit-by-bit on explicit revoke.
+        let mut flip_payload = [0u8; PERM_PAYLOAD_BYTES];
+        flip_payload[0] = 0x01;
+        flip_payload[1] = 0x01;
+        assert_eq!(
+            pt.grant(10, 2, 0, 21, PERM_TYPE_FLIPPING, &flip_payload),
+            Ok(())
+        );
+        assert_eq!(
+            pt.acquire(31, 3, 0, 21, &mut out_payload),
+            Ok(PERM_TYPE_FLIPPING)
+        );
+        pt.commit_acquire(21);
+        assert_eq!(out_payload, flip_payload);
+
+        // Freeing grantor device 1 clears acquired permissions from device 1 only.
         pt.release_device(10, 1);
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
         assert!(pt.has_permission(31, 0, PERM_TYPE_FLIPPING));
-        // Explicit selective revocation (typeMask == 0).
+
+        // Explicit SUB_OWNER revocation rejected without modifying state.
         assert_eq!(
-            pt.revoke_explicit(10, 0, PERM_TYPE_FLIPPING, 0x1, 0x1),
+            pt.revoke_explicit(10, 0, PERM_TYPE_SUB_OWNERSHIP, &flip_payload),
+            Err(EINVAL)
+        );
+        assert!(pt.has_permission(31, 0, PERM_TYPE_FLIPPING));
+
+        // Explicit revocation subtracts head 0 bit while preserving head 1 bit.
+        let mut sub_h0 = [0u8; PERM_PAYLOAD_BYTES];
+        sub_h0[0] = 0x01;
+        assert_eq!(
+            pt.revoke_explicit(10, 0, PERM_TYPE_FLIPPING, &sub_h0),
+            Ok(())
+        );
+        assert!(pt.has_permission(31, 0, PERM_TYPE_FLIPPING));
+        let mut sub_h1 = [0u8; PERM_PAYLOAD_BYTES];
+        sub_h1[1] = 0x01;
+        assert_eq!(
+            pt.revoke_explicit(10, 0, PERM_TYPE_FLIPPING, &sub_h1),
             Ok(())
         );
         assert!(!pt.has_permission(31, 0, PERM_TYPE_FLIPPING));
-        // Revoke removes acquired permission by type mask.
-        assert_eq!(pt.grant(10, 2, 0, 22, PERM_TYPE_MODESET, 0x1, 0x1), Ok(()));
-        assert_eq!(pt.acquire(30, 2, 0, 22), Ok((PERM_TYPE_MODESET, 0x1, 0x1)));
-        assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0x1), Ok(()));
+
+        // Type-only revoke (dpy_mask == 0) removes all matching permissions regardless of payload.
+        assert_eq!(
+            pt.grant(10, 2, 0, 22, PERM_TYPE_MODESET, &ms_payload),
+            Ok(())
+        );
+        assert_eq!(
+            pt.acquire(30, 2, 0, 22, &mut out_payload),
+            Ok(PERM_TYPE_MODESET)
+        );
+        pt.commit_acquire(22);
+        assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0), Ok(()));
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
         // Invalid revoke mask rejected.
         assert_eq!(pt.revoke(10, 0, 0x100, 0), Err(EINVAL));
@@ -1940,15 +2047,25 @@ mod tests {
         assert_eq!(sg.grant(10, 1, h, 99), Ok(()));
         assert_eq!(sg.grant_rm_device(99), Ok(0));
         let ah = sg.acquire(20, 2, 0, 99).unwrap();
-        // Rollback restores grant for retry.
+        // Reserved slot cannot be re-acquired before commit/rollback.
+        assert_eq!(sg.acquire(20, 2, 0, 99), Err(EINVAL));
+        // Rollback un-reserves exact slot for retry.
         sg.rollback_acquire(20, 2, ah);
         let ah = sg.acquire(20, 2, 0, 99).unwrap();
+        sg.commit_acquire(99);
         assert_eq!(sg.join(20, 2, ah, 88), Ok(()));
         // Releasing acquired handle removes its memberships without needing explicit leave.
         assert_eq!(sg.release(20, 2, ah), Ok(()));
         assert_eq!(sg.leave(10, 1, h, 77), Ok(()));
         assert_eq!(sg.free(10, 1, h), Ok(()));
         assert_eq!(sg.free(10, 1, h), Err(EINVAL));
+        // Freeing group during in-flight acquire copyout prevents rollback from resurrecting grant.
+        let h2 = sg.alloc(10, 1, 0, &masks, 1, 1).unwrap();
+        assert_eq!(sg.grant(10, 1, h2, 100), Ok(()));
+        let ah2 = sg.acquire(20, 2, 0, 100).unwrap();
+        assert_eq!(sg.free(10, 1, h2), Ok(()));
+        sg.rollback_acquire(20, 2, ah2);
+        assert_eq!(sg.grant_rm_device(100), Err(EINVAL));
     }
 
     #[test]

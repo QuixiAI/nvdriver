@@ -210,15 +210,16 @@ extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handl
 					 u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
-				  u64 grant_file_id, u32 perm_type, u32 head_mask, u32 dpy_mask);
+				  u64 grant_file_id, u32 perm_type, const u8 *payload);
 extern int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id);
 extern int nv_rs_nvkms_perm_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
 				    u32 acquirer_rm_device_id, u64 grant_file_id,
-				    u32 *out_perm_type, u32 *out_head_mask, u32 *out_dpy_mask);
+				    u32 *out_perm_type, u8 *out_payload);
+extern void nv_rs_nvkms_perm_commit(u64 grant_file_id);
 extern void nv_rs_nvkms_perm_rollback(u64 acquirer_file_id, u32 acquirer_device_handle,
 				      u64 grant_file_id);
 extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id,
-					u32 perm_type, u32 head_mask, u32 dpy_mask);
+					u32 perm_type, const u8 *payload);
 extern int nv_rs_nvkms_perm_revoke(u64 owner_file_id, u32 rm_device_id,
 				   u32 type_mask, u32 dpy_mask);
 extern u8 nv_rs_nvkms_perm_has(u64 file_id, u32 rm_device_id, u32 perm_type);
@@ -234,6 +235,7 @@ extern int nv_rs_nvkms_sg_grant(u64 owner_file_id, u32 device_handle, u32 handle
 extern int nv_rs_nvkms_sg_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id);
 extern int nv_rs_nvkms_sg_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
 				  u32 acquirer_rm_device_id, u64 grant_file_id, u32 *out_handle);
+extern void nv_rs_nvkms_sg_commit(u64 grant_file_id);
 extern void nv_rs_nvkms_sg_rollback(u64 acquirer_file_id, u32 device_handle, u32 handle);
 extern int nv_rs_nvkms_sg_release(u64 acquirer_file_id, u32 device_handle, u32 handle);
 extern int nv_rs_nvkms_sg_join(u64 file_id, u32 device_handle, u32 handle, u32 member_id);
@@ -609,6 +611,7 @@ struct nv_rs_kms_head_state {
 	int vblank_irq_slot;
 	struct delayed_work vblank_work;
 	struct list_head vblank_waiters;
+	atomic_t vblank_waiters_count;
 	struct nv_rs_kms_mode_timings mode;
 };
 
@@ -780,6 +783,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_splice_init(&hs->vblank_waiters, &pending);
+	atomic_set(&hs->vblank_waiters_count, 0);
 	keep_running = atomic_read(&hs->vblank_enabled) != 0;
 	if (!keep_running && list_empty(&pending)) {
 		mutex_unlock(&nv_rs_kms_lock);
@@ -815,7 +819,9 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
-	if (atomic_read(&dev->heads[head].vblank_enabled) && nv_rs_kms_wq)
+	if ((atomic_read(&dev->heads[head].vblank_enabled) ||
+	     atomic_read(&dev->heads[head].vblank_waiters_count) > 0) &&
+	    nv_rs_kms_wq)
 		mod_delayed_work(nv_rs_kms_wq, &dev->heads[head].vblank_work, 0);
 }
 
@@ -1094,6 +1100,7 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
 			     (owner_device_handle == 0 ||
 			      w->owner_device_handle == owner_device_handle))) {
 				list_move_tail(&w->link, &dropped);
+				atomic_dec(&dev->heads[i].vblank_waiters_count);
 			}
 		}
 	}
@@ -2619,18 +2626,23 @@ static struct nv_rs_kms_device *kms_open_for_rm_device(u32 rm_device_id)
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 				     u32 rm_dev_id, u32 perm_type,
-				     u32 head_mask, u32 dpy_mask);
+				     const u8 *payload);
 
 static int kms_grant_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 				 s32 fd, u32 dpy_id, u32 type)
 {
+	u8 payload[128];
+	u32 eff_dpy = dpy_id ? dpy_id : 1u;
+
 	/* Stock 580.178.04 nvidia-drm-drv.c:1375 admits MODESET (2) and SUB_OWNER (3)
 	 * on DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS (NV_DRM_PERMISSIONS_TYPE_MODESET/SUB_OWNER). */
 	if (!dev || issuer_id == 0 || fd < 0 || (type != 2U && type != 3U))
 		return -EINVAL;
+	memset(payload, 0, sizeof(payload));
+	memcpy(payload, &eff_dpy, sizeof(eff_dpy));
 	return kms_publish_perm_grant_fd(fd, issuer_id, 1u,
 					 kms_find_device_instance(dev->gpu_id),
-					 type, 0xffffffffU, dpy_id ? dpy_id : 1u);
+					 type, payload);
 }
 
 static int kms_revoke_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
@@ -2982,14 +2994,14 @@ static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp)
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 				     u32 rm_dev_id, u32 perm_type,
-				     u32 head_mask, u32 dpy_mask)
+				     const u8 *payload)
 {
 	struct file *filp;
 	struct nv_rs_modeset_file *grant_f;
 	int rc;
 
-	if (fd < 0)
-		return -EBADF;
+	if (fd < 0 || !payload)
+		return -EINVAL;
 	filp = fget(fd);
 	if (!filp)
 		return -EBADF;
@@ -3005,8 +3017,7 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 	}
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	rc = nv_rs_nvkms_perm_grant(owner_id, owner_dev_handle, rm_dev_id,
-				    (u64)(uintptr_t)grant_f, perm_type,
-				    head_mask, dpy_mask);
+				    (u64)(uintptr_t)grant_f, perm_type, payload);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH);
@@ -4065,7 +4076,6 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
 	u32 req[3] = { 0, 0, 0 }; /* deviceHandle, dispHandle, headMask */
-	u8 reply[16];
 	int rc;
 
 	if (!p->address || p->size != 36u)
@@ -4077,10 +4087,8 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_has_disp(f, req[0], req[1]))
 		return -EINVAL;
-	memset(reply, 0, sizeof(reply));
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 20u, reply, sizeof(reply)))
-		return -EFAULT;
-	return 0;
+	/* Hardware per-head base-channel idle wait is not yet wired; keep honestly unsupported. */
+	return -EOPNOTSUPP;
 }
 
 static long nv_rs_modeset_declare_dynamic_dpy_interest(struct nv_rs_modeset_file *f,
@@ -4108,22 +4116,30 @@ static long nv_rs_modeset_declare_dynamic_dpy_interest(struct nv_rs_modeset_file
 static long nv_rs_modeset_grant_permissions(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
-	u32 req[5] = { 0 }; /* fd (s32), deviceHandle, permType, headMask/dpyMask */
+	/* Exact 580 NvKmsGrantPermissionsRequest (140 B):
+	 * +0x00 s32 fd, +0x04 u32 deviceHandle, +0x08 NvKmsPermissions { u32 type, u8 payload[128] }. */
+	u8 req_buf[140];
+	s32 grant_fd = -1;
+	u32 dev_handle = 0, perm_type = 0;
 	u32 zero = 0;
 	struct file *filp;
 	struct nv_rs_modeset_file *grant_f;
 	struct nv_rs_kms_device_slot *dev;
+	bool authorized = false;
 	int rc;
 
 	if (!p->address || p->size != 144u)
 		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
+	if (copy_from_user(req_buf, (const void __user *)(uintptr_t)p->address, sizeof(req_buf)))
 		return -EFAULT;
-	rc = nv_rs_nvkms_validate_grant_permissions(p->address, p->size, req[1], (s32)req[0],
-						    req[2]);
+	memcpy(&grant_fd, req_buf + 0x00, 4);
+	memcpy(&dev_handle, req_buf + 0x04, 4);
+	memcpy(&perm_type, req_buf + 0x08, 4);
+	rc = nv_rs_nvkms_validate_grant_permissions(p->address, p->size, dev_handle,
+						    grant_fd, perm_type);
 	if (rc)
 		return rc;
-	filp = fget((s32)req[0]);
+	filp = fget(grant_fd);
 	if (!filp)
 		return -EBADF;
 	if (filp->f_op != &nv_rs_modeset_fops || !filp->private_data) {
@@ -4131,26 +4147,38 @@ static long nv_rs_modeset_grant_permissions(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 	grant_f = filp->private_data;
-	if (atomic_cmpxchg(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH, NV_RS_FD_ROLE_GRANT_PERM) !=
-	    NV_RS_FD_ROLE_FRESH) {
-		fput(filp);
-		return -EINVAL;
-	}
 
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[1]);
+	dev = nv_rs_modeset_find_device_locked(f, dev_handle);
 	if (!dev) {
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
-		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH);
 		fput(filp);
 		return -EINVAL;
 	}
-	rc = nv_rs_nvkms_perm_grant((u64)(uintptr_t)f, req[1], dev->rm_device_id,
-				    (u64)(uintptr_t)grant_f, req[2],
-				    req[3] ? req[3] : 0xffffffffU,
-				    req[4] ? req[4] : 0xffffffffU);
+	/* Enforce stock 580 issuer authority: device owner may grant FLIPPING/MODESET/SUB_OWNER;
+	 * SUB_OWNER may grant FLIPPING/MODESET; unauthorized clients receive -EPERM. */
+	if (nv_rs_modeset_is_owner_locked(f, dev))
+		authorized = true;
+	else if ((perm_type == 1u || perm_type == 2u) &&
+		 nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */))
+		authorized = true;
+	if (!authorized) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		fput(filp);
+		return -EPERM;
+	}
+	if (atomic_cmpxchg(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH, NV_RS_FD_ROLE_GRANT_PERM) !=
+	    NV_RS_FD_ROLE_FRESH) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		fput(filp);
+		return -EINVAL;
+	}
+	rc = nv_rs_nvkms_perm_grant((u64)(uintptr_t)f, dev_handle, dev->rm_device_id,
+				    (u64)(uintptr_t)grant_f, perm_type, req_buf + 0x0c);
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc) {
@@ -4172,8 +4200,8 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 	struct nv_rs_modeset_file *grant_f;
 	u32 rm_device_id = 0;
 	u32 dev_handle = 0;
-	u32 perm_type = 0, head_mask = 0, dpy_mask = 0;
-	u8 reply[136];
+	u32 perm_type = 0;
+	u8 reply[136]; /* +0 deviceHandle, +4 NvKmsPermissions { type(4), payload[128] } */
 	u32 i;
 	int rc;
 
@@ -4197,6 +4225,7 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 
+	memset(reply, 0, sizeof(reply));
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	rc = nv_rs_nvkms_perm_grant_rm_dev((u64)(uintptr_t)grant_f, &rm_device_id);
 	if (rc) {
@@ -4221,7 +4250,7 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 	if (rc == 0) {
 		rc = nv_rs_nvkms_perm_acquire((u64)(uintptr_t)f, dev_handle, rm_device_id,
 					      (u64)(uintptr_t)grant_f,
-					      &perm_type, &head_mask, &dpy_mask);
+					      &perm_type, reply + 8u);
 	}
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -4230,19 +4259,19 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 		return rc;
 	}
 
-	memset(reply, 0, sizeof(reply));
 	memcpy(reply + 0u, &dev_handle, 4);
 	memcpy(reply + 4u, &perm_type, 4);
-	memcpy(reply + 8u, &head_mask, 4);
-	memcpy(reply + 12u, &dpy_mask, 4);
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, reply, sizeof(reply))) {
-		/* Roll back acquisition and restore the exact one-shot grant so retry succeeds. */
+		/* Un-reserve the held grant slot and remove acquisition so retry succeeds. */
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		nv_rs_nvkms_perm_rollback((u64)(uintptr_t)f, dev_handle, (u64)(uintptr_t)grant_f);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		fput(filp);
 		return -EFAULT;
 	}
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	nv_rs_nvkms_perm_commit((u64)(uintptr_t)grant_f);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
 	fput(filp);
 	return 0;
 }
@@ -4250,35 +4279,40 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 static long nv_rs_modeset_revoke_permissions(struct nv_rs_modeset_file *f,
 					     const struct nv_rs_kms_ioctl_params *p)
 {
-	/* Exact 580 NvKmsRevokePermissionsRequest: +0x00 deviceHandle, +0x04 typeMask,
-	 * +0x08 NvKmsPermissions { +0x08 type, +0x0c headMask, +0x10 dpyMask ... }. */
-	u32 req[5] = { 0 };
+	/* Exact 580 NvKmsRevokePermissionsRequest (140 B):
+	 * +0x00 deviceHandle, +0x04 typeMask, +0x08 NvKmsPermissions { type(4), payload[128] }. */
+	u8 req_buf[140];
+	u32 dev_handle = 0, type_mask = 0, perm_type = 0;
 	u32 zero = 0;
 	struct nv_rs_kms_device_slot *dev;
 	int rc;
 
 	if (!p->address || p->size != 144u)
 		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
+	if (copy_from_user(req_buf, (const void __user *)(uintptr_t)p->address, sizeof(req_buf)))
 		return -EFAULT;
-	rc = nv_rs_nvkms_validate_revoke_permissions(p->address, p->size, req[0], req[1]);
+	memcpy(&dev_handle, req_buf + 0x00, 4);
+	memcpy(&type_mask, req_buf + 0x04, 4);
+	memcpy(&perm_type, req_buf + 0x08, 4);
+	rc = nv_rs_nvkms_validate_revoke_permissions(p->address, p->size, dev_handle, type_mask);
 	if (rc)
 		return rc;
 
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[0]);
+	dev = nv_rs_modeset_find_device_locked(f, dev_handle);
 	if (!dev) {
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EINVAL;
 	}
-	if (req[1] == 0) {
+	if (type_mask == 0) {
 		rc = nv_rs_nvkms_perm_revoke_expl((u64)(uintptr_t)f, dev->rm_device_id,
-						  req[2], req[3], req[4]);
+						  perm_type, req_buf + 0x0c);
 	} else {
+		/* Non-zero typeMask selects permission types only; ignore unused explicit payload. */
 		rc = nv_rs_nvkms_perm_revoke((u64)(uintptr_t)f, dev->rm_device_id,
-					     req[1], req[2]);
+					     type_mask, 0u);
 	}
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -4440,12 +4474,13 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 {
 	u32 req[4] = { 0, 0, 0, 0 }; /* deviceHandle, dispHandle, head, eventFd */
 	struct nv_rs_kms_device *kms_dev = NULL;
+	struct nv_rs_kms_device_slot *dev;
 	struct file *filp = NULL;
 	struct nv_rs_modeset_file *ev_f = NULL;
 	struct nv_rs_vblank_waiter *waiter = NULL;
 	u32 zero = 0;
 	s32 ev_fd;
-	int rc, old_role = NV_RS_FD_ROLE_FRESH;
+	int rc, role;
 
 	if (!p->address || p->size != 20u)
 		return -EINVAL;
@@ -4468,18 +4503,13 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 	ev_f = filp->private_data;
-	old_role = atomic_cmpxchg(&ev_f->fd_role,
-				  NV_RS_FD_ROLE_FRESH,
-				  NV_RS_FD_ROLE_UNICAST_EVENT);
-	if (old_role != NV_RS_FD_ROLE_FRESH &&
-	    old_role != NV_RS_FD_ROLE_UNICAST_EVENT) {
+	role = atomic_read(&ev_f->fd_role);
+	if (role != NV_RS_FD_ROLE_FRESH && role != NV_RS_FD_ROLE_UNICAST_EVENT) {
 		fput(filp);
 		return -EINVAL;
 	}
 
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev) {
-		if (old_role == NV_RS_FD_ROLE_FRESH)
-			atomic_set(&ev_f->fd_role, NV_RS_FD_ROLE_FRESH);
 		fput(filp);
 		return -EINVAL;
 	}
@@ -4487,8 +4517,6 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	waiter = kzalloc(sizeof(*waiter), GFP_KERNEL);
 	if (!waiter) {
 		kms_close_device(kms_dev);
-		if (old_role == NV_RS_FD_ROLE_FRESH)
-			atomic_set(&ev_f->fd_role, NV_RS_FD_ROLE_FRESH);
 		fput(filp);
 		return -ENOMEM;
 	}
@@ -4496,22 +4524,47 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	waiter->owner_device_handle = req[0];
 	waiter->ev_filp = filp;
 
-	/* Arm one-shot notification to fire on the next vblank (never synchronously). */
+	/* Write the zero reply before mutating ev_f->fd_role or linking the waiter so a
+	 * fault here leaves zero side effects and cannot clobber concurrent registrations. */
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &zero, sizeof(zero))) {
 		kfree(waiter);
 		kms_close_device(kms_dev);
-		if (old_role == NV_RS_FD_ROLE_FRESH)
-			atomic_set(&ev_f->fd_role, NV_RS_FD_ROLE_FRESH);
 		fput(filp);
 		return -EFAULT;
 	}
 
+	/* Follow lock order (f->lock -> nv_rs_kms_lock) and revalidate the device slot so
+	 * concurrent FREE_DEVICE either removes our linked waiter or causes us to reject. */
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, req[0]);
+	if (!dev || dev->kms_dev != kms_dev || req[1] < 1u || req[1] > dev->num_disps ||
+	    req[2] >= dev->num_heads) {
+		mutex_unlock(&f->lock);
+		kfree(waiter);
+		kms_close_device(kms_dev);
+		fput(filp);
+		return -EINVAL;
+	}
+	role = atomic_cmpxchg(&ev_f->fd_role,
+			      NV_RS_FD_ROLE_FRESH,
+			      NV_RS_FD_ROLE_UNICAST_EVENT);
+	if (role != NV_RS_FD_ROLE_FRESH && role != NV_RS_FD_ROLE_UNICAST_EVENT) {
+		mutex_unlock(&f->lock);
+		kfree(waiter);
+		kms_close_device(kms_dev);
+		fput(filp);
+		return -EINVAL;
+	}
 	mutex_lock(&nv_rs_kms_lock);
 	list_add_tail(&waiter->link, &kms_dev->heads[req[2]].vblank_waiters);
-	if (nv_rs_kms_wq)
+	atomic_inc(&kms_dev->heads[req[2]].vblank_waiters_count);
+	/* On physical displays, real HW vblank IRQs wake vblank_work via kms_vblank_irq_trampoline;
+	 * only arm the synthetic timer as a virtual-display fallback. */
+	if (!kms_dev->has_physical_connectors && nv_rs_kms_wq)
 		queue_delayed_work(nv_rs_kms_wq, &kms_dev->heads[req[2]].vblank_work,
 				   kms_vblank_delay_jiffies(&kms_dev->heads[req[2]]));
 	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&f->lock);
 	kms_close_device(kms_dev);
 	return 0;
 }
@@ -4895,7 +4948,6 @@ static long nv_rs_modeset_set_mode(struct nv_rs_modeset_file *f,
 	u8 commit_flag;
 	u32 disps_mask;
 	bool authorized = false;
-	u8 *reply;
 	int rc;
 
 	if (!p->address || p->size != 171936u)
@@ -4926,20 +4978,10 @@ static long nv_rs_modeset_set_mode(struct nv_rs_modeset_file *f,
 	if (!authorized)
 		return -EPERM;
 
-	if (commit_flag) {
-		/* Full per-head userspace NvKmsSetModeRequest timing/surface commit is
-		 * not yet decoded; do not silently commit hardcoded timings. */
-		return -EOPNOTSUPP;
-	}
-
-	reply = kvzalloc(0x3e48u, GFP_KERNEL);
-	if (!reply)
-		return -ENOMEM;
-	/* Validate-only (commit == 0): reply status at +0x26158 = 0 (SUCCESS). */
-	rc = copy_to_user((u8 __user *)(uintptr_t)p->address + 0x26158u, reply, 0x3e48u) ?
-		-EFAULT : 0;
-	kvfree(reply);
-	return rc;
+	/* Full per-disp/per-head NvKmsSetModeRequest validation and commit are not yet decoded;
+	 * do not report validation success or commit hardcoded timings until wired. */
+	(void)commit_flag;
+	return -EOPNOTSUPP;
 }
 
 static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
@@ -5504,12 +5546,15 @@ static long nv_rs_modeset_acquire_swap_group(struct nv_rs_modeset_file *f,
 		return rc;
 
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, reply, sizeof(reply))) {
-		/* Roll back acquisition and restore the exact one-shot grant so retry succeeds. */
+		/* Un-reserve the held grant slot (if group still alive) and remove acquisition. */
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		nv_rs_nvkms_sg_rollback((u64)(uintptr_t)f, reply[0], reply[1]);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EFAULT;
 	}
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	nv_rs_nvkms_sg_commit((u64)(uintptr_t)grant_f);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
 	return 0;
 }
 

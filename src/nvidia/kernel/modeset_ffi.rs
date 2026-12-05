@@ -2583,18 +2583,20 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
     rm_device_id: u32,
     grant_file_id: u64,
     perm_type: u32,
-    head_mask: u32,
-    dpy_mask: u32,
+    payload: *const u8,
 ) -> i32 {
+    if payload.is_null() {
+        return nv_rs_core::nvkms::EINVAL;
+    }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
+    let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
     match tbl.grant(
         owner_file_id,
         owner_device_handle,
         rm_device_id,
         grant_file_id,
         perm_type,
-        head_mask,
-        dpy_mask,
+        pay,
     ) {
         Ok(()) => 0,
         Err(e) => e,
@@ -2625,30 +2627,35 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
     acquirer_rm_device_id: u32,
     grant_file_id: u64,
     out_perm_type: *mut u32,
-    out_head_mask: *mut u32,
-    out_dpy_mask: *mut u32,
+    out_payload: *mut u8,
 ) -> i32 {
+    if out_payload.is_null() {
+        return nv_rs_core::nvkms::EINVAL;
+    }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
+    let out_pay =
+        unsafe { &mut *(out_payload as *mut [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
     match tbl.acquire(
         acquirer_file_id,
         acquirer_device_handle,
         acquirer_rm_device_id,
         grant_file_id,
+        out_pay,
     ) {
-        Ok((pt, hm, dm)) => {
+        Ok(pt) => {
             if !out_perm_type.is_null() {
                 unsafe { *out_perm_type = pt };
-            }
-            if !out_head_mask.is_null() {
-                unsafe { *out_head_mask = hm };
-            }
-            if !out_dpy_mask.is_null() {
-                unsafe { *out_dpy_mask = dm };
             }
             0
         }
         Err(e) => e,
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64) {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
+    tbl.commit_acquire(grant_file_id);
 }
 
 #[unsafe(no_mangle)]
@@ -2666,11 +2673,14 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_revoke_expl(
     owner_file_id: u64,
     rm_device_id: u32,
     perm_type: u32,
-    head_mask: u32,
-    dpy_mask: u32,
+    payload: *const u8,
 ) -> i32 {
+    if payload.is_null() {
+        return nv_rs_core::nvkms::EINVAL;
+    }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    match tbl.revoke_explicit(owner_file_id, rm_device_id, perm_type, head_mask, dpy_mask) {
+    let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
+    match tbl.revoke_explicit(owner_file_id, rm_device_id, perm_type, pay) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -2841,6 +2851,12 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_acquire(
         }
         Err(e) => e,
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_sg_commit(grant_file_id: u64) {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
+    reg.commit_acquire(grant_file_id);
 }
 
 #[unsafe(no_mangle)]

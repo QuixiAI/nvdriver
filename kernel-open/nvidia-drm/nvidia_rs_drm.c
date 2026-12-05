@@ -2544,24 +2544,15 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				      nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
-	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
-	unsigned long flags;
 
+	(void)state;
 	drm_crtc_vblank_off(crtc);
 	if (nv_dev->kms_dev) {
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 0;
 		nv_kms.commit_head(nv_dev->kms_dev, &commit);
-	}
-	/* Only consume the completion event here when the CRTC is actually turning off;
-	 * during active-to-active modesets, atomic_flush will arm/send it after the new mode. */
-	if (crtc_state && crtc_state->event && !crtc_state->active) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		crtc_state->event = NULL;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
 
@@ -2640,7 +2631,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->active && drm_crtc_vblank_get(crtc) == 0)
+		if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
 		else
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);

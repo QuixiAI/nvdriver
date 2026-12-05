@@ -1567,7 +1567,6 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		uint8_t own[8], evi[8], flp[3112], ev[48];
 		uint8_t *sm;
 		uint32_t disps_mask = 1u, mask = 0x3fu, nfh = 1u;
-		uint32_t sentinel = 0xdeadbeefU, sm_st = 99;
 		uint8_t flip_head_buf[64];
 		uint64_t p_fh = (uint64_t)(uintptr_t)flip_head_buf;
 
@@ -1579,20 +1578,21 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		sm = calloc(1, 171936);
 		if (!sm)
 			MS_FAIL(29);
-		memcpy(sm + 0, &dev_h, 4);
-		sm[4] = 0; /* commit = 0 (validate-only) */
+		/* Unauthorized non-owner ms_fd2 must fail SET_MODE with EPERM. */
+		memcpy(sm + 0, &dev_h2, 4);
+		sm[4] = 0;
 		memcpy(sm + 8, &disps_mask, 4);
-		memcpy(sm + 0x26158, &sentinel, 4);
-		if (nvkms_call(ms_fd, 9, sm, 171936) != 0) {
+		if (nvkms_call(ms_fd2, 9, sm, 171936) == 0 || errno != EPERM) {
 			free(sm);
 			MS_FAIL(30);
 		}
-		memcpy(&sm_st, sm + 0x26158, 4);
-		if (sm_st != 0) {
+		/* Authorized owner gets honest EOPNOTSUPP until full per-head decode is wired. */
+		memcpy(sm + 0, &dev_h, 4);
+		sm[4] = 0;
+		if (nvkms_call(ms_fd, 9, sm, 171936) == 0 || errno != EOPNOTSUPP) {
 			free(sm);
 			MS_FAIL(31);
 		}
-		/* commit = 1 must honestly return EOPNOTSUPP rather than silently committing 1080p. */
 		sm[4] = 1;
 		if (nvkms_call(ms_fd, 9, sm, 171936) == 0 || errno != EOPNOTSUPP) {
 			free(sm);
@@ -1669,7 +1669,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(idle + 0, &dev_h, 4);
 		memcpy(idle + 4, &disp_h, 4);
 		memcpy(idle + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0)
+		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(41);
 
 		memset(ddpy, 0, sizeof(ddpy));
@@ -1785,13 +1785,20 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		uint32_t ptype = 2u, tmask = 0x0eu, acq_dev = 0, acq_pt = 0;
 		uint32_t hmask = 1u, nclips = 2u;
 
+		/* Unauthorized non-owner ms_fd2 must be rejected with EPERM on GRANT_PERMISSIONS. */
 		perm_grant_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
 		if (perm_grant_fd < 0)
 			MS_FAIL(57);
 		memset(gp, 0, sizeof(gp));
 		memcpy(gp + 0, &perm_grant_fd, 4);
-		memcpy(gp + 4, &dev_h, 4);
+		memcpy(gp + 4, &dev_h2, 4);
 		memcpy(gp + 8, &ptype, 4);
+		gp[12] = 0x03u;
+		if (nvkms_call(ms_fd2, 40, gp, sizeof(gp)) == 0 || errno != EPERM)
+			MS_FAIL(58);
+
+		/* Owner ms_fd grants MODESET with exact payload byte 0 = 0x03, upper bytes 0. */
+		memcpy(gp + 4, &dev_h, 4);
 		if (nvkms_call(ms_fd, 40, gp, sizeof(gp)) != 0)
 			MS_FAIL(58);
 
@@ -1801,12 +1808,14 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			MS_FAIL(59);
 		memcpy(&acq_dev, ap + 4, 4);
 		memcpy(&acq_pt, ap + 8, 4);
-		if (acq_dev != dev_h2 || acq_pt != 2u)
+		if (acq_dev != dev_h2 || acq_pt != 2u || ap[12] != 0x03u || ap[16] != 0x00u)
 			MS_FAIL(60);
 
+		/* Type-mask revoke ignores explicit payload bytes. */
 		memset(rp, 0, sizeof(rp));
 		memcpy(rp + 0, &dev_h, 4);
 		memcpy(rp + 4, &tmask, 4);
+		rp[8] = 0x99u;
 		if (nvkms_call(ms_fd, 42, rp, sizeof(rp)) != 0)
 			MS_FAIL(61);
 

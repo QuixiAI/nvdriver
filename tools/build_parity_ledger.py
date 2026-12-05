@@ -599,6 +599,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     # Commands without hardware/full-decode backends remain honestly PARTIAL:
     # - 9, 10, 15: userspace NVKMS full SetMode/SetCursorImage/Flip surface commit
     # - 12, 13: hardware LUT programming / LUT notifier
+    # - 14: hardware base-channel idle wait
     # - 28..31: Quadro Sync framelock (numFrameLocks == 0)
     # - 35, 36: 3DVision dongle/Aegis
     # - 48, 49, 50: multi-member SwapGroup join/leave/clip
@@ -615,7 +616,6 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
         8: ("nv_rs_nvkms_mode_validate(", "test_validate_mode"),
         11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
-        14: ("nv_rs_nvkms_validate_idle_base_channel(", "test_idle_base_channel"),
         16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
