@@ -12,6 +12,10 @@ pub struct AllocRecord {
     pub token: u64,
     pub ptr: usize,
     pub count: u64,
+    /// What the record took from the budget, at most `count`. A record riding on a shared-file extent's charge
+    /// carries the pages of the page array it allocates (`nv_rs_rmapi_page_array_pages`), and the first record of an
+    /// extent carries 0, the extent holding that charge; `count` keeps the real size the pages are unpinned with.
+    pub charge: u64,
     pub users: u32,
     pub user_pinned: bool,
     pub freed: bool,
@@ -35,6 +39,14 @@ pub struct AllocLedger {
     next_token: u64,
     total_pages: u64,
     user_pinned_pages: u64,
+    /// Pages admitted whose record does not exist yet, and the user-pinned part of them (see
+    /// [`AllocLedger::reserve`]).
+    reserved_pages: u64,
+    reserved_user_pinned_pages: u64,
+    /// Pool pages in-flight driver reservations still expect to take out of the pool. A claim is consumed as those
+    /// pages leave the pool ([`AllocLedger::pool_popped`]) and released with its reservation, so a page the pool no
+    /// longer holds is never counted as headroom as well.
+    pool_claim: u64,
 }
 
 impl AllocLedger {
@@ -43,6 +55,9 @@ impl AllocLedger {
             next_token: 0,
             total_pages: 0,
             user_pinned_pages: 0,
+            reserved_pages: 0,
+            reserved_user_pinned_pages: 0,
+            pool_claim: 0,
         }
     }
 
@@ -56,10 +71,40 @@ impl AllocLedger {
         self.user_pinned_pages
     }
 
-    /// Checks whether a new allocation of `count` pages fits within the combined
-    /// ceiling (`total_max`) and, for driver-allocated pages, the driver RAM budget
-    /// (`mem_max`), accounting for pages retained in the sysmem page pool (`pool_pages`).
-    pub const fn can_admit(
+    /// What the charges and reservations amount to: everything admitted, paid for or not.
+    #[inline]
+    const fn footprint(&self) -> u64 {
+        self.total_pages.saturating_add(self.reserved_pages)
+    }
+
+    /// The driver side of the budget as it stands: every charged or reserved page that is not a pinned user page,
+    /// plus the pool pages nothing has claimed. A claimed page is already inside `reserved_pages`, so counting the
+    /// whole pool here would charge it twice.
+    #[inline]
+    const fn driver_pages(&self, pool_pages: u64) -> u64 {
+        self.footprint()
+            .saturating_add(self.unclaimed_pool(pool_pages))
+            .saturating_sub(
+                self.user_pinned_pages
+                    .saturating_add(self.reserved_user_pinned_pages),
+            )
+    }
+
+    /// The pool pages nothing has claimed: what is left of `pool_pages` once the in-flight driver reservations that
+    /// will take theirs from it have had their share.
+    #[inline]
+    const fn unclaimed_pool(&self, pool_pages: u64) -> u64 {
+        let claimed = if self.pool_claim > pool_pages {
+            pool_pages
+        } else {
+            self.pool_claim
+        };
+        pool_pages.saturating_sub(claimed)
+    }
+
+    /// Admits `count` pages that cannot come from the page pool - pinned user pages, a page array, a DMA map - and
+    /// still counts the pool beside them, because its pages are real and this request will not take any of them.
+    pub const fn admits_fresh(
         &self,
         count: u64,
         user_pinned: bool,
@@ -70,30 +115,133 @@ impl AllocLedger {
         if count == 0 || count > total_max {
             return false;
         }
+        if !user_pinned && count > mem_max.saturating_sub(self.driver_pages(pool_pages)) {
+            return false;
+        }
+        self.footprint()
+            .saturating_add(self.unclaimed_pool(pool_pages))
+            .saturating_add(count)
+            <= total_max
+    }
+
+    /// Checks whether `count` pages fit within the combined ceiling (`total_max`) and, for driver pages, `mem_max`.
+    ///
+    /// `pool_reuse` says the pages may be taken out of the page pool (a driver allocation that allocates page by
+    /// page): it is then counted against the pool pages nothing has claimed, because the pages it takes from there
+    /// are already headroom and only what it needs beyond them is new. Anything else cannot use the pool and is
+    /// admitted with the pool counted beside it ([`AllocLedger::admits_fresh`]).
+    pub const fn can_admit(
+        &self,
+        count: u64,
+        user_pinned: bool,
+        pool_reuse: bool,
+        pool_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> bool {
+        if count == 0 || count > total_max {
+            return false;
+        }
+        if user_pinned || !pool_reuse {
+            return self.admits_fresh(count, user_pinned, pool_pages, total_max, mem_max);
+        }
+        let unclaimed = self.unclaimed_pool(pool_pages);
+        // What it cannot take from the pool it allocates fresh, and only that grows the driver side.
+        let fresh = count.saturating_sub(unclaimed);
+        if fresh > mem_max.saturating_sub(self.driver_pages(pool_pages)) {
+            return false;
+        }
+        let effective = if unclaimed > count { unclaimed } else { count };
+        self.footprint().saturating_add(effective) <= total_max
+    }
+
+    /// Admits `count` pages if the budget can take them and keeps them reserved until the record that pays for them is
+    /// inserted ([`AllocLedger::insert`]) or the attempt fails ([`AllocLedger::unreserve`]).
+    ///
+    /// What the charge pays for - pinned user pages, an allocation's page array - is produced with the callers' lock
+    /// released and can take seconds for a large range. A check that only reads the budget would let every caller in
+    /// flight spend the same headroom, and their records would charge it one after another: the ceiling would be
+    /// passed by the sum of the charges. Called in place of a bare `can_admit` by everything that inserts later.
+    pub fn reserve(
+        &mut self,
+        count: u64,
+        user_pinned: bool,
+        pool_reuse: bool,
+        pool_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> bool {
+        if !self.can_admit(
+            count,
+            user_pinned,
+            pool_reuse,
+            pool_pages,
+            total_max,
+            mem_max,
+        ) {
+            return false;
+        }
+        self.reserved_pages = self.reserved_pages.saturating_add(count);
         if user_pinned {
-            self.total_pages.saturating_add(pool_pages) <= total_max - count
+            self.reserved_user_pinned_pages = self.reserved_user_pinned_pages.saturating_add(count);
+        } else if pool_reuse {
+            // It will take these out of the pool first, but only what nobody else has claimed: two reservations must
+            // not count on the same pages. The claim is given up page by page as they leave the pool
+            // ([`AllocLedger::pool_popped`]) and whatever is left with the reservation.
+            let unclaimed = self.unclaimed_pool(pool_pages);
+            let claim = if count > unclaimed { unclaimed } else { count };
+            self.pool_claim = self.pool_claim.saturating_add(claim);
+        }
+        true
+    }
+
+    /// Pages left the pool: no reservation can count on taking them from there any more.
+    pub fn pool_popped(&mut self, pages: u64) {
+        self.pool_claim = self.pool_claim.saturating_sub(pages);
+    }
+
+    /// Returns a reservation whose attempt did not produce a record.
+    pub fn unreserve(&mut self, count: u64, user_pinned: bool) {
+        self.release_reservation(count, user_pinned);
+    }
+
+    /// Pages admitted and reserved whose record does not exist yet; 0 while the driver is idle, which node exit
+    /// reports (`nv_rs_alloc_reg_reserved_pages`).
+    pub const fn reserved_pages(&self) -> u64 {
+        self.reserved_pages
+    }
+
+    /// Pool pages in-flight driver reservations still expect to take from the pool.
+    pub const fn pool_claim(&self) -> u64 {
+        self.pool_claim
+    }
+
+    /// Drops `count` of the reservation, on insertion (the record takes the charge over) or on failure (nothing
+    /// did).
+    fn release_reservation(&mut self, count: u64, user_pinned: bool) {
+        self.reserved_pages = self.reserved_pages.saturating_sub(count);
+        if user_pinned {
+            self.reserved_user_pinned_pages = self.reserved_user_pinned_pages.saturating_sub(count);
         } else {
-            let driver_pages = self.total_pages.saturating_sub(self.user_pinned_pages);
-            if count > mem_max.saturating_sub(driver_pages) {
-                return false;
-            }
-            let effective_pool = if pool_pages > count {
-                pool_pages
-            } else {
-                count
-            };
-            self.total_pages.saturating_add(effective_pool) <= total_max
+            // The record takes the charge over, or nothing does; either way the claim on the pool ends here. Pages it
+            // had already taken from the pool were given up as they left (`pool_popped`).
+            self.pool_claim = self.pool_claim.saturating_sub(count);
         }
     }
 
     /// Inserts a newly allocated record into the first free slot in `slots`.
     /// Returns `None` if `slots` has no free slot (caller should grow storage and retry)
     /// or `ptr == 0` or `count == 0`.
+    /// `charge` is what the record takes from the budget; it is at most `count`, and it is what the caller reserved
+    /// ([`AllocLedger::reserve`]) before producing the pages, whose reservation this record takes over. A range of
+    /// one MAP_SHARED file pinned by several processes maps the same physical pages, so every registration after the
+    /// first is charged only the page array it allocates, not its pages (see `nv_rs_rmapi_shared_range`).
     pub fn insert(
         &mut self,
         slots: &mut [Option<AllocRecord>],
         ptr: usize,
         count: u64,
+        charge: u64,
         user_pinned: bool,
     ) -> Option<u64> {
         if ptr == 0 || count == 0 {
@@ -121,15 +269,64 @@ impl AllocLedger {
             token,
             ptr,
             count,
+            charge: 0,
             users: 1,
             user_pinned,
             freed: false,
         });
-        self.total_pages = self.total_pages.saturating_add(count);
+        let charge = if charge > count { count } else { charge };
+        // The record pays what its admission reserved: the reservation becomes this record's charge instead of
+        // staying beside it, so the budget moves by `charge` once and no longer holds the reservation.
+        self.release_reservation(charge, user_pinned);
+        self.total_pages = self.total_pages.saturating_add(charge);
         if user_pinned {
-            self.user_pinned_pages = self.user_pinned_pages.saturating_add(count);
+            self.user_pinned_pages = self.user_pinned_pages.saturating_add(charge);
+        }
+        if let Some(rec) = slots[free_idx].as_mut() {
+            rec.charge = charge;
         }
         Some(token)
+    }
+
+    /// Charges `pages` on behalf of something that is not an allocation record - a shared-file extent, a record's
+    /// per-device DMA map - and keeps them charged until it goes ([`AllocLedger::uncharge_detached`]): there is no
+    /// record whose `charge` they could ride on. Admission is the caller's decision (`can_admit`, with no pool: the
+    /// pages are new). `user_pinned` books them on the side of the budget the record they belong to is on.
+    pub fn charge_detached(&mut self, pages: u64, user_pinned: bool) {
+        self.total_pages = self.total_pages.saturating_add(pages);
+        if user_pinned {
+            self.user_pinned_pages = self.user_pinned_pages.saturating_add(pages);
+        }
+    }
+
+    /// Returns a detached charge when what it paid for goes.
+    pub fn uncharge_detached(&mut self, pages: u64, user_pinned: bool) {
+        self.total_pages = self.total_pages.saturating_sub(pages);
+        if user_pinned {
+            self.user_pinned_pages = self.user_pinned_pages.saturating_sub(pages);
+        }
+    }
+
+    /// Charges `pages` on behalf of a shared-file extent, which owns the charge until its last record is released
+    /// ([`AllocLedger::uncharge_shared`]). The pages are pinned user pages, which never come from the pool, so this is
+    /// a fresh charge and `false` when the ceiling has no room for it.
+    pub fn charge_shared(
+        &mut self,
+        pages: u64,
+        pool_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> bool {
+        if !self.admits_fresh(pages, true, pool_pages, total_max, mem_max) {
+            return false;
+        }
+        self.charge_detached(pages, true);
+        true
+    }
+
+    /// Returns a shared-file extent's charge when its last record is released.
+    pub fn uncharge_shared(&mut self, pages: u64) {
+        self.uncharge_detached(pages, true);
     }
 
     /// Looks up a live (`!freed`) allocation by `token`, returning its C pointer.
@@ -207,10 +404,10 @@ impl AllocLedger {
             rec.freed = true;
             let ptr = rec.ptr;
             if rec.users <= 1 {
-                let count = rec.count;
+                let charge = rec.charge;
                 let user_pinned = rec.user_pinned;
                 *slot = None;
-                self.account_remove(count, user_pinned);
+                self.account_remove(charge, user_pinned);
                 return ReleaseResult { ptr, destroy: true };
             }
             rec.users -= 1;
@@ -239,10 +436,10 @@ impl AllocLedger {
                 continue;
             }
             if rec.users <= 1 {
-                let count = rec.count;
+                let charge = rec.charge;
                 let user_pinned = rec.user_pinned;
                 *slot = None;
-                self.account_remove(count, user_pinned);
+                self.account_remove(charge, user_pinned);
                 return true;
             }
             rec.users -= 1;
@@ -255,7 +452,7 @@ impl AllocLedger {
     pub fn pop_any(&mut self, slots: &mut [Option<AllocRecord>]) -> usize {
         for slot in slots.iter_mut() {
             if let Some(rec) = slot.take() {
-                self.account_remove(rec.count, rec.user_pinned);
+                self.account_remove(rec.charge, rec.user_pinned);
                 return rec.ptr;
             }
         }
@@ -357,13 +554,236 @@ mod tests {
     use super::*;
 
     #[test]
+    fn insert_charges_only_what_the_caller_asks_for() {
+        // A range of one MAP_SHARED file pinned by a second process maps pages the first
+        // registration already charged: the record keeps the full size, the budget moves by 0.
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        let first = ledger.insert(&mut slots, 0x1000, 16, 16, true).unwrap();
+        assert_eq!(ledger.total_pages(), 16);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        let second = ledger.insert(&mut slots, 0x2000, 16, 0, true).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(ledger.total_pages(), 16);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        // A charge larger than the record is clamped to the record.
+        ledger.insert(&mut slots, 0x3000, 4, 400, false).unwrap();
+        assert_eq!(ledger.total_pages(), 20);
+        // Removal returns exactly what the record took: a record riding on a shared extent's charge returns nothing.
+        let zero = ledger.insert(&mut slots, 0x4000, 16, 0, true).unwrap();
+        assert_eq!(ledger.total_pages(), 20);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        assert!(ledger.mark_freed_and_put(&mut slots, zero).destroy);
+        assert_eq!(ledger.total_pages(), 20);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+    }
+
+    /// CodeRabbit on #566: a registration riding on a live extent allocates its own page array (one pointer per page,
+    /// so `count / 512` pages with 4 KiB pages), which the pin budget has to bound. The record carries that charge and
+    /// returns exactly it when it is destroyed, while the extent keeps the charge of the pages themselves.
+    #[test]
+    fn riding_record_returns_the_page_array_it_was_charged() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        // one charged extent of 16 pages, then two registrations of the same range riding on it
+        assert!(ledger.can_admit(16, true, false, 0, 100, 50));
+        ledger.charge_shared(16, 0, 100, 50);
+        // 16 pages of range = 128 B of page array = one page of budget (nv_rs_rmapi_page_array_pages)
+        let first = ledger.insert(&mut slots, 0x1000, 16, 0, true).unwrap();
+        let second = ledger.insert(&mut slots, 0x2000, 16, 1, true).unwrap();
+        let third = ledger.insert(&mut slots, 0x3000, 16, 1, true).unwrap();
+        assert_eq!(ledger.total_pages(), 18);
+        assert_eq!(ledger.user_pinned_pages(), 18);
+        // page arrays of riding records are bounded by the same ceiling as the pages
+        assert!(!ledger.can_admit(100, true, false, 0, 100, 50));
+        // each record returns what it took; the extent's charge outlives all of them
+        assert!(ledger.mark_freed_and_put(&mut slots, second).destroy);
+        assert_eq!(ledger.total_pages(), 17);
+        assert!(ledger.mark_freed_and_put(&mut slots, third).destroy);
+        assert_eq!(ledger.total_pages(), 16);
+        assert!(ledger.mark_freed_and_put(&mut slots, first).destroy);
+        assert_eq!(ledger.total_pages(), 16);
+        ledger.uncharge_shared(16);
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    /// CodeRabbit on #566: a driver allocation reserves its pages before it takes them out of the page pool, so the
+    /// same pages must not also count as unclaimed pool headroom - that charges them twice and refuses work the
+    /// budget has room for.
+    /// CodeRabbit on #566: a claim on the pool must be given up as the pages leave it. Otherwise the pages a
+    /// reservation has already taken out of the pool are neither pooled nor claimed, and can be handed out twice.
+    /// CodeRabbit on #566: a pool-reusing request takes its pages out of the pool, so `mem_max` must only see what it
+    /// cannot take from there - otherwise a pool that has grown past `mem_max` refuses allocations that fit.
+    #[test]
+    fn mem_max_counts_only_what_a_reusing_request_cannot_take() {
+        let mut ledger = AllocLedger::new();
+        // no driver pages charged, 60,000 pooled, mem_max 65,536: a 10,000-page reusing request comes from the pool
+        assert!(ledger.can_admit(10_000, false, true, 60_000, 1_000_000, 65_536));
+        assert!(ledger.reserve(10_000, false, true, 60_000, 1_000_000, 65_536));
+        // a contiguous one allocates every page, so it would take the driver side to 70,000 and must be refused
+        assert!(!ledger.can_admit(10_000, false, false, 60_000, 1_000_000, 65_536));
+        // the claimed 10,000 pages are not counted twice: the driver side is 10,000 reserved + 50,000 unclaimed, so
+        // 5,536 more fresh pages fit against mem_max and 5,537 do not
+        assert_eq!(ledger.pool_claim(), 10_000);
+        assert!(ledger.can_admit(5_000, false, false, 60_000, 1_000_000, 65_536));
+        assert!(!ledger.can_admit(6_000, false, false, 60_000, 1_000_000, 65_536));
+    }
+
+    /// CodeRabbit on #566: two in-flight reservations must not claim the same pool pages - the second claims only what
+    /// the first left unclaimed.
+    #[test]
+    fn a_second_reservation_claims_only_unclaimed_pool_pages() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        // 10 pages charged, 10 pooled, ceiling 40
+        ledger.insert(&mut slots, 0x1000, 10, 10, false).unwrap();
+        assert!(ledger.reserve(10, false, true, 10, 40, 100));
+        assert_eq!(ledger.pool_claim(), 10);
+        // the second reservation is admitted - it will allocate fresh pages - but claims nothing
+        assert!(ledger.reserve(10, false, true, 10, 40, 100));
+        assert_eq!(ledger.pool_claim(), 10);
+        // the pool empties, the first reservation takes over its pages, the second finds nothing to claim
+        ledger.pool_popped(10);
+        assert_eq!(ledger.pool_claim(), 0);
+        // 10 charged + both reservations = 30 pages, so 10 more fit and 11 do not
+        assert!(ledger.can_admit(10, true, false, 0, 40, 100));
+        assert!(!ledger.can_admit(11, true, false, 0, 40, 100));
+        // and the stale claim did not hand the empty pool out twice
+        assert_eq!(ledger.pool_claim(), 0);
+    }
+
+    #[test]
+    fn a_pool_claim_is_consumed_as_the_pages_leave_the_pool() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        // 160 charged, 32 pooled, ceiling 224: 16 reserved (claiming 16 of the pool), then the allocation pops them
+        ledger.insert(&mut slots, 0x1000, 160, 160, true).unwrap();
+        assert!(ledger.reserve(16, false, true, 32, 224, 1000));
+        ledger.pool_popped(16);
+        // pool 16, reservation 16, nothing claimed: 160 + 16 + 16 = 192, so 32 pages fit and 33 do not
+        assert!(ledger.can_admit(32, true, false, 16, 224, 1000));
+        assert!(!ledger.can_admit(33, true, false, 16, 224, 1000));
+        // CodeRabbit's example: a 48-page registration must be refused, the combined count would be 240
+        assert!(!ledger.can_admit(48, true, false, 16, 224, 1000));
+    }
+
+    /// CodeRabbit on #566: a contiguous allocation uses the page allocator and never the pool, so it claims nothing
+    /// and is admitted with its full cost.
+    #[test]
+    fn a_contiguous_allocation_claims_no_pool_pages() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        // 70 charged, 20 pooled, ceiling 100: 20 pages fit a pool-reusing allocation, 10 a contiguous one
+        ledger.insert(&mut slots, 0x1000, 70, 70, false).unwrap();
+        assert!(ledger.can_admit(20, false, true, 20, 100, 1000));
+        assert!(!ledger.can_admit(11, false, false, 20, 100, 1000));
+        assert!(ledger.can_admit(10, false, false, 20, 100, 1000));
+        // and it reserves no claim: a second check sees the same pool
+        assert!(ledger.reserve(10, false, false, 20, 100, 1000));
+        assert_eq!(ledger.pool_claim(), 0);
+    }
+
+    /// CodeRabbit on #566: a DMA map's arrays are fresh memory - they never come from the pool - so the pool is
+    /// counted beside them and the combined usage cannot pass the ceiling.
+    #[test]
+    fn fresh_metadata_counts_the_pool() {
+        let ledger = {
+            let mut l = AllocLedger::new();
+            let mut slots = [None; 2];
+            l.insert(&mut slots, 0x1000, 90, 90, true).unwrap();
+            l
+        };
+        // 90 charged, 10 pooled, ceiling 100: one page of metadata would make 101
+        assert!(!ledger.can_admit(1, true, false, 10, 100, 50));
+        assert!(!ledger.admits_fresh(1, true, 10, 100, 50));
+        // with 9 pooled it still fits
+        assert!(ledger.can_admit(1, true, false, 9, 100, 50));
+    }
+
+    #[test]
+    fn a_driver_reservation_claims_the_pool_pages_it_will_take() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        // 160 pages charged, 32 pooled, ceiling 224
+        ledger.insert(&mut slots, 0x1000, 160, 160, true).unwrap();
+        assert!(ledger.reserve(16, false, true, 32, 224, 1000));
+        // the 16 reserved pages are counted once: 32 more pages still fit, as they would after the allocation
+        assert!(ledger.can_admit(32, true, false, 32, 224, 1000));
+        assert!(!ledger.can_admit(33, true, false, 32, 224, 1000));
+        // once the reservation is gone the whole pool is headroom again
+        ledger.unreserve(16, false);
+        assert!(ledger.can_admit(32, true, false, 32, 224, 1000));
+        assert!(!ledger.can_admit(33, true, false, 32, 224, 1000));
+        // a reservation bigger than the pool claims the pool and no more
+        assert!(ledger.reserve(64, false, true, 32, 224, 1000));
+        assert_eq!(ledger.reserved_pages(), 64);
+    }
+
+    /// CodeRabbit on #566: admission and insertion are not one lock hold - the pages are pinned in between - so a
+    /// charge that is only checked is spent twice by two callers in flight. A reservation holds it from the admission
+    /// until the record takes it over, and is returned when the attempt fails.
+    #[test]
+    fn a_reservation_holds_the_budget_until_the_record_takes_it_over() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        // 60 of 100 pages admitted and reserved: a second caller can no longer have 60
+        assert!(ledger.reserve(60, true, false, 0, 100, 50));
+        assert!(!ledger.can_admit(60, true, false, 0, 100, 50));
+        assert!(ledger.can_admit(40, true, false, 0, 100, 50));
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.reserved_pages(), 60);
+        // the record takes the reservation over: charged once, not twice, and nothing stays reserved
+        ledger.insert(&mut slots, 0x1000, 60, 60, true).unwrap();
+        assert_eq!(ledger.total_pages(), 60);
+        assert_eq!(ledger.user_pinned_pages(), 60);
+        assert_eq!(ledger.reserved_pages(), 0);
+        assert!(!ledger.can_admit(41, true, false, 0, 100, 50));
+        // an attempt that fails returns its reservation
+        assert!(ledger.reserve(40, true, false, 0, 100, 50));
+        assert!(!ledger.can_admit(1, true, false, 0, 100, 50));
+        ledger.unreserve(40, true);
+        assert_eq!(ledger.reserved_pages(), 0);
+        assert!(ledger.can_admit(40, true, false, 0, 100, 50));
+        // the driver-side budget counts reservations too
+        let mut driver = AllocLedger::new();
+        assert!(driver.reserve(30, false, true, 0, 100, 50));
+        assert!(!driver.can_admit(21, false, true, 0, 100, 50));
+        driver.unreserve(30, false);
+        assert!(driver.can_admit(21, false, true, 0, 100, 50));
+    }
+
+    #[test]
+    fn shared_extent_charge_outlives_its_records() {
+        // The extent owns the charge and the records covering it carry none, so releasing them out of order never
+        // credits budget for pages that are still pinned elsewhere.
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        assert!(ledger.can_admit(16, true, false, 0, 100, 50));
+        ledger.charge_shared(16, 0, 100, 50);
+        assert_eq!(ledger.total_pages(), 16);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        let a = ledger.insert(&mut slots, 0x1000, 16, 0, true).unwrap();
+        let b = ledger.insert(&mut slots, 0x2000, 16, 0, true).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(ledger.total_pages(), 16);
+        assert!(ledger.mark_freed_and_put(&mut slots, a).destroy);
+        assert_eq!(ledger.total_pages(), 16);
+        assert!(ledger.put_ptr(&mut slots, 0x2000));
+        assert_eq!(ledger.total_pages(), 16);
+        ledger.uncharge_shared(16);
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
     fn lifecycle_double_free_and_file_ref_retention() {
         let mut ledger = AllocLedger::new();
         let mut slots = [None; 8];
 
         // 1. Insert user-pinned allocation (class 0x71): token=1, users=1.
-        assert!(ledger.can_admit(16, true, 0, 100, 50));
-        let tok = ledger.insert(&mut slots, 0x1000, 16, true).unwrap();
+        assert!(ledger.can_admit(16, true, false, 0, 100, 50));
+        let tok = ledger.insert(&mut slots, 0x1000, 16, 16, true).unwrap();
         assert_eq!(tok, 1);
         assert_eq!(ledger.total_pages(), 16);
         assert_eq!(ledger.user_pinned_pages(), 16);
@@ -410,10 +830,10 @@ mod tests {
         let (source, pinned) = (0x1000, 0x2000);
 
         // class 0x3e allocation (RM object), mapped through a file context
-        let source_token = ledger.insert(&mut slots, source, 16, false).unwrap();
+        let source_token = ledger.insert(&mut slots, source, 16, 16, false).unwrap();
         assert_eq!(ledger.retain_live(&mut slots, source_token), source);
         // class 0x71 record pinned through that mapping: it holds the allocation
-        let pinned_token = ledger.insert(&mut slots, pinned, 16, true).unwrap();
+        let pinned_token = ledger.insert(&mut slots, pinned, 16, 16, true).unwrap();
         assert!(ledger.retain_ptr(&mut slots, source));
 
         // RM object freed, then the mapping's file released: the allocation stays
@@ -442,7 +862,7 @@ mod tests {
         let mut slots = [None; 2];
         assert!(!ledger.retain_ptr(&mut slots, 0));
         assert!(!ledger.retain_ptr(&mut slots, 0x1000));
-        ledger.insert(&mut slots, 0x1000, 1, false).unwrap();
+        ledger.insert(&mut slots, 0x1000, 1, 1, false).unwrap();
         if let Some(rec) = slots.iter_mut().flatten().next() {
             rec.users = u32::MAX;
         }
@@ -459,16 +879,16 @@ mod tests {
         let mut slots = [None; 4];
 
         // Driver allocation respects both mem_max and total_max.
-        assert!(ledger.can_admit(40, false, 10, 100, 50));
-        assert!(!ledger.can_admit(51, false, 0, 100, 50));
-        let t1 = ledger.insert(&mut slots, 0x2000, 40, false).unwrap();
+        assert!(ledger.can_admit(40, false, true, 10, 100, 50));
+        assert!(!ledger.can_admit(51, false, true, 0, 100, 50));
+        let t1 = ledger.insert(&mut slots, 0x2000, 40, 40, false).unwrap();
         assert_eq!(ledger.total_pages(), 40);
         assert_eq!(ledger.user_pinned_pages(), 0);
 
         // User-pinned allocation bypasses mem_max (50) while staying under total_max (100).
-        assert!(ledger.can_admit(55, true, 5, 100, 50));
-        assert!(!ledger.can_admit(56, true, 5, 100, 50));
-        let t2 = ledger.insert(&mut slots, 0x3000, 55, true).unwrap();
+        assert!(ledger.can_admit(55, true, false, 5, 100, 50));
+        assert!(!ledger.can_admit(56, true, false, 5, 100, 50));
+        let t2 = ledger.insert(&mut slots, 0x3000, 55, 55, true).unwrap();
         assert_ne!(t1, t2);
         assert_eq!(ledger.total_pages(), 95);
         assert_eq!(ledger.user_pinned_pages(), 55);
@@ -876,10 +1296,10 @@ mod tests {
         // AllocLedger skips live tokens on u64 wrap and never returns 0.
         let mut alloc = AllocLedger::new();
         let mut slots = [None; 4];
-        let t1 = alloc.insert(&mut slots, 0x1000, 1, false).unwrap();
+        let t1 = alloc.insert(&mut slots, 0x1000, 1, 1, false).unwrap();
         assert_eq!(t1, 1);
         alloc.next_token = u64::MAX;
-        let t2 = alloc.insert(&mut slots, 0x2000, 1, false).unwrap();
+        let t2 = alloc.insert(&mut slots, 0x2000, 1, 1, false).unwrap();
         assert_eq!(t2, 2);
     }
 }

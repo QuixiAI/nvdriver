@@ -524,18 +524,98 @@ static mut ALLOC_SLOTS: KernelVec<Option<AllocRecord>> = KernelVec::new();
 pub unsafe extern "C" fn nv_rs_alloc_reg_can_admit(
     count: u64,
     user_pinned: bool,
+    pool_reuse: bool,
     pool_pages: u64,
     total_max: u64,
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    ledger.can_admit(count, user_pinned, pool_pages, total_max, mem_max)
+    ledger.can_admit(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+}
+
+/// Admits `count` pages and keeps them reserved until `nv_rs_alloc_reg_insert` takes the reservation over or
+/// `nv_rs_alloc_reg_unreserve` returns it; `nv_rs_alloc_reg_can_admit` only reads the budget.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserve(
+    count: u64,
+    user_pinned: bool,
+    pool_reuse: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.reserve(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+}
+
+/// Pages left the page pool (`nv_rs_sysmem_pool_pop_page`, `nv_rs_rmapi_trim_page_pools`): the claim a driver
+/// reservation had on them ends.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_pool_popped(pages: u64) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.pool_popped(pages);
+}
+
+/// Returns an admission whose pages were never registered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_unreserve(count: u64, user_pinned: bool) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.unreserve(count, user_pinned);
+}
+
+/// Pages admitted and reserved whose record does not exist yet (0 while the driver is idle).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserved_pages() -> u64 {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.reserved_pages()
+}
+
+/// Admits and charges `pages` that no record carries: a shared-file extent's pages, a record's per-device DMA map.
+/// `nv_rs_alloc_reg_uncharge_extra` returns them when what they paid for goes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_charge_extra(
+    pages: u64,
+    user_pinned: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    if !ledger.admits_fresh(pages, user_pinned, pool_pages, total_max, mem_max) {
+        return false;
+    }
+    ledger.charge_detached(pages, user_pinned);
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_uncharge_extra(pages: u64, user_pinned: bool) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.uncharge_detached(pages, user_pinned);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_charge_shared(
+    pages: u64,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.charge_shared(pages, pool_pages, total_max, mem_max)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_uncharge_shared(pages: u64) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.uncharge_shared(pages);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     alloc_ptr: *mut c_void,
     count: u64,
+    charge: u64,
     user_pinned: bool,
     out_token: *mut u64,
 ) -> bool {
@@ -544,14 +624,26 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
-    if let Some(tok) = ledger.insert(slots.as_mut_slice(), alloc_ptr as usize, count, user_pinned) {
+    if let Some(tok) = ledger.insert(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        count,
+        charge,
+        user_pinned,
+    ) {
         unsafe { *out_token = tok };
         return true;
     }
     if slots.push(None).is_none() {
         return false;
     }
-    if let Some(tok) = ledger.insert(slots.as_mut_slice(), alloc_ptr as usize, count, user_pinned) {
+    if let Some(tok) = ledger.insert(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        count,
+        charge,
+        user_pinned,
+    ) {
         unsafe { *out_token = tok };
         return true;
     }
