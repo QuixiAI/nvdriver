@@ -4619,6 +4619,8 @@ pub struct SemSurfWaiter {
     pub callback_arg: u64,
     pub os_record: u64,
     pub notified: bool,
+    /// Set by [`GpuClasses::add_semsurf_waiter`]: higher in a waiter that was registered later.
+    pub order: u64,
 }
 
 /// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
@@ -4653,6 +4655,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     rusd_poll_pending_gpus: Slab<u32, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    next_waiter_order: u64,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -4692,6 +4695,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             rusd_poll_pending_gpus: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            next_waiter_order: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -4752,10 +4756,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    pub fn add_semsurf_waiter(&mut self, waiter: SemSurfWaiter) -> bool {
+    pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> bool {
+        waiter.order = self.next_waiter_order;
+        self.next_waiter_order += 1;
         self.semsurf_waiters.insert(waiter).is_some()
     }
 
+    /// Removes the waiter. Of several that match, the one registered first.
     pub fn remove_semsurf_waiter(
         &mut self,
         client: u32,
@@ -4764,20 +4771,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         wait_val: u64,
         notify_handle: u64,
     ) -> bool {
-        for slot in self.semsurf_waiters.iter_mut() {
+        let mut first: Option<(u64, usize)> = None;
+        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
             if let Some(w) = slot {
                 if w.client == client
                     && w.semsurf_id == semsurf_id
                     && w.index == index
                     && w.wait_val == wait_val
                     && w.notify_handle == notify_handle
+                    && first.is_none_or(|(order, _)| w.order < order)
                 {
-                    *slot = None;
-                    return true;
+                    first = Some((w.order, idx));
                 }
             }
         }
-        false
+        if let Some((_, idx)) = first {
+            self.semsurf_waiters[idx] = None;
+        }
+        first.is_some()
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
@@ -13127,5 +13138,46 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .or_else(|| ctrl_ext10::dispatch(method.id, params))
                 .unwrap_or(status::NOT_SUPPORTED),
         }
+    }
+}
+
+#[cfg(test)]
+mod waiter_tests {
+    use super::*;
+
+    #[test]
+    fn unregistering_removes_the_waiter_registered_first() {
+        let waiter = |wait_val, new_val| SemSurfWaiter {
+            semsurf_id: 1,
+            gpu: 5,
+            client: 2,
+            handle: 3,
+            index: 0,
+            wait_val,
+            new_val,
+            notify_handle: 0,
+            callback_fn: 0,
+            callback_arg: 0,
+            os_record: 0,
+            notified: false,
+            order: 0,
+        };
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        assert!(classes.add_semsurf_waiter(waiter(7, 8)));
+        assert!(classes.add_semsurf_waiter(waiter(10, 11)));
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 7, 0));
+        assert!(classes.add_semsurf_waiter(waiter(20, 21)));
+        // Takes the slot before the other one with the same key.
+        assert!(classes.add_semsurf_waiter(waiter(10, 12)));
+        assert_eq!(classes.semsurf_waiters[0].map(|w| w.new_val), Some(12));
+
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 10, 0));
+        let left: std::vec::Vec<u64> = classes
+            .semsurf_waiters
+            .iter()
+            .flatten()
+            .map(|w| w.new_val)
+            .collect();
+        assert_eq!(left, [12, 21]);
     }
 }

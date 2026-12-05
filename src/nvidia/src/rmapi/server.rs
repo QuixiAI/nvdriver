@@ -261,6 +261,7 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x0073_010c => Some(20),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
+        0x2080_012f => Some(1_824),
         0x2080_019f => Some(688),
         0x2080_121b => Some(10_264),
         0x2080_3002 => Some(27_704),
