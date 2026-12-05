@@ -5558,7 +5558,24 @@ fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     for (index, &step) in stock::START.iter().enumerate().take(stock::START.len() - 2) {
         let len = stock::step_request(step, field!(io, power_req_buf))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        stock_vf_command(io, len, 0x200 + index as u32)?;
+        match stock_vf_command(io, len, 0x200 + index as u32) {
+            Ok(()) => {}
+            // PERF function 2 is the VFE enable/disable (`_nv050799rm` in the
+            // original, payload byte 0x10 = enable). The PCIe VBIOS's PMU
+            // firmware answers NOT_SUPPORTED and the original logs that
+            // without rolling anything back; the V/F reads and the change
+            // that follow do not depend on it. Everything else stays fatal:
+            // PERF 0x0d must reach the PMU or the 0x0e handler exits.
+            Err(status)
+                if status == NvStatus::NOT_SUPPORTED
+                    && matches!(step, stock::Step::Function(stock::UNIT_PERF, 0x02, ..)) =>
+            {
+                io.parts
+                    .notes
+                    .note(NOTE_STOCK_VF + 0xe5, 0x200 + index as u32);
+            }
+            Err(status) => return Err(status),
+        }
     }
     Ok(())
 }
