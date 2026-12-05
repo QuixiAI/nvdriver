@@ -1111,16 +1111,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
+                    let Some(pin) = self
+                        .classes
+                        .memory
+                        .pin_file_mapping(object.gpu, object.backing)
+                    else {
+                        return status::NO_MEMORY;
+                    };
                     let extents = match self
                         .classes
                         .memory
                         .collect_video_range_extents(&object, offset, length)
                     {
                         Ok(extents) => extents,
-                        Err(status) => return status,
+                        Err(status) => {
+                            self.classes.memory.set_file_pin(pin, 0);
+                            return status;
+                        }
                     };
-                    match os.map_video_scatter(object.gpu, extents, descriptor) {
-                        Ok(address) => (address, 0),
+                    let mapped = os.map_video_scatter(object.gpu, extents, descriptor);
+                    self.classes
+                        .memory
+                        .set_file_pin(pin, mapped.map_or(0, |(_, file)| file));
+                    match mapped {
+                        Ok((address, _)) => (address, 0),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -1156,8 +1170,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         }
                     }
                 } else {
-                    match os.map_video(object.gpu, phys, length, descriptor) {
-                        Ok(address) => (address, 0),
+                    let Some(pin) = self
+                        .classes
+                        .memory
+                        .pin_file_mapping(object.gpu, object.backing)
+                    else {
+                        return status::NO_MEMORY;
+                    };
+                    let mapped = os.map_video(object.gpu, phys, length, descriptor);
+                    self.classes
+                        .memory
+                        .set_file_pin(pin, mapped.map_or(0, |(_, file)| file));
+                    match mapped {
+                        Ok((address, _)) => (address, 0),
                         Err(status) => return status,
                     }
                 };
@@ -3808,6 +3833,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.exports.purge_owner(owner);
+        self.classes.memory.unpin_file(owner);
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;
