@@ -511,8 +511,10 @@ static const u32 nv_rs_primary_formats[] = {
 #ifdef DRM_FORMAT_ABGR16161616F
 	DRM_FORMAT_ABGR16161616F,
 #endif
+#ifdef DRM_FORMAT_XBGR16161616F
+	DRM_FORMAT_XBGR16161616F,
+#endif
 	DRM_FORMAT_RGB565,
-	DRM_FORMAT_NV12,
 };
 
 static const u32 nv_rs_cursor_formats[] = {
@@ -710,8 +712,12 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			return -EINVAL;
 		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
 			unsigned long size = vma->vm_end - vma->vm_start;
+			u64 off_bytes;
 
-			if (size > nv_gem->kms_mem->size)
+			if (vma->vm_pgoff > (nv_gem->kms_mem->size >> PAGE_SHIFT))
+				return -EINVAL;
+			off_bytes = (u64)vma->vm_pgoff << PAGE_SHIFT;
+			if (size > nv_gem->kms_mem->size - off_bytes)
 				return -EINVAL;
 #if defined(NV_RS_HAVE_VM_FLAGS_SET)
 			vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
@@ -720,7 +726,8 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 #endif
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 			return io_remap_pfn_range(vma, vma->vm_start,
-						  nv_gem->kms_mem->bar1_phys >> PAGE_SHIFT,
+						  (nv_gem->kms_mem->bar1_phys >> PAGE_SHIFT) +
+						  vma->vm_pgoff,
 						  size, vma->vm_page_prot);
 		}
 		if (!nv_gem->kms_mem->pages)
@@ -2262,6 +2269,27 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	    !mode_cmd->width || !mode_cmd->height)
 		return ERR_PTR(-EINVAL);
 
+	/* Validate explicit FB format modifiers against our advertised modifier list
+	 * and reject compressible NVIDIA block-linear modifiers (stock nvidia-drm-fb.c). */
+	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+		u64 mod = mode_cmd->modifier[0];
+		bool mod_ok = false;
+
+		if ((mod >> 56) == 0x03ULL && ((mod >> 23) & 0x7ULL) != 0ULL)
+			return ERR_PTR(-EINVAL);
+		for (i = 0; i < ARRAY_SIZE(nv_dev->modifiers); i++) {
+			if (nv_dev->modifiers[i] == DRM_FORMAT_MOD_INVALID)
+				break;
+			if (nv_dev->modifiers[i] == mod) {
+				mod_ok = true;
+				break;
+			}
+		}
+		if (!mod_ok)
+			return ERR_PTR(-EINVAL);
+	}
+
 	num_planes = fmt_info->num_planes;
 	for (i = 0; i < num_planes; i++) {
 		unsigned int width = mode_cmd->width / (i ? fmt_info->hsub : 1U);
@@ -2736,6 +2764,10 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.max_height = 16384;
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
+	dev->mode_config.preferred_depth = 24;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
+	dev->mode_config.allow_fb_modifiers = true;
+#endif
 	dev->mode_config.funcs = &nv_rs_mode_config_funcs;
 
 	nv_rs_fill_modifiers(nv_dev);
@@ -2836,6 +2868,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			dev->mode_config.max_height);
 	}
 	mutex_unlock(&dev->mode_config.mutex);
+	drm_kms_helper_poll_init(dev);
 	return 0;
 
 err_cleanup:
@@ -2876,6 +2909,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 		return;
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
+		drm_kms_helper_poll_fini(dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}

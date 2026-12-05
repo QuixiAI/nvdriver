@@ -240,6 +240,27 @@ grub-set-default 0
 
 echo "=== 6. Verifying GRUB menu entries (entry 0 must remain stock Ubuntu) ==="
 grep -E "^menuentry " /boot/grub/grub.cfg | nl -v 0
+if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
+    PCI_DEV_HEX="$(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0)"
+    PCI_DEV_NUM=$((PCI_DEV_HEX))
+    if [ "${PCI_DEV_NUM}" -ge $((0x2680)) ] && [ "${PCI_DEV_NUM}" -le $((0x28ff)) ]; then
+        MISSING_ADA_FW=""
+        for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin scrubber-580.bin; do
+            if [ ! -r "/lib/firmware/nvidia/ad102/gsp/${fw}" ]; then
+                MISSING_ADA_FW="${MISSING_ADA_FW} ${fw}"
+            fi
+        done
+        if [ -n "${MISSING_ADA_FW}" ]; then
+            echo ""
+            echo "WARNING: Ada Lovelace (RTX 40 series, PCI ${PCI_BDF} dev=${PCI_DEV_HEX}) detected, but"
+            echo "         /lib/firmware/nvidia/ad102/gsp/ is missing:${MISSING_ADA_FW}"
+            echo "         Extract 580 Ada GSP boot/scrubber ucode before booting:"
+            echo "           sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py \\"
+            echo "               --rm-object /usr/src/nvidia-*/nvidia/nv-kernel.o_binary \\"
+            echo "               --chip ad102 --out-dir /lib/firmware/nvidia"
+        fi
+    fi
+fi
 echo ""
 echo "Installed cleanly. Permanent default remains entry 0 (stock Ubuntu + stock nvidia)."
 echo "To boot once into nvidia_rs Stage 1:"

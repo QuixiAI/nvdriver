@@ -710,6 +710,20 @@ pub(crate) fn pre(
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
+        if object != client {
+            let freed_modeset_ctx = purge_modeset_object(client, object);
+            if freed_modeset_ctx {
+                if let Some(root) = find_root_by_client(client) {
+                    if let Some(g) = ga10x::get(root.gpu) {
+                        disp_instmem_unbind_all(g, client, object);
+                    }
+                }
+                if find(client, object).is_none() && node.classes.find(client, object).is_none() {
+                    wr(top, 12, 0);
+                    return Some(0);
+                }
+            }
+        }
         if object != client && find(client, object).is_none() {
             if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
                 wr(top, 12, st);
@@ -726,6 +740,30 @@ pub(crate) fn pre(
         if let Some(st) = pre_unmap_memory_dma(node, owner, top) {
             wr(top, 0x28, st);
             return Some(0);
+        }
+        return None;
+    }
+    if escape == 0x59 && top.len() >= 0x10 {
+        // NV_ESC_RM_BIND_CONTEXT_DMA (NVOS49): +0x00 hClient, +0x04 hChannel, +0x08 hCtxDma, +0x0c status.
+        // Intercept here for host-side `0x0002` ContextDma on live GSP-RM GPUs because NvDisplay
+        // channels are stored as `Kind::Memory` in `Node` (not `Kind::Channel`), so letting
+        // `Node::execute_full` run first would fail with `NV_ERR_INVALID_OBJECT_HANDLE` (0x22)
+        // before `post_bind_ctxdma` ever runs.
+        let (h_client, h_channel, h_ctxdma) = (rd(top, 0), rd(top, 4), rd(top, 8));
+        if let Some(en) = node.classes.find(h_client, h_ctxdma) {
+            if en.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma
+                && find_root(en.gpu_id, h_client).is_some_and(|r| r.owner == owner)
+            {
+                if let Some(g) = ga10x::get(en.gpu_id) {
+                    let st = if disp_channel_num(node, h_client, h_channel).is_some() {
+                        disp_instmem_bind(g, node, en.gpu_id, h_client, h_ctxdma, h_channel)
+                    } else {
+                        nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0
+                    };
+                    wr(top, 0x0c, st);
+                    return Some(0);
+                }
+            }
         }
         return None;
     }
@@ -6055,6 +6093,33 @@ fn lookup_modeset_ctxdma(
     }
 }
 
+fn purge_modeset_object(client: u32, object: u32) -> bool {
+    let mut removed_ctx = false;
+    unsafe {
+        for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
+            if c.used && c.client == client && c.h_ctxdma == object {
+                c.used = false;
+                removed_ctx = true;
+            }
+        }
+        for m in (*core::ptr::addr_of_mut!(MODESET_MEMS)).iter_mut() {
+            if m.used && m.client == client && m.h_mem == object {
+                m.used = false;
+            }
+        }
+    }
+    removed_ctx
+}
+
+fn find_root_by_client(client: u32) -> Option<Mirror> {
+    unsafe {
+        (*core::ptr::addr_of!(MIRRORS))
+            .iter()
+            .copied()
+            .find(|m| m.used && m.client == client && m.object == client)
+    }
+}
+
 fn purge_modeset_client(client: u32) {
     unsafe {
         for m in (*core::ptr::addr_of_mut!(MODESET_MEMS)).iter_mut() {
@@ -6105,6 +6170,17 @@ pub(crate) fn modeset_gsp_register_mem(
         0x003e | 0x0081 => (0x0081u32, 1u32, 0x4000_1000u32),     // PCI / SYSMEM (cached)
         other => (other, 0u32, 0x4000_0200u32),
     };
+    if find(h_client, h_memory).is_some() {
+        record_modeset_mem(
+            h_client,
+            h_memory,
+            rm_class == 0x0082,
+            phys_addr,
+            size,
+            pte_kind,
+        );
+        return 0;
+    }
     let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
         client: h_client,
         device: h_device,
@@ -6194,6 +6270,40 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
         return ST_INVALID_STATE;
     }
+    // `NV01_CONTEXT_DMA` (`0x0002`) is 100% host-side in 580.x open-RM (`ctxdmaConstruct_IMPL`)
+    // when Display Instance Memory (`disp_instmem_pa`) is active; never send `0x0002` to GSP-RM
+    // (which rejects it on Ada/Ampere 580 GSP firmware and would prevent Core/Window channel
+    // pushbuffers and scanout FBs from ever binding).
+    if g.disp_instmem_pa != 0 {
+        let mut has_mem = unsafe {
+            (*core::ptr::addr_of!(MODESET_MEMS))
+                .iter()
+                .any(|m| m.used && m.client == h_client && m.h_mem == h_memory)
+        };
+        if !has_mem {
+            let mut info = crate::modeset_ffi::NvRsModesetVramAlloc::default();
+            if unsafe { crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut info) }
+                == 0
+                && info.size != 0
+            {
+                record_modeset_mem(
+                    h_client,
+                    h_memory,
+                    true,
+                    info.vram_offset,
+                    info.size,
+                    u32::from(info.pte_kind),
+                );
+                has_mem = true;
+            }
+        }
+        if !has_mem {
+            return nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
+        }
+        record_modeset_ctx(h_client, h_ctxdma, h_memory, flags, offset, limit);
+        return 0;
+    }
+    // Fallback for non-instmem channels: allocate `0x0002` on GSP-RM.
     // NV_CONTEXT_DMA_ALLOCATION_PARAMS (0x20 bytes, verified in RmDeprecatedAllocContextDma):
     // +0x00 hSubDevice, +0x04 flags, +0x08 hMemory, +0x0c pad, +0x10 offset (u64), +0x18 limit (u64).
     let p = scratch(0x20);

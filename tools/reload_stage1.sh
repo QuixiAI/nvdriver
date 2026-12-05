@@ -24,6 +24,25 @@ if [ -n "${STUCK_NV}" ]; then
     exit 1
 fi
 
+# Ada Lovelace (RTX 40 series) firmware check: cold-boot AD10x requires scrubber-580.bin
+# plus bootloader/booter_{load,unload}-580.bin in /lib/firmware/nvidia/ad102/gsp/.
+if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
+    PCI_DEV_HEX="$(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0)"
+    PCI_DEV_NUM=$((PCI_DEV_HEX))
+    if [ "${PCI_DEV_NUM}" -ge $((0x2680)) ] && [ "${PCI_DEV_NUM}" -le $((0x28ff)) ]; then
+        MISSING_ADA_FW=""
+        for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin scrubber-580.bin; do
+            if [ ! -r "/lib/firmware/nvidia/ad102/gsp/${fw}" ]; then
+                MISSING_ADA_FW="${MISSING_ADA_FW} ${fw}"
+            fi
+        done
+        if [ -n "${MISSING_ADA_FW}" ]; then
+            echo "warning: Ada Lovelace GPU (${PCI_BDF}, dev=${PCI_DEV_HEX}) is missing /lib/firmware/nvidia/ad102/gsp/:${MISSING_ADA_FW}" >&2
+            echo "         Run: sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py --rm-object /usr/src/nvidia-*/nvidia/nv-kernel.o_binary --chip ad102 --out-dir /lib/firmware/nvidia" >&2
+        fi
+    fi
+fi
+
 # Resolve the selected MOK certificate using the same key-pair precedence as
 # tools/sign_modules.sh, with certificate-only fallback for pre-signed modules.
 SELECTED_MOK_CERT=""
