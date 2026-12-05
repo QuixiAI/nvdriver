@@ -2,7 +2,7 @@
 
 ## Method
 
-`bar3_poll.py` mapped BAR3 + `0x8000` read-only on `0000:03:00.0` and scanned
+`tools/bar3_poll.py` mapped BAR3 + `0x8000` read-only on `0000:03:00.0` and scanned
 the 16 HPQ and 16 LPQ elements for 25 s while a short CUDA load ran on GPU1.
 The stock 580.178.04 driver stayed bound; no module was loaded, no queue or
 register was written, and the route was not stopped. 109 relevant requests
