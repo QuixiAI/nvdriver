@@ -179,6 +179,57 @@ fn device_node_open_attaches_and_last_close_frees_devices() {
 }
 
 #[test]
+fn id_info_in_use_follows_the_device_objects_of_the_gpu() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    node.gpu_open(0).unwrap();
+    // gpuFlags (+0x04) of 0x202 and 0x205 for GPU 0xb300.
+    let flags = |node: &mut Node, cmd: u32, size: usize| -> u32 {
+        let mut params = std::vec![0u8; size];
+        params[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0));
+        word(&params, 4)
+    };
+    let free = |node: &mut Node, object: u32| {
+        let mut top = [0u8; 0x10];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&client.to_le_bytes());
+        top[8..12].copy_from_slice(&object.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_FREE,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &top, &mut Vec::new());
+        assert_eq!((rc, word(&top, 12)), (0, 0));
+    };
+    // Attached, no device yet: NVIDIA's first 0x202 of the P100 recording answers 0 too.
+    assert_eq!(flags(&mut node, 0x202, 40) & 1, 0);
+    assert_eq!(flags(&mut node, 0x205, 32) & 1, 0);
+    let (result, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(result, 0);
+    assert_eq!(flags(&mut node, 0x202, 40) & 1, 1);
+    assert_eq!(flags(&mut node, 0x205, 32) & 1, 1);
+    free(&mut node, device);
+    assert_eq!(flags(&mut node, 0x202, 40) & 1, 0);
+    assert_eq!(flags(&mut node, 0x205, 32) & 1, 0);
+}
+
+#[test]
 fn every_unavailable_command_is_exported_and_has_no_body() {
     for (command, handler, _) in UNAVAILABLE {
         let method = super::server::control_info(command).expect("exported by its class");

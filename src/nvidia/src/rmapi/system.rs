@@ -191,6 +191,17 @@ impl GpuTable {
         gpu.attached = None;
         Some(gpu.card.gpu_id)
     }
+    /// `NV0000_CTRL_GPU_ID_INFO_IN_USE` (bit 0 of `gpuFlags` in 0x202 and 0x205): set while
+    /// a device object exists on the GPU. The public `gpuIsInUse` (`gpu_rmapi.c`) is true
+    /// when a client holds an `NV01_DEVICE` of the GPU or an external kernel client (UVM)
+    /// uses it; `in_use` answers that question for one GPU id.
+    pub fn set_in_use(&mut self, in_use: impl Fn(u32) -> bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                attached.flags.in_use = in_use(attached.gpu_id);
+            }
+        }
+    }
     /// GPU id of the attached GPU with this device instance.
     pub fn attached_device(&self, instance: u32) -> Option<u32> {
         self.gpus
