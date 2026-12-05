@@ -4150,6 +4150,9 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     // Taken here, so the image is freed when this returns.
     let Some(captured) = field!(io, pmu_vbios).take() else {
+        // Stage 1, code 8: VBIOS capture was skipped (e.g. PMU already running at init_locked)
+        // or failed earlier; PMU power fallback cannot upload VBIOS tables.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 1, 8, 0, 0) };
         return;
     };
     let Some(vb) = gv100_pmu_tables::Vbios::new(
