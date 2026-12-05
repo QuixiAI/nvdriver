@@ -1,7 +1,8 @@
-# Field report: single RTX A4500 (GA102GL, 20 GB), NixOS 27.05, kernel 7.3.6 — GA102 GSP-RM bring-up, CUDA, and `llama bench` parity
+# Field report: single RTX A4500 (GA102GL, 20 GB), NixOS 27.05, kernel 7.3.6 — GA102 GSP-RM bring-up, CUDA, and `llama bench` throughput parity
 
 Status: **working on live silicon** (GSP-RM boot/unload, NVML/`nvidia-smi`, CUDA Driver API, `hwmon`, and `llama bench`
-compute parity verified; reverted to stock driver afterwards because this host serves production k3s/CDI lanes).
+throughput parity verified — tokens/s only: `llama bench` does not compare logits against the stock driver, and the CUDA
+smoke test verifies memory transfer, not kernel results; reverted to stock driver afterwards because this host serves production k3s/CDI lanes).
 Written 2026-12-04 against `master` `19a0d16` (`19a0d16f3ce637c20dc8af212b3cae14e5ba12f7`, tracked in `#504`). Everything below was
 measured on the machine described; evidence categories are tagged `[A]` (static analysis) vs `[O]` (observed on live
 silicon).
