@@ -8636,6 +8636,18 @@ impl Gp100Subdevice {
 }
 
 #[test]
+fn gp100_newly_listed_subdevice_classes_fail_cleanly() {
+    // 0x00800292 now lists 0xa0e0/0xa0e1/0xc0e0/0xc0e1 on GP100 as NVIDIA does. They have no
+    // constructor here (nor had 0xc3e0/0xc3e1 before): an allocation is refused with
+    // NOT_SUPPORTED and leaves no object behind.
+    let mut p100 = Gp100Subdevice::new();
+    for class in [0xa0e0, 0xa0e1, 0xc0e0, 0xc0e1] {
+        let (rc, _) = alloc(&mut p100.node, &p100.who, p100.subdevice, class, &[]);
+        assert_eq!(rc, status::NOT_SUPPORTED.0, "{class:#x}");
+    }
+}
+
+#[test]
 fn gp100_memory_clock_is_na_until_read_then_the_live_pll_clock() {
     let mut p100 = Gp100Subdevice::new();
     assert!(p100.facts().is_gp100());
