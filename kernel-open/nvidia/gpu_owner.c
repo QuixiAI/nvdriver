@@ -53,6 +53,9 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
+    /* GP107/GP100: a module reference held from runtime_start until the
+     * worker is joined (see pin_runtime_module). */
+    bool runtime_module_pinned;
     bool gp107;
     bool runtime_started;
     bool runtime_parked;
@@ -1052,8 +1055,34 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     return owner->runtime_gr_reset_rc;
 }
 
+/* GP107/GP100 only, under runtime_lock, in process context before the
+ * worker is created. The worker itself does not pin the module (#491/#513),
+ * so a GP107/GP100 worker could otherwise still be alive, and reach a Fatal
+ * quarantine whose own module reference then fails, inside module exit.
+ * This reference keeps rmmod out while the worker exists; PCI remove
+ * (unbind) joins the worker and drops it. Only the joiner drops it, never
+ * the worker. A stop that times out keeps it with runtime_task. */
+static bool pin_runtime_module(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner->gp107)
+        return true;
+    if (!try_module_get(THIS_MODULE))
+        return false;
+    owner->runtime_module_pinned = true;
+    return true;
+}
+
+static void unpin_runtime_module(struct nv_rs_gpu_owner *owner)
+{
+    if (owner->runtime_module_pinned) {
+        owner->runtime_module_pinned = false;
+        module_put(THIS_MODULE);
+    }
+}
+
 /* Must be called with owner->runtime_lock held and runtime_stopped completed:
- * join the retired worker and drop the task reference startup took. */
+ * join the retired worker and drop the task reference startup took, then
+ * the GP107/GP100 module reference. */
 static void join_runtime_worker_locked(struct nv_rs_gpu_owner *owner)
 {
     struct task_struct *task = READ_ONCE(owner->runtime_task);
@@ -1062,6 +1091,7 @@ static void join_runtime_worker_locked(struct nv_rs_gpu_owner *owner)
         kthread_stop(task);
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
+        unpin_runtime_module(owner);
     }
 }
 
@@ -1175,12 +1205,15 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_runtime_owners[slot] = owner;
     mutex_unlock(&runtime_owner_lock);
-    task = kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
+    task = pin_runtime_module(owner)
+               ? kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot)
+               : ERR_PTR(-ENODEV);
     if (IS_ERR(task)) {
         mutex_lock(&runtime_owner_lock);
         if (nv_rs_runtime_owners[slot] == owner)
             nv_rs_runtime_owners[slot] = NULL;
         mutex_unlock(&runtime_owner_lock);
+        unpin_runtime_module(owner);
         err = PTR_ERR(task);
         atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
@@ -1201,6 +1234,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         kthread_stop(task);
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
+        unpin_runtime_module(owner);
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
