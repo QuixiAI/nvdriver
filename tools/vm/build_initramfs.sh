@@ -5,11 +5,43 @@ OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 
-BUSYBOX_BIN=${BUSYBOX:-$(command -v busybox 2>/dev/null || echo /usr/bin/busybox)}
+# A static busybox needs nothing else in the initramfs: prefer it when installed (Void: busybox-static installs
+# /usr/bin/busybox.static next to the dynamic busybox).
+BUSYBOX_BIN=${BUSYBOX:-$(command -v busybox.static 2>/dev/null || command -v busybox 2>/dev/null || echo /usr/bin/busybox)}
 if [ ! -f "$BUSYBOX_BIN" ] || [ ! -r "$BUSYBOX_BIN" ]; then
     echo "error: busybox not found at $BUSYBOX_BIN (set BUSYBOX=...)" >&2
     exit 1
 fi
+
+# Library directories that are symlinks on the host are symlinks in the initramfs too. The guest has no
+# ld.so.cache, so its dynamic loader looks only in its built-in directories: Void's glibc searches /usr/lib64/,
+# which there is a link to /usr/lib, where ldd reports the libraries (with real directories the loader finds
+# only itself and /init dies with "error while loading shared libraries"). Merged-/usr systems link /lib and
+# /lib64 the same way. Links are made relative, so nothing written below the initramfs root leaves it.
+# NV_RS_INITRAMFS_HOST_ROOT (tests only) inspects a fixture tree instead of /.
+mirror_lib_dir_links() {
+    m_root=$1
+    m_host=${NV_RS_INITRAMFS_HOST_ROOT:-}
+    for m_dir in lib lib64 lib32 usr/lib64 usr/lib32; do
+        [ -L "$m_host/$m_dir" ] || continue
+        m_target=$(readlink -f "$m_host/$m_dir") || continue
+        m_target=${m_target#"$m_host"}
+        case "$m_target" in /*) ;; *) continue ;; esac
+        [ "$m_target" != "/$m_dir" ] || continue
+        m_parent=$(dirname "/$m_dir")
+        if [ "$m_parent" = / ]; then
+            m_rel=${m_target#/}
+        else
+            m_rel=$(printf '%s' "$m_parent" | sed 's|/[^/]*|../|g')${m_target#/}
+        fi
+        if [ -L "$m_root/$m_dir" ] && [ "$(readlink "$m_root/$m_dir")" = "$m_rel" ]; then
+            continue
+        fi
+        mkdir -p "$m_root$m_target" "$m_root$m_parent"
+        rm -rf "$m_root/$m_dir"
+        ln -s "$m_rel" "$m_root/$m_dir"
+    done
+}
 
 # Copy the dynamic loader and shared libraries needed by a dynamically linked
 # binary (e.g. distro busybox on Arch/CachyOS/Fedora without busybox-static).
@@ -44,6 +76,7 @@ stage_elf_deps() {
             if (substr($i, 1, 1) == "/") print $i;
         }
     }' | sort -u)
+    [ -z "$libs" ] || mirror_lib_dir_links "$root"
     printf '%s\n' "$libs" | while IFS= read -r lib; do
         [ -n "$lib" ] || continue
         if [ ! -r "$lib" ]; then
@@ -101,7 +134,10 @@ for irq_mode in 2 4; do
     fi
 done
 sync
-poweroff -f
+# Some busybox builds (Void Linux's, static and dynamic) have no poweroff applet: power off through the kernel
+# instead, and keep init alive until it happens (an exiting init panics the guest, which fails the run).
+poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger
+while :; do sleep 1; done
 INIT
 chmod +x "$FS/init"
 # Check each writer before publishing the archive. A POSIX pipeline only

@@ -19,11 +19,6 @@
 //! `g_rpc-structures.h`, `nvfw/hs.h`). The sequence was checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090.
 
-use super::gsp_rpc::{
-    mctp_header_version, nvdm_header_vendor_id, GspAbiVersion, RpcHeader as RpcHeaderV2,
-    MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
-    NVDM_TYPE_RM_RPC,
-};
 use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
@@ -1207,132 +1202,48 @@ pub fn frame_element(
     Ok(len)
 }
 
-// ---- element framing per GSP-RM wire ABI ----
+// ---- element framing ----
 //
-// R580 (Turing/GA100/GA10x/AD10x, `gsp_abi=580`) puts a 48-byte `GSP_MSG_QUEUE_ELEMENT` header in front of the RPC and
-// page-pads the element; R620 (`gsp_abi=620`, the default, and the only ABI 620.7x firmware speaks) uses a 24-byte
-// (`0x18`) MCTP + NVDM header (`GspMsgQueueSendCommand`, `message_queue_cpu.c:483`) and is not page padded on the wire. The
-// queue advances by `div_ceil(length, 4 KiB)` pages in both cases.
+// GSP-RM 580.178.04 puts a 48-byte `GSP_MSG_QUEUE_ELEMENT` header in front of the RPC and page-pads the element; the
+// queue advances by its page count. GSP-RM 615.71.09 (the 620 generation's 24-byte MCTP + NVDM header and
+// register-held queue counters) goes through `msgq_gmc` instead.
 
-/// Element header bytes in front of the RPC header for `abi` (48 for R580, 24 for R620).
-pub const fn element_header_bytes(abi: GspAbiVersion) -> usize {
-    match abi {
-        GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC,
-        GspAbiVersion::R580 => ELEMENT_HEADER_BYTES,
-    }
-}
-
-/// Largest RPC payload a single element carries for `abi`.
-pub const fn max_rpc_payload(abi: GspAbiVersion) -> usize {
-    MAX_ELEMENT_BYTES - element_header_bytes(abi) - RPC_HEADER_BYTES
-}
-
-/// Builds one command-queue element for `abi`, zeroing the bytes it uses.
-///
-/// R580: element header + RPC header + payload, page padded, XOR checksummed ([`frame_element`]).
-/// R620: MCTP + NVDM frame around the same RPC header and payload ([`super::gsp_rpc::pack_message_620`]).
-pub fn frame_element_abi(
+/// Builds one command-queue element around `payload`, zeroing the bytes it uses: element header + RPC header +
+/// payload, page padded, XOR checksummed ([`frame_element`]).
+pub fn frame_element_payload(
     buf: &mut [u8],
     function: u32,
     payload: &[u8],
     rpc_seq: u32,
     elem_seq: u32,
-    abi: GspAbiVersion,
 ) -> Result<usize> {
-    if payload.len() > max_rpc_payload(abi) {
+    if payload.len() > MAX_RPC_PAYLOAD {
         return Err(Error::BadLayout);
     }
-    match abi {
-        GspAbiVersion::R580 => {
-            let hdr = element_header_bytes(abi);
-            let total =
-                align_up((hdr + RPC_HEADER_BYTES + payload.len()) as u64, GSP_PAGE) as usize;
-            if total > MAX_ELEMENT_BYTES || buf.len() < total {
-                return Err(Error::BadLayout);
-            }
-            zero(&mut buf[..total]);
-            copy(
-                &mut buf[hdr + RPC_HEADER_BYTES..hdr + RPC_HEADER_BYTES + payload.len()],
-                payload,
-            );
-            frame_element(buf, function, payload.len(), rpc_seq, elem_seq)
-        }
-        GspAbiVersion::R620 => {
-            let rpc = RpcHeaderV2::request(function, payload.len() as u32, rpc_seq, 0);
-            let (total, _pages) =
-                super::gsp_rpc::pack_message_620(buf, NVDM_TYPE_RM_RPC, &rpc, payload, false, None)
-                    .map_err(|_| Error::BadLayout)?;
-            Ok(total)
-        }
+    let hdr = ELEMENT_HEADER_BYTES;
+    let total = align_up((hdr + RPC_HEADER_BYTES + payload.len()) as u64, GSP_PAGE) as usize;
+    if total > MAX_ELEMENT_BYTES || buf.len() < total {
+        return Err(Error::BadLayout);
     }
+    zero(&mut buf[..total]);
+    copy(
+        &mut buf[hdr + RPC_HEADER_BYTES..hdr + RPC_HEADER_BYTES + payload.len()],
+        payload,
+    );
+    frame_element(buf, function, payload.len(), rpc_seq, elem_seq)
 }
 
 /// RPC header of a received element, read from the first byte of the element in the queue.
-pub fn parse_reply_abi(head: &[u8], abi: GspAbiVersion) -> Result<RpcReply> {
-    match abi {
-        GspAbiVersion::R580 => {
-            if head.len() < ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES {
-                return Err(Error::Truncated);
-            }
-            RpcReply::parse(&head[ELEMENT_HEADER_BYTES..])
-        }
-        GspAbiVersion::R620 => {
-            if head.len() < MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES {
-                return Err(Error::Truncated);
-            }
-            if rd32(head, 0)? != MCTP_MAGIC {
-                return Err(Error::BadMagic);
-            }
-            // The envelope itself must be one the sender could have produced: MCTP version 1, the NVIDIA NVDM
-            // vendor id, and an unencrypted MCTP length that is exactly the header plus the NVDM payload.
-            if mctp_header_version(rd32(head, 8)?) != MCTP_HEADER_VERSION_1 as u8 {
-                return Err(Error::BadLayout);
-            }
-            if nvdm_header_vendor_id(rd32(head, 12)?) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
-                return Err(Error::BadMagic);
-            }
-            let rpc = RpcHeaderV2::decode(&head[MSG_ELEM_HDR_620_NO_ENC..])
-                .map_err(|_| Error::BadLayout)?;
-            if (rpc.length as usize) < RPC_HEADER_BYTES {
-                return Err(Error::BadLayout);
-            }
-            // The MCTP and NVDM declarations have to agree with the RPC header. A frame that claims more pages
-            // than its payload occupies would make the receive path walk into the message queued behind it.
-            let mctp_bytes = rd32(head, 4)? as usize;
-            let nvdm_bytes = rd32(head, 0x10)? as usize;
-            if mctp_bytes != MSG_ELEM_HDR_620_NO_ENC + nvdm_bytes
-                || mctp_bytes > MAX_ELEMENT_BYTES
-                || nvdm_bytes < RPC_HEADER_BYTES
-                || rpc.length as usize > nvdm_bytes
-            {
-                return Err(Error::BadLayout);
-            }
-            Ok(RpcReply {
-                length: rpc.length,
-                function: rpc.function,
-                result: rpc.rpc_result,
-                result_private: rpc.rpc_result_private,
-                sequence: rpc.sequence,
-            })
-        }
+pub fn parse_reply(head: &[u8]) -> Result<RpcReply> {
+    if head.len() < ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES {
+        return Err(Error::Truncated);
     }
+    RpcReply::parse(&head[ELEMENT_HEADER_BYTES..])
 }
 
-/// Pages an element occupies in the queue for `abi`, taken from its own header.
-pub fn element_pages(head: &[u8], abi: GspAbiVersion) -> Result<u32> {
-    match abi {
-        GspAbiVersion::R580 => rd32(head, 40),
-        GspAbiVersion::R620 => {
-            // Unencrypted frames carry exactly their header plus NVDM payload; pages are derived from that
-            // same extent so a frame cannot advertise pages it does not contain.
-            let mctp = rd32(head, 4)? as usize;
-            let nvdm = rd32(head, 0x10)? as usize;
-            if mctp != MSG_ELEM_HDR_620_NO_ENC + nvdm || mctp == 0 {
-                return Err(Error::BadLayout);
-            }
-            Ok(mctp.div_ceil(GSP_PAGE as usize) as u32)
-        }
-    }
+/// Pages an element occupies in the queue, taken from its own header.
+pub fn element_pages(head: &[u8]) -> Result<u32> {
+    rd32(head, 40)
 }
 
 /// The RPC header of a received message (the bytes from `rpc_message_header_v` on).
@@ -1734,6 +1645,12 @@ pub struct StaticInfo {
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
+    /// GSP-RM 615: the heap size the stock CPU-RM reports for this region table (`fb_heap_gmc::pma_total`); 0 when
+    /// not known (580).
+    pub pma_total: u64,
+    /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
+    /// decoded (580).
+    pub is_tesla: bool,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -2425,142 +2342,50 @@ mod tests {
     }
 
     #[test]
-    fn frame_element_abi_r580_is_frame_element() {
+    fn frame_element_payload_is_frame_element() {
         let payload = [0x11u8, 0x22, 0x33, 0x44];
-        let mut abi_buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let mut framed = vec![0u8; MAX_ELEMENT_BYTES];
         let mut plain = vec![0u8; MAX_ELEMENT_BYTES];
-        let abi_len =
-            frame_element_abi(&mut abi_buf, 76, &payload, 7, 3, GspAbiVersion::R580).unwrap();
+        let framed_len = frame_element_payload(&mut framed, 76, &payload, 7, 3).unwrap();
         zero(&mut plain[..GSP_PAGE as usize]);
         copy(
             &mut plain[ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES..][..payload.len()],
             &payload,
         );
         let plain_len = frame_element(&mut plain, 76, payload.len(), 7, 3).unwrap();
-        assert_eq!(abi_len, plain_len);
-        assert_eq!(&abi_buf[..abi_len], &plain[..plain_len]);
-        assert_eq!(
-            element_header_bytes(GspAbiVersion::R580),
-            ELEMENT_HEADER_BYTES
-        );
+        assert_eq!(framed_len, plain_len);
+        assert_eq!(&framed[..framed_len], &plain[..plain_len]);
     }
 
     #[test]
-    fn frame_element_abi_r620_writes_mctp_nvdm_and_round_trips() {
-        // The payload `GSP_SET_SYSTEM_INFO` carries is 0x3a8 bytes; it must survive framing unchanged.
-        let payload = vec![0xa5u8; 0x3a8];
-        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
-        let len = frame_element_abi(&mut buf, 72, &payload, 5, 0, GspAbiVersion::R620).unwrap();
-        // 24-byte (0x18) MCTP+NVDM header + 32-byte RPC header + payload, not page padded.
-        assert_eq!(
-            len,
-            MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + payload.len()
-        );
-        assert_eq!(rd32(&buf, 0).unwrap(), MCTP_MAGIC);
-        let (ty, rpc, got) = super::super::gsp_rpc::unpack_message_620(&buf[..len], false).unwrap();
-        assert_eq!(ty, NVDM_TYPE_RM_RPC);
-        assert_eq!(rpc.function, 72);
-        assert_eq!(rpc.sequence, 5);
-        assert_eq!(got, &payload[..]);
-    }
-
-    #[test]
-    fn parse_reply_abi_reads_each_framing() {
-        let payload = [0x5au8; 16];
-        for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
-            let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
-            let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, abi).unwrap();
-            let reply = parse_reply_abi(&buf[..len], abi).expect("reply parses");
-            assert_eq!(reply.function, 65);
-            assert_eq!(reply.sequence, 9);
-            assert_eq!(reply.payload_len(), payload.len());
-            let pages = element_pages(&buf, abi).unwrap();
-            assert_eq!(pages, len.div_ceil(GSP_PAGE as usize) as u32);
-        }
-    }
-
-    #[test]
-    fn r620_reply_rejects_lengths_that_disagree_with_its_element_header() {
+    fn parse_reply_reads_the_framed_element() {
         let payload = [0x5au8; 16];
         let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
-        let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, GspAbiVersion::R620).unwrap();
-        let rpc_len = (RPC_HEADER_BYTES + payload.len()) as u32;
-        assert!(parse_reply_abi(&buf[..len], GspAbiVersion::R620).is_ok());
-        // The NVDM declaration no longer holds the RPC its header claims.
-        let mut short_nvdm = buf.clone();
-        short_nvdm[0x10..0x14].copy_from_slice(&(rpc_len - 4).to_le_bytes());
-        assert!(parse_reply_abi(&short_nvdm[..len], GspAbiVersion::R620).is_err());
-        // The MCTP declaration no longer holds the element header and its NVDM.
-        let mut short_mctp = buf.clone();
-        short_mctp[4..8].copy_from_slice(&(MSG_ELEM_HDR_620_NO_ENC as u32).to_le_bytes());
-        assert!(parse_reply_abi(&short_mctp[..len], GspAbiVersion::R620).is_err());
+        let len = frame_element_payload(&mut buf, 65, &payload, 9, 2).unwrap();
+        let reply = parse_reply(&buf[..len]).expect("reply parses");
+        assert_eq!(reply.function, 65);
+        assert_eq!(reply.sequence, 9);
+        assert_eq!(reply.payload_len(), payload.len());
+        let pages = element_pages(&buf).unwrap();
+        assert_eq!(pages, len.div_ceil(GSP_PAGE as usize) as u32);
     }
 
     #[test]
-    fn r620_replies_reject_envelopes_the_sender_cannot_produce() {
-        let payload = [0x5au8; 16];
-        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
-        let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, GspAbiVersion::R620).unwrap();
-        assert!(parse_reply_abi(&buf[..len], GspAbiVersion::R620).is_ok());
-
-        // MCTP version 0 in an otherwise valid frame.
-        let mut bad_version = buf.clone();
-        bad_version[8] &= 0xf0;
-        assert_eq!(
-            parse_reply_abi(&bad_version[..len], GspAbiVersion::R620),
-            Err(Error::BadLayout)
-        );
-
-        // An NVDM vendor id other than NVIDIA's.
-        let mut bad_vendor = buf.clone();
-        bad_vendor[13] = 0;
-        bad_vendor[14] = 0;
-        assert_eq!(
-            parse_reply_abi(&bad_vendor[..len], GspAbiVersion::R620),
-            Err(Error::BadMagic)
-        );
-
-        // An MCTP length that claims a page more than the payload occupies.
-        let mut overlong = buf.clone();
-        let mctp = rd32(&buf, 4).unwrap() + GSP_PAGE as u32;
-        overlong[4..8].copy_from_slice(&mctp.to_le_bytes());
-        assert_eq!(
-            parse_reply_abi(&overlong[..len], GspAbiVersion::R620),
-            Err(Error::BadLayout)
-        );
-        assert_eq!(
-            element_pages(&overlong, GspAbiVersion::R620),
-            Err(Error::BadLayout)
-        );
-    }
-
-    #[test]
-    fn short_r580_replies_are_refused_not_panicking() {
+    fn short_replies_are_refused_not_panicking() {
         // `RpcReply::parse` indexes from `ELEMENT_HEADER_BYTES`; a shorter head must be an error.
-        assert_eq!(
-            parse_reply_abi(&[], GspAbiVersion::R580).unwrap_err(),
-            Error::Truncated
-        );
+        assert_eq!(parse_reply(&[]).unwrap_err(), Error::Truncated);
         let head = [0u8; ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES - 1];
-        assert_eq!(
-            parse_reply_abi(&head, GspAbiVersion::R580).unwrap_err(),
-            Error::Truncated
-        );
+        assert_eq!(parse_reply(&head).unwrap_err(), Error::Truncated);
     }
 
     #[test]
-    fn r620_payload_limit_is_one_header_smaller_than_r580() {
-        assert_eq!(
-            max_rpc_payload(GspAbiVersion::R620),
-            max_rpc_payload(GspAbiVersion::R580) + ELEMENT_HEADER_BYTES - MSG_ELEM_HDR_620_NO_ENC
-        );
-        // The largest payload the 620 header allows must actually frame, and fill one 64 KiB element.
-        let max_payload = vec![0u8; max_rpc_payload(GspAbiVersion::R620)];
+    fn the_largest_payload_frames_and_one_more_byte_does_not() {
+        let max_payload = vec![0u8; MAX_RPC_PAYLOAD];
         let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
-        let len = frame_element_abi(&mut buf, 76, &max_payload, 0, 0, GspAbiVersion::R620).unwrap();
+        let len = frame_element_payload(&mut buf, 76, &max_payload, 0, 0).unwrap();
         assert_eq!(len, MAX_ELEMENT_BYTES);
-        let too_big = vec![0u8; max_rpc_payload(GspAbiVersion::R620) + 1];
-        assert!(frame_element_abi(&mut buf, 76, &too_big, 0, 0, GspAbiVersion::R620).is_err());
+        let too_big = vec![0u8; MAX_RPC_PAYLOAD + 1];
+        assert!(frame_element_payload(&mut buf, 76, &too_big, 0, 0).is_err());
     }
 
     #[test]

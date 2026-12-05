@@ -131,7 +131,14 @@ Wire format, all read from 620.73.04 `[S]`:
 
 ### Implemented (offline, verified)
 
-`src/nvidia/src/gpu/gmcapi.rs` is new and carries the transport and the encoder:
+> **Superseded (branch `nv615-renew`, 2026-12-05):** `gmcapi.rs` was removed. Its NVKV codec, system-info
+> encoder and static-info decoder duplicated the GSP-RM 615 implementation (`gpu/nvkv.rs`, `gpu/nvgmc_keys.rs`,
+> `gpu/gsp_615.rs`), which is checked against NVIDIA's compiled 615.71.09 C and ran on an RTX 4090. `nvkv.h`,
+> `nvkv.c` and `gmcapi_base.h` are byte-identical between 615.71.09 and 620.73.04; `gmcapi_system_info.h` only
+> adds keys in 620 (`DEFAULT_TIMEOUT_US_*` 0x00A0-0x00A2, two feature flag bits), which a 620 boot would add to
+> `gsp_615::encode_system_info`. The section below describes the removed module as it was.
+
+`src/nvidia/src/gpu/gmcapi.rs` was new and carried the transport and the encoder:
 
 - `HEADER_BYTES = 40`, `COMMAND_ID_MASK`, `COMMAND_FLAG_RESPONSE`, `CMD_GSP_INIT`
   (`0x00010001`), `SYSTEM_INFO_MAX_WORDS` (8192) and `STATIC_INFO_MAX_BYTES` (48 KiB) — the limits

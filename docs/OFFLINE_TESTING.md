@@ -65,7 +65,12 @@ they match stock. Stock references are to the open-gpu-kernel-modules 580.178.04
   no checksum (`unpack_message_620`).
 - The kernel crate: `gsp_bringup::GspRpcEngine`, DMA allocation and coherency, session
   teardown, interrupts, timing, the CPU sequencer and boot (`execute_gsp_boot`), and the GA10x
-  runtime's own queues (`ga10x*.rs`).
+  runtime's own queues (`ga10x*.rs`). Their 615.71.09 queue library is checked separately:
+  `msgq_gmc` against NVIDIA's compiled `msgq.c` (`tools/oracle_gmc_msgq.py`) and the GMCAPI/NVKV
+  exchange against the compiled sources of each profile's release (`tools/gmc_facts.py`, `oracle_gmc_gmcapi.py`).
+  These tools only generate vectors (`src/nvidia/src/profile/v<release>/vectors/*.rs`, run by
+  `tools/driver_profile.py add`, see `docs/DRIVER_PROFILES.md`); the coverage is the Rust tests that compare
+  `msgq_gmc` / `gsp_gmc` against them (`cargo test -p nv-rs-core gmc`).
 
 ## Fuzz / property tests
 
@@ -89,5 +94,5 @@ NV_RS_FUZZ_ITERS=30 cargo test -p nv-rs-core --lib fuzz_   # random payloads per
   and page sizes), PDE/leaf-plan never panic, GSP message pack/unpack round trip plus
   single-bit corruption detection, RM control/alloc header round trips, and random-byte
   decoders that must not panic (CrashCat packets, the GA10x `GspStaticConfigInfo` parser
-  `ga10x_gsp::parse_static_info`, the GMCAPI NVKV walker `gmcapi::decode` and
-  `gmcapi::decode_static_info`).
+  `ga10x_gsp::parse_static_info`, the GMCAPI NVKV walker `nvkv::decode` and
+  `gsp_gmc::decode_static_info`).
