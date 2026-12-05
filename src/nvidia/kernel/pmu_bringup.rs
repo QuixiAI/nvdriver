@@ -5642,12 +5642,12 @@ fn stock_vf_runtime_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     // clears the cached VFE state that the group re-post is validating against.
     if unsafe { nv_rs_v100_vfe_invalidate() } {
         let step = stock::Step::Function(stock::UNIT_PERF, 0x0b, 0x10, &[]);
-        let len = stock::step_request(step, field!(io, power_req_buf))
+        let len = stock::step_request_runtime(step, field!(io, power_req_buf))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         stock_vf_command(io, len, 0x3f0)?;
     }
     for (index, &step) in stock::START.iter().enumerate().take(stock::START.len() - 2) {
-        let len = stock::step_request(step, field!(io, power_req_buf))
+        let len = stock::step_request_runtime(step, field!(io, power_req_buf))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         stock_vf_command(io, len, 0x300 + index as u32)?;
     }

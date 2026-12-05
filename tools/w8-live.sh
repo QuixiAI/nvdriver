@@ -18,7 +18,7 @@ LOG=$QA/w8-$STAMP.log
 exec >>"$LOG" 2>&1
 mark() { echo "$(date +%H:%M:%S) $*"; sync; }
 notes() {
-  dmesg | grep -E 'bringup note (535600|564f03|414300ff)|PMU CMDSTEP' | tail -40 | tr '\n' '|'
+  dmesg | grep -E 'bringup note (535600|564f0|414300ff)|PMU CMDSTEP' | tail -40 | tr '\n' '|'
 }
 
 cd /home/master/nvdriver-voyager || exit 1

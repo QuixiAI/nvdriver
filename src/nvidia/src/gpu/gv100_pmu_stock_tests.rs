@@ -18,9 +18,11 @@ fn nonzero(bytes: &[u8]) -> Vec<(usize, u8)> {
 #[test]
 fn group_and_function_requests_match_the_captured_ones() {
     let mut out = [0xa5u8; REQUEST_MAX];
-    // PERF class 0x1c: the wire post is the fixed 0x14-byte group header;
-    // the class-0x1c group data is read from its surface.
-    assert_eq!(step_request(START[0], &mut out), Some(0x14));
+    // PERF class 0x1c: INIT keeps the inline request (W8 showed the 0x14
+    // form is rejected there); the runtime re-init uses the 0x14 header.
+    assert_eq!(step_request(START[0], &mut out), Some(0x434));
+    assert_eq!(nonzero(&out[..0x434]), [(1, 0x13), (4, 0x1b), (0x10, 0x1c)]);
+    assert_eq!(step_request_runtime(START[0], &mut out), Some(0x14));
     assert_eq!(nonzero(&out[..0x14]), [(1, 0x13), (4, 0x1b), (0x10, 0x1c)]);
     // THERM function 3.
     assert_eq!(step_request(START[14], &mut out), Some(0x14));
@@ -69,7 +71,8 @@ fn group_and_function_requests_match_the_captured_ones() {
             (0x57, 2)
         ]
     );
-    assert_eq!(step_request(START[0], &mut out[..0x13]), None);
+    assert_eq!(step_request(START[0], &mut out[..0x433]), None);
+    assert_eq!(step_request_runtime(START[0], &mut out[..0x13]), None);
 }
 
 #[test]
