@@ -872,3 +872,36 @@ fn scratch_data_is_copied_to_command_memory_and_element() {
         &scratch
     );
 }
+
+#[test]
+fn stock_raw_accepts_flag_byte_two() {
+    // The origin's Perf-range INIT command carries request[0] = 2; the
+    // generic path treats that as the callback form and refuses it. The
+    // stock-raw path must post the bytes unchanged and still take the reply.
+    let mut model = Model::new(0);
+    let fields = BTreeMap::from([
+        ("offset".to_string(), 0x4000u32),
+        ("size".to_string(), 0x200u32),
+    ]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    let mut transport = Transport::default();
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = [0u8; 0x14];
+    request[0] = 2;
+    request[1] = 0x11;
+    request[2] = 0x00;
+    request[4] = STATUS_PRESET;
+    assert_eq!(
+        transport.execute_stock_raw(&mut model, Queue::Low, &mut request),
+        Ok(NvStatus::OK)
+    );
+    let element = model.element(0);
+    assert_eq!(element[REQUEST_OFFSET as usize], 2);
+    assert_eq!(element[REQUEST_OFFSET as usize + 1], 0x11);
+    // The reply overwrites request[4]/[5]; request[0] keeps the posted flag.
+    assert_eq!(element[REQUEST_OFFSET as usize + 5], 0);
+    assert_eq!(model.registers[&LPQ_HEAD], 1);
+}

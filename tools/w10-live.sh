@@ -81,7 +81,7 @@ mark "launcher rc=$?"
 mark "after first open: $(notes)"
 # The six interleaved requests (stages 0x300-0x305) and the class-0x19
 # load (0x340) must all be accepted. PERF 2 at INIT is stage 0x21d.
-bad=$(dmesg | grep -E 'bringup note 564f0(30[0-5]|340)' | awk '$4 != "00000000"' | tail -5)
+bad=$(dmesg | grep -E 'bringup note 564f0(30[0-5]|340)' | awk '$7 != "00000000"' | tail -5)
 if [ -n "$bad" ]; then
   mark "INTERLEAVED INIT COMMAND FAILED: $bad"
   mark "STOP: the raw INIT client replay did not match the origin"
