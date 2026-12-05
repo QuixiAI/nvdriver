@@ -352,6 +352,10 @@ static bool v100_pmu_seed = true;
 module_param(v100_pmu_seed, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_seed, "Use a per-card PMU seed (nvidia-rs/pmu-seed/<dddd>-<bb>-<dd>.<f>.bin, captured with tools/gv100_pmu_seed.py) to start the PMU's own voltage/frequency control in the original driver's order; cards without a seed keep the boot rail and its 1290 MHz cap");
 bool nv_rs_v100_pmu_seed(void) { return v100_pmu_seed; }
+static bool v100_pmu_vfe_enable = true;
+module_param(v100_pmu_vfe_enable, bool, 0444);
+MODULE_PARM_DESC(v100_pmu_vfe_enable, "Send the Perf function-2 VFE enable in the stock PMU start sequence (default: 1). The PCIe VBIOS's PMU rejects it at the INIT point and the transport marks the sequence failed, so set 0 to omit it there and let the runtime re-init enable it");
+bool nv_rs_v100_pmu_vfe_enable(void) { return v100_pmu_vfe_enable; }
 static unsigned int v100_p0_gpc_max_ndiv = 204;
 module_param(v100_p0_gpc_max_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_max_ndiv, "Upper bound for v100_p0_gpc_ndiv on cards with a PMU seed (7.5 MHz per step; 204=1530 MHz, the original's P0; up to 233=1747.5 MHz, the top of the PMU's own V/F curve). The rail follows the curve and never exceeds the PMU's reliability ceiling; power and temperature are the operator's to watch");

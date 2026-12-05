@@ -186,6 +186,7 @@ unsafe extern "C" {
     );
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_stock_vf_log(gpu_id: u32, gpc_khz: u32, rail_uv: u32, boot_uv: u32);
+    fn nv_rs_v100_pmu_vfe_enable() -> bool;
     fn nv_rs_v100_p0_gpc_max_ndiv() -> u32;
     fn nv_rs_v100_vf_period() -> u32;
     fn nv_rs_v100_vf_settle() -> u32;
@@ -5556,6 +5557,18 @@ fn stock_vf_prepare(
 fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     use nv_rs_core::gpu::gv100_pmu_stock as stock;
     for (index, &step) in stock::START.iter().enumerate().take(stock::START.len() - 2) {
+        // PERF function 2 is the VFE enable. The PCIe VBIOS's PMU rejects it
+        // at the INIT point, and the transport marks the sequence failed, so
+        // the original's log-and-continue cannot be reproduced by sending it
+        // and carrying on here. Omit it and let the monitored equations and
+        // the limits read run, which is what the stock INIT path reaches
+        // after logging the rejection.
+        if matches!(step, stock::Step::Function(stock::UNIT_PERF, 0x02, ..))
+            && !unsafe { nv_rs_v100_pmu_vfe_enable() }
+        {
+            io.parts.notes.note(NOTE_STOCK_VF + 0xe6, 0x200 + index as u32);
+            continue;
+        }
         let len = stock::step_request(step, field!(io, power_req_buf))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         match stock_vf_command(io, len, 0x200 + index as u32) {

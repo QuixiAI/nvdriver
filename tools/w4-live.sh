@@ -54,7 +54,7 @@ mark "unbind stock rc=$?"
 sleep 2
 insmod kernel-open/nvidia_rs.ko \
   pci_target=$BDF \
-  v100_pmu_seed=1 v100_p0_gpc_ndiv=$NDIV v100_p0_gpc_max_ndiv=204 \
+  v100_pmu_seed=1 v100_pmu_vfe_enable=${VFE_ENABLE:-1} v100_p0_gpc_ndiv=$NDIV v100_p0_gpc_max_ndiv=204 \
   v100_p0_rail_extra_uv=0 v100_vf_period=1 v100_vf_settle=1 \
   volt_groups=0 volt_init=0 volt_set_late=0 volt_auto=0 \
   v100_p0_volt_uv=0 v100_pmu_power=0 v100_pmu_copyout=0 \

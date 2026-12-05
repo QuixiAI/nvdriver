@@ -91,7 +91,7 @@
       216
     ]
   ],
-  "object_sha256": "c2fc37d4e077e1af8170022c972220ad2aba039d88348033b7bfc945b69e9d5a",
+  "object_sha256": "aae2adafb19c3bd312d616944eb6f223878afa8b0a98f8cb1af34aa0efb74f09",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -357,6 +357,7 @@
     "                 U nv_rs_v100_pmu_groups",
     "                 U nv_rs_v100_pmu_power",
     "                 U nv_rs_v100_pmu_seed",
+    "                 U nv_rs_v100_pmu_vfe_enable",
     "                 U nv_rs_v100_vf_period",
     "                 U nv_rs_v100_vf_settle",
     "                 U nv_rs_v100_volt_live_vector",
