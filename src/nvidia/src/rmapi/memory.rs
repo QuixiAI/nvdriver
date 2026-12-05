@@ -3580,8 +3580,10 @@ impl<A: RmAlloc> Table<A> {
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         Ok(())
     }
-    pub fn mapping_room(&self) -> bool {
-        self.mappings.has_room()
+    /// Reserves the record of a mapping that is about to be made: a file cannot be unmapped again if
+    /// [`Self::add_mapping`] fails.
+    pub fn mapping_room(&mut self) -> bool {
+        self.mappings.reserve()
     }
     /// Removes the first mapping of the object at this address.
     pub fn take_mapping(&mut self, client: u32, memory: u32, address: u64) -> Option<Mapping> {
@@ -4539,6 +4541,29 @@ mod tests {
         assert!(!table.has_backing_ref(5, backing));
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
+    }
+
+    #[test]
+    fn mapping_room_reserves_the_record() {
+        let mut table: Table = Table::new();
+        for address in 1..=3 {
+            // Asking again, as after a request that failed, takes no further slot.
+            assert!(table.mapping_room() && table.mapping_room());
+            let reserved = table.mappings.len();
+            assert_eq!(reserved, address as usize);
+            let mapping = Mapping {
+                client: 1,
+                memory: 2,
+                address,
+                video: true,
+                kernel: false,
+                phys_only: false,
+                userd_cookie: 0,
+                window: (0, 0),
+            };
+            assert!(table.add_mapping(mapping).is_ok());
+            assert_eq!(table.mappings.len(), reserved);
+        }
     }
 
     #[test]
