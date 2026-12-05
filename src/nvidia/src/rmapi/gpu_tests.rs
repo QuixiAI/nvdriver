@@ -8883,6 +8883,24 @@ fn gp100_name_and_part_number_from_pci_table_and_vbios_sku_gv100_unchanged() {
     assert_eq!(&params[4..8], b"896\0");
 }
 
+/// NVIDIA's 580.178.04 short name on both Tesla P100 PCIe 16 GB cards is "GP100GL-A"
+/// (0x20800111). A GP100 with another device id, and GV100, keep their strings.
+#[test]
+fn gp100_pcie_16gb_short_name_matches_stock() {
+    use crate::rmapi::gpu::gpu_short_name_string;
+
+    let short = |boot0: u32, pci: u32| {
+        let mut params = [0xaau8; 64];
+        let facts = GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1);
+        assert_eq!(gpu_short_name_string(&facts, &mut params), status::OK);
+        let end = params.iter().position(|&b| b == 0).unwrap();
+        String::from_utf8(params[..end].to_vec()).unwrap()
+    };
+    assert_eq!(short(0x1300_00a1, 0x15f8_10de), "GP100GL-A");
+    assert_eq!(short(0x1300_00a1, 0x15fe_10de), "GP100");
+    assert_eq!(short(0x1400_00a1, 0x1db5_10de), "GV100GL-A");
+}
+
 /// A GP100 InfoROM as `gp100_inforom::read_into` leaves it (synthetic values).
 fn gp100_test_inforom() -> crate::gpu::gp100_inforom::Gp100InfoRom {
     use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
