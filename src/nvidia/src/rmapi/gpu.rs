@@ -2488,6 +2488,9 @@ pub struct GpuFacts {
     pub pcie_link: Option<crate::gpu::pcie_bif::PcieLinkWords>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
+    /// GP100: the PES masks the graphics bring-up read and made its SM order from
+    /// (`gpu::gp100_sm_order`); 0x2080121b answers that order. `None` on other chips.
+    pub gr_pes: Option<crate::gpu::gp100_sm_order::PesMasks>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
@@ -2762,6 +2765,7 @@ impl GpuFacts {
             bars: None,
             pcie_link: None,
             gr_fs: None,
+            gr_pes: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
@@ -3947,6 +3951,55 @@ pub fn gr_global_sm_order_for_arch(
     params[tail_offset + 2] = (num_tpc & 0xff) as u8;
     params[tail_offset + 3] = (num_tpc >> 8) as u8;
     status::OK
+}
+
+/// 0x2080121b on GP100: the SM order the graphics bring-up programmed (`gp100_sm_order`), as
+/// NVIDIA's 580.178.04 answers it on the Tesla P100s: `gpcId`, `localTpcId` (the TPC's register
+/// index, 0..n-1 in its GPC), `localSmId` 0, `globalTpcId` = the SM id, `virtualTpcId` (the
+/// PES-aware TPC number); `virtualGpcId`, `migratableTpcId`, `ugpuId` and `physicalCpcId` stay 0
+/// as in NVIDIA's answer. `None` when the masks give no order (the caller answers as before).
+/// Out of line: the control dispatcher's kernel stack frame must not grow by it.
+#[inline(never)]
+pub fn gr_global_sm_order_gp100(
+    pes: &crate::gpu::gp100_sm_order::PesMasks,
+    params: &mut [u8],
+) -> Option<NvStatus> {
+    if params.len() < 9240 {
+        return Some(status::INVALID_PARAM_STRUCT);
+    }
+    let order = pes.sm_order()?;
+    // R620 inserts virtualDpcId after virtualGpcId (`r620_translate`): virtualTpcId is word 9.
+    let (entry_stride, tail_offset, virtual_tpc_word) = if params.len() >= 10_264 {
+        (20usize, 0x2800usize, 9usize)
+    } else {
+        (18usize, 0x2400usize, 8usize)
+    };
+    let slot_of = |sm: usize| {
+        let slot = order.get(sm)?;
+        let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
+        Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
+    };
+    // Check every entry before the output is touched, so a `None` leaves it to the caller.
+    if (0..order.len()).any(|sm| slot_of(sm).is_none()) {
+        return None;
+    }
+    clear(params);
+    let mut put16 = |at: usize, value: u16| {
+        params[at] = value as u8;
+        params[at + 1] = (value >> 8) as u8;
+    };
+    for sm in 0..order.len() {
+        let (gpc, tpc, virtual_tpc) = slot_of(sm)?;
+        let base = sm * entry_stride;
+        put16(base, gpc);
+        put16(base + 2, tpc);
+        put16(base + 6, sm as u16);
+        put16(base + 2 * virtual_tpc_word, virtual_tpc);
+    }
+    let count = order.len() as u16;
+    put16(tail_offset, count);
+    put16(tail_offset + 2, count);
+    Some(status::OK)
 }
 
 /// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
@@ -8499,7 +8552,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
-                Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
+                Some(fs) => gpu
+                    .gr_pes
+                    .filter(|_| gpu.is_gp100())
+                    .and_then(|pes| gr_global_sm_order_gp100(&pes, params))
+                    .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_SET_CTXSW_PREEMPTION_MODE

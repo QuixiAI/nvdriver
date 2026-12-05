@@ -2748,14 +2748,14 @@ fn try_gp100_signed_runtime(
             [mib(fb_bytes), mib(shadow), mib(runtime_floor)],
         );
     }
-    let graphics = match unsafe { crate::gp100_gr::NonContextInit::request(pci, true) } {
+    let gp100 = match unsafe { crate::gp100_gr::NonContextInit::request(pci, true) } {
         Ok(graphics) => graphics,
         Err(error) => match Fallback::for_missing_firmware(true, error) {
             Some(reason) => return gp100_runtime_fallback(lease, reason, [0; 3]),
             None => return Err(error),
         },
     };
-    let graphics = gp107_firmware::PascalGraphics::Gp100(&graphics);
+    let graphics = gp107_firmware::PascalGraphics::Gp100(&gp100);
     // With gp100_pmu_rtos every failure, a missing gp100.fw included, fails the start instead
     // of falling back, so one dmesg tells which path ran.
     let firmware = match unsafe { gp107_firmware::prepare_gm200(pci, shadow, debug, rtos_hwcfg) } {
@@ -2774,6 +2774,12 @@ fn try_gp100_signed_runtime(
         note_gp100_copy_engines(pci, &mut guard);
     }
     let result = firmware.run_runtime_gp100(lease, shadow, fb_bytes, &graphics, |resources, hold| {
+        // The SM order gp100_gr programmed, for the 0x2080121b answer; under the RM API lock,
+        // as serve_gp107_runtime activates the node.
+        unsafe {
+            let _api = ApiGuard::acquire();
+            crate::rmapi_node::publish_gp100_pes_masks(pci, gp100.pes_masks());
+        }
         serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, None, hold)
     });
     note_gp107_retirement(pci);

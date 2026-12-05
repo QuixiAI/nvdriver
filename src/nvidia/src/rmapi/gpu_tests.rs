@@ -8723,6 +8723,97 @@ impl Gp100Subdevice {
     }
 }
 
+/// 0x2080121b entries as `gpcId.localTpcId` and the `virtualTpcId` of each, plus `numSm`.
+fn sm_order_entries(params: &[u8]) -> (String, Vec<u16>, u16) {
+    let half = |at: usize| u16::from_le_bytes([params[at], params[at + 1]]);
+    let count = half(0x2400);
+    assert_eq!(half(0x2402), count);
+    let mut text = Vec::new();
+    let mut virt = Vec::new();
+    for sm in 0..usize::from(count) {
+        let e = sm * 18;
+        assert_eq!(
+            (half(e + 4), half(e + 6)),
+            (0, sm as u16),
+            "localSmId, globalTpcId"
+        );
+        for word in 4..8 {
+            assert_eq!(half(e + 2 * word), 0);
+        }
+        text.push(std::format!("{}.{}", half(e), half(e + 2)));
+        virt.push(half(e + 16));
+    }
+    (text.join(" "), virt, count)
+}
+
+#[test]
+fn gp100_global_sm_order_is_the_programmed_one() {
+    use crate::gpu::gp100_sm_order::PesMasks;
+    // Card 0a:00.0's PES masks and NVIDIA 580.178.04's answer on that card.
+    let card_0a = PesMasks {
+        gpcs: 6,
+        masks: [
+            [0x15, 0x0a],
+            [0x05, 0x0a],
+            [0x05, 0x0a],
+            [0x15, 0x0a],
+            [0x15, 0x0a],
+            [0x15, 0x0a],
+        ],
+    };
+    let stock = "0.0 3.0 4.0 5.0 1.0 2.0 0.3 3.3 4.3 5.3 1.2 2.2 0.1 3.1 4.1 5.1 \
+                 1.1 2.1 0.4 3.4 4.4 5.4 0.2 1.3 2.3 3.2 4.2 5.2";
+    let stock_virtual: [u16; 28] = [
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 4, 4,
+    ];
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x1f, 0x1b, 0x1b, 0x1f, 0x1f, 0x1f, 0, 0],
+    });
+    let before = {
+        let mut params = std::vec![0u8; 9240];
+        assert_eq!(p100.control(CMD_GR_GLOBAL_SM_ORDER, &mut params), 0);
+        params
+    };
+    p100.facts().gr_pes = Some(card_0a);
+    let mut params = std::vec![0xa5u8; 9240];
+    params[0x2408..0x2418].fill(0);
+    assert_eq!(p100.control(CMD_GR_GLOBAL_SM_ORDER, &mut params), 0);
+    let stock: Vec<&str> = stock.split_whitespace().collect();
+    assert_eq!(
+        sm_order_entries(&params),
+        (stock.join(" "), stock_virtual.to_vec(), 28)
+    );
+    assert!(params[28 * 18..0x2400].iter().all(|&b| b == 0));
+
+    // Without the masks GP100 answers as before; other chips ignore them.
+    p100.facts().gr_pes = None;
+    let mut params = std::vec![0u8; 9240];
+    assert_eq!(p100.control(CMD_GR_GLOBAL_SM_ORDER, &mut params), 0);
+    assert_eq!(params, before);
+    let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
+    gp102.facts().gr_fs = p100.facts().gr_fs;
+    let mut old = std::vec![0u8; 9240];
+    assert_eq!(gp102.control(CMD_GR_GLOBAL_SM_ORDER, &mut old), 0);
+    gp102.facts().gr_pes = Some(card_0a);
+    let mut new = std::vec![0u8; 9240];
+    assert_eq!(gp102.control(CMD_GR_GLOBAL_SM_ORDER, &mut new), 0);
+    assert_eq!(old, new);
+}
+
+#[test]
+fn gp100_newly_listed_subdevice_classes_fail_cleanly() {
+    // 0x00800292 now lists 0xa0e0/0xa0e1/0xc0e0/0xc0e1 on GP100 as NVIDIA does. They have no
+    // constructor here (nor had 0xc3e0/0xc3e1 before): an allocation is refused with
+    // NOT_SUPPORTED and leaves no object behind.
+    let mut p100 = Gp100Subdevice::new();
+    for class in [0xa0e0, 0xa0e1, 0xc0e0, 0xc0e1] {
+        let (rc, _) = alloc(&mut p100.node, &p100.who, p100.subdevice, class, &[]);
+        assert_eq!(rc, status::NOT_SUPPORTED.0, "{class:#x}");
+    }
+}
+
 #[test]
 fn gp100_memory_clock_is_na_until_read_then_the_live_pll_clock() {
     let mut p100 = Gp100Subdevice::new();

@@ -22,6 +22,29 @@ ARTIFACT_SHA256 = {
     "cuda_smoke": "919b5e28dbd43857201550309df841c557a49cb29ee0c059c58b3dc6d2a44d04",
 }
 EXPECTED_COMPLETION = ", there was a little girl named L"
+
+
+def cmdline_value(name, default):
+    """A guest kernel cmdline option, e.g. `pascal_model_timeout=150`."""
+    try:
+        tokens = Path("/proc/cmdline").read_text().split()
+    except OSError:
+        return default
+    for token in tokens:
+        key, _, value = token.partition("=")
+        if key == name and value:
+            return value
+    return default
+
+
+def model_timeout_seconds(default=50):
+    """The model budget: 50 s unless the cmdline asks for more. A P100 on boot
+    clocks emits the 8 check tokens well after a GV100-class card would, and the
+    budget exists to catch a hang, not to measure throughput."""
+    try:
+        return int(cmdline_value("pascal_model_timeout", ""))
+    except ValueError:
+        return default
 CUDA_CALLS = (
     "cuInit", "cuDeviceGet", "cuDevicePrimaryCtxRetain", "cuCtxSetCurrent",
     "cuMemAlloc_v2", "cuMemsetD8_v2", "cuMemcpyDtoH_v2", "verify_4096_bytes",
@@ -192,7 +215,7 @@ def run_guest(args):
         ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""
     )
     command = model_command(binary, args.model.resolve())
-    rc, out, log = run_capture(command, env, 50, args.output, "model")
+    rc, out, log = run_capture(command, env, model_timeout_seconds(), args.output, "model")
     (args.output / "model-command.json").write_text(json.dumps({"argv": command, "returncode": rc}))
     return check_model(rc, out, log, bdf)
 

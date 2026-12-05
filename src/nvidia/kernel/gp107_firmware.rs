@@ -1399,7 +1399,7 @@ impl ScratchChannel {
         // FIFO post-load places the USERD array downwards at 64 KiB
         // alignment below the reserved final page of the BAR1 aperture.
         // The current BAR1 table builder owns one 512 MiB directory.
-        // A Tesla P100 exposes a 16 GiB BAR1; NVIDIA ' s own driver keeps its BAR1 use (the USERD
+        // A Tesla P100 exposes a 16 GiB BAR1; NVIDIA's own driver keeps its BAR1 use (the USERD
         // doorbells) in the low 256 MiB there. On GP100 use only the low 512 MiB of a larger
         // aperture; other chips are unchanged.
         if layout == ScratchLayout::Gp100 {

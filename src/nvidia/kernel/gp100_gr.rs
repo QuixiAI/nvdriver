@@ -4,7 +4,7 @@
 //! The topology-driven form (GPC/TPC/PPC discovery, tile map, attribute layout) is the
 //! generalisation of the GP107 code that PRs #358 (GP104/GP106) and #411 (GP102) made, with
 //! yossigorbov's GP106 fixes (PGRAPH FIFO re-enable before sw_ctx, four zcull map registers).
-use core::ffi::c_void;
+use core::{cell::Cell, ffi::c_void};
 
 use crate::{clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
 use nv_rs_core::rmapi::gpu::GrFloorsweeping;
@@ -24,6 +24,8 @@ unsafe extern "C" {
 pub(crate) struct NonContextInit {
     registers: FirmwareBytes,
     golden: Option<GoldenInit>,
+    /// The PES masks the last `initialize` made the SM order from (0x2080121b answers it).
+    pes: Cell<Option<PesMasks>>,
 }
 
 impl NonContextInit {
@@ -46,8 +48,14 @@ impl NonContextInit {
             Ok(Self {
                 registers: data,
                 golden,
+                pes: Cell::new(None),
             })
         }
+    }
+
+    /// The PES masks of the SM order the last `initialize` programmed.
+    pub(crate) fn pes_masks(&self) -> Option<PesMasks> {
+        self.pes.get()
     }
 
     pub(crate) fn initialize_context(
@@ -112,10 +120,12 @@ impl NonContextInit {
         guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topology.initialize_exceptions(guard)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004d, rows.len() as u32) };
+        self.pes.set(Some(topology.pes_masks()));
         Ok(topology.floorsweeping())
     }
 }
 
+use nv_rs_core::gpu::gp100_sm_order::PesMasks;
 use nv_rs_core::gpu::pascal_grctx::{gp100_method_class_allowed, ChipGr, GP100_GR};
 
 fn chip_gr() -> ChipGr {
@@ -624,31 +634,55 @@ impl Topology {
         Ok(())
     }
 
+    /// The PES masks as `gp100_sm_order` takes them (GP100 has two PES per GPC).
+    fn pes_masks(&self) -> PesMasks {
+        let mut masks = [[0u8; 2]; MAX_GPCS];
+        for (gpc, dst) in masks.iter_mut().enumerate().take(self.gpcs as usize) {
+            *dst = [self.ppc_masks[gpc][0], self.ppc_masks[gpc][1]];
+        }
+        PesMasks {
+            gpcs: self.gpcs,
+            masks,
+        }
+    }
+
     /// gf100_grctx_generate_floorsweep with gm107 sm_id, gf117 rop_mapping, gm200 dist_skip_table / r406500 /
     /// tpc_mask, gk104 gpc_tpc_nr, gp100 smid_config.
+    ///
+    /// SM ids follow `gp100_sm_order` (nouveau gv100_gr_oneinit_sm_id), as NVIDIA's driver numbers
+    /// them. The per-TPC SM id registers (TPC 0x698, GPC 0xc10, TPC 0x088) are addressed by the
+    /// non-PES-aware register index (nouveau gv100_grctx_generate_sm_id); the work distributor
+    /// tables 0x405b60 / 0x405ba0 take the PES-aware TPC number (nvgpu gr_gv11b_load_smid_config,
+    /// nouveau tu102_gr_init_fs).
     #[inline(never)]
     fn program_context_topology(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let c = chip_gr();
         let mut dist = [0u32; MAX_TPCS / 4 + 1];
         let mut gpc_ids = [0u32; 16];
-        let mut sm = 0u32;
-        for tpc in 0..u32::from(self.tpc_max) {
-            for gpc in 0..self.gpcs as usize {
-                if tpc >= u32::from(self.tpcs[gpc]) {
-                    continue;
-                }
-                let tpc_base = gpc_register(gpc, 0x4000 + tpc * 0x800);
-                guard.write(tpc_base + 0x698, sm)?;
-                guard.write(gpc_register(gpc, 0xc10 + tpc * 4), sm)?;
-                guard.write(tpc_base + 0x088, sm)?;
-                dist[(sm / 4) as usize] |= ((gpc as u32) << 4 | tpc) << (8 * (sm % 4));
-                let slot = gpc + (c.gpc_nr * (tpc / 4)) as usize;
-                if slot >= gpc_ids.len() {
-                    return Err(-19);
-                }
-                gpc_ids[slot] |= sm << (8 * (tpc % 4));
-                sm += 1;
+        let pes = self.pes_masks();
+        let order = pes.sm_order().ok_or(-19)?;
+        if order.len() != usize::from(self.tpc_total) {
+            return Err(-19);
+        }
+        for index in 0..order.len() {
+            let slot = order.get(index).ok_or(-19)?;
+            let gpc = usize::from(slot.gpc);
+            let pes_tpc = u32::from(slot.pes_tpc);
+            let tpc = pes.logical_tpc(gpc, pes_tpc).ok_or(-19)?;
+            if gpc >= self.gpcs as usize || tpc >= u32::from(self.tpcs[gpc]) {
+                return Err(-19);
             }
+            let sm = index as u32;
+            let tpc_base = gpc_register(gpc, 0x4000 + tpc * 0x800);
+            guard.write(tpc_base + 0x698, sm)?;
+            guard.write(gpc_register(gpc, 0xc10 + tpc * 4), sm)?;
+            guard.write(tpc_base + 0x088, sm)?;
+            dist[(sm / 4) as usize] |= ((gpc as u32) << 4 | pes_tpc) << (8 * (sm % 4));
+            let table = gpc + (c.gpc_nr * (pes_tpc / 4)) as usize;
+            if table >= gpc_ids.len() {
+                return Err(-19);
+            }
+            gpc_ids[table] |= sm << (8 * (pes_tpc % 4));
         }
         let counts = self.num_tpc_per_gpc();
         for index in 0..4u32 {
