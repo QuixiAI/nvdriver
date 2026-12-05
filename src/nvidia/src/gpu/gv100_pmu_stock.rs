@@ -471,6 +471,16 @@ pub fn duty_uv(period: u32, duty: u32) -> Option<u32> {
     (period == 160 && duty <= 160).then(|| 300_000 + duty * GRID_STEP_UV)
 }
 
+/// Whether a rail read back after a change is the one that was asked for.
+/// The PMU's frequency controller trims the rail around the request by a few
+/// grid steps in either direction: one step below was read back twice within
+/// a day on two cards, right after a change every command of which the PMU
+/// had accepted.
+pub fn rail_follows(requested_uv: u32, rail_uv: u32) -> bool {
+    let slack = 4 * GRID_STEP_UV;
+    rail_uv >= requested_uv.saturating_sub(slack) && rail_uv <= requested_uv.saturating_add(slack)
+}
+
 /// When a newly planned operating point replaces the applied one.
 ///
 /// The curve moves with die temperature, and a card that sits between two

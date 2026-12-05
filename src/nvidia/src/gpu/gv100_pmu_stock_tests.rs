@@ -471,3 +471,19 @@ fn a_plan_is_followed_once_it_has_settled() {
     assert!(Settle::new().follow(&applied, &third, 1, false));
     assert!(Settle::new().follow(&applied, &third, 0, false));
 }
+
+#[test]
+fn the_rail_may_sit_a_few_steps_either_side_of_the_request() {
+    // Read back on two cards after accepted changes: one step below.
+    assert!(rail_follows(1_056_250, 1_050_000));
+    assert!(rail_follows(1_068_750, 1_062_500));
+    assert!(rail_follows(850_000, 850_000));
+    assert!(rail_follows(850_000, 875_000));
+    assert!(rail_follows(850_000, 825_000));
+    // A rail that is somewhere else did not follow.
+    assert!(!rail_follows(850_000, 881_250));
+    assert!(!rail_follows(850_000, 818_750));
+    assert!(!rail_follows(1_068_750, 718_750));
+    assert!(!rail_follows(850_000, 0));
+    assert!(rail_follows(12_500, 0));
+}

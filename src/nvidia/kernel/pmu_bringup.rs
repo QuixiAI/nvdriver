@@ -5662,12 +5662,10 @@ fn stock_vf_change(
     let ndiv = (io.registers.read32(0x0013_2a50)? >> 8) & 0x1ff;
     io.parts.notes.note(NOTE_STOCK_VF + 0x23, rail);
     io.parts.notes.note(NOTE_STOCK_VF + 0x24, ndiv);
-    // The PMU's frequency controller may sit a few grid steps above the
-    // requested rail; anything else means the change did not take.
-    if duty & 0x8000_0000 != 0
-        || rail < change.voltage_uv
-        || rail > change.voltage_uv + 4 * stock::GRID_STEP_UV
-    {
+    // The PMU's frequency controller may trim the rail a few grid steps
+    // either way around the request; anything else means the change did not
+    // take.
+    if duty & 0x8000_0000 != 0 || !stock::rail_follows(change.voltage_uv, rail) {
         return Err(NvStatus(0xffff));
     }
     Ok(())
