@@ -4,7 +4,7 @@
 //! The topology-driven form (GPC/TPC/PPC discovery, tile map, attribute layout) is the
 //! generalisation of the GP107 code that PRs #358 (GP104/GP106) and #411 (GP102) made, with
 //! yossigorbov's GP106 fixes (PGRAPH FIFO re-enable before sw_ctx, four zcull map registers).
-use core::ffi::c_void;
+use core::{cell::Cell, ffi::c_void};
 
 use crate::{clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
 use nv_rs_core::rmapi::gpu::GrFloorsweeping;
@@ -24,6 +24,8 @@ unsafe extern "C" {
 pub(crate) struct NonContextInit {
     registers: FirmwareBytes,
     golden: Option<GoldenInit>,
+    /// The PES masks the last `initialize` made the SM order from (0x2080121b answers it).
+    pes: Cell<Option<PesMasks>>,
 }
 
 impl NonContextInit {
@@ -46,8 +48,14 @@ impl NonContextInit {
             Ok(Self {
                 registers: data,
                 golden,
+                pes: Cell::new(None),
             })
         }
+    }
+
+    /// The PES masks of the SM order the last `initialize` programmed.
+    pub(crate) fn pes_masks(&self) -> Option<PesMasks> {
+        self.pes.get()
     }
 
     pub(crate) fn initialize_context(
@@ -112,6 +120,7 @@ impl NonContextInit {
         guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topology.initialize_exceptions(guard)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004d, rows.len() as u32) };
+        self.pes.set(Some(topology.pes_masks()));
         Ok(topology.floorsweeping())
     }
 }
