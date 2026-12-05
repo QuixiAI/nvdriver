@@ -588,6 +588,10 @@ pub fn parse_pascal_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
     parse_pascal_devinit_map(PascalRom::new(raw)?)
 }
 
+/// Test-only: the GP104 cold-devinit suite parses a captured board ROM with the P104 device
+/// id. The production build reaches the same parser through `parse_board_devinit` and the
+/// device id decoded from the ROM, so this entry point is not linked into the module.
+#[cfg(test)]
 pub(crate) fn parse_gp104_board_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
     parse_board_devinit(raw, 0x1b87)
 }

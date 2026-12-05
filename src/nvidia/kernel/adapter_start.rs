@@ -2644,7 +2644,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // the BAR1 USERD pool refused to build (-95), `pascal_userd_slot` had no slot, and every
     // 0xc06f channel allocation answered 0x56. Enable PFIFO explicitly and record both the
     // observed and the programmed value, as `_nv028145rm` does for the FIFO engine.
-    let pmc_before = guard.read(nv_rs_core::gpu::mc_load::PMC_ENABLE).ok();
+    // A failed BAR0 read is answered with 0xbadxxxxx, not an Err. Writing
+    // `0xbad00001` back would disable every engine, so the sentinel is rejected here exactly
+    // like `unavailable_mmio`, `gp100_acr_readback` and `sane_mmio` do.
+    let pmc_before = guard
+        .read(nv_rs_core::gpu::mc_load::PMC_ENABLE)
+        .ok()
+        .filter(|raw| *raw != u32::MAX && (*raw >> 20) != 0xbad);
     if let Some(pmc) = pmc_before {
         if pmc & PMC_ENABLE_PFIFO == 0 {
             let _ = guard.write(nv_rs_core::gpu::mc_load::PMC_ENABLE, pmc | PMC_ENABLE_PFIFO);
@@ -2664,8 +2670,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // record the outcome; a failure is reported and the path continues as before.
     if profile.id.is_pascal() && vram_window_is_unreadable(&mut guard) {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0058, 1) };
+        // A card re-opened by a fresh lease without a reset still holds the one-shot epoch and
+        // its PMU may be half-started by the earlier attempt. Refuse instead of replaying into
+        // it, and instead of probing a framebuffer nobody initialized.
+        if crate::pascal_devinit::replay_already_attempted(pci) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, 0x8000_0010) };
+            return Err(-16);
+        }
         let outcome = crate::pascal_devinit::run_on_legacy_path(&mut guard, profile.id);
         unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, outcome) };
+        // 0 is the only success value; 0x8000_000N carries the failure code. Continuing after a
+        // failed replay reproduces the exact condition this block exists to fix: stores land on
+        // 0xbad0fbXX and LOCAL_MEMORY_RANGE reads zero, so every later stage is built on an
+        // uninitialized framebuffer.
+        if outcome != 0 {
+            return Err(-5);
+        }
+        if vram_window_is_unreadable(&mut guard) {
+            // The replay reported success but the framebuffer still answers nothing. Do not
+            // hand an uninitialized card to VRAM sizing and the BAR1 pool.
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, 0x8000_0011) };
+            return Err(-5);
+        }
     }
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),

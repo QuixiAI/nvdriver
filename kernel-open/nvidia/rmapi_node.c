@@ -4868,12 +4868,15 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 {
     struct nv_rs_rmapi_gpu gpu;
     struct nv_rs_rmapi_gpu_node *node;
-    u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
+    /* Derived from desc, not from gpu: the initializer below has not run yet, so reading
+     * gpu's fields here used stack garbage as the id the registry keys on. */
+    u32 gpu_id;
     int minor, result;
     if (!nv_rs_rmapi_state)
         return -ENODEV;
     if (!desc)
         return -EINVAL;
+    gpu_id = (((u32)desc->domain & 0xffffU) << 16) | ((u32)desc->bus << 8) | (u32)desc->slot;
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,

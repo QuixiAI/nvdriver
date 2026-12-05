@@ -52,6 +52,20 @@ pub(crate) fn clear_devinit_epoch(pci: *mut c_void) {
     }
 }
 
+/// Has this board already had a replay in this boot?
+///
+/// `run_on_legacy_path` is one-shot per board, but a card can be re-opened by a fresh
+/// `GpuLease` without being reset. In that case the epoch is still held and the framebuffer is
+/// still whatever the earlier attempt left, so a second replay would write to a PMU the first
+/// run may have left partly started. The caller has to refuse rather than continue.
+pub(crate) fn replay_already_attempted(pci: *mut c_void) -> bool {
+    let me = pci as u64;
+    me != 0
+        && DEVINIT_EPOCH
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == me)
+}
+
 const NOTE_LATCH: u32 = 0x4c47_005b;
 const NOTE_PHASE: u32 = 0x4c47_005c;
 const NOTE_ERROR: u32 = 0x4c47_005d;
