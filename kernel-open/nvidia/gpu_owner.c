@@ -1059,11 +1059,17 @@ void nv_rs_gpu_registry_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&registry_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
+/* Owners whose identity is in dispute keep their GPU/PCI references on purpose: freeing a
+ * record whose identity another owner also claims would hand BAR0 to two writers. They are
+ * counted so teardown can report the leak instead of waiting for references that will never
+ * drop. */
+static atomic_t quarantined_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(owner_wait);
 bool nv_rs_gpu_module_get(void) { return try_module_get(THIS_MODULE); }
 void nv_rs_gpu_module_put(void) { module_put(THIS_MODULE); }
 unsigned int nv_rs_gpu_owner_pending(void) { return atomic_read(&pending_owners); }
+unsigned int nv_rs_gpu_owner_quarantined(void) { return atomic_read(&quarantined_owners); }
 unsigned int nv_rs_gpu_owner_retries(void) { return atomic_read(&cleanup_retries); }
 unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *owner) { return owner ? atomic_read(&owner->operation_waiters) : 0; }
 static void wait_operation(struct nv_rs_gpu_owner *owner)
@@ -1149,6 +1155,7 @@ static void retain_terminal_failure(struct nv_rs_gpu_owner *owner, int error)
      * Never free or put the disputed GPU/PCI references. Stop queue ownership
      * instead, allowing module teardown to finish after external leases drop. */
     owner->quarantined = true;
+    atomic_inc(&quarantined_owners);
     pr_err("nvidia_rs: quarantining private GPU after %u terminal retirement failures (%d); references retained\n",
             owner->terminal_failures, error);
     if (atomic_dec_and_test(&pending_owners))
@@ -1172,6 +1179,12 @@ void nv_rs_gpu_owner_queue_destroy(void)
      * The final destroy also joins a worker finishing after the zero wakeup. */
     if (cleanup_queue) {
         wait_event(owner_wait, atomic_read(&pending_owners) == 0);
+        if (atomic_read(&quarantined_owners)) {
+            /* These references are retained by design; say so once rather than let the next
+             * reader of dmesg assume the module forgot them. */
+            pr_warn("nvidia_rs: %d quarantined owner(s) kept GPU/PCI references at unload\n",
+                    atomic_read(&quarantined_owners));
+        }
         destroy_workqueue(cleanup_queue);
         cleanup_queue = NULL;
     }
