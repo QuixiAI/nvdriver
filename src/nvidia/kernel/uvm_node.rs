@@ -12,8 +12,8 @@ use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
-    map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop, Environment,
-    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma,
+    finish_external_host_map, map_external_host_pages, Backend, ChannelInfo, ChannelResource,
+    ChannelStop, Environment, GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
@@ -1679,6 +1679,8 @@ impl Backend for KernelUvmBackend {
             },
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );
+        // a flush that fails after every PTE was written is rolled back here too
+        let result = finish_external_host_map(result, length, || tree.flush());
         if let Err(failure) = result {
             let mut cleared = true;
             if failure.mapped_bytes > 0 {
@@ -1699,7 +1701,6 @@ impl Backend for KernelUvmBackend {
             };
             return Ok(failure.status);
         }
-        let st = tree.flush_status();
         if evict_after_map {
             // as the original evicts for a mapping of system memory that is not volatile: no
             // line of these pages from before the mapping stays in L2
@@ -1707,7 +1708,7 @@ impl Backend for KernelUvmBackend {
                 unsafe { rmapi_node::uvm_pt_note(tree.gpu_id, NOTE_SYSMEM_KEPT, error as u32) };
             }
         }
-        Ok(st)
+        Ok(status::OK)
     }
 
     fn unmap_external(

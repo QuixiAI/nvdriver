@@ -2082,7 +2082,9 @@ impl FirmwareReservation {
         // The retained owner's lease was cloned on the runtime worker, which no
         // longer pins the module (#491/#513, `GpuLease::acquire_pinned`). Take the
         // module reference the quarantine relies on here; it is never dropped
-        // (reboot before unload). It can only fail once unload has begun.
+        // (reboot before unload). It can only fail once unload has begun; the
+        // unload then goes on, and `nv_rs_gpu_owner_remove` reports that the
+        // quarantine does not survive it.
         let _ = unsafe { nv_rs_gpu_module_get() };
         // Preserve the exact backing and the rollback state. A caller that
         // observes quarantine must keep the GPU owner from being removed.

@@ -53,6 +53,9 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
+    /* GP107/GP100: a module reference held from runtime_start until the
+     * worker is joined (see pin_runtime_module). */
+    bool runtime_module_pinned;
     bool gp107;
     bool runtime_started;
     bool runtime_parked;
@@ -1052,8 +1055,34 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     return owner->runtime_gr_reset_rc;
 }
 
+/* GP107/GP100 only, under runtime_lock, in process context before the
+ * worker is created. The worker itself does not pin the module (#491/#513),
+ * so a GP107/GP100 worker could otherwise still be alive, and reach a Fatal
+ * quarantine whose own module reference then fails, inside module exit.
+ * This reference keeps rmmod out while the worker exists; PCI remove
+ * (unbind) joins the worker and drops it. Only the joiner drops it, never
+ * the worker. A stop that times out keeps it with runtime_task. */
+static bool pin_runtime_module(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner->gp107)
+        return true;
+    if (!try_module_get(THIS_MODULE))
+        return false;
+    owner->runtime_module_pinned = true;
+    return true;
+}
+
+static void unpin_runtime_module(struct nv_rs_gpu_owner *owner)
+{
+    if (owner->runtime_module_pinned) {
+        owner->runtime_module_pinned = false;
+        module_put(THIS_MODULE);
+    }
+}
+
 /* Must be called with owner->runtime_lock held and runtime_stopped completed:
- * join the retired worker and drop the task reference startup took. */
+ * join the retired worker and drop the task reference startup took, then
+ * the GP107/GP100 module reference. */
 static void join_runtime_worker_locked(struct nv_rs_gpu_owner *owner)
 {
     struct task_struct *task = READ_ONCE(owner->runtime_task);
@@ -1062,6 +1091,7 @@ static void join_runtime_worker_locked(struct nv_rs_gpu_owner *owner)
         kthread_stop(task);
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
+        unpin_runtime_module(owner);
     }
 }
 
@@ -1175,12 +1205,15 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_runtime_owners[slot] = owner;
     mutex_unlock(&runtime_owner_lock);
-    task = kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
+    task = pin_runtime_module(owner)
+               ? kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot)
+               : ERR_PTR(-ENODEV);
     if (IS_ERR(task)) {
         mutex_lock(&runtime_owner_lock);
         if (nv_rs_runtime_owners[slot] == owner)
             nv_rs_runtime_owners[slot] = NULL;
         mutex_unlock(&runtime_owner_lock);
+        unpin_runtime_module(owner);
         err = PTR_ERR(task);
         atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
@@ -1201,6 +1234,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         kthread_stop(task);
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
+        unpin_runtime_module(owner);
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
@@ -1389,6 +1423,40 @@ bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     return stop_runtime(owner, false);
 }
 
+/* GP107/GP100 PCIe error handlers. runtime_start holds runtime_lock for the
+ * whole bring-up, so wait for it no longer than master's bounded stop does
+ * (nv_rs_gpu_owner_runtime_stop_impl). False when it was not taken: the
+ * caller disconnects the device. */
+static bool lock_runtime_for_aer(struct nv_rs_gpu_owner *owner)
+{
+    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+
+    while (!mutex_trylock(&owner->runtime_lock)) {
+        if (time_after_eq(jiffies, deadline)) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: AER runtime stop timed out after 10000ms waiting for runtime_lock\n");
+            return false;
+        }
+        msleep(10);
+    }
+    return true;
+}
+
+/* GP107/GP100 AER with the link still usable (pci_channel_io_normal):
+ * nv_rs_gpu_owner_runtime_stop with the wait for runtime_lock bounded. */
+bool nv_rs_gpu_owner_runtime_stop_aer(struct nv_rs_gpu_owner *owner)
+{
+    int status;
+
+    if (!owner || !owner->gp107)
+        return stop_runtime(owner, false);
+    if (!lock_runtime_for_aer(owner))
+        return false;
+    status = stop_runtime_locked(owner, false, false);
+    mutex_unlock(&owner->runtime_lock);
+    return status == 0;
+}
+
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false);
@@ -1421,12 +1489,15 @@ bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool per
 {
     bool stopped;
 
-    mutex_lock(&owner->runtime_lock);
+    /* Set before runtime_lock, which a bring-up may hold: a start in flight
+     * then sees them once its bring-up ends, even if this handler gives up. */
     if (permanent) {
         smp_store_release(&owner->runtime_draining, true);
         WRITE_ONCE(owner->runtime_lost, true);
     }
     WRITE_ONCE(owner->runtime_abandon, true);
+    if (!lock_runtime_for_aer(owner))
+        return false;
     stop_runtime_locked(owner, false, false);
     stopped = !READ_ONCE(owner->runtime_task) && !READ_ONCE(owner->runtime_stopping);
     mutex_unlock(&owner->runtime_lock);
@@ -1851,8 +1922,15 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
          * but exclude this owner from the queue used for recoverable work. */
         owner->reboot_retained = true;
         owner_cleanup_finished();
-        dev_err(nv_rs_pci_device(owner->pci),
-                "nvidia_rs: GP107 retirement failed, reboot required before reuse or unload\n");
+        if (module_is_live(THIS_MODULE))
+            dev_err(nv_rs_pci_device(owner->pci),
+                    "nvidia_rs: GP107 retirement failed, reboot required before reuse or unload\n");
+        else
+            /* Module exit: the reference the quarantine takes
+             * (FirmwareReservation::retain) failed, so the unload goes on
+             * and the quarantine dies with the module. */
+            dev_err(nv_rs_pci_device(owner->pci),
+                    "nvidia_rs: GP107 retirement failed during module unload; the quarantine does not survive it: reboot before loading nvidia_rs again\n");
     }
     nv_rs_gpu_release_driver(owner->gpu);
 }
