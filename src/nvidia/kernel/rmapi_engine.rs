@@ -1514,13 +1514,27 @@ impl LiveEngine {
             let chunk = (512 - pte_start).min(page_count - idx);
             if let Some(pte4k) = self.walk_v2_pte4k(pde3, va) {
                 for i in 0..chunk {
-                    self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                    // A dropped PRAMIN store leaves the old translation in place while the
+                    // caller believes the range is free. Poison instead of reporting success.
+                    if self
+                        .pramin_write64_checked(pte4k + (pte_start + i) * 8, 0)
+                        .is_err()
+                    {
+                        self.uvm_page_map_poisoned = Some(status::INVALID_STATE);
+                        return false;
+                    }
                 }
             }
             idx += chunk;
         }
         self.flush_bus();
-        self.flush_tlb(pde3)
+        // The PTEs are already cleared, so a refused flush leaves a stale TLB entry pointing at
+        // released VRAM while the walk finds an empty table. That is not a retryable state.
+        let flushed = self.flush_tlb(pde3);
+        if !flushed {
+            self.uvm_page_map_poisoned = Some(status::INVALID_STATE);
+        }
+        flushed
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the

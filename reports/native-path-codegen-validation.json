@@ -47,11 +47,11 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       328
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      "nv_rs_codegen_audit::native_program::qmd",
       328
     ],
     [
@@ -67,11 +67,11 @@
       264
     ],
     [
-      "<nv_rs_codegen_audit::fault_owner::FaultOwner<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::prepare_default",
+      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::allocate_node",
       264
     ],
     [
-      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::allocate_node",
+      "<nv_rs_codegen_audit::fault_owner::FaultOwner<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::prepare_default",
       264
     ],
     [
@@ -91,7 +91,7 @@
       216
     ]
   ],
-  "object_sha256": "dce2bc85bd2ceb36c2cac9c19cd94c495c34f7d4c1534ac6c5b56f780724a178",
+  "object_sha256": "2fe57e8d6b46881930893f4c14f1d3617594b30a2d833b41ea376b2cf18f8dbe",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -240,6 +240,7 @@
     "                 U nv_rs_pci_context_irq_lock",
     "                 U nv_rs_pci_context_irq_unlock",
     "                 U nv_rs_pci_context_wc_flush",
+    "                 U nv_rs_pci_device_id",
     "                 U nv_rs_pci_drain_removed_dma",
     "                 U nv_rs_pci_dsn",
     "                 U nv_rs_pci_fifo_irq_lock",

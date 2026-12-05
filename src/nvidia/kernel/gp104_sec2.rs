@@ -83,13 +83,17 @@ impl Drop for Words {
 /// The private probe retains this allocation even if attach or WPR ownership
 /// is unconfirmed after a write. No RM/UVM descriptor exists during this hold.
 pub(crate) struct Retained {
-    scratch: Scratch<GpuLease, Words>,
+    /// Present unless the record exists only to carry a selector fault from a failed capture.
+    scratch: Option<Scratch<GpuLease, Words>>,
     binding: PmaScratchReservation,
     accepted: Option<AcceptedLoad>,
     pmu_input: Option<gp104_pmu::Firmware>,
     pmu: Option<PmuHold>,
     fecs_attempted: bool,
     fecs_context_bytes: Option<u32>,
+    /// Original PRAMIN selector when a restore could not be confirmed. `selector_fault`'s
+    /// accessor requires the caller to retain it, so it lives with the record the probe keeps.
+    selector_fault: Option<SelectorFault>,
 }
 
 // The parent retains the full private allocator exclusion. This inner
@@ -112,6 +116,7 @@ impl Retained {
         let root = self.binding.range;
         if !self
             .scratch
+            .as_ref()?
             .owner()
             .is_some_and(|owner| owner.same_owner(lease))
             || accepted.wpr.start < root.start
@@ -393,23 +398,73 @@ fn retain_and_load(
     let key = transport.key;
     let binding = transport.binding;
     let layout = CAPTURE_LAYOUT;
-    let scratch = Scratch::capture(layout.wpr.start, lease.try_clone()?, transport, snapshot)
-        .map_err(|_| -5)?;
-    gate::verify_before_staging(&scratch, plan, layout, transport)
-        .map_err(|error| gate_error(pci, error))?;
+    // The PRAMIN snapshot reads change and restore the selector, so any fault has to outlive
+    // this call: build the owner record first and hand it out on failure, or the next attach
+    // accepts a selector that may point into scratch as the original.
     let raw = NonNull::new(
         unsafe { nv_rs_uvm_kvzalloc(core::mem::size_of::<Retained>()) }.cast::<Retained>(),
     )
     .ok_or(-12)?;
+    let captured = Scratch::capture(layout.wpr.start, lease.try_clone()?, transport, snapshot);
+    let fault = transport.io.selector_fault();
+    let scratch = match captured {
+        Ok(scratch) => scratch,
+        Err(_) => {
+            unsafe {
+                raw.as_ptr().write(Retained {
+                    scratch: None,
+                    binding,
+                    accepted: None,
+                    pmu_input,
+                    pmu: None,
+                    fecs_attempted: false,
+                    fecs_context_bytes: None,
+                    selector_fault: fault,
+                });
+            }
+            if fault.is_some() {
+                *out = raw.as_ptr().cast();
+                note(pci, 0x4c47_0391, 1);
+            } else {
+                unsafe { nv_rs_uvm_kvfree(raw.as_ptr().cast()) };
+            }
+            return Err(-5);
+        }
+    };
+    if let Err(error) = gate::verify_before_staging(&scratch, plan, layout, transport) {
+        let fault = transport.io.selector_fault();
+        unsafe {
+            raw.as_ptr().write(Retained {
+                scratch: Some(scratch),
+                binding,
+                accepted: None,
+                pmu_input,
+                pmu: None,
+                fecs_attempted: false,
+                fecs_context_bytes: None,
+                selector_fault: fault,
+            });
+        }
+        if fault.is_some() {
+            *out = raw.as_ptr().cast();
+            note(pci, 0x4c47_0392, 1);
+        } else {
+            unsafe { nv_rs_uvm_kvfree(raw.as_ptr().cast()) };
+            // A clean gate failure wrote nothing, so it stays retryable.
+            return Err(gate_error(pci, error));
+        }
+        return Err(-5);
+    }
     unsafe {
         raw.as_ptr().write(Retained {
-            scratch,
+            scratch: Some(scratch),
             binding,
             accepted: None,
             pmu_input,
             pmu: None,
             fecs_attempted: false,
             fecs_context_bytes: None,
+            selector_fault: transport.io.selector_fault(),
         });
     }
     *out = raw.as_ptr().cast();
@@ -417,8 +472,10 @@ fn retain_and_load(
     note(pci, 0x4c47_0390, 1);
     let hs = transport.prepared.image();
     let hs_words = unsafe { slice::from_raw_parts(hs.as_ptr().cast::<u32>(), hs.len() / 4) };
-    state
-        .scratch
+    // Reached only after a successful gate, so the snapshot is present; the fault-carrying
+    // record is never staged.
+    let snapshot = state.scratch.as_mut().ok_or(-5)?;
+    snapshot
         .stage_spans(
             transport,
             &[
@@ -433,7 +490,7 @@ fn retain_and_load(
             _ => -5,
         })?;
     note(pci, 0x4c47_0390, 2);
-    let accepted = gate::accept_load(&mut state.scratch, plan, layout, transport)
+    let accepted = gate::accept_load(snapshot, plan, layout, transport)
         .map_err(|error| gate_error(pci, error))?
         .accepted();
     gpu_registry::commit_private(key, lease, || {
@@ -750,7 +807,8 @@ pub unsafe extern "C" fn nv_rs_gp104_probe_private_fecs(
             return Err(-16);
         }
         let accepted = hold.accepted.ok_or(-95)?;
-        if hold.scratch.phase() != nv_rs_core::gpu::gp104_scratch::Phase::Protected
+        if hold.scratch.as_ref().map(|s| s.phase())
+            != Some(nv_rs_core::gpu::gp104_scratch::Phase::Protected)
             || hold.pma_binding(&lease) != Some(hold.binding)
         {
             return Err(-19);
