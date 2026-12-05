@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_gp100_cold_post() -> bool;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -1698,18 +1699,6 @@ const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
 const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
-/// PMC_ENABLE bit 8: PFIFO. Enabled by the OBJMC state load on every other path.
-const PMC_ENABLE_PFIFO: u32 = 1 << 8;
-
-/// True when the framebuffer cannot report its own capacity yet, which on this path means
-/// VBIOS Devinit has not run. `usable_bytes(0)` is zero and the capacity HAL rejects it, so
-/// this is exactly the state that makes `probed_vram_bytes` missing later on.
-fn vram_window_is_unreadable(guard: &mut LockedGpuRegisters) -> bool {
-    guard
-        .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
-        .map(|raw| nv_rs_core::mmu::vram::usable_bytes(raw) == 0)
-        .unwrap_or(true)
-}
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
@@ -1727,22 +1716,11 @@ struct LegacyAcrScratch {
 /// `gm20x.fw` / `gp100.fw` / `gp10x.fw` container onto `falcon_base` (`0x10a000` PMU or
 /// `0x087000` SEC2), returning `MAILBOX0` after Falcon halt.
 #[inline(never)]
-pub(crate) fn run_legacy_acr_hs_falcon(
+fn run_legacy_acr_hs_falcon(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
-) -> Result<u32, i32> {
-    let mut stage = 0;
-    run_legacy_acr_hs_falcon_staged(guard, pack, chip_id, falcon_base, &mut stage)
-}
-
-fn run_legacy_acr_hs_falcon_staged(
-    guard: &mut LockedGpuRegisters,
-    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
-    falcon_base: u32,
-    stage: &mut u32,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -1751,7 +1729,6 @@ fn run_legacy_acr_hs_falcon_staged(
         fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
     }
 
-    *stage = 1; // exact firmware records
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
         return Ok(0);
     };
@@ -1779,7 +1756,6 @@ fn run_legacy_acr_hs_falcon_staged(
         max_blocks: 1024,
         max_symbols: 1_000_000,
     };
-    *stage = 2; // bounded unpack and metadata
     let img_len = firmware_unpack::unpack(
         img_rec.header,
         img_rec.stored,
@@ -1816,54 +1792,36 @@ fn run_legacy_acr_hs_falcon_staged(
     let app_code_off = rd32(&scratch.meta, 20) as usize;
     let app_code_sz = rd32(&scratch.meta, 24) as usize;
 
-    let gp100 = chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
-    if gp100
-        && [(os_code_off, os_code_sz), (app_code_off, app_code_sz), (os_data_off, os_data_sz)]
-            .iter()
-            .any(|&(off, len)| (off | len) & 3 != 0 || off > img_len || len > img_len - off)
-    {
-        return Err(-22);
-    }
-
-    *stage = 3; // signed image selection/patch
-    // Patch the HS signature selected by the Falcon's debug-mode bit.
-    let mut signature_patched = false;
+    // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let (tag, fallback) = if gp100 {
-                let tag = nv_rs_core::gpu::gp100_signature_selector::signed_acr_tag(guard)
-                    .map_err(|_| -5)?;
-                (tag, if tag == 0x39 { 0x3d } else { 0x39 })
+            let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
+            let is_debug = (scp_ctl & (1 << 20)) != 0;
+            let sig_rec = if is_debug {
+                pack.tagged(sig_bundle, 0x39)
+                    .or_else(|| pack.tagged(sig_bundle, 0x3d))
             } else {
-                let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
-                if (scp_ctl & (1 << 20)) != 0 { (0x39, 0x3d) } else { (0x3d, 0x39) }
-            };
-            let sig_rec = pack.tagged(sig_bundle, tag);
-            let sig_rec = if gp100 {
-                sig_rec
-            } else {
-                sig_rec.or_else(|| pack.tagged(sig_bundle, fallback))
+                pack.tagged(sig_bundle, 0x3d)
+                    .or_else(|| pack.tagged(sig_bundle, 0x39))
             };
             if let Some(sig) = sig_rec {
-                if sig.stored.len() >= 16
-                    && patch_loc.checked_add(16).is_some_and(|end| end <= img_len)
-                {
-                    scratch.image[patch_loc..patch_loc + 16].copy_from_slice(&sig.stored[..16]);
-                    signature_patched = true;
+                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
+                    for i in 0..16 {
+                        scratch.image[patch_loc + i] = sig.stored[i];
+                    }
                 }
             }
         }
     }
-    if gp100 && !signature_patched {
-        return Err(-22);
-    }
 
-    *stage = 4; // Falcon scrub idle
-    // Wait for Falcon IMEM/DMEM scrubbing idle (DMACTL bits 2:1).
-    let scrubbed = poll_legacy_acr(guard, falcon_base + 0x10c, 0x6, 0, 10_000, gp100)?;
-    if gp100 && !scrubbed {
-        return Err(-110);
+    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
+    for _ in 0..10_000 {
+        let dma = guard.read(falcon_base + 0x10c)?;
+        if (dma & 0x6) == 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
@@ -1889,7 +1847,6 @@ fn run_legacy_acr_hs_falcon_staged(
             Ok(())
         };
 
-    *stage = 5; // bounded PIO IMEM/DMEM upload
     load_imem(os_code_off, os_code_off, os_code_sz, false)?;
     load_imem(app_code_off, app_code_off, app_code_sz, true)?;
 
@@ -1905,256 +1862,18 @@ fn run_legacy_acr_hs_falcon_staged(
         off += 4;
     }
 
-    *stage = 6; // start writes
     // Kick Falcon HS execution at BOOTVEC=0 and wait for CPUCTL.HALTED (bit 4).
     guard.write(falcon_base + 0x040, 0)?;
     guard.write(falcon_base + 0x104, 0)?;
     guard.write(falcon_base + 0x100, 0x2)?;
-    *stage = 7; // HALTED poll
-    let halted = poll_legacy_acr(guard, falcon_base + 0x100, 0x10, 0x10, 200_000, gp100)?;
-    if gp100 && !halted {
-        return Err(-110);
-    }
-    *stage = 8; // mailbox readback
-    let mailbox = guard.read(falcon_base + 0x040);
-    if gp100 {
-        mailbox.and_then(gp100_acr_readback)
-    } else {
-        mailbox
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Gp100SignedAcrCheckpoint {
-    pub boot0: u32,
-    pub post_before: u32,
-    pub cstatus_before: u32,
-    pub wpr_lo_before: u32,
-    pub wpr_hi_before: u32,
-    pub mailbox0: u32,
-    pub post_after: u32,
-    pub cstatus_after: u32,
-    pub wpr_lo_after: u32,
-    pub wpr_hi_after: u32,
-    pub records: u32,
-    pub image_decoded_bytes: u32,
-    pub metadata_bytes: u32,
-    pub signature_mask: u32,
-}
-
-const NOTE_GP100_PRIVATE_ACR_STAGE: u32 = 0x4c47_0390;
-const NOTE_GP100_PRIVATE_ACR_ERRNO: u32 = 0x4c47_0391;
-const NOTE_GP100_PRIVATE_ACR_CPUCTL: u32 = 0x4c47_0392;
-const NOTE_GP100_PRIVATE_ACR_DMACTL: u32 = 0x4c47_0393;
-const NOTE_GP100_PRIVATE_ACR_MAILBOX0: u32 = 0x4c47_0394;
-const NOTE_GP100_PRIVATE_ACR_MAILBOX1: u32 = 0x4c47_0395;
-const NOTE_GP100_PRIVATE_ACR_WPR_LO: u32 = 0x4c47_0396;
-const NOTE_GP100_PRIVATE_ACR_WPR_HI: u32 = 0x4c47_0397;
-const NOTE_GP100_PRIVATE_ACR_READ_ERROR: u32 = 0x4c47_0398;
-
-fn note_gp100_private_acr_stage(pci: *mut core::ffi::c_void, stage: u32) {
-    unsafe { nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage) };
-}
-
-fn fail_gp100_private_acr_before_guard(
-    pci: *mut core::ffi::c_void,
-    stage: u32,
-    error: i32,
-) -> i32 {
-    unsafe {
-        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage);
-        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_ERRNO, error as u32);
-    }
-    error
-}
-
-fn report_gp100_private_acr_failure(
-    guard: &mut LockedGpuRegisters,
-    stage: u32,
-    error: i32,
-) {
-    let pci = guard.pci_token();
-    unsafe {
-        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage);
-        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_ERRNO, error as u32);
-    }
-    for (register, note) in [
-        (0x0010_a100, NOTE_GP100_PRIVATE_ACR_CPUCTL),
-        (0x0010_a10c, NOTE_GP100_PRIVATE_ACR_DMACTL),
-        (0x0010_a040, NOTE_GP100_PRIVATE_ACR_MAILBOX0),
-        (0x0010_a044, NOTE_GP100_PRIVATE_ACR_MAILBOX1),
-    ] {
-        match guard.read(register).and_then(gp100_acr_readback) {
-            Ok(value) => unsafe { nv_rs_bringup_note(pci, note, value) },
-            Err(errno) => unsafe {
-                nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_READ_ERROR, errno as u32)
-            },
-        }
-    }
-    // Selector writes only choose the readback field. Failure remains the
-    // primary result and no decoded WPR claim is made from a partial pair.
-    match gp100_checkpoint_wpr(guard) {
-        Ok((lo, hi)) => unsafe {
-            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_WPR_LO, lo);
-            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_WPR_HI, hi);
-        },
-        Err(errno) => unsafe {
-            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_READ_ERROR, errno as u32)
-        },
-    }
-}
-
-fn gp100_checkpoint_identity(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, u32), i32> {
-    let boot0 = gp100_acr_readback(guard.read(0)?)?;
-    let post = gp100_acr_readback(guard.read(0x0002_240c)?)?;
-    let cstatus = gp100_acr_readback(guard.read(0x0010_0ce0)?)?;
-    if boot0 != 0x1300_00a1 || post != 2 || cstatus != 0x209 {
-        return Err(-117);
-    }
-    Ok((boot0, post, cstatus))
-}
-
-fn gp100_checkpoint_wpr(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
-    use nv_rs_core::gpu::legacy_hal::pre_gsp_boot::{
-        NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_HI,
-        WPR_INFO_INDEX_WPR1_ADDR_LO,
-    };
-    guard.write(NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_LO)?;
-    let lo = gp100_acr_readback(guard.read(NV_PFB_PRI_MMU_WPR_INFO)?)?;
-    guard.write(NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_HI)?;
-    let hi = gp100_acr_readback(guard.read(NV_PFB_PRI_MMU_WPR_INFO)?)?;
-    Ok((lo, hi))
-}
-
-/// Execute only the signed GP100 PMU ACR HS image on an already-qualified
-/// private owner. This allocates no DMA, never enables bus mastering, and does
-/// not enter RM/UVM, FECS or PFIFO. Success is narrower than memory/runtime
-/// readiness: Falcon halt/mailbox plus the stock-derived WPR1 selector pair.
-pub(crate) fn run_gp100_private_signed_acr_checkpoint(
-    lease: &GpuLease,
-) -> Result<Gp100SignedAcrCheckpoint, i32> {
-    use nv_rs_core::gpu::firmware_pack::gp100_acr_inventory;
-    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-
-    let pci = lease.pci_token();
-    note_gp100_private_acr_stage(pci, 0x10);
-    if !lease.is_private() || lease.gp100_handoff_vram() != Some(16u64 << 30) {
-        return Err(fail_gp100_private_acr_before_guard(pci, 0x10, -18));
-    }
-    if lease.boot()?.boot0 != 0x1300_00a1 {
-        return Err(fail_gp100_private_acr_before_guard(pci, 0x10, -18));
-    }
-    note_gp100_private_acr_stage(pci, 0x20);
-    let loaded = unsafe { LoadedPack::request_legacy(pci, ChipId::Gp100) }
-        .map_err(|error| match error {
-            crate::firmware_pack::Error::Request(errno) => errno,
-            crate::firmware_pack::Error::Format(_) => -22,
-        })
-        .map_err(|error| fail_gp100_private_acr_before_guard(pci, 0x20, error))?;
-    let pack = loaded
-        .pack()
-        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x20, -22))?;
-    note_gp100_private_acr_stage(pci, 0x30);
-    let inventory = gp100_acr_inventory(&pack)
-        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x30, -2))?;
-    nv_rs_core::gpu::gp100_acr_checkpoint::validate_inventory(inventory)
-        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x30, -22))?;
-    note_gp100_private_acr_stage(pci, 0x40);
-    let mut guard = unsafe { lease.lock_register_io() }
-        .map_err(|error| fail_gp100_private_acr_before_guard(pci, 0x40, error))?;
-    let (boot0, post_before, cstatus_before) = match gp100_checkpoint_identity(&mut guard) {
-        Ok(values) => values,
-        Err(error) => {
-            report_gp100_private_acr_failure(&mut guard, 0x40, error);
-            return Err(error);
-        }
-    };
-    let (wpr_lo_before, wpr_hi_before) = match gp100_checkpoint_wpr(&mut guard) {
-        Ok(values) => values,
-        Err(error) => {
-            report_gp100_private_acr_failure(&mut guard, 0x40, error);
-            return Err(error);
-        }
-    };
-    let mut stage = 0;
-    let mailbox0 = match run_legacy_acr_hs_falcon_staged(
-        &mut guard, &pack, ChipId::Gp100, 0x0010_a000, &mut stage,
-    ) {
-        Ok(mailbox) => mailbox,
-        Err(error) => {
-            report_gp100_private_acr_failure(&mut guard, 0x100 + stage, error);
-            return Err(error);
-        }
-    };
-    let (_, post_after, cstatus_after) = match gp100_checkpoint_identity(&mut guard) {
-        Ok(values) => values,
-        Err(error) => {
-            report_gp100_private_acr_failure(&mut guard, 0x109, error);
-            return Err(error);
-        }
-    };
-    let (wpr_lo_after, wpr_hi_after) = match gp100_checkpoint_wpr(&mut guard) {
-        Ok(values) => values,
-        Err(error) => {
-            report_gp100_private_acr_failure(&mut guard, 0x109, error);
-            return Err(error);
-        }
-    };
-    let evidence = nv_rs_core::gpu::gp100_acr_checkpoint::Evidence {
-        boot0,
-        post_before,
-        cstatus_before,
-        mailbox0,
-        post_after,
-        cstatus_after,
-        wpr_lo_after,
-        wpr_hi_after,
-        records: inventory.records,
-        image_decoded_bytes: inventory.image_decoded_bytes,
-        metadata_bytes: inventory.metadata_bytes,
-        signature_mask: inventory.signature_mask,
-    };
-    stage = 0x109; // mailbox and WPR guard
-    if nv_rs_core::gpu::gp100_acr_checkpoint::validate(evidence).is_err() {
-        report_gp100_private_acr_failure(&mut guard, stage, -117);
-        return Err(-117);
-    }
-    Ok(Gp100SignedAcrCheckpoint {
-        boot0, post_before, cstatus_before, wpr_lo_before, wpr_hi_before,
-        mailbox0, post_after, cstatus_after, wpr_lo_after, wpr_hi_after,
-        records: inventory.records,
-        image_decoded_bytes: inventory.image_decoded_bytes,
-        metadata_bytes: inventory.metadata_bytes,
-        signature_mask: inventory.signature_mask,
-    })
-}
-
-fn gp100_acr_readback(value: u32) -> Result<u32, i32> {
-    if value == u32::MAX || value >> 20 == 0xbad {
-        Err(-5)
-    } else {
-        Ok(value)
-    }
-}
-
-fn poll_legacy_acr(
-    guard: &mut LockedGpuRegisters,
-    reg: u32,
-    mask: u32,
-    expected: u32,
-    attempts: usize,
-    gp100: bool,
-) -> Result<bool, i32> {
-    for _ in 0..attempts {
-        let value = guard.read(reg)?;
-        let value = if gp100 { gp100_acr_readback(value)? } else { value };
-        if (value & mask) == expected {
-            return Ok(true);
+    for _ in 0..200_000 {
+        let cpuctl = guard.read(falcon_base + 0x100)?;
+        if (cpuctl & 0x10) != 0 {
+            break;
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    Ok(false)
+    guard.read(falcon_base + 0x040)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -2196,15 +1915,6 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    if lease.is_private() {
-        return Err(-95);
-    }
-    #[cfg(not(nv_rs_edu_guest))]
-    if profile.id == ChipId::Gp104 {
-        if let Some(result) = crate::gp104_preflight::maybe_run(lease) {
-            return result;
-        }
-    }
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
@@ -2541,65 +2251,575 @@ impl PascalFlushPage {
     }
 }
 
-/// Record a successful raw value separately from a register-access error.
-pub(crate) fn report_pascal_register(
-    guard: &mut crate::gpu::LockedGpuRegisters,
-    register: u32,
-    value_note: u32,
-    error_note: u32,
-) {
-    let (note, value) = match guard.read(register) {
-        Ok(value) => (value_note, value),
-        Err(errno) => (error_note, errno as u32),
-    };
-    // SAFETY: this live register guard retains the PCI owner.
-    unsafe { nv_rs_bringup_note(guard.pci_token(), note, value) };
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gp107_firmware::is_quarantined(_pci)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
 }
 
-// Keep diagnostic snapshot storage out of the legacy bring-up stack frame.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn report_gp100_fbpa_topology(
+fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
-    guard: &mut crate::gpu::LockedGpuRegisters,
-) {
-    use nv_rs_core::mmu::vram::{
-        GP100_FBPA_SNAPSHOT_MAX_RECORDS, Gp100FbpaSnapshot, capture_gp100_fbpa_snapshot,
-    };
-
-    let mut storage = crate::kernel_vec::KernelVec::new();
-    for _ in 0..2 * GP100_FBPA_SNAPSHOT_MAX_RECORDS {
-        if storage.push((0, 0)).is_none() {
-            storage.clear_and_free();
-            // SAFETY: the live GPU lease and this register guard pin pci.
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_0083, 12) };
-            return;
-        }
+    mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    mut hold: Option<&mut crate::gp107_firmware::Gp100Hold<'_, '_>>,
+) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+        fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+        fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+        fn nv_rs_rmapi_node_trylock() -> i32;
+        fn nv_rs_rmapi_node_unlock();
+        fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
+        fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
+        fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
+        fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
     }
-    let (first_records, second_records) = storage
-        .as_mut_slice()
-        .split_at_mut(GP100_FBPA_SNAPSHOT_MAX_RECORDS);
-    let mut first = Gp100FbpaSnapshot::new(first_records);
-    let mut second = Gp100FbpaSnapshot::new(second_records);
-    capture_gp100_fbpa_snapshot(&mut first, |reg| guard.read(reg).ok());
-    capture_gp100_fbpa_snapshot(&mut second, |reg| guard.read(reg).ok());
-    // SAFETY: the live GPU lease and this register guard pin pci. These notes
-    // report observations only and do not influence admission.
     unsafe {
-        nv_rs_bringup_note(pci, 0x4c47_0080, first.status());
-        nv_rs_bringup_note(pci, 0x4c47_0081, second.status());
-        nv_rs_bringup_note(
-            pci,
-            0x4c47_0082,
-            u32::from(first.complete() && second.complete() && first.records() == second.records()),
-        );
-        for &(register, value) in first.records() {
-            nv_rs_bringup_note(pci, 0x4d00_0000 | register, value);
+        if clock.is_some() {
+            nv_rs_runtime_set_clock_available(pci, true);
         }
-        for &(register, value) in second.records() {
-            nv_rs_bringup_note(pci, 0x4e00_0000 | register, value);
+        loop {
+            match nv_rs_runtime_park_wait(pci) {
+                1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                2 => {
+                    if nv_rs_rmapi_node_trylock() != 0 {
+                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+                        nv_rs_rmapi_node_unlock();
+                    } else {
+                        // An ioctl holds the node mutex (a CUDA program start holds it for
+                        // seconds). The facts wait for the next tick, but hwmon serves a
+                        // temperature for 2 s only: publish the sensor alone, which needs
+                        // neither the facts nor the PRAMIN window.
+                        crate::rmapi_node::publish_temperature_only(pci);
+                    }
+                }
+                3 => nv_rs_runtime_hshub_complete(pci, -95),
+                4 => {
+                    let mut args = [0; 5];
+                    let status = match clock.as_deref_mut() {
+                        Some(clock) if nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr()) => {
+                            let status = clock.service(Some(args));
+                            // The submitting ioctl still owns the node lock
+                            // until completion. A stream of requests must not
+                            // keep an expired tick waiting for an idle ioctl.
+                            if nv_rs_runtime_clock_tick_due(pci) {
+                                let _ = clock.service(None);
+                            }
+                            status
+                        }
+                        _ => 0x56,
+                    };
+                    nv_rs_runtime_complete_clock_request(pci, status);
+                }
+                5 => return false,
+                _ => return true,
+            }
+            if let Some(clock) = clock.as_deref_mut() {
+                // The node mutex also protects the PRAMIN window used by RM and UVM.
+                // An ioctl can hold it while waiting for its clock request, so a
+                // periodic tick must leave the deadline pending when the node is busy.
+                if nv_rs_rmapi_node_trylock() != 0 {
+                    if nv_rs_runtime_clock_tick_due(pci) {
+                        let _ = clock.service(None);
+                    }
+                    nv_rs_rmapi_node_unlock();
+                }
+            }
+            // GP100 step 15: the held rung's time limit and guard latch, at every wake (at
+            // least once a second), under the node mutex that also guards the PRAMIN window.
+            if let Some(hold) = hold.as_deref_mut() {
+                if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
+                    hold.tick();
+                    nv_rs_rmapi_node_unlock();
+                }
+            }
         }
     }
-    storage.clear_and_free();
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn serve_gp107_runtime(
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    fb_bytes: u64,
+    resources: &crate::gp107_firmware::Gp107RuntimeResources,
+    clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    hold: Option<&mut crate::gp107_firmware::Gp100Hold<'_, '_>>,
+) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
+    use crate::gp107_firmware::Gp107RuntimeError;
+
+    unsafe {
+        let _api = ApiGuard::acquire();
+        if let Err(error) = crate::rmapi_node::activate_legacy_runtime(
+            pci, profile, resources.template_bytes, fb_bytes, true, Some(resources),
+        ) {
+            return if crate::rmapi_node::legacy_bar1_retained(pci) {
+                Err(Gp107RuntimeError::Uncertain(error))
+            } else {
+                Err(Gp107RuntimeError::Clean(error))
+            };
+        }
+        // GP100: take the first telemetry sample (HBM2 PLL clock, temperature) before the first
+        // client is let in, as the unsigned legacy path does, so the first nvidia-smi does not
+        // see the pre-runtime N/A. The park loop refreshes it every second.
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+        }
+        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+        let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
+        if gp100 {
+            crate::gp100_events::start(pci);
+        }
+        let stopped = park_legacy_runtime(pci, clock, hold);
+        if gp100 {
+            crate::gp100_events::stop(pci);
+        }
+        crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
+            .map_err(Gp107RuntimeError::Uncertain)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn note_gp107_firmware(
+    pci: *mut core::ffi::c_void,
+    firmware: &crate::gp107_firmware::PreparedFirmware,
+) -> Result<(), i32> {
+    let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
+        nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
+        nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
+    let retained = crate::gp107_firmware::is_quarantined(pci);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, u32::from(!retained)) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp107_runtime_clock(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    graphics: &crate::gp107_firmware::PascalGraphics<'_>,
+    shadow: u64,
+    fb_bytes: u64,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware::{self, Gp107ClockRunError};
+    unsafe extern "C" {
+        fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
+    }
+    if !unsafe { nv_rs_gp107_pmu_runtime_clock_control() } {
+        return Ok(false);
+    }
+    let pci = lease.pci_token();
+    let (firmware, board) = match gp107_firmware::prepare_runtime_clock(lease, shadow) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            return Ok(false);
+        }
+    };
+    note_gp107_firmware(pci, &firmware)?;
+    let result = firmware.run_runtime_with_clock(
+        lease, shadow, fb_bytes, graphics, &board,
+        |resources, clock| {
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, Some(clock), None)
+        },
+    );
+    note_gp107_retirement(pci);
+    match result {
+        Ok(()) => Ok(true),
+        Err(Gp107ClockRunError::Fallback(error)) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            Ok(false)
+        }
+        Err(Gp107ClockRunError::Fatal(error)) => Err(error),
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp107_signed_runtime(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware;
+    unsafe extern "C" {
+        fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
+    }
+    let pci = lease.pci_token();
+    if !unsafe { nv_rs_runtime_is_current(pci) } {
+        return Ok(false);
+    }
+    let (fb_bytes, debug) = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        (
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
+            guard.read(0x8_7408)? & 0x0010_0000 != 0,
+        )
+    };
+    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    if fb_bytes <= 512 << 20 {
+        const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP107_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
+        };
+        return Err(-19);
+    }
+    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    if shadow <= runtime_floor {
+        return Ok(false);
+    }
+    let protected = shadow.checked_add(0x40000).ok_or(-19)?;
+    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
+        Ok(graphics) => graphics,
+        Err(-2) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let graphics = gp107_firmware::PascalGraphics::Gp107(&graphics);
+    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
+        return Ok(true);
+    }
+    let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
+        Ok(firmware) => firmware,
+        Err(-2) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    note_gp107_firmware(pci, &firmware)?;
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, None, None)
+    });
+    note_gp107_retirement(pci);
+    result.map(|()| true)
+}
+
+/// Restores any pending GP100 HBM2 baseline, then applies the opt-in clock (`p100_hbm_ndiv`,
+/// default stock) and records its baseline in `KernelGpu`. Shared by the legacy GP100 path and the
+/// GP100 signed runtime, which both call it before the ACR/FECS bring-up.
+#[inline(never)]
+fn tune_gp100_hbm(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    if let Some(pending) = lease.gp100_hbm_baseline() {
+        if restore_gp100_hbm_baseline(pci, guard, pending) {
+            lease.clear_gp100_hbm_baseline();
+        } else {
+            return Err(-5);
+        }
+    }
+    if !lease.reserve_gp100_hbm_slot() {
+        // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
+    } else {
+        match apply_opt_in_gp100_hbm(pci, guard) {
+            Gp100HbmTuneOutcome::Unchanged => {
+                lease.release_unused_gp100_hbm_slot();
+            }
+            Gp100HbmTuneOutcome::Tuned { baseline } => {
+                lease.record_gp100_hbm_baseline(baseline);
+            }
+            Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
+                lease.record_gp100_hbm_baseline(baseline);
+                if restore_gp100_hbm_baseline(pci, guard, baseline) {
+                    lease.clear_gp100_hbm_baseline();
+                }
+                return Err(-5);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Teardown counterpart of `tune_gp100_hbm` for the GP100 signed runtime: restore the recorded
+/// baseline, as the legacy path does after its runtime parks.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gp100_hbm_after_runtime(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> Result<(), i32> {
+    let Some(base) = lease.gp100_hbm_baseline() else {
+        return Ok(());
+    };
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(err) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+            return Err(err);
+        }
+    };
+    if restore_gp100_hbm_baseline(pci, &mut guard, base) {
+        lease.clear_gp100_hbm_baseline();
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+/// GP100 PCIe: PTOP lists LCE 0..5, but the runtime hands out only the copy engines the PCE
+/// crossbar feeds (stock CE0, CE1 and the GRCE CE2; `LiveEngine::engine_runlist`). Notes:
+/// 0x4c470340 present mask, 0x4c470341 the runlists of LCE 0..3 and 0x4c470342 of LCE 4..5 (one
+/// byte each, 0xff = not handed out).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn note_gp100_copy_engines(pci: *mut core::ffi::c_void, guard: &mut LockedGpuRegisters) {
+    use nv_rs_core::gpu::legacy_hal::{fifo, mmu_v1};
+    use nv_rs_core::rmapi::providers::kernel_ce::{self, CeMapping};
+    let mut words = [u32::MAX; kernel_ce::REGISTERS.len()];
+    for (word, register) in words.iter_mut().zip(kernel_ce::REGISTERS) {
+        if let Ok(value) = guard.read(register) {
+            *word = value;
+        }
+    }
+    let present = CeMapping::gp100_pcie_present(&words);
+    let ptop = (0..64).map(|index| {
+        guard
+            .read(mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4)
+            .unwrap_or(u32::MAX)
+    });
+    let mut copies = [u8::MAX; 6];
+    if let Some(runlists) = fifo::pascal_copy_runlists(ptop) {
+        for (index, slot) in copies.iter_mut().enumerate() {
+            if (present >> index) & 1 != 0 {
+                *slot = runlists[index].unwrap_or(u8::MAX);
+            }
+        }
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0340, present);
+        nv_rs_bringup_note(pci, 0x4c47_0341, u32::from_le_bytes([copies[0], copies[1], copies[2], copies[3]]));
+        nv_rs_bringup_note(pci, 0x4c47_0342, u32::from(copies[4]) | (u32::from(copies[5]) << 8));
+    }
+}
+
+/// The GP100 signed runtime was not taken and the caller falls back to the legacy Pascal path,
+/// on which FECS/GPCCS never start. Always the reason's bring-up note
+/// (`nv_rs_core::gpu::gp100_fallback::note`); once per device and bind a kernel warning with the
+/// reason in words (`nv_rs_gp100_runtime_fallback_log`). `detail` is the log's three numbers;
+/// for the firmware reasons they come from a probe of the nvidia/gp100 set, which only requests
+/// files (no register access). Always `Ok(false)`, the value the exit returned before.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp100_runtime_fallback(
+    lease: &GpuLease,
+    reason: nv_rs_core::gpu::gp100_fallback::Fallback,
+    mut detail: [u32; 3],
+) -> Result<bool, i32> {
+    use nv_rs_core::gpu::gp100_fallback::{Fallback, Survey, FIRMWARE};
+    unsafe extern "C" {
+        fn nv_rs_firmware_probe(pci: *mut core::ffi::c_void, name: *const u8) -> i32;
+        fn nv_rs_gp100_runtime_fallback_log(
+            pci: *mut core::ffi::c_void,
+            reason: u32,
+            a: u32,
+            b: u32,
+            c: u32,
+            name: *const u8,
+        );
+    }
+    let pci = lease.pci_token();
+    let mut name = core::ptr::null();
+    let value = match reason {
+        Fallback::NotRuntimeThread => 0,
+        Fallback::VramTooSmall => detail[0],
+        Fallback::GrFirmwareMissing | Fallback::AcrFirmwareMissing => {
+            let survey = Survey::run(|file| unsafe { nv_rs_firmware_probe(pci, file.as_ptr()) });
+            if let Some(file) = survey.first_name() {
+                name = file.as_ptr();
+            }
+            detail = [
+                survey.missing,
+                FIRMWARE.len() as u32,
+                u32::from(survey.directory_missing()),
+            ];
+            survey.note_value()
+        }
+    };
+    unsafe { nv_rs_bringup_note(pci, reason.note(), value) };
+    if lease.first_gp100_fallback_warning(reason.bit()) {
+        unsafe {
+            nv_rs_gp100_runtime_fallback_log(
+                pci,
+                reason as u32,
+                detail[0],
+                detail[1],
+                detail[2],
+                name,
+            )
+        };
+    }
+    Ok(false)
+}
+
+/// GP100 (Tesla P100): the signed runtime with the gm200-style ACR on the PMU and the GP100 GR
+/// tables. No PMU clock or boost path exists for this chip; the opt-in HBM2 clock (#207) is applied
+/// before the bring-up and restored after teardown, as on the legacy GP100 path. Missing
+/// nvidia/gp100 firmware (-2) falls back to the legacy path. Every fallback (`Ok(false)`) goes
+/// through `gp100_runtime_fallback`, which says why in a note and a kernel warning.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp100_signed_runtime(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware;
+    use nv_rs_core::gpu::gp100_fallback::Fallback;
+    unsafe extern "C" {
+        fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
+    }
+    let pci = lease.pci_token();
+    if !unsafe { nv_rs_runtime_is_current(pci) } {
+        return gp100_runtime_fallback(lease, Fallback::NotRuntimeThread, [0; 3]);
+    }
+    // The clock plan parameters for this start (automatic on a plain load), before the register
+    // lock (the private image is requested from the file system). Marked for `prepare` and
+    // `RtosStorage::allocate` until this function returns.
+    let plan = gp100_plan_choice(lease);
+    let (fb_bytes, debug, rtos_hwcfg) = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        // Opt-in cold POST of a never-started P100 from its own VBIOS (module parameter
+        // gp100_cold_post, default off), before the PMU fuse and VRAM-size reads. Off: no call, no
+        // register access.
+        if unsafe { nv_rs_gp100_cold_post() } {
+            crate::gp100_devinit::post_if_cold(&mut guard)?;
+        }
+        // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
+        // own debug fuse (Nouveau gm200_pmu_flcn .debug = 0xc08, gm200_flcn_fw_signature).
+        let debug = gp107_firmware::gm200_pmu_debug_fuse(&mut guard)?;
+        // PMU RTOS (gp100_pmu_rtos 1 to 4, or 4 by the automatic plan; 0 by default otherwise):
+        // the PMU configuration word sizes DMEM. Any other value refuses the start rather than
+        // guessing a mode.
+        let rtos_hwcfg = match plan.settings.rtos {
+            0 => None,
+            1..=4 => Some(guard.read(0x10_a108)?),
+            _ => return Err(-22),
+        };
+        (
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
+            debug,
+            rtos_hwcfg,
+        )
+    };
+    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    if fb_bytes <= 512 << 20 {
+        const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP107_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
+        };
+        return Err(-19);
+    }
+    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    if shadow <= runtime_floor {
+        let mib = |bytes: u64| (bytes >> 20) as u32;
+        return gp100_runtime_fallback(
+            lease,
+            Fallback::VramTooSmall,
+            [mib(fb_bytes), mib(shadow), mib(runtime_floor)],
+        );
+    }
+    let graphics = match unsafe { crate::gp100_gr::NonContextInit::request(pci, true) } {
+        Ok(graphics) => graphics,
+        Err(error) => match Fallback::for_missing_firmware(true, error) {
+            Some(reason) => return gp100_runtime_fallback(lease, reason, [0; 3]),
+            None => return Err(error),
+        },
+    };
+    let graphics = gp107_firmware::PascalGraphics::Gp100(&graphics);
+    // With gp100_pmu_rtos every failure, a missing gp100.fw included, fails the start instead
+    // of falling back, so one dmesg tells which path ran.
+    let firmware = match unsafe { gp107_firmware::prepare_gm200(pci, shadow, debug, rtos_hwcfg) } {
+        Ok(firmware) => firmware,
+        Err(error) => match Fallback::for_missing_firmware(false, error) {
+            Some(reason) if rtos_hwcfg.is_none() => {
+                return gp100_runtime_fallback(lease, reason, [0; 3]);
+            }
+            _ => return Err(error),
+        },
+    };
+    note_gp107_firmware(pci, &firmware)?;
+    {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        tune_gp100_hbm(lease, pci, &mut guard)?;
+        note_gp100_copy_engines(pci, &mut guard);
+    }
+    let result = firmware.run_runtime_gp100(lease, shadow, fb_bytes, &graphics, |resources, hold| {
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, None, hold)
+    });
+    note_gp107_retirement(pci);
+    let restored = restore_gp100_hbm_after_runtime(lease, pci);
+    result.and(restored).map(|()| true)
+}
+
+/// The clock plan parameters of one GP100 runtime start (`gp100_plan_default`). While it lives
+/// and the plan was chosen automatically, the device is marked (`gp100_pmu::plan_choice`) so the
+/// firmware preparation and the RTOS allocation see `Settings::PLAN`; dropped at the end of
+/// `try_gp100_signed_runtime`, after teardown.
+#[cfg(not(nv_rs_edu_guest))]
+struct Gp100PlanChoice {
+    pci: *mut core::ffi::c_void,
+    settings: nv_rs_core::gpu::gp100_plan_default::Settings,
+    marked: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Gp100PlanChoice {
+    fn drop(&mut self) {
+        if self.marked {
+            crate::gp107_firmware::gp100_plan_marks::clear(self.pci);
+        }
+    }
+}
+
+/// Chooses the clock plan parameters (`gp100_pmu::choose_plan`), marks the device for an
+/// automatic plan, and on a plain load says once per device and bind which way it went (the plan,
+/// or the boot clocks and why). An explicit load logs nothing new.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp100_plan_choice(lease: &GpuLease) -> Gp100PlanChoice {
+    use nv_rs_core::gpu::gp100_plan_default::{Choice, Refusal, Why, INFO_BIT, NOTE_CHOICE};
+    unsafe extern "C" {
+        fn nv_rs_gp100_plan_default_log(pci: *mut core::ffi::c_void, reason: u32, a: u32, b: u32);
+    }
+    let pci = lease.pci_token();
+    let (mut choice, bus) = unsafe { crate::gp107_firmware::gp100_choose_plan(pci) };
+    let marked = choice == Choice::Plan && crate::gp107_firmware::gp100_plan_marks::mark(pci);
+    if choice == Choice::Plan && !marked {
+        choice = Choice::Boot(Refusal::new(Why::Slot, 0));
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_CHOICE, choice.note()) };
+    let logged = match choice {
+        Choice::Given(_) => None,
+        Choice::Plan => Some((0, u32::from(bus), 0)),
+        Choice::Boot(refusal) => Some(match refusal.why {
+            Why::File | Why::Image => (refusal.why as u32, u32::from(bus), refusal.detail),
+            why => (why as u32, refusal.detail, 0),
+        }),
+    };
+    if let Some((reason, a, b)) = logged {
+        if lease.first_gp100_fallback_warning(INFO_BIT) {
+            unsafe { nv_rs_gp100_plan_default_log(pci, reason, a, b) };
+        }
+    }
+    Gp100PlanChoice {
+        pci,
+        settings: choice.settings(),
+        marked,
+    }
 }
 
 #[inline(never)]
@@ -2623,6 +2843,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     if level == 0 {
         return Err(-95);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        && try_gp107_signed_runtime(lease, profile)?
+    {
+        return Ok(());
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+        && try_gp100_signed_runtime(lease, profile)?
+    {
+        return Ok(());
+    }
+
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
@@ -2637,62 +2872,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
-
-    // The OBJMC state load (`_nv043630rm`) that the GSP-era stage path runs enables every
-    // engine bit in PMC_ENABLE (`enable | 0xffff_fffe`). The Maxwell/Pascal pre-GSP path has
-    // no such stage, so PFIFO (bit 8) stayed clear here while the engine was taken over:
-    // the BAR1 USERD pool refused to build (-95), `pascal_userd_slot` had no slot, and every
-    // 0xc06f channel allocation answered 0x56. Enable PFIFO explicitly and record both the
-    // observed and the programmed value, as `_nv028145rm` does for the FIFO engine.
-    // A failed BAR0 read is answered with 0xbadxxxxx, not an Err. Writing
-    // `0xbad00001` back would disable every engine, so the sentinel is rejected here exactly
-    // like `unavailable_mmio`, `gp100_acr_readback` and `sane_mmio` do.
-    let pmc_before = guard
-        .read(nv_rs_core::gpu::mc_load::PMC_ENABLE)
-        .ok()
-        .filter(|raw| *raw != u32::MAX && (*raw >> 20) != 0xbad);
-    if let Some(pmc) = pmc_before {
-        if pmc & PMC_ENABLE_PFIFO == 0 {
-            let _ = guard.write(nv_rs_core::gpu::mc_load::PMC_ENABLE, pmc | PMC_ENABLE_PFIFO);
-            unsafe {
-                nv_rs_bringup_note(pci, 0x4c47_006a, pmc);
-                nv_rs_bringup_note(pci, 0x4c47_006b, pmc | PMC_ENABLE_PFIFO);
-            }
-        }
-    }
-
-    // A Pascal board that reaches this path has not run VBIOS Devinit: on real hardware the
-    // system POST executes it, but a VFIO guest attaches the device after the host driver
-    // released it and nothing here replays it. Without Devinit the framebuffer answers every
-    // store with an error word (0xbad0fbXX with a counter in the low byte) and
-    // LOCAL_MEMORY_RANGE (0x100ce0) reads zero, so VRAM placement, the BAR1 USERD pool and
-    // the 0xc06f channel allocation all fail. Replay it here, before the capacity read, and
-    // record the outcome; a failure is reported and the path continues as before.
-    if profile.id.is_pascal() && vram_window_is_unreadable(&mut guard) {
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_0058, 1) };
-        // A card re-opened by a fresh lease without a reset still holds the one-shot epoch and
-        // its PMU may be half-started by the earlier attempt. Refuse instead of replaying into
-        // it, and instead of probing a framebuffer nobody initialized.
-        if crate::pascal_devinit::replay_already_attempted(pci) {
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, 0x8000_0010) };
-            return Err(-16);
-        }
-        let outcome = crate::pascal_devinit::run_on_legacy_path(&mut guard, profile.id);
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, outcome) };
-        // 0 is the only success value; 0x8000_000N carries the failure code. Continuing after a
-        // failed replay reproduces the exact condition this block exists to fix: stores land on
-        // 0xbad0fbXX and LOCAL_MEMORY_RANGE reads zero, so every later stage is built on an
-        // uninitialized framebuffer.
-        if outcome != 0 {
-            return Err(-5);
-        }
-        if vram_window_is_unreadable(&mut guard) {
-            // The replay reported success but the framebuffer still answers nothing. Do not
-            // hand an uninitialized card to VRAM sizing and the BAR1 pool.
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, 0x8000_0011) };
-            return Err(-5);
-        }
-    }
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
@@ -2711,33 +2890,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         None
     };
-    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    // Every Pascal part uses BAR1 USERD: the pool is a Pascal design, not a GP100/GP104 one.
-    // The narrow gate left GP102/GP106/GP107 on `internal_userd`, where ChID 0 computes a zero
-    // offset that `Kind::Channel` refuses as NOT_SUPPORTED (upstream #427, same cause).
-    let has_pascal_userd = profile.id.is_pascal();
-    if runtime && has_pascal_userd {
-        report_pascal_register(
-            &mut guard,
-            nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
-            0x4c47_0380,
-            0x4c47_0381,
-        );
-    }
-    let mut cstatus = None;
-    let transferred_vram = if profile.id == ChipId::Gp100 {
-        lease.gp100_handoff_vram()
-    } else {
-        None
-    };
-    let probed_vram_bytes = transferred_vram.or(posted_vram).or_else(|| {
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
-            let value = guard.read(reg).ok();
-            if reg == 0x0010_0ce0 {
-                cstatus = value;
-            }
-            value
-        })
+    let probed_vram_bytes = posted_vram.or_else(|| {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
     });
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
@@ -2753,32 +2907,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-        if let Some(pending) = lease.gp100_hbm_baseline() {
-            if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
-                lease.clear_gp100_hbm_baseline();
-            } else {
-                return Err(-5);
-            }
-        }
-        if !lease.reserve_gp100_hbm_slot() {
-            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
-        } else {
-            match apply_opt_in_gp100_hbm(pci, &mut guard) {
-                Gp100HbmTuneOutcome::Unchanged => {
-                    lease.release_unused_gp100_hbm_slot();
-                }
-                Gp100HbmTuneOutcome::Tuned { baseline } => {
-                    lease.record_gp100_hbm_baseline(baseline);
-                }
-                Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
-                    lease.record_gp100_hbm_baseline(baseline);
-                    if restore_gp100_hbm_baseline(pci, &mut guard, baseline) {
-                        lease.clear_gp100_hbm_baseline();
-                    }
-                    return Err(-5);
-                }
-            }
-        }
+        tune_gp100_hbm(lease, pci, &mut guard)?;
     }
     // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
     // Any pending baseline from an earlier failed restore or failed rollback lives in
@@ -2893,84 +3022,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
-    // A cold GP100 or GP104 can report no capacity before firmware initialization
-    // has completed. Retry an unavailable result after ACR/FECS under the same
-    // register owner. The capacity HAL still rejects zero and invalid samples.
-    let probed_vram_bytes = if runtime && has_pascal_userd && probed_vram_bytes.is_none()
-    {
-        let late = guard.read(0x0010_0ce0);
-        // SAFETY: the live GPU lease and this register guard pin `pci`.
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_007c, late.unwrap_or(u32::MAX)) };
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |_| late.ok())
-    } else {
-        probed_vram_bytes
-    };
-    if runtime && has_pascal_userd {
-        report_pascal_register(
-            &mut guard,
-            nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
-            0x4c47_0382,
-            0x4c47_0383,
-        );
-    }
-    if runtime && profile.id == ChipId::Gp100 {
-        // Capture the raw observation before the FBPA validator rejects
-        // unavailable reads and sentinel values as the same snapshot error.
-        report_pascal_register(&mut guard, 0x0090_020c, 0x4c47_0384, 0x4c47_0385);
-        report_gp100_fbpa_topology(pci, &mut guard);
-    }
-    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
-    let vram_bytes =
-        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
-        unsafe extern "C" {
-            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
-            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
-            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
-        }
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            let vram_probed = probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024;
-            if has_pascal_userd && !vram_probed {
-                let reason = match (cstatus, probed_vram_bytes) {
-                    (None, _) => 1,
-                    (Some(_), None) => 2,
-                    (Some(_), Some(_)) => 3,
-                };
-                nv_rs_bringup_note(pci, 0x4c47_0077, reason);
-                if let Some(raw) = cstatus {
-                    nv_rs_bringup_note(pci, 0x4c47_0078, raw);
-                }
-            }
             crate::rmapi_node::activate_legacy_runtime(
-                lease,
+                pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                vram_probed,
+                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                None,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            let gp100_events = profile.id == ChipId::Gp100;
-            if gp100_events {
-                crate::gp100_events::start(pci);
-            }
-            loop {
-                match nv_rs_runtime_park_wait(pci) {
-                    0 => break,
-                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
-                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
-                    3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    _ => break,
-                }
-            }
+            park_legacy_runtime(pci, None, None);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
@@ -3008,9 +3080,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     }
                 }
-            }
-            if gp100_events {
-                crate::gp100_events::stop(pci);
             }
             crate::rmapi_node::deactivate_runtime(pci);
             return match restore_err {
@@ -3280,24 +3349,24 @@ fn apply_opt_in_gddr5x_timings(
     guard: &mut LockedGpuRegisters,
 ) -> Gddr5xApplyOutcome {
     use nv_rs_core::gpu::gddr5x_timings::{
-        Gddr5xTimingError, Gddr5xTimingProfile, apply_profile, effective_profile_for_bdf,
+        apply_profile, effective_profile_for_bdf, Gddr5xTimingError, Gddr5xTimingProfile,
     };
     let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
-    let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
-        .min(256);
+    let map_len =
+        unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target = if map_len > 0
-        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
-    {
-        let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
-        effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
-    } else {
-        Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
-    };
+    let target =
+        if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+            let map_slice =
+                unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+            effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
+        } else {
+            Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
+        };
     if target == Gddr5xTimingProfile::Stock {
         return Gddr5xApplyOutcome::Unchanged;
     }

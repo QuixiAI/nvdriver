@@ -17,6 +17,8 @@ mod device_software;
 mod devinit_bringup;
 mod pascal_devinit;
 #[cfg(not(nv_rs_edu_guest))]
+mod gp100_devinit;
+#[cfg(not(nv_rs_edu_guest))]
 mod gp100_events;
 #[allow(dead_code)]
 mod dma;
@@ -69,6 +71,9 @@ mod gp104_sec2;
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+mod gp100_gr;
+mod gp107_firmware;
+mod gp107_gr;
 mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
