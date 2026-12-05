@@ -2240,6 +2240,29 @@ pub(crate) unsafe fn gp104_private_rm_clean(gpu: u32) -> bool {
     }
 }
 
+/// GP100: records the PES masks `gp100_gr` made its SM order from (`GpuFacts::gr_pes`), so
+/// 0x2080121b answers the order the hardware was given. Cleared with `gr_fs` at teardown.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn publish_gp100_pes_masks(
+    pci: *mut core::ffi::c_void,
+    pes: Option<nv_rs_core::gpu::gp100_sm_order::PesMasks>,
+) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if let Some(facts) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
+            facts.gr_pes = pes;
+        }
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]
@@ -2484,6 +2507,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                     facts.video = None;
                     if gp107 {
                         facts.gr_fs = None;
+                        facts.gr_pes = None;
                     }
                 }
             }

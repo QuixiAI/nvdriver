@@ -106,6 +106,7 @@ pub mod gp100_plan_default;
 mod gp100_rails_rom_tests;
 pub mod gp100_replay;
 pub mod gp100_rtos;
+pub mod gp100_sm_order;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;
 pub mod gp100_vbios_tables;
