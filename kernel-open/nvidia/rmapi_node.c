@@ -2032,6 +2032,9 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
         if (!dm)
             break;
         nv_rs_rmapi_dma_map_destroy(dm);
+    }
+}
+
 /* Detach every record before PCI removes its DMA context. If bus mastering
  * could not be stopped, also retain the allocation and DMA backing for reboot. */
 static void nv_rs_rmapi_allocs_retire_dev(struct device *dev, bool dma_quiesced)

@@ -61,6 +61,9 @@ pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
 const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
 const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
+/// GP104's own command banks: head at 0x10a4a0, tail at 0x10a4b0, stride four.
+pub const GP104_COMMAND_HEAD: u32 = 0x10_a4a0;
+pub const GP104_COMMAND_TAIL: u32 = 0x10_a4b0;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -383,6 +386,14 @@ impl Transport {
     /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
     pub fn for_gp107() -> Self {
         Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
+    }
+
+    /// GP104 keeps per-queue command head/tail banks from 0x10a4a0, stride four -
+    /// the same two registers the GP107 Pascal path doorbells. The GP104-only
+    /// head/tail write-back verification our branch added is not on this path
+    /// yet; the queues answer the same addresses either way.
+    pub fn for_gp104() -> Self {
+        Self::with_command_heads([GP104_COMMAND_HEAD, GP104_COMMAND_HEAD + 4])
     }
 
     fn with_command_heads(command_heads: [u32; 2]) -> Self {

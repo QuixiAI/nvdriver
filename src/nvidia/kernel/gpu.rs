@@ -1105,6 +1105,8 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp104_scratch_preflight),
                 self.gp104_scratch_preflight,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_fallback_warned),
                 self.gp100_fallback_warned,
             );

@@ -37,6 +37,9 @@ use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
 };
 
+/// Re-export so the kernel module and the EDU fixture both name the same type.
+pub(crate) use nv_rs_core::rmapi::channel::UvmPageMapError;
+
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -555,6 +558,26 @@ static UVM_PT_EPOCH: AtomicU32 = AtomicU32::new(0);
 const UVM_PT_VRAM_WINDOW: u64 = 512 * 1024 * 1024;
 
 impl LiveEngine {
+    /// Window reserved for the BAR1 USERD pool at the bottom of the arena.
+    pub(crate) const USERD_POOL_BASE: u64 = 0x0400_0000;
+    /// `max_channels * 512`: 2 MiB for the 0x1000 channels every GP102-GP108 profile
+    /// declares. It has to match the largest binding or `pascal_userd_slot` rejects channels
+    /// past the smaller pool with INVALID_ADDRESS, and the reservation below has to cover it
+    /// or the binding runs into the RM heap.
+    pub(crate) const USERD_POOL_BYTES: u64 = 0x1000 * 512;
+    /// Page tables plus the instance block live immediately below the pool.
+    pub(crate) const USERD_TABLE_BYTES: u64 = 6 * 0x1000;
+
+    /// The whole fixed span this engine owns below `vram_floor`: instance tables, then the
+    /// user-visible pool. The RM allocator must treat it as occupied, otherwise a contiguous
+    /// allocation on an empty heap can be handed this range and both writers corrupt each
+    /// other.
+    pub(crate) const fn userd_reserved_span() -> (u64, u64) {
+        let start = Self::USERD_POOL_BASE - Self::USERD_TABLE_BYTES;
+        let end = Self::USERD_POOL_BASE + Self::USERD_POOL_BYTES;
+        (start, end)
+    }
+
     pub const fn new() -> Self {
         Self {
             active: false,
@@ -5329,6 +5352,14 @@ impl LiveEnginePool {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
         }
+    }
+
+    /// True while this GPU still owns legacy resources: an active engine or a retained
+    /// BAR1 USERD binding. The private GP104 owner must not inherit either.
+    pub(crate) fn owns_legacy_resources(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && (e.active || e.has_pascal_userd_bar1()))
     }
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {

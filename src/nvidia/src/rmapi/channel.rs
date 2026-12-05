@@ -42,6 +42,18 @@ pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
+/// Why a hardware page-table installation or removal did not complete.
+///
+/// `BackingMayBeMapped` is not a plain failure: PTEs may have reached the GPU, so the caller
+/// must keep the backing alive until a verified teardown clears the translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UvmPageMapError {
+    Unavailable,
+    NoMemory,
+    GpuLost,
+    BackingMayBeMapped(nv_rs_abi::NvStatus),
+    Rejected(nv_rs_abi::NvStatus),
+}
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;

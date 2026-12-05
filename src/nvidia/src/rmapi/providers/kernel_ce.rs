@@ -57,7 +57,6 @@ const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 /// Logical copy engines a PCIe GP100 (Tesla P100, no NVLink) reports present: CE0 and CE1
 /// async, CE2 the graphics CE. LCE3..5 are listed in PTOP but have no PCE behind them.
-pub const GP100_PCIE_PRESENT: u32 = 0x07;
 fn register_unreadable(word: u32) -> bool {
     word == u32::MAX || word >> 20 == 0xbad
 }

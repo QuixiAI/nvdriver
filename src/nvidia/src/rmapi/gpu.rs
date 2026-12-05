@@ -8611,13 +8611,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
                         status::OK
-                    } else if gpu.arch()[..2] == [0x130, 4] {
-                        // Stock selector 0x1f returns a zero mask successfully
-                        // when the logical GPC index exceeds the active topology.
-                    } else if gpu.arch()[0] == 0x130 && gpu.arch()[1] == 0 {
-                        // GP100 in the Pascal runtime: CUDA walks the six GPC slots of the chip
-                        // and fails device discovery on INVALID_ARGUMENT past the active count;
-                        // answer an empty TPC mask, as the GP100 runtime branch did.
+                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 0 | 4) {
+                        // GP100 and GP104 answer a zero TPC mask with NV_OK, as the
+                        // stock selector 0x1f does: CUDA walks every GPC slot of the
+                        // chip and treats INVALID_ARGUMENT past the active count as a
+                        // failed device discovery.
                         put(params, 0x14, 0);
                         status::OK
                     } else {

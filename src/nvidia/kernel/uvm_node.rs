@@ -800,6 +800,9 @@ pub(crate) unsafe fn gp104_scratch_vm_clean(gpu: u32) -> bool {
         (&*ptr::addr_of!(PAGE_TREES))
             .iter()
             .all(|tree| !tree.active || tree.gpu_id != gpu)
+    }
+}
+
 /// True while this thread's entry point holds the RM API lock (`nv_rs_rmapi_node_lock`) as
 /// well as the UVM lock: ioctl, file release, the deferred drain, the fault worker, unload,
 /// and [`SysmemPageTree::flush_trylock`] after a successful try. `uvm_pt_vidmem` touches

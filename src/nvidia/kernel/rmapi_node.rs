@@ -2571,10 +2571,14 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     page_phys: &[u64],
 ) -> Result<(), super::rmapi_engine::UvmPageMapError> {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+        let engine = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .by_gpu_mut(gpu_id)
-            .ok_or(super::rmapi_engine::UvmPageMapError::Unavailable)?
+            .ok_or(super::rmapi_engine::UvmPageMapError::Unavailable)?;
+        engine
             .uvm_map_pages(pde3, pde0, va_base, page_phys)
+            .ok_or(super::rmapi_engine::UvmPageMapError::BackingMayBeMapped(
+                nv_rs_core::rmapi::status::INVALID_STATE,
+            ))
     }
 }
 
