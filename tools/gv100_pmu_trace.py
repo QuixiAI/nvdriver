@@ -65,7 +65,7 @@ def main():
                         header = bar2[at + REQUEST:at + REQUEST + HEADER]
                     except (OSError, ValueError):
                         continue
-                    if not any(header):
+                    if not any(header) or header == b"\xff" * HEADER:
                         seen[(name, index)] = None
                         continue
                     if header == seen[(name, index)]:
