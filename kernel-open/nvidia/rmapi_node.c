@@ -81,7 +81,7 @@ extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_minor(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_uuid(void *node, u32 gpu_id, u8 *out_uuid);
-extern int nv_rs_rmapi_prepare(void *node, u64 owner, bool admin, bool control_node,
+extern int nv_rs_rmapi_prepare(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u64 *address, size_t *length, int *result);
 extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t top_length,
@@ -3880,6 +3880,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
+    bool owner_resolved = false;
     struct nv_rs_rmapi_access access = { 0 };
     u32 gpu_access;
     int result, step = 0;
@@ -3938,10 +3939,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
      * on all other RM escapes to avoid taking files->file_lock on every ioctl. */
     if (request.command == 0x2b && request.size >= 16 && *(u32 *)(top + 12) == 0x80u)
         iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
-    /* Only NV_ESC_RM_CONTROL (0x2a) inspects server/cache state during prepare().
-     * NV_ESC_RM_ALLOC (0x2b) computes parameter size statelessly, and all other
-     * escapes have zero user parameter copy, cutting nv_rs_rmapi_lock acquisitions
-     * in half for hot alloc/free/map/unmap paths. */
+    /* Only NV_ESC_RM_CONTROL (0x2a) and channel NV_ESC_RM_ALLOC (0x2b with
+     * 368-byte R580 NV_CHANNEL_ALLOC_PARAMS, which grows to 376 B on R620+
+     * userspace) inspect server/version state during prepare(). Every other
+     * NV_ESC_RM_ALLOC stays on the lockless fast path, and all other escapes
+     * have zero user parameter copy. */
     if (request.command == 0x2a) {
         if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
             result = -ERESTARTSYS;
@@ -3950,8 +3952,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (context->control && request.command != NV_RS_ESC_ALLOC_OS_EVENT &&
             request.command != NV_RS_ESC_FREE_OS_EVENT)
             owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+        owner_resolved = true;
         gpu_access = nv_rs_rmapi_gpu_access(&access);
-        step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, admin, control_node,
+        step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                    gpu_access, request.command, top, request.size, &address,
                                    &length, &result);
         mutex_unlock(&nv_rs_rmapi_lock);
@@ -3966,6 +3969,26 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (step < 0) {
             result = step;
             goto out;
+        }
+        if (length == 368u) {
+            if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+                result = -ERESTARTSYS;
+                goto out;
+            }
+            if (context->control)
+                owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+            owner_resolved = true;
+            gpu_access = nv_rs_rmapi_gpu_access(&access);
+            step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                       gpu_access, request.command, top, request.size, &address,
+                                       &length, &result);
+            mutex_unlock(&nv_rs_rmapi_lock);
+            if (step < 0) {
+                result = step;
+                goto out;
+            }
+            if (step == 1)
+                goto copy_top;
         }
     }
     if (length) {
@@ -4002,11 +4025,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = -ERESTARTSYS;
         goto out;
     }
-    /* Keep the owner selected during prepare() for RM_CONTROL (0x2a) so a
-     * concurrent REGISTER_FD between prepare and execute cannot split
-     * preflight and execution across two owners. Single-lock escapes resolve
-     * context->control once here under nv_rs_rmapi_lock. */
-    if (request.command != 0x2a && context->control &&
+    /* Keep the owner selected during prepare() when prepare() ran under lock
+     * (RM_CONTROL or channel RM_ALLOC) so a concurrent REGISTER_FD between
+     * prepare and execute cannot split preflight and execution across two
+     * owners. Single-lock escapes resolve context->control once here under
+     * nv_rs_rmapi_lock. */
+    if (!owner_resolved && context->control &&
         request.command != NV_RS_ESC_ALLOC_OS_EVENT &&
         request.command != NV_RS_ESC_FREE_OS_EVENT)
         owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;

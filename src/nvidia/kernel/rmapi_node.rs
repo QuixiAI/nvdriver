@@ -1897,23 +1897,21 @@ pub(crate) unsafe fn activate_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
-            let uuid = nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
-                rd(0x2_125c),
-                rd(0x2_1260),
-                rd(0x2_1264),
-                rd(0x2_1268),
-                rd(0x2_126c),
-                rd(0x2_1270),
-                rd(0x2_1274),
-                rd(0x0),
-                rd(0xa00),
-            );
+            let try_rd = |off: u64| -> Option<u32> {
+                let mut v = 0u32;
+                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                    return None;
+                }
+                Some(v)
+            };
+            let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
+                .unwrap_or(f.uuid);
+            f.uuid = uuid;
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
             populate_live_inforom(pci, &mut f.props);
-            f.uuid = uuid;
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
                 fn nv_rs_pci_bar0_info(
@@ -2202,7 +2200,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
-            facts.vbios_ecc_capable = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+            facts.vbios_ecc_capable =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if facts.is_gp100() {
                 if let Some(sku) = nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd) {
                     facts.vbios_chip_sku = sku;
@@ -3402,6 +3401,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare_alloc(
 pub unsafe extern "C" fn nv_rs_rmapi_prepare(
     node: *mut Node,
     owner: u64,
+    file_owner: u64,
     admin: bool,
     control_node: bool,
     gpu_access: u32,
@@ -3442,7 +3442,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             escape,
             control_node,
         };
-        match (&*node).prepare(&call, block(top, top_length)) {
+        match (&*node).prepare_with_file_owner(&call, file_owner, block(top, top_length)) {
             Step::Finish(value) => {
                 ptr::write(result, value);
                 1

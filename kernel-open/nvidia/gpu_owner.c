@@ -7,7 +7,10 @@
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 #include <linux/wait.h>
+#include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/interrupt.h>
 #include <linux/preempt.h>
@@ -731,6 +734,17 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 #define NV_RS_MAX_RUNTIME_OWNERS 32
 static DEFINE_MUTEX(runtime_owner_lock);
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
+static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS];
+
+bool nv_rs_is_runtime_kthread(void)
+{
+    int i;
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        if (READ_ONCE(nv_rs_runtime_tasks[i]) == current)
+            return true;
+    }
+    return false;
+}
 
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
 {
@@ -779,10 +793,14 @@ static int runtime_kthread_fn(void *data)
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
             nv_rs_runtime_owners[i] = NULL;
+            WRITE_ONCE(nv_rs_runtime_tasks[i], NULL);
             break;
         }
     }
-    WRITE_ONCE(owner->runtime_task, NULL);
+    /* runtime_task stays set: the stopper joins this thread with kthread_stop()
+     * and drops the reference startup took (#513). complete_all() because the
+     * GP107/GP100 stop paths may wait on or test this completion more than once
+     * before the next start reinitializes it. */
     mutex_unlock(&runtime_owner_lock);
     complete_all(&owner->runtime_stopped);
     return 0;
@@ -1027,12 +1045,46 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     return owner->runtime_gr_reset_rc;
 }
 
-/* runtime_lock serializes startup with the operation completing this stop. */
+/* Must be called with owner->runtime_lock held and runtime_stopped completed:
+ * join the retired worker and drop the task reference startup took. */
+static void join_runtime_worker_locked(struct nv_rs_gpu_owner *owner)
+{
+    struct task_struct *task = READ_ONCE(owner->runtime_task);
+
+    if (task) {
+        kthread_stop(task);
+        put_task_struct(task);
+        WRITE_ONCE(owner->runtime_task, NULL);
+    }
+}
+
+/* runtime_lock serializes startup with the operation completing this stop.
+ * The worker no longer clears runtime_task itself, so a completed
+ * runtime_stopped is the retirement signal; join it here. */
 static void reconcile_gp107_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
     if (owner->gp107 && READ_ONCE(owner->runtime_stopping) &&
-        !READ_ONCE(owner->runtime_task) && completion_done(&owner->runtime_stopped))
+        completion_done(&owner->runtime_stopped)) {
+        join_runtime_worker_locked(owner);
         smp_store_release(&owner->runtime_stopping, false);
+    }
+}
+
+/* Must be called with owner->runtime_lock held. If a previously timed-out
+ * bounded stop left a retired worker pending join, finish kthread_stop()
+ * and clear runtime_task / runtime_stopping so startup can proceed. */
+static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner)
+{
+    struct task_struct *task = READ_ONCE(owner->runtime_task);
+
+    if (!task && !smp_load_acquire(&owner->runtime_stopping))
+        return true;
+    if (!try_wait_for_completion(&owner->runtime_stopped))
+        return false;
+    join_runtime_worker_locked(owner);
+    owner->runtime_parked = false;
+    smp_store_release(&owner->runtime_stopping, false);
+    return true;
 }
 
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
@@ -1074,6 +1126,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
         return err;
+    }
+    if (!nv_rs_gpu_owner_runtime_reclaim_locked(owner)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
     }
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
@@ -1123,12 +1181,19 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return err;
     }
+    get_task_struct(task);
+    mutex_lock(&runtime_owner_lock);
+    WRITE_ONCE(nv_rs_runtime_tasks[slot], task);
+    mutex_unlock(&runtime_owner_lock);
     WRITE_ONCE(owner->runtime_task, task);
     wake_up_process(task);
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
+        kthread_stop(task);
+        put_task_struct(task);
+        WRITE_ONCE(owner->runtime_task, NULL);
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
@@ -1146,7 +1211,8 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     /* Lockless read so PM runtime suspend callbacks never block on runtime_lock
      * while startup holds it waiting for the worker's power reference. */
     return smp_load_acquire(&owner->runtime_started) ||
-           atomic_read(&owner->runtime_starting) > 0;
+           atomic_read(&owner->runtime_starting) > 0 ||
+           smp_load_acquire(&owner->runtime_stopping);
 }
 
 bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner)
@@ -1157,7 +1223,7 @@ bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner)
 }
 
 /* Only dump the worker on timeout. runtime_owner_lock guards the task
- * reference against the worker clearing its pointer on exit. */
+ * reference against a concurrent join. */
 static void report_runtime_stop_timeout(struct nv_rs_gpu_owner *owner)
 {
     struct task_struct *task;
@@ -1175,6 +1241,10 @@ static void report_runtime_stop_timeout(struct nv_rs_gpu_owner *owner)
     }
 }
 
+/* Mark teardown in progress and drop runtime_started before waking the
+ * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
+ * reusing a dying session or racing into first-open before retirement.
+ * A pending GP107/GP100 PMU clock request is cancelled here. */
 static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
     smp_store_release(&owner->runtime_stopping, true);
@@ -1193,16 +1263,16 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
     complete(&owner->runtime_stop);
 }
 
-/* Called under runtime_lock. Only the explicit preflight can return to a
- * signal handler while the worker still owns the device. PCI remove must
- * join the worker before Linux tears down its DMA context. */
+/* GP107/GP100 (owner->gp107) only. Called under runtime_lock. Only the
+ * explicit preflight can return to a signal handler while the worker still
+ * owns the device. PCI remove must join the worker before Linux tears down
+ * its DMA context. A timed-out stop keeps runtime_task and runtime_stopping
+ * so a later stop, reconcile or reclaim finishes the join. */
 static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, bool removing,
                                bool interruptible)
 {
     long stopped;
 
-    if (!owner->gp107 && !READ_ONCE(owner->runtime_started))
-        return 0;
     reconcile_gp107_runtime_stop(owner);
     if (READ_ONCE(owner->runtime_started))
         request_runtime_stop(owner);
@@ -1217,34 +1287,104 @@ static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, bool removing,
             return stopped;
         if (stopped == 0) {
             report_runtime_stop_timeout(owner);
-            if (!owner->gp107)
-                WRITE_ONCE(owner->runtime_parked, false);
-            if (!removing || !owner->gp107)
+            if (!removing)
                 return -ETIMEDOUT;
             wait_for_completion(&owner->runtime_stopped);
         }
+        join_runtime_worker_locked(owner);
         WRITE_ONCE(owner->runtime_parked, false);
         smp_store_release(&owner->runtime_stopping, false);
+    } else if (READ_ONCE(owner->runtime_task) &&
+               completion_done(&owner->runtime_stopped)) {
+        /* A worker that exited on its own still needs its join. */
+        join_runtime_worker_locked(owner);
     }
     return nv_rs_gpu_owner_gp107_runtime_retired(owner) ? 0 : -EIO;
 }
 
+static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
+                                              unsigned int timeout_ms, bool wait_forever)
+{
+    bool retired = true;
+    unsigned long deadline = 0;
+
+    if (!owner)
+        return true;
+    if (wait_forever) {
+        mutex_lock(&owner->runtime_lock);
+    } else {
+        deadline = jiffies + msecs_to_jiffies(timeout_ms);
+        while (!mutex_trylock(&owner->runtime_lock)) {
+            if (time_after_eq(jiffies, deadline)) {
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
+                         timeout_ms);
+                return false;
+            }
+            msleep(10);
+        }
+    }
+    if (READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task)) {
+        request_runtime_stop(owner);
+        if (wait_forever) {
+            /* The runtime worker does not pin THIS_MODULE (to avoid the #491/#528
+             * rmmod self-pin deadlock), so PCI removal / module exit must wait
+             * until it retires and join via kthread_stop() before returning. */
+            while (!wait_for_completion_timeout(&owner->runtime_stopped,
+                                                msecs_to_jiffies(10000))) {
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: runtime stop still waiting for worker exit\n");
+            }
+        } else {
+            unsigned long rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
+            retired = rem ? (wait_for_completion_timeout(&owner->runtime_stopped, rem) != 0)
+                          : try_wait_for_completion(&owner->runtime_stopped);
+            if (!retired) {
+                /* Preserve runtime_task and runtime_stopping so a later
+                 * nv_rs_gpu_owner_runtime_stop() on removal or reclaim on
+                 * restart/AER resume still finishes the join safely. */
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: bounded runtime stop timed out after %ums; deferring worker join\n",
+                         timeout_ms);
+            }
+        }
+        if (retired) {
+            join_runtime_worker_locked(owner);
+            owner->runtime_parked = false;
+            smp_store_release(&owner->runtime_stopping, false);
+        }
+    }
+    mutex_unlock(&owner->runtime_lock);
+    return retired;
+}
+
+/* Other architectures keep master's stop: wait until the worker retires and
+ * join it, so the result is always true. GP107/GP100 owners use the stop
+ * above, which can report a worker that missed its deadline. */
 static bool stop_runtime(struct nv_rs_gpu_owner *owner, bool removing)
 {
     int status;
 
     if (!owner)
         return true;
+    if (!owner->gp107) {
+        (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true);
+        return true;
+    }
     mutex_lock(&owner->runtime_lock);
     status = stop_runtime_locked(owner, removing, false);
     mutex_unlock(&owner->runtime_lock);
-    /* Preserve the existing result for other architectures. */
-    return !owner->gp107 || status == 0;
+    return status == 0;
 }
 
 bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
     return stop_runtime(owner, false);
+}
+
+bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
+{
+    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false);
 }
 
 bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner)

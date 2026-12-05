@@ -96,6 +96,7 @@ const ACR_CODE_BYTES: usize = 0x10000;
 
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
+    fn nv_rs_gpu_module_get() -> bool;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
@@ -2078,6 +2079,11 @@ impl FirmwareReservation {
 
     fn retain(&self, allocation: ImageBuffer) {
         with_reservations(|slots| slots[self.0].retained = allocation.ptr.as_ptr());
+        // The retained owner's lease was cloned on the runtime worker, which no
+        // longer pins the module (#491/#513, `GpuLease::acquire_pinned`). Take the
+        // module reference the quarantine relies on here; it is never dropped
+        // (reboot before unload). It can only fail once unload has begun.
+        let _ = unsafe { nv_rs_gpu_module_get() };
         // Preserve the exact backing and the rollback state. A caller that
         // observes quarantine must keep the GPU owner from being removed.
         core::mem::forget(allocation);

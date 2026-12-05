@@ -3115,49 +3115,34 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         return status::INVALID_PARAM_STRUCT;
     }
     let flags = get(params, 0);
-    // GP100: the marketing name of the PCI device/subsystem id from the product table
-    // (`hardware::product`, generated from NVIDIA's public supported-GPU list), e.g.
-    // "Tesla P100-PCIE-16GB" for 10de:15f8, as NVIDIA's driver names the card. An id the
-    // table does not know keeps "Tesla P100".
-    let gp100_name = gpu
-        .is_gp100()
-        .then(|| {
-            crate::hardware::product(
-                (gpu.pci_device_id >> 16) as u16,
-                gpu.pci_subsystem_id as u16,
-                (gpu.pci_subsystem_id >> 16) as u16,
-            )
-        })
-        .flatten()
-        .map(|product| product.name.as_bytes());
-    let name: &[u8] = match (gp100_name, gpu.pci_device_id >> 16) {
-        (Some(name), _) => name,
-        (None, 0x1db5) => b"Tesla V100-SXM2-32GB",
-        (None, 0x1db1) => b"Tesla V100-SXM2-16GB",
-        (None, 0x1db4) => b"Tesla V100-PCIE-16GB",
-        (None, 0x1db6) => b"Tesla V100-PCIE-32GB",
-        (None, 0x1db8) => b"Tesla V100-SXM3-32GB",
-        (None, 0x1d81) => b"NVIDIA TITAN V",
-        (None, 0x1dba) => b"Quadro GV100",
-        (None, 0x1b38) => b"Tesla P40",
-        (None, _) => {
-            let arch = (gpu.boot0 >> 20) & 0x1ff;
-            match arch {
-                0x110..=0x11f => b"NVIDIA Maxwell GM10x",
-                0x120..=0x12f => b"NVIDIA Maxwell GM20x",
-                0x130 => b"Tesla P100",
-                0x131..=0x13f => b"NVIDIA Pascal GP10x",
-                0x140..=0x14f => b"Tesla V100",
-                0x15b => b"NVIDIA Jetson AGX Xavier (GV11B)",
-                0x150..=0x15f => b"NVIDIA Volta Integrated GPU",
-                0x160..=0x16f => b"NVIDIA Turing GPU",
-                0x170 => b"NVIDIA A100",
-                0x171..=0x17f => b"NVIDIA Ampere GA10x",
-                0x190..=0x19f => b"NVIDIA Ada Lovelace AD10x",
-                0x180..=0x18f => b"NVIDIA H100",
-                0x1a0..=0x1bf => b"NVIDIA Blackwell GPU",
-                _ => b"Tesla V100",
-            }
+    let vendor = (gpu.pci_device_id & 0xffff) as u16;
+    let device = (gpu.pci_device_id >> 16) as u16;
+    let subvendor = (gpu.pci_subsystem_id & 0xffff) as u16;
+    let subdevice = (gpu.pci_subsystem_id >> 16) as u16;
+    let product_name = if device != 0 && (vendor == 0x10de || vendor == 0) {
+        crate::hardware::product(device, subvendor, subdevice).map(|p| p.name.as_bytes())
+    } else {
+        None
+    };
+    let name: &[u8] = if let Some(name) = product_name {
+        name
+    } else {
+        let arch = (gpu.boot0 >> 20) & 0x1ff;
+        match arch {
+            0x110..=0x11f => b"NVIDIA Maxwell GM10x",
+            0x120..=0x12f => b"NVIDIA Maxwell GM20x",
+            0x130 => b"Tesla P100",
+            0x131..=0x13f => b"NVIDIA Pascal GP10x",
+            0x140..=0x14f => b"Tesla V100",
+            0x15b => b"NVIDIA Jetson AGX Xavier (GV11B)",
+            0x150..=0x15f => b"NVIDIA Volta Integrated GPU",
+            0x160..=0x16f => b"NVIDIA Turing GPU",
+            0x170 => b"NVIDIA A100",
+            0x171..=0x17f => b"NVIDIA Ampere GA10x",
+            0x190..=0x19f => b"NVIDIA Ada Lovelace AD10x",
+            0x180..=0x18f => b"NVIDIA H100",
+            0x1a0..=0x1bf => b"NVIDIA Blackwell GPU",
+            _ => b"Tesla V100",
         }
     };
     let str_bytes = params.len() - 4;
@@ -3193,6 +3178,7 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         0x120..=0x12f => b"GM20x",
         0x130 => b"GP100",
         0x132 if gpu.pci_device_id >> 16 == 0x1b38 => b"GP102GL-A",
+        0x132 if gpu.pci_device_id >> 16 == 0x1b06 => b"GP102-A",
         0x131..=0x13f => b"GP10x",
         0x140..=0x14f => b"GV100GL-A",
         0x15b => b"GV11B",
@@ -4313,6 +4299,8 @@ pub struct SemSurfWaiter {
     pub callback_fn: u64,
     pub callback_arg: u64,
     pub os_record: u64,
+    /// Set by [`GpuClasses::add_semsurf_waiter`]: higher in a waiter that was registered later.
+    pub order: u64,
 }
 
 /// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
@@ -4337,6 +4325,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    next_waiter_order: u64,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -4366,6 +4355,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             p2p_links: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            next_waiter_order: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -4421,10 +4411,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    pub fn add_semsurf_waiter(&mut self, waiter: SemSurfWaiter) -> bool {
+    pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> bool {
+        waiter.order = self.next_waiter_order;
+        self.next_waiter_order += 1;
         self.semsurf_waiters.insert(waiter).is_some()
     }
 
+    /// Removes the waiter. Of several that match, the one registered first.
     pub fn remove_semsurf_waiter(
         &mut self,
         client: u32,
@@ -4433,20 +4426,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         wait_val: u64,
         notify_handle: u64,
     ) -> bool {
-        for slot in self.semsurf_waiters.iter_mut() {
+        let mut first: Option<(u64, usize)> = None;
+        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
             if let Some(w) = slot {
                 if w.client == client
                     && w.semsurf_id == semsurf_id
                     && w.index == index
                     && w.wait_val == wait_val
                     && w.notify_handle == notify_handle
+                    && first.is_none_or(|(order, _)| w.order < order)
                 {
-                    *slot = None;
-                    return true;
+                    first = Some((w.order, idx));
                 }
             }
         }
-        false
+        if let Some((_, idx)) = first {
+            self.semsurf_waiters[idx] = None;
+        }
+        first.is_some()
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
@@ -9284,5 +9281,45 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .or_else(|| ctrl_ext10::dispatch(method.id, params))
                 .unwrap_or(status::NOT_SUPPORTED),
         }
+    }
+}
+
+#[cfg(test)]
+mod waiter_tests {
+    use super::*;
+
+    #[test]
+    fn unregistering_removes_the_waiter_registered_first() {
+        let waiter = |wait_val, new_val| SemSurfWaiter {
+            semsurf_id: 1,
+            gpu: 5,
+            client: 2,
+            handle: 3,
+            index: 0,
+            wait_val,
+            new_val,
+            notify_handle: 0,
+            callback_fn: 0,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+        };
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        assert!(classes.add_semsurf_waiter(waiter(7, 8)));
+        assert!(classes.add_semsurf_waiter(waiter(10, 11)));
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 7, 0));
+        assert!(classes.add_semsurf_waiter(waiter(20, 21)));
+        // Takes the slot before the other one with the same key.
+        assert!(classes.add_semsurf_waiter(waiter(10, 12)));
+        assert_eq!(classes.semsurf_waiters[0].map(|w| w.new_val), Some(12));
+
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 10, 0));
+        let left: std::vec::Vec<u64> = classes
+            .semsurf_waiters
+            .iter()
+            .flatten()
+            .map(|w| w.new_val)
+            .collect();
+        assert_eq!(left, [12, 21]);
     }
 }
