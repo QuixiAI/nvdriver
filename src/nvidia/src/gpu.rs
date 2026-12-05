@@ -83,6 +83,7 @@ pub mod gp100_ladder;
 pub mod gp100_nonstall;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
+pub mod gp100_plan_default;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
 pub mod gp100_replay;

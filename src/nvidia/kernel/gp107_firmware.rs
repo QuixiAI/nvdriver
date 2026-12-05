@@ -29,6 +29,7 @@ mod pmu;
 mod gm200;
 pub(crate) use gm200::{
     pmu_debug_fuse as gm200_pmu_debug_fuse, prepare as prepare_gm200, reset_pmu as gm200_reset_pmu,
+    rtos::{choose_plan as gp100_choose_plan, plan_choice as gp100_plan_marks},
 };
 
 /// The graphics engine setup of the chip the runtime brings up: GP107 (`gp107_gr`) or GP100

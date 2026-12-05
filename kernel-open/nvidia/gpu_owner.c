@@ -110,17 +110,23 @@ static unsigned int gp100_events = 3;
 module_param(gp100_events, uint, 0444);
 MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");
 unsigned int nv_rs_gp100_events(void) { return gp100_events; }
-static unsigned int gp100_pmu_rtos;
+/* gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub: the default is "auto" (not
+ * given, UINT_MAX; nv_rs_core::gpu::gp100_plan_default). With none of the four given, a P100 whose
+ * private file nvidia-rs/gp100-replay-<bus>.bin passes its checks runs the clock plan (as 4, 15, 1,
+ * 1), any other keeps its boot clocks (as 0, 0, 0, 0); with one or more given, the others are 0, as
+ * before "auto". */
+#define NV_RS_GP100_PMU_AUTO UINT_MAX
+static unsigned int gp100_pmu_rtos = NV_RS_GP100_PMU_AUTO;
 module_param(gp100_pmu_rtos, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_rtos, "Opt-in, Tesla P100 (GP100) only: 1 = run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), start the 580 PMU RTOS and read its first message without sending any command; 2 = the same with GPCCS/FECS marked lazy, then the PMU RTOS is asked (WPR region, then FECS and GPCCS bootstrap; no clock, voltage or other command) to load them; 3 = mode 2, then read-only PMU queries once graphics is up (rail voltage reads, board-object group copy-outs with a surface scan; nothing set or loaded); 4 = mode 2, then the stage 3 step gp100_pmu_step once graphics is up (NVIDIA's own requests before its first operating point, in its order; no voltage or clock request; the guard is tightened to one step above the voltage at arm and also trips on a PMU halt); a PWM watchdog stops the PMU and restores the voltage PWM on any change; other values refuse the start (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_rtos, "Tesla P100 (GP100) only: 1 = run NVIDIA's 580 ACR from nvidia-rs/580.178.04/gp100.fw on the PMU with a v1 WPR (580 GPCCS, FECS and PMU), start the 580 PMU RTOS and read its first message without sending any command; 2 = the same with GPCCS/FECS marked lazy, then the PMU RTOS is asked (WPR region, then FECS and GPCCS bootstrap; no clock, voltage or other command) to load them; 3 = mode 2, then read-only PMU queries once graphics is up (rail voltage reads, board-object group copy-outs with a surface scan; nothing set or loaded); 4 = mode 2, then the stage 3 step gp100_pmu_step once graphics is up (NVIDIA's own requests before its first operating point, in its order; no voltage or clock request; the guard is tightened to one step above the voltage at arm and also trips on a PMU halt); a PWM watchdog stops the PMU and restores the voltage PWM on any change; other values refuse the start. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
 unsigned int nv_rs_gp100_pmu_rtos(void) { return gp100_pmu_rtos; }
 static unsigned int gp100_pmu_query;
 module_param(gp100_pmu_query, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_query, "With gp100_pmu_rtos=3 only, which read-only PMU queries to send: 0 = the 13 board-object group copy-outs, then the VOLT rail 0 and rail 1 voltage reads; 1..13 = copy-out n alone (VOLT 0x13, 0x12, 0x14, CLK 1..6, PERF 0x19, 0x1a, THERM 0x22, 0x23); 14 = rail 0 alone; 15 = rail 1 alone; 16 = rail 0, rail 1, then the copy-outs; other values send none (default: 0)");
 unsigned int nv_rs_gp100_pmu_query(void) { return gp100_pmu_query; }
-static unsigned int gp100_pmu_step;
+static unsigned int gp100_pmu_step = NV_RS_GP100_PMU_AUTO;
 module_param(gp100_pmu_step, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_step, "With gp100_pmu_rtos=4 only, the stage 3 step: 0 = nothing sent (baseline with the tightened guard); 1 = PERF, VOLT device, rail and policy SETs; 2 = step 1, VOLT_LOAD and both rail voltage reads; 3 = step 2, THERM, CLK SETs and loads (VIN, effective average), VFE on, the rail limits and the VF curve read back; 4..8 = step 2 plus one group of NVIDIA's requests before its VOLT_LOAD, in its place: 4 the PMGR GPIO pin table, 5 unit 0x0c (needs image v2), 6 unit 0x06 (PG loading, high-priority queue), 7 the perfmon INIT, 8 all four; 9 = step 3 with the PMGR GPIO pin table; 10..12 = step 9, then the first operating point (step 3.4): 10 the clock counters, both rails and the frequency controllers off, 11 also one point at today's voltages with NVIDIA's first-point clocks, 12 also one 6.25 mV step up on both rails and back (the PWM guard then allows one duty step; pass gp100_pmu_vid_floor = snapshot code - 1 for the GPIO-VID step, else the step up is refused unsent); 13 = step 11 with read-only clock-area snapshots and a 4 s clock counter watch after the point (step 3.5a); 14 = step 13, then NVIDIA's point with the graphics clock at 1037000 kHz at today's voltages, watched, and back to the first point, watched (step 3.5c; no voltage rise allowed); 15 = step 10, then the ladder (stage 3.6): one of NVIDIA's own recorded operating points of this card at a time, from its first point up to rung gp100_pmu_point, each at NVIDIA's highest voltage for it (at most one 6.25 mV step above), voltage before clocks going up and clocks before voltage going down, watched until the graphics clock arrives; then held until unbind, remove or gp100_pmu_hold_s, and walked back down rung by rung (the guard window is gp100_pmu_pwm_cap and gp100_pmu_vid_floor as given, not tightened, and never past the card's outer limit: 0a 800 mV, 09 850 mV; or the card's built-in plan with gp100_pmu_perf); add 16 to send the PMGR SETs too; add 32, 64, 128, 256 to any step 1..15 for the pin table, unit 0x0c, unit 0x06, perfmon groups. Steps 1..15 need the private per-card image nvidia-rs/gp100-replay-<bus>.bin and refuse without it; the first unexpected reply stops the step; other values send none (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_step, "With gp100_pmu_rtos=4 only, the stage 3 step: 0 = nothing sent (baseline with the tightened guard); 1 = PERF, VOLT device, rail and policy SETs; 2 = step 1, VOLT_LOAD and both rail voltage reads; 3 = step 2, THERM, CLK SETs and loads (VIN, effective average), VFE on, the rail limits and the VF curve read back; 4..8 = step 2 plus one group of NVIDIA's requests before its VOLT_LOAD, in its place: 4 the PMGR GPIO pin table, 5 unit 0x0c (needs image v2), 6 unit 0x06 (PG loading, high-priority queue), 7 the perfmon INIT, 8 all four; 9 = step 3 with the PMGR GPIO pin table; 10..12 = step 9, then the first operating point (step 3.4): 10 the clock counters, both rails and the frequency controllers off, 11 also one point at today's voltages with NVIDIA's first-point clocks, 12 also one 6.25 mV step up on both rails and back (the PWM guard then allows one duty step; pass gp100_pmu_vid_floor = snapshot code - 1 for the GPIO-VID step, else the step up is refused unsent); 13 = step 11 with read-only clock-area snapshots and a 4 s clock counter watch after the point (step 3.5a); 14 = step 13, then NVIDIA's point with the graphics clock at 1037000 kHz at today's voltages, watched, and back to the first point, watched (step 3.5c; no voltage rise allowed); 15 = step 10, then the ladder (stage 3.6): one of NVIDIA's own recorded operating points of this card at a time, from its first point up to rung gp100_pmu_point, each at NVIDIA's highest voltage for it (at most one 6.25 mV step above), voltage before clocks going up and clocks before voltage going down, watched until the graphics clock arrives; then held until unbind, remove or gp100_pmu_hold_s, and walked back down rung by rung (the guard window is gp100_pmu_pwm_cap and gp100_pmu_vid_floor as given, not tightened, and never past the card's outer limit: 0a 800 mV, 09 850 mV; or the card's built-in plan with gp100_pmu_perf); add 16 to send the PMGR SETs too; add 32, 64, 128, 256 to any step 1..15 for the pin table, unit 0x0c, unit 0x06, perfmon groups. Steps 1..15 need the private per-card image nvidia-rs/gp100-replay-<bus>.bin and refuse without it; the first unexpected reply stops the step; other values send none. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
 unsigned int nv_rs_gp100_pmu_step(void) { return gp100_pmu_step; }
 
 static unsigned int gp100_pmu_point;
@@ -138,9 +144,9 @@ module_param(gp100_pmu_margin, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_margin, "With gp100_pmu_step=15 only, steps of 6.25 mV added to both voltage targets of every rung (0..3, default 0; more is refused). The guard window (gp100_pmu_pwm_cap, gp100_pmu_vid_floor) still bounds every target.");
 unsigned int nv_rs_gp100_pmu_margin(void) { return gp100_pmu_margin; }
 
-static unsigned int gp100_pmu_perf;
+static unsigned int gp100_pmu_perf = NV_RS_GP100_PMU_AUTO;
 module_param(gp100_pmu_perf, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_perf, "With gp100_pmu_step=15 only, each card's built-in plan instead of gp100_pmu_point: rung 0, then NVIDIA's under-load point (graphics clock 2531000 kHz) in one move (and NVIDIA's top point after it, see gp100_pmu_plan_top), voltage first, at NVIDIA's highest voltage for it plus two 6.25 mV steps (card 0a 762.5 mV, card 09 806.25 mV), and back to rung 0 in one move, clocks first; the guard window is computed per card from the highest stage's targets and never passes the card's outer limit (0a 800 mV, 09 850 mV; gp100_pmu_pwm_cap and gp100_pmu_vid_floor can only tighten it); a top that does not arrive goes straight back to rung 0. 0 = off (the ladder); 1 = the plan, held until unbind, remove, suspend or shutdown; 2 = the plan, held for gp100_pmu_hold_s; other values are refused and nothing is sent; a card without a plan sends nothing (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_perf, "With gp100_pmu_step=15 only, each card's built-in plan instead of gp100_pmu_point: rung 0, then NVIDIA's under-load point (graphics clock 2531000 kHz) in one move (and NVIDIA's top point after it, see gp100_pmu_plan_top), voltage first, at NVIDIA's highest voltage for it plus two 6.25 mV steps (card 0a 762.5 mV, card 09 806.25 mV), and back to rung 0 in one move, clocks first; the guard window is computed per card from the highest stage's targets and never passes the card's outer limit (0a 800 mV, 09 850 mV; gp100_pmu_pwm_cap and gp100_pmu_vid_floor can only tighten it); a top that does not arrive goes straight back to rung 0. 0 = off (the ladder); 1 = the plan, held until unbind, remove, suspend or shutdown; 2 = the plan, held for gp100_pmu_hold_s; other values are refused and nothing is sent; a card without a plan sends nothing. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
 unsigned int nv_rs_gp100_pmu_perf(void) { return gp100_pmu_perf; }
 
 static unsigned int gp100_pmu_plan_top;
@@ -155,9 +161,9 @@ static unsigned int gp100_pmu_ctrl;
 module_param(gp100_pmu_ctrl, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_ctrl, "Test mode, with gp100_pmu_perf only: 1 = once the plan holds its top stage, switch on NVIDIA's frequency controllers with NVIDIA's own two requests (CLK_LOAD feature 3 action 2, then action 2 with the master bit), and switch them off with NVIDIA's (action 0, then action 0 with the master bit) before the way down, waiting up to 1 s for both regulators to be back at the held targets; the guard window is NVIDIA's maximum under load, 850 mV on both regulators of both cards (also the outer limit of card 0a in this mode only), and a regulator below the held target trips; the plan's targets are unchanged; 0 = off; other values are refused and the controllers stay off (default: 0)");
 unsigned int nv_rs_gp100_pmu_ctrl(void) { return gp100_pmu_ctrl; }
-static unsigned int gp100_pmu_hub;
+static unsigned int gp100_pmu_hub = NV_RS_GP100_PMU_AUTO;
 module_param(gp100_pmu_hub, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_hub, "With gp100_pmu_perf only: 1 = once the plan's first point has arrived, raise the host clock divider at 0x137270 from 0x87100006 (405 MHz) to 0x87100003 (648 MHz) as NVIDIA's driver does during a load, only if it reads exactly 0x87100006, and write 0x87100006 back on every way out (the way down, a guard trip, a failed climb, teardown) if it still reads 0x87100003; 0 = off; other values are refused and nothing is written (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_hub, "With gp100_pmu_perf only: 1 = once the plan's first point has arrived, raise the host clock divider at 0x137270 from 0x87100006 (405 MHz) to 0x87100003 (648 MHz) as NVIDIA's driver does during a load, only if it reads exactly 0x87100006, and write 0x87100006 back on every way out (the way down, a guard trip, a failed climb, teardown) if it still reads 0x87100003; 0 = off; other values are refused and nothing is written. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
 unsigned int nv_rs_gp100_pmu_hub(void) { return gp100_pmu_hub; }
 static unsigned int gp100_pmu_guard_test;
 module_param(gp100_pmu_guard_test, uint, 0400);
@@ -1619,6 +1625,66 @@ int nv_rs_firmware_probe(struct nv_rs_pci *pci, const char *name)
     if (!error)
         release_firmware(firmware);
     return error;
+}
+/* Process context. As nv_rs_firmware_request, without the loader's warning when the file is
+ * missing (and without the user-mode helper fallback): for an optional file whose absence is
+ * normal, the GP100 private per-card image on a plain load. */
+int nv_rs_firmware_request_nowarn(struct nv_rs_pci *pci, const char *name, const u8 **data,
+                                  size_t *size, void **handle)
+{
+    const struct firmware *firmware;
+    int error;
+    if (!pci || !name || !data || !size || !handle)
+        return -EINVAL;
+    might_sleep();
+    error = firmware_request_nowarn(&firmware, name, nv_rs_pci_device(pci));
+    if (error)
+        return error;
+    *data = firmware->data;
+    *size = firmware->size;
+    *handle = (void *)firmware;
+    return 0;
+}
+/* A plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) on a
+ * P100: the automatic choice of the clock plan (adapter_start.rs gp100_plan_choice; reasons in
+ * nv_rs_core::gpu::gp100_plan_default::Why). Rust calls this once per device and bind. reason 0:
+ * the plan, a the bus; 1 no address; 2 no plan for the card, a domain << 16 | bus << 8 | devfn;
+ * 3 gp100_pmu_plan_top refused, a its value; 4 the file not loaded, a the bus, b the errno; 5 the
+ * file fails its checks, a the bus, b the check; 6 no slot. */
+void nv_rs_gp100_plan_default_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 b)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    static const char *const checks[] = { "?", "magic", "length", "record count", "record header",
+                                          "record size", "CRC32", "trailing bytes" };
+
+    if (!device)
+        return;
+    switch (reason) {
+    case 0:
+        dev_info(device, "GP100 clock plan on: no gp100_pmu_* parameter given and the private per-card image nvidia-rs/gp100-replay-%02x.bin passed its checks, so the card runs NVIDIA's clock plan as with gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf=1 gp100_pmu_hub=1 (gp100_pmu_rtos=0 switches it off)\n", a & 0xff);
+        break;
+    case 1:
+        dev_info(device, "GP100 clocks stay at their boot values: the PCI address could not be read, so no clock plan applies\n");
+        break;
+    case 2:
+        dev_info(device, "GP100 clocks stay at their boot values: this card (%04x:%02x:%02x.%x) has no built-in clock plan\n",
+                 a >> 16, (a >> 8) & 0xff, (a >> 3) & 0x1f, a & 7);
+        break;
+    case 3:
+        dev_info(device, "GP100 clocks stay at their boot values: gp100_pmu_plan_top=%u is not a value the clock plan accepts\n", a);
+        break;
+    case 4:
+        dev_info(device, "GP100 clocks stay at their boot values: the private per-card image nvidia-rs/gp100-replay-%02x.bin is %s (%d), so the clock plan does not run\n",
+                 a & 0xff, (int)b == -ENOENT ? "not installed" : "not readable", (int)b);
+        break;
+    case 5:
+        dev_info(device, "GP100 clocks stay at their boot values: the private per-card image nvidia-rs/gp100-replay-%02x.bin fails its %s check, so the clock plan does not run\n",
+                 a & 0xff, b < ARRAY_SIZE(checks) ? checks[b] : "?");
+        break;
+    default:
+        dev_info(device, "GP100 clocks stay at their boot values: the clock plan choice could not be recorded for this device (reason %u)\n", reason);
+        break;
+    }
 }
 /* The GP100 signed runtime was not taken (adapter_start.rs gp100_runtime_fallback; reasons and
  * notes in nv_rs_core::gpu::gp100_fallback). Rust calls this once per reason per device and

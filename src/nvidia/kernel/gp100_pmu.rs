@@ -39,6 +39,7 @@ use nv_rs_core::gpu::{
         Outcome, Perf, Plan, PlanTop, Rung,
     },
     gp100_operating_point::{self as point, Action, Limits, SubStep},
+    gp100_plan_default::{self as plan_default, Choice, Settings},
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
@@ -686,7 +687,7 @@ pub(crate) unsafe fn prepare(
         crate::firmware_pack::Error::Format(_) => step(2, -22),
     })?;
     let pack = loaded.pack().map_err(|_| step(2, -22))?;
-    let mode = unsafe { nv_rs_gp100_pmu_rtos() };
+    let mode = plan_settings(pci).rtos;
     note(pci, note::MODE, mode);
     let inputs = Gp100Inputs {
         region_base: protected,
@@ -803,6 +804,86 @@ mod replay_slots {
             return (null_mut(), 0);
         }
         (copy, unsafe { copy.cast::<u64>().read_unaligned() } as usize)
+    }
+}
+
+/// The four parameters as loaded (`plan_default::AUTO` where not given).
+fn given_settings() -> Settings {
+    unsafe {
+        Settings {
+            rtos: nv_rs_gp100_pmu_rtos(),
+            step: nv_rs_gp100_pmu_step(),
+            perf: nv_rs_gp100_pmu_perf(),
+            hub: nv_rs_gp100_pmu_hub(),
+        }
+    }
+}
+
+/// `gp100_pmu_rtos`, `gp100_pmu_step`, `gp100_pmu_perf` and `gp100_pmu_hub` in force for this
+/// device's bring-up: `Settings::PLAN` while `adapter_start` has marked it (`plan_choice`, a
+/// plain load whose card passed `choose_plan`), otherwise the parameters with every one not
+/// given as 0 (`Settings::explicit`, what each value meant before `AUTO`).
+pub(crate) fn plan_settings(pci: *mut c_void) -> Settings {
+    if plan_choice::marked(pci) {
+        Settings::PLAN
+    } else {
+        given_settings().explicit()
+    }
+}
+
+/// The choice of `plan_default::choose` for this device, and the bus it was made for (0 when the
+/// address could not be read). With none of the four parameters given: the card's plan at its
+/// address with the `gp100_pmu_plan_top` in force, then its private image loaded (no warning
+/// when it is missing) and checked as `replay` checks it. Nothing touches the card.
+///
+/// # Safety
+/// As `FirmwareBytes::request` (sleepable process context, no spinlock held).
+pub(crate) unsafe fn choose_plan(pci: *mut c_void) -> (Choice, u8) {
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    let choice = plan_default::choose(given_settings(), || {
+        let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
+        let address = known.then_some((domain, bus, dev, func));
+        plan_default::check_card(address, unsafe { nv_rs_gp100_pmu_plan_top() })?;
+        let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
+        let used = gp100_replay::image_name(bus, &mut name);
+        let file = unsafe { FirmwareBytes::request_nowarn(pci, &name[..used]) };
+        plan_default::check_image(file.as_ref().map(FirmwareBytes::bytes).map_err(|e| *e))
+    });
+    (choice, bus)
+}
+
+/// The devices whose bring-up runs the plan by the automatic choice (`plan_settings`), marked by
+/// `adapter_start` for the length of one runtime start, from before `prepare` to after teardown.
+pub(crate) mod plan_choice {
+    use core::{
+        ffi::c_void,
+        ptr::null_mut,
+        sync::atomic::{AtomicPtr, Ordering},
+    };
+
+    const SLOTS: usize = 8;
+    static MARKED: [AtomicPtr<c_void>; SLOTS] = [const { AtomicPtr::new(null_mut()) }; SLOTS];
+
+    /// Marks `pci`; false when every slot is taken (the caller then keeps the boot clocks).
+    pub(crate) fn mark(pci: *mut c_void) -> bool {
+        if pci.is_null() {
+            return false;
+        }
+        marked(pci)
+            || MARKED.iter().any(|slot| {
+                slot.compare_exchange(null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            })
+    }
+
+    pub(crate) fn marked(pci: *mut c_void) -> bool {
+        !pci.is_null() && MARKED.iter().any(|slot| slot.load(Ordering::Acquire) == pci)
+    }
+
+    pub(crate) fn clear(pci: *mut c_void) {
+        for slot in &MARKED {
+            let _ = slot.compare_exchange(pci, null_mut(), Ordering::AcqRel, Ordering::Acquire);
+        }
     }
 }
 
@@ -1001,7 +1082,9 @@ impl RtosStorage {
         } else {
             gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
         };
-        let perf = Perf::from_parameter(unsafe { nv_rs_gp100_pmu_perf() });
+        // The four plan parameters as chosen for this bring-up (`plan_settings`).
+        let settings = plan_settings(pci);
+        let perf = Perf::from_parameter(settings.perf);
         let plan_top_parameter = unsafe { nv_rs_gp100_pmu_plan_top() };
         let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
             (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if known => {
@@ -1032,7 +1115,7 @@ impl RtosStorage {
         let cap = gp100_guard::pwm_cap(unsafe { nv_rs_gp100_pmu_pwm_cap() }, table);
         let storage = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Rtos>()) };
         let storage = core::ptr::NonNull::new(storage.cast::<Rtos>()).ok_or(-12)?;
-        let mode = unsafe { nv_rs_gp100_pmu_rtos() };
+        let mode = settings.rtos;
         // Mode 4: the image copy `prepare` kept for this device (owned by the storage now).
         let (copy, copy_bytes) = replay_slots::take(pci);
         // Field by field into the zeroed allocation (no value of the struct's size is moved).
@@ -1054,7 +1137,7 @@ impl RtosStorage {
             (&raw mut (*rtos).vid_floor_parameter).write(nv_rs_gp100_pmu_vid_floor());
             // `window` stays all zero (empty) until `arm`.
             (&raw mut (*rtos).latched).write(0);
-            (&raw mut (*rtos).step).write(nv_rs_gp100_pmu_step());
+            (&raw mut (*rtos).step).write(settings.step);
             (&raw mut (*rtos).replay).write(copy);
             (&raw mut (*rtos).replay_bytes).write(copy_bytes);
             (&raw mut (*rtos).point_parameter).write(nv_rs_gp100_pmu_point());
@@ -1077,7 +1160,7 @@ impl RtosStorage {
             (&raw mut (*rtos).ctrl_parameter).write(ctrl_parameter);
             (&raw mut (*rtos).ctrl).write(ctrl);
             (&raw mut (*rtos).ctrl_on).write(false);
-            (&raw mut (*rtos).hub_parameter).write(nv_rs_gp100_pmu_hub());
+            (&raw mut (*rtos).hub_parameter).write(settings.hub);
             (&raw mut (*rtos).hub_written).write(false);
         }
         Ok(Self(storage))

@@ -37,7 +37,6 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_gp100_cold_post() -> bool;
-    fn nv_rs_gp100_pmu_rtos() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -2686,6 +2685,10 @@ fn try_gp100_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return gp100_runtime_fallback(lease, Fallback::NotRuntimeThread, [0; 3]);
     }
+    // The clock plan parameters for this start (automatic on a plain load), before the register
+    // lock (the private image is requested from the file system). Marked for `prepare` and
+    // `RtosStorage::allocate` until this function returns.
+    let plan = gp100_plan_choice(lease);
     let (fb_bytes, debug, rtos_hwcfg) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         // Opt-in cold POST of a never-started P100 from its own VBIOS (module parameter
@@ -2697,9 +2700,10 @@ fn try_gp100_signed_runtime(
         // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
         // own debug fuse (Nouveau gm200_pmu_flcn .debug = 0xc08, gm200_flcn_fw_signature).
         let debug = gp107_firmware::gm200_pmu_debug_fuse(&mut guard)?;
-        // Opt-in PMU RTOS (gp100_pmu_rtos 1 to 4, default 0): the PMU configuration word sizes
-        // DMEM. Any other value refuses the start rather than guessing a mode.
-        let rtos_hwcfg = match unsafe { nv_rs_gp100_pmu_rtos() } {
+        // PMU RTOS (gp100_pmu_rtos 1 to 4, or 4 by the automatic plan; 0 by default otherwise):
+        // the PMU configuration word sizes DMEM. Any other value refuses the start rather than
+        // guessing a mode.
+        let rtos_hwcfg = match plan.settings.rtos {
             0 => None,
             1..=4 => Some(guard.read(0x10_a108)?),
             _ => return Err(-22),
@@ -2759,6 +2763,63 @@ fn try_gp100_signed_runtime(
     note_gp107_retirement(pci);
     let restored = restore_gp100_hbm_after_runtime(lease, pci);
     result.and(restored).map(|()| true)
+}
+
+/// The clock plan parameters of one GP100 runtime start (`gp100_plan_default`). While it lives
+/// and the plan was chosen automatically, the device is marked (`gp100_pmu::plan_choice`) so the
+/// firmware preparation and the RTOS allocation see `Settings::PLAN`; dropped at the end of
+/// `try_gp100_signed_runtime`, after teardown.
+#[cfg(not(nv_rs_edu_guest))]
+struct Gp100PlanChoice {
+    pci: *mut core::ffi::c_void,
+    settings: nv_rs_core::gpu::gp100_plan_default::Settings,
+    marked: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Gp100PlanChoice {
+    fn drop(&mut self) {
+        if self.marked {
+            crate::gp107_firmware::gp100_plan_marks::clear(self.pci);
+        }
+    }
+}
+
+/// Chooses the clock plan parameters (`gp100_pmu::choose_plan`), marks the device for an
+/// automatic plan, and on a plain load says once per device and bind which way it went (the plan,
+/// or the boot clocks and why). An explicit load logs nothing new.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp100_plan_choice(lease: &GpuLease) -> Gp100PlanChoice {
+    use nv_rs_core::gpu::gp100_plan_default::{Choice, Refusal, Why, INFO_BIT, NOTE_CHOICE};
+    unsafe extern "C" {
+        fn nv_rs_gp100_plan_default_log(pci: *mut core::ffi::c_void, reason: u32, a: u32, b: u32);
+    }
+    let pci = lease.pci_token();
+    let (mut choice, bus) = unsafe { crate::gp107_firmware::gp100_choose_plan(pci) };
+    let marked = choice == Choice::Plan && crate::gp107_firmware::gp100_plan_marks::mark(pci);
+    if choice == Choice::Plan && !marked {
+        choice = Choice::Boot(Refusal::new(Why::Slot, 0));
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_CHOICE, choice.note()) };
+    let logged = match choice {
+        Choice::Given(_) => None,
+        Choice::Plan => Some((0, u32::from(bus), 0)),
+        Choice::Boot(refusal) => Some(match refusal.why {
+            Why::File | Why::Image => (refusal.why as u32, u32::from(bus), refusal.detail),
+            why => (why as u32, refusal.detail, 0),
+        }),
+    };
+    if let Some((reason, a, b)) = logged {
+        if lease.first_gp100_fallback_warning(INFO_BIT) {
+            unsafe { nv_rs_gp100_plan_default_log(pci, reason, a, b) };
+        }
+    }
+    Gp100PlanChoice {
+        pci,
+        settings: choice.settings(),
+        marked,
+    }
 }
 
 #[inline(never)]
