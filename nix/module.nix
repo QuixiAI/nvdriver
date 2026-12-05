@@ -8,7 +8,9 @@
 #  - nvidia_rs parameters: GPUs to own, GSP-RM boot path and ABI, reported driver version
 #  - /dev/nvidia-rs-* bind-mounted onto the /dev/nvidia* paths libcuda and NVML open
 #  - install.sh's /dev/char/195:* links (#178), and with nvidia-container-toolkit a read-only
-#    /dev/char mount in the CDI spec (#159): NVML resolves the misc-major nodes through /dev/char
+#    /dev/char in the CDI spec (#159): NVML resolves the misc-major nodes through /dev/char. The
+#    host's links name the raw nvidia-rs-* nodes, which a container does not get, so the
+#    container's /dev/char is /run/nvdriver/char, whose links name the stock paths the spec lists
 #  - the GV100/Maxwell/Pascal firmware packs install.sh extracts from the 580.178.04 installer
 # /sys/module/{nvidia,nvidia_uvm}/initstate is not staged, unlike tools/rmapi_namespace_launcher.py
 # (docs/NIX.md, "No /sys/module/nvidia"): the check on it that blocks NVML (#133, #410) is in the
@@ -29,9 +31,18 @@
     text = ''
       node=$1
       case "$node" in
-        nvidia-rs-rmapi-ctl) dst=/dev/nvidiactl ;;
-        nvidia-rs-uvm) dst=/dev/nvidia-uvm ;;
-        nvidia-rs-rmapi-gpu[0-9]*) dst=/dev/nvidia''${node#nvidia-rs-rmapi-gpu} ;;
+        nvidia-rs-rmapi-ctl)
+          dst=/dev/nvidiactl
+          char=195:255
+          ;;
+        nvidia-rs-uvm)
+          dst=/dev/nvidia-uvm
+          char=504:0
+          ;;
+        nvidia-rs-rmapi-gpu[0-9]*)
+          dst=/dev/nvidia''${node#nvidia-rs-rmapi-gpu}
+          char=195:''${node#nvidia-rs-rmapi-gpu}
+          ;;
         *)
           echo "nvdriver-bind-node: not an nvdriver node: $node" >&2
           exit 2
@@ -39,6 +50,10 @@
       esac
       src=/dev/$node
       [ -c "$src" ] || exit 0
+      # the container's /dev/char (CDI mount below): absolute links to the stock path, which the
+      # CDI spec injects, where the host's udev links name $src, which it does not
+      mkdir -p /run/nvdriver/char
+      ln -sfn "$dst" "/run/nvdriver/char/$char"
       want=$(stat -Lc '%t:%T' "$src")
       if mountpoint -q "$dst"; then
         [ "$(stat -Lc '%t:%T' "$dst")" = "$want" ] && exit 0
@@ -134,10 +149,15 @@ in {
     '';
 
     # NVML in a container resolves the nodes through /dev/char, which a container's own /dev lacks
-    # (#159); install.sh patches the same mount into the toolkit's generated spec
+    # (#159). The host's /dev/char links are relative to the raw nvidia-rs-* nodes, which the spec
+    # does not list, so they would dangle; nvdriver-bind-node keeps links to the stock paths in
+    # /run/nvdriver/char, and that is what containers get
+    systemd.tmpfiles.rules = lib.mkIf config.hardware.nvidia-container-toolkit.enable [
+      "d /run/nvdriver/char 0755 root root -"
+    ];
     hardware.nvidia-container-toolkit.mounts = lib.mkIf config.hardware.nvidia-container-toolkit.enable [
       {
-        hostPath = "/dev/char";
+        hostPath = "/run/nvdriver/char";
         containerPath = "/dev/char";
         mountOptions = ["ro" "nosuid" "rbind"];
       }

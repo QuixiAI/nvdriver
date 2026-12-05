@@ -78,9 +78,14 @@ in
           machine.wait_until_succeeds("test \"$(readlink -f /dev/char/195:255)\" = /dev/nvidia-rs-rmapi-ctl")
           machine.wait_until_succeeds("test \"$(readlink -f /dev/char/504:0)\" = /dev/nvidia-rs-uvm")
 
-      with subtest("the CDI spec mounts the host's /dev/char"):
+      with subtest("the container /dev/char links name the stock paths the CDI spec injects"):
+          machine.wait_until_succeeds("test \"$(readlink /run/nvdriver/char/195:255)\" = /dev/nvidiactl")
+          machine.wait_until_succeeds("test \"$(readlink /run/nvdriver/char/504:0)\" = /dev/nvidia-uvm")
+
+      with subtest("the CDI spec mounts them as the container's /dev/char"):
+          stable.succeed("test -d /run/nvdriver/char")
           stable.succeed(
-              "grep -F 'additionalMount \"/dev/char\" \"/dev/char\"' "
+              "grep -F 'additionalMount \"/run/nvdriver/char\" \"/dev/char\"' "
               "\"$(systemctl show -P ExecStart nvidia-container-toolkit-cdi-generator.service"
               " | grep -o '/nix/store/[^ ;]*' | head -n 1)\""
           )

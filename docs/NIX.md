@@ -15,6 +15,8 @@ inputs.nvdriver = {
 };
 ```
 
+Both module examples below take `inputs` as a module argument, which the flake input alone does
+not provide: the host's `nixosSystem` call must pass it with `specialArgs = { inherit inputs; };`.
 Then, in the host's configuration:
 
 ```nix
@@ -128,11 +130,15 @@ to the GPU gets at most the firmware framebuffer. To load the other modules anyw
   installer.
 - With `hardware.nvidia-container-toolkit.enable`, each bind also restarts
   `nvidia-container-toolkit-cdi-generator.service`. The toolkit does that on the `nvidia`
-  module's udev event, which `nvidia_rs` never sends. The module also adds the host's
-  `/dev/char` to `hardware.nvidia-container-toolkit.mounts` (read-only, `nosuid`, `rbind`), so
-  the generated CDI spec mounts it into every GPU container. NVML in a container resolves the
-  nodes through it too, and a container's own `/dev` has no `/dev/char` (#159). `install.sh`
-  patches the same mount into the spec that `nvidia-cdi-refresh.service` writes.
+  module's udev event, which `nvidia_rs` never sends. NVML in a container resolves the nodes
+  through `/dev/char` too, and a container's own `/dev` has none (#159). The host's links are
+  relative to the raw `nvidia-rs-*` nodes, which the CDI spec does not inject, so they would
+  dangle in a container. Each bind therefore also writes an absolute link to the stock path
+  (`195:255 -> /dev/nvidiactl`, `195:N -> /dev/nvidiaN`, `504:0 -> /dev/nvidia-uvm`) into
+  `/run/nvdriver/char`, and the module adds that directory to
+  `hardware.nvidia-container-toolkit.mounts` as the container's `/dev/char` (read-only,
+  `nosuid`, `rbind`). `install.sh` instead patches the host's `/dev/char` into the spec that
+  `nvidia-cdi-refresh.service` writes.
 
 #### No `/sys/module/nvidia`
 
