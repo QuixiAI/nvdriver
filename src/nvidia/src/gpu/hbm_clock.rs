@@ -338,6 +338,13 @@ fn survey_gv100_hbm_with_fallback(
     io: &mut impl RegisterIo,
     fallback_mask: Option<u16>,
 ) -> Result<HbmCoeff, HbmSurveyFault> {
+    survey_gv100_hbm_checked_with_mask_fallback(io, fallback_mask).map(|(coeff, _)| coeff)
+}
+
+fn survey_gv100_hbm_checked_with_mask_fallback(
+    io: &mut impl RegisterIo,
+    fallback_mask: Option<u16>,
+) -> Result<(HbmCoeff, u16), HbmSurveyFault> {
     canary_fault(io)?;
     let enabled = match gv100_enabled_fbpa_mask_checked(io) {
         Ok(mask) => mask,
@@ -346,7 +353,8 @@ fn survey_gv100_hbm_with_fallback(
             None => return Err(fault),
         },
     };
-    survey_gv100_hbm_for_mask(io, enabled)
+    let coeff = survey_gv100_hbm_for_mask(io, enabled)?;
+    Ok((coeff, enabled))
 }
 
 /// Writes `coeff` and waits for every enabled partition to lock and read it back.
@@ -497,13 +505,26 @@ pub fn set_gv100_hbm_ndiv(
 fn set_gv100_hbm_ndiv_noted(
     io: &mut impl RegisterIo,
     target_ndiv: u8,
+    delay_us: impl FnMut(u32),
+) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
+    set_gv100_hbm_ndiv_noted_with_fallback(io, target_ndiv, None, delay_us)
+}
+
+/// Like [`set_gv100_hbm_ndiv_noted`], but when `fallback_mask` is `Some(non_zero)` (used for
+/// downward safety steps — live ECC backoff or sysfs return to baseline — on an already
+/// surveyed card), a transient read failure on the static floorsweep fuses falls back to the
+/// cached silicon mask so the card is never stranded at an elevated clock.
+fn set_gv100_hbm_ndiv_noted_with_fallback(
+    io: &mut impl RegisterIo,
+    target_ndiv: u8,
+    fallback_mask: Option<u16>,
     mut delay_us: impl FnMut(u32),
 ) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
     if target_ndiv == 0 {
         return (HbmUnlockStatus::Skipped, None);
     }
     let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
-    let (from, enabled) = match survey_gv100_hbm_checked_with_mask(io) {
+    let (from, enabled) = match survey_gv100_hbm_checked_with_mask_fallback(io, fallback_mask) {
         Ok(surveyed) => surveyed,
         Err(fault) => return (HbmUnlockStatus::FailedRolledBack, Some(fault)),
     };
@@ -518,7 +539,8 @@ fn set_gv100_hbm_ndiv_noted(
         return (HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None);
     }
     let to = from.with_ndiv(target);
-    match program_coeff(io, to, &mut delay_us) {
+    let write_fallback = fallback_mask.map(|_| enabled);
+    match program_coeff_with_fallback(io, to, write_fallback, &mut delay_us) {
         Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
         // The rollback runs either way; a canary refusal before the target write is kept so
         // a verified rollback of a target that was never written is not logged as one.
@@ -968,7 +990,24 @@ impl HbmSession {
             return HbmUnlockStatus::Skipped;
         }
         self.target_ndiv = target_ndiv;
-        let (st, fault) = set_gv100_hbm_ndiv_noted(io, target_ndiv, &mut delay_us);
+        // Downward safety steps (live ECC backoff or sysfs return to baseline) fall back to
+        // the cached static silicon floorsweep mask on a transient fuse-read glitch so an
+        // elevated clock can always be lowered while the GPU stays in service. Upward steps
+        // still require a fresh fuse read.
+        let downward_fallback = self.baseline.and_then(|base| {
+            let clamped = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
+            if target_ndiv != 0 && base.with_ndiv(clamped).khz() <= self.current_khz {
+                self.enabled_fbpa_mask
+            } else {
+                None
+            }
+        });
+        let (st, fault) = set_gv100_hbm_ndiv_noted_with_fallback(
+            io,
+            target_ndiv,
+            downward_fallback,
+            &mut delay_us,
+        );
         self.survey_fault = fault;
         match st {
             HbmUnlockStatus::Unlocked { to, .. } => {
@@ -980,7 +1019,7 @@ impl HbmSession {
                 self.current_khz = current.khz();
             }
             HbmUnlockStatus::FailedRolledBack => {
-                let after = survey_gv100_hbm_checked(io);
+                let after = survey_gv100_hbm_with_fallback(io, downward_fallback);
                 // Refused before the target write: a survey failure, not a rollback.
                 self.state = match (fault, &after) {
                     (Some(_), _) => HbmSessionState::SurveyFailed,
@@ -2371,8 +2410,36 @@ mod tests {
         assert_eq!(sess.enabled_fbpa_mask, Some(0xfff0));
         assert_eq!(gpu.coeff[4..], [0x0001_5202; 12]);
 
-        // Even if FUSE_OPT_FBIO or PTOP_SCAL_NUM_FBPAS reads back a PRI error at teardown,
-        // restore() falls back to the cached floorsweep mask and restores the baseline.
+        // Even if FUSE_OPT_FBIO or PTOP_SCAL_NUM_FBPAS reads back a PRI error while tuned,
+        // live ECC backoff (on_instability) and sysfs return to baseline (on_user_write(0))
+        // fall back to the cached floorsweep mask instead of stranding the elevated clock.
+        gpu.fbio_fuse = 0xbadf_1100;
+        gpu.num_fbpas = 0xbadf_2010;
+        let stepped = sess.on_instability(&mut gpu, |_| {});
+        assert!(matches!(
+            stepped,
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 78
+        ));
+        assert_eq!(sess.state, HbmSessionState::Ready);
+        assert_eq!(sess.current_khz, 1_053_000);
+        assert_eq!(gpu.coeff[4..], [0x0001_4e02; 12]);
+
+        let returned = sess.on_user_write(&mut gpu, 0, |_| {});
+        assert!(matches!(
+            returned,
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 65
+        ));
+        assert_eq!(sess.state, HbmSessionState::Ready);
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(gpu.coeff[4..], [0x0001_4102; 12]);
+
+        // Re-raise with healthy fuses, then verify teardown restore() under a fuse glitch.
+        gpu.fbio_fuse = 0xf;
+        gpu.num_fbpas = FBPA_COUNT as u32;
+        assert!(matches!(
+            sess.on_user_write(&mut gpu, 82, |_| {}),
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 82
+        ));
         gpu.fbio_fuse = 0xbadf_1100;
         gpu.num_fbpas = 0xbadf_2010;
         assert!(sess.restore(&mut gpu, |_| {}));
