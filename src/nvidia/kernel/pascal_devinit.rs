@@ -66,6 +66,26 @@ pub(crate) fn replay_already_attempted(pci: *mut c_void) -> bool {
             .any(|slot| slot.load(Ordering::Acquire) == me)
 }
 
+/// Claim a slot in the one-shot epoch for this board.
+///
+/// Shared by both Pascal executors so the latch has one definition. Scans every slot: the
+/// register lock serialises one owner's work, not the epoch, so a lost compare_exchange moves
+/// to the next free slot instead of failing a board whose slot is still free.
+fn claim_epoch(pci: *mut c_void) -> bool {
+    let me = pci as u64;
+    if me == 0 {
+        return false;
+    }
+    let claimed = DEVINIT_EPOCH.iter().any(|slot| {
+        slot.load(Ordering::Acquire) == me
+            || slot
+                .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    });
+    unsafe { nv_rs_bringup_note(pci, NOTE_LATCH, u32::from(claimed)) };
+    claimed
+}
+
 const NOTE_LATCH: u32 = 0x4c47_005b;
 const NOTE_PHASE: u32 = 0x4c47_005c;
 const NOTE_ERROR: u32 = 0x4c47_005d;
@@ -233,14 +253,7 @@ impl DevinitIo for LegacyIo<'_> {
         // Two boards can reach this line at the same time: `lock_register_io` serialises one
         // owner's register work, not the epoch. Scan every slot so a lost compare_exchange
         // moves to the next free one instead of failing a board whose slot is still free.
-        let claimed = DEVINIT_EPOCH.iter().any(|slot| {
-            slot.load(Ordering::Acquire) == me
-                || slot
-                    .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-        });
-        unsafe { nv_rs_bringup_note(self.pci, NOTE_LATCH, u32::from(claimed)) };
-        if !claimed {
+        if !claim_epoch(self.pci) {
             return Err(NvStatus(0x16));
         }
         self.consumed = true;
@@ -346,6 +359,16 @@ fn run_gp100(
     if post & 2 != 0 {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_005c, 0xffff_ffff) };
         return posted_tail(guard, pci);
+    }
+
+    // Claim the one-shot epoch before the executor touches the PMU. The GP104 path does this
+    // in `quarantine_before_pmu_write`, a `DevinitIo` hook the GP100 executor never calls, so
+    // without the claim here a run that failed after partial progress could be retried in the
+    // same boot. The claim stays set: `clear_devinit_epoch` releases it only on a fresh cold
+    // state (module unload or a successful runtime init).
+    if !claim_epoch(pci) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, 0x12) };
+        return 0x8000_0000 | 0x12;
     }
 
     // GP100 has its own validated cold sequence. The executor parses and validates the plan
