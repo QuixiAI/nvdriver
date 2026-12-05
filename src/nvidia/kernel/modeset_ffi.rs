@@ -1725,7 +1725,7 @@ pub extern "C" fn nv_rs_nvkms_validate_get_framelock_attribute(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_get_framelock_attribute_valid_values(
+pub extern "C" fn nv_rs_nvkms_validate_get_framelock_attr_valid_values(
     address: u64,
     size: u32,
     framelock_handle: u32,

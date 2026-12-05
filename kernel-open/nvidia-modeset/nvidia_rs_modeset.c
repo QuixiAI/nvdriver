@@ -169,7 +169,7 @@ extern int nv_rs_nvkms_validate_get_disp_attribute_valid_values(u64 address, u32
 								u32 disp_handle);
 extern int nv_rs_nvkms_validate_set_framelock_attribute(u64 address, u32 size, u32 framelock_handle);
 extern int nv_rs_nvkms_validate_get_framelock_attribute(u64 address, u32 size, u32 framelock_handle);
-extern int nv_rs_nvkms_validate_get_framelock_attribute_valid_values(u64 address, u32 size,
+extern int nv_rs_nvkms_validate_get_framelock_attr_valid_values(u64 address, u32 size,
 								     u32 framelock_handle);
 extern int nv_rs_nvkms_validate_clear_unicast_event(u64 address, u32 size, s32 event_fd);
 extern int nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(u64 address, u32 size,
@@ -4085,7 +4085,7 @@ static long nv_rs_modeset_get_framelock_attribute_valid_values(
 		return -EINVAL;
 	if (copy_from_user(&fl_handle, (const void __user *)(uintptr_t)p->address, sizeof(fl_handle)))
 		return -EFAULT;
-	rc = nv_rs_nvkms_validate_get_framelock_attribute_valid_values(p->address, p->size, fl_handle);
+	rc = nv_rs_nvkms_validate_get_framelock_attr_valid_values(p->address, p->size, fl_handle);
 	if (rc)
 		return rc;
 	/* No Quadro Sync / framelock boards attached (numFrameLocks == 0). */
