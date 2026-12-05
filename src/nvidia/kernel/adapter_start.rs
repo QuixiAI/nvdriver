@@ -2445,15 +2445,23 @@ fn try_gp107_signed_runtime(
         return Ok(false);
     }
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
-    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
+    let graphics = match unsafe {
+        crate::gp107_gr::NonContextInit::request(pci, profile.id, true)
+    } {
         Ok(graphics) => graphics,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
+    // The signed-PMU board/clock/voltage tables are GP107-specific. GP106
+    // uses the graphics runtime at boot clocks until its own tables are mapped.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
+    {
         return Ok(true);
     }
-    let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
+    let firmware = match unsafe {
+        gp107_firmware::prepare(pci, profile.id, shadow, protected, debug)
+    } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
@@ -2488,7 +2496,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         return Err(-95);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+    if runtime
+        && matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        )
         && try_gp107_signed_runtime(lease, profile)?
     {
         return Ok(());

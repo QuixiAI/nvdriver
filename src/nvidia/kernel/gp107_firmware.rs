@@ -11,6 +11,7 @@ use nv_rs_core::gpu::{
     gp107_wpr::{
         self, AuxiliaryWprClients, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware,
     },
+    legacy_hal::chip::ChipId,
 };
 
 use crate::{
@@ -74,11 +75,22 @@ impl Drop for ImageBuffer {
     }
 }
 
+/// Select the Linux-firmware directory explicitly for this GPU. The caller
+/// validates the chip before requesting any image; no cross-GPU mutable state.
 macro_rules! gp107_file {
-    ($name:literal) => {
-        concat!("nvidia/gp107/", $name, ".bin\0").as_bytes()
+    ($chip:expr, $name:literal) => {
+        match $chip {
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 => {
+                concat!("nvidia/gp104/", $name, ".bin\0").as_bytes()
+            }
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 => {
+                concat!("nvidia/gp106/", $name, ".bin\0").as_bytes()
+            }
+            _ => concat!("nvidia/gp107/", $name, ".bin\0").as_bytes(),
+        }
     };
 }
+pub(crate) use gp107_file;
 
 struct Graphics {
     boot: FirmwareBytes,
@@ -204,16 +216,21 @@ impl PreparedFirmware {
 #[inline(never)]
 pub(crate) unsafe fn prepare(
     pci: *mut c_void,
+    id: ChipId,
     shadow_address: u64,
     protected_address: u64,
     debug_device: bool,
 ) -> Result<PreparedFirmware, i32> {
-    unsafe { prepare_image(pci, shadow_address, protected_address, debug_device, None) }
+    if !matches!(id, ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107) {
+        return Err(-19);
+    }
+    unsafe { prepare_image(pci, id, shadow_address, protected_address, debug_device, None) }
 }
 
 #[inline(never)]
 unsafe fn prepare_image(
     pci: *mut c_void,
+    id: ChipId,
     shadow_address: u64,
     protected_address: u64,
     debug: bool,
@@ -223,19 +240,19 @@ unsafe fn prepare_image(
         let fecs = Graphics::request(
             pci,
             [
-                gp107_file!("gr/fecs_bl"),
-                gp107_file!("gr/fecs_inst"),
-                gp107_file!("gr/fecs_data"),
-                gp107_file!("gr/fecs_sig"),
+                gp107_file!(id, "gr/fecs_bl"),
+                gp107_file!(id, "gr/fecs_inst"),
+                gp107_file!(id, "gr/fecs_data"),
+                gp107_file!(id, "gr/fecs_sig"),
             ],
         )?;
         let gpccs = Graphics::request(
             pci,
             [
-                gp107_file!("gr/gpccs_bl"),
-                gp107_file!("gr/gpccs_inst"),
-                gp107_file!("gr/gpccs_data"),
-                gp107_file!("gr/gpccs_sig"),
+                gp107_file!(id, "gr/gpccs_bl"),
+                gp107_file!(id, "gr/gpccs_inst"),
+                gp107_file!(id, "gr/gpccs_data"),
+                gp107_file!(id, "gr/gpccs_sig"),
             ],
         )?;
         let (shadow, load_ucode) = if let Some(registers) = pmu {
@@ -250,9 +267,9 @@ unsafe fn prepare_image(
                 request_nvidia_acr(pci)?,
             )
         } else {
-            let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
-            let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
-            let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
+            let descriptor = FirmwareBytes::request(pci, gp107_file!(id, "sec2/desc-1"))?;
+            let image = FirmwareBytes::request(pci, gp107_file!(id, "sec2/image-1"))?;
+            let signature = FirmwareBytes::request(pci, gp107_file!(id, "sec2/sig-1"))?;
             let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize)?;
             let used = gp107_wpr::compose(
                 fecs.borrow(),
@@ -269,10 +286,10 @@ unsafe fn prepare_image(
             if used != REGION_BYTES {
                 return Err(-22);
             }
-            let load = FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?;
+            let load = FirmwareBytes::request(pci, gp107_file!(id, "acr/ucode_load"))?;
             (shadow, LoadUcode::Linux(load))
         };
-        let load_boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
+        let load_boot = FirmwareBytes::request(pci, gp107_file!(id, "acr/bl"))?;
         let acr = load_ucode.parse(&load_boot)?;
         validate_acr_dma(&acr)?;
         let mut load = ImageBuffer::allocate(acr.image_size())?;
@@ -285,8 +302,8 @@ unsafe fn prepare_image(
         )
         .map_err(|_| -22)?;
 
-        let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload"))?;
-        let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
+        let unload = FirmwareBytes::request(pci, gp107_file!(id, "acr/ucode_unload"))?;
+        let unload_boot = FirmwareBytes::request(pci, gp107_file!(id, "acr/unload_bl"))?;
         let recovery = AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
         validate_acr_dma(&recovery)?;
         Ok(PreparedFirmware {
@@ -461,12 +478,14 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0xf4, 0),
     (0xf8, 0),
 ];
-const CONTEXT_LIMIT: usize = 0x100000;
+// Original + clone of the largest supported GP104/GP106 main image.
+const CONTEXT_LIMIT: usize = 0x180000;
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
 const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
 const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
-const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
+// Three leaf page tables cover the GP104/GP106 context area and golden buffer.
+const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + 2 * PAGE as usize;
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const USERD_CHANNELS: u32 = 4096;
 const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
@@ -809,7 +828,7 @@ fn instance_image(
     if (instance | data | virtual_base) & (PAGE - 1) != 0
         || virtual_base >= 0x20000000
         || bytes == 0
-        || leaves > 2
+        || leaves > 3
         || virtual_base / REGION + leaves > 256
         || image.len() != (5 + leaves as usize) * PAGE as usize
     {
@@ -1005,6 +1024,16 @@ fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> 
 #[inline(never)]
 fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
+    // GP106 FECS can raise its host interrupt during boot. Acknowledge it as
+    // the GR interrupt handler does; on GP107 the pending register stays clear.
+    let pending = read_pri_status(guard, 0x409c18)?;
+    if pending != 0 {
+        let code = read_pri_status(guard, FECS + 0x818)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0224, code) };
+        guard.write(0x409c20, pending)?;
+        guard.write(FECS + 0x858, u32::MAX)?;
+        guard.write(0x400100, 0x0008_0000)?;
+    }
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
     guard.write(FECS_METHOD_PUSH, 0x21)?;
@@ -1941,7 +1970,16 @@ pub(crate) fn prepare_runtime_clock(
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
     let board = unsafe { pmu::BoardGroups::from_acpi(pci, &fuses)? };
-    let firmware = unsafe { prepare_image(pci, shadow, protected, debug, Some(registers))? };
+    let firmware = unsafe {
+        prepare_image(
+            pci,
+            ChipId::Gp107,
+            shadow,
+            protected,
+            debug,
+            Some(registers),
+        )?
+    };
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
