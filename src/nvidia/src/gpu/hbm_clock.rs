@@ -471,7 +471,17 @@ fn unlock_gv100_hbm_noted(
     let to = from.with_ndiv(target);
     match program_coeff(io, to, &mut delay_us) {
         Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
-        // The rollback runs either way; a canary refusal before the target write is kept so
+        // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
+        // so skip rollback instead of issuing an unnecessary write that could fail.
+        Err(Some(refused))
+            if matches!(
+                refused.kind,
+                HbmSurveyFaultKind::FbpaCountUnusable | HbmSurveyFaultKind::FbioFuseUnusable
+            ) =>
+        {
+            (HbmUnlockStatus::FailedRolledBack, Some(refused))
+        }
+        // The rollback runs otherwise; a canary refusal before the target write is kept so
         // a verified rollback of a target that was never written is not logged as one.
         Err(refused) => match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
             Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
@@ -542,7 +552,17 @@ fn set_gv100_hbm_ndiv_noted_with_fallback(
     let write_fallback = fallback_mask.map(|_| enabled);
     match program_coeff_with_fallback(io, to, write_fallback, &mut delay_us) {
         Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
-        // The rollback runs either way; a canary refusal before the target write is kept so
+        // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
+        // so skip rollback instead of issuing an unnecessary write that could fail.
+        Err(Some(refused))
+            if matches!(
+                refused.kind,
+                HbmSurveyFaultKind::FbpaCountUnusable | HbmSurveyFaultKind::FbioFuseUnusable
+            ) =>
+        {
+            (HbmUnlockStatus::FailedRolledBack, Some(refused))
+        }
+        // The rollback runs otherwise; a canary refusal before the target write is kept so
         // a verified rollback of a target that was never written is not logged as one.
         Err(refused) => match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
             Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
@@ -2378,8 +2398,8 @@ mod tests {
     #[test]
     fn gv100_hbm_mask_lost_before_the_target_write_is_not_a_rollback() {
         // FBIO fuse reads: 1 start survey, 2 unlock survey, 3 program_coeff before the target
-        // write (fails here: nothing is written), 4 the rollback's program_coeff, 5 its
-        // readback survey, 6 the survey after.
+        // write (fails here: nothing is written and no rollback write is issued), 4 the survey
+        // after.
         let mut gpu = MockGlitchGv100::new(FUSE_OPT_FBIO, 3, 4, 0xbadf_1100);
         gpu.gpu.gpu.fbio_fuse = 0xf;
         gpu.gpu.gpu.cfg = [0x0000_0029; FBPA_COUNT];
@@ -2396,8 +2416,8 @@ mod tests {
                 value: 0xbadf_1100,
             })
         );
-        // Only the rollback wrote, and it wrote the unchanged baseline.
-        assert_eq!(gpu.gpu.gpu.writes, 1);
+        // Neither target nor rollback wrote: the PLL stays completely untouched.
+        assert_eq!(gpu.gpu.gpu.writes, 0);
         assert_eq!(gpu.gpu.gpu.coeff[4..], [0x0001_4102; 12]);
         assert_eq!(sess.current_khz, 877_500);
     }
