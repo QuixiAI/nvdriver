@@ -77,6 +77,23 @@ timeout -k 5 300 python3 tools/rmapi_namespace_launcher.py \
   --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=$BDF -- nvidia-smi 2>&1 | tail -10
 mark "launcher rc=$?"
 mark "after first open: $(notes)"
+# Read-only surface check: the runtime 0x14 descriptor selects the group by
+# class, so the class-0x1c surface must already hold the stock header. If
+# this is empty/zero, the runtime post has no populated surface to read.
+surface=$(python3 - <<'PY'
+import mmap, os
+try:
+    fd = os.open('/sys/bus/pci/devices/0000:03:00.0/resource3', os.O_RDONLY)
+    try:
+        m = mmap.mmap(fd, 0x207a00, mmap.MAP_SHARED, mmap.PROT_READ, offset=0x8000)
+        print(m[0x1d1130:0x1d1140].hex())
+    finally:
+        os.close(fd)
+except Exception as e:
+    print('ERR:%s' % e)
+PY
+)
+mark "group0 surface=$surface"
 mark "alarm: $(dmesg | grep -E '414300ff|Xid|AER' | tail -3 | tr '\n' ' ')"
 
 # The runtime tick starts the VFE on its first pass. Give it several periods.
