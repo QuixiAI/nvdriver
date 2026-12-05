@@ -5456,6 +5456,8 @@ fn runtime_pmu_volt_query_logic_rail(io: &mut PmuIo<'_, '_>) -> Result<u32, NvSt
     let mut rpc = pmu_volt::build_volt_rail_get_voltage_rpc(pmu_volt::LOGIC_RAIL_INDEX);
     pmu_voltage_command(io, &mut rpc, 0, 0x20)?;
     let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&rpc);
+    // Diagnostic: the raw reply word, before the plausibility gate.
+    io.parts.notes.note(NOTE_STOCK_VF + 0xe7, uv);
     if !pmu_volt::plausible_observed_logic_rail_uv(uv) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -5620,6 +5622,8 @@ fn stock_vf_plan(
     let len = stock::step_request(stock::START[last - 1], field!(io, power_req_buf)).ok_or(bad)?;
     stock_vf_read(io, len, 0x2f0)?;
     let limits = stock::parse_limits(&field!(io, power_req_buf)[..len]).ok_or(bad)?;
+    io.parts.notes.note(NOTE_STOCK_VF + 0xe9, limits.ceiling_uv);
+    io.parts.notes.note(NOTE_STOCK_VF + 0xed, limits.minimum_uv);
     let span = stock::VF_STATUS_HEADER + stock::VF_POINTS * stock::VF_STATUS_STRIDE;
     let base = io.surface_at(stock::VF_STATUS, span as usize)? + stock::VF_STATUS_HEADER;
     io.bar2_store(base + 0x10, 0)?;
@@ -5632,6 +5636,8 @@ fn stock_vf_plan(
         select.feed(index, &entry);
     }
     let mut change = select.finish().map_err(|_| bad)?;
+    io.parts.notes.note(NOTE_STOCK_VF + 0xea, change.voltage_uv);
+    io.parts.notes.note(NOTE_STOCK_VF + 0xeb, change.clocks_khz[0]);
     // Optional headroom above the curve point, in grid steps, kept two steps
     // under the PMU's ceiling so its frequency controller can still add its own.
     let extra = extra_uv.min(100_000) / stock::GRID_STEP_UV * stock::GRID_STEP_UV;
@@ -5716,6 +5722,11 @@ fn stock_vf_begin(
         return Err(bad);
     }
     let initial_uv = stock::duty_uv(period, duty & 0x0fff).ok_or(bad)?;
+    // Diagnostic: the PWM-derived boot rail and the raw period/duty.
+    io.parts.notes.note(NOTE_STOCK_VF + 0xe8, initial_uv);
+    io.parts
+        .notes
+        .note(NOTE_STOCK_VF + 0xec, (period << 16) | (duty & 0xffff));
     // `Some` is the post-FECS fallback (a card whose INIT hook did not run);
     // `None` means `stock_vf_init_start` already replayed the seed and the
     // start sequence in the INIT client loop.
