@@ -1419,8 +1419,18 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 3, sbuf, sizeof(sbuf)) != 0)
 			MS_FAIL(8);
 		memcpy(&rep_dpy, sbuf + 12, 4);
-		if (rep_dpy == 0 || (valid_dpys & rep_dpy) != rep_dpy)
-			MS_FAIL(9);
+		{
+			uint32_t ctype = 99u, sigfmt = 99u;
+
+			memcpy(&ctype, sbuf + 12 + 12, 4);
+			memcpy(&sigfmt, sbuf + 12 + 20, 4);
+			/* Stock 580: virtual DP is NVKMS_CONNECTOR_TYPE_DP (0) and
+			 * NVKMS_CONNECTOR_SIGNAL_FORMAT_DP (3), isDP=1, isLvds=0. */
+			if (rep_dpy == 0 || (valid_dpys & rep_dpy) != rep_dpy ||
+			    sbuf[12 + 4] != 1 || sbuf[12 + 5] != 0 ||
+			    ctype != 0u || sigfmt != 3u)
+				MS_FAIL(9);
+		}
 		dpy_id = rep_dpy;
 
 		memset(dbuf, 0, sizeof(dbuf));
@@ -1459,28 +1469,63 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			free(dbuf);
 			MS_FAIL(14);
 		}
-		memcpy(&connected, dbuf + 0x898, 4);
-		memcpy(&edid_sz, dbuf + 0x8e6, 2);
-		free(dbuf);
-		if (connected != 1 || edid_sz < 128)
-			MS_FAIL(15);
+		{
+			uint32_t max_pclk_khz = 0;
+			uint8_t conn_b = dbuf[0x818 + 0x084];
+			uint8_t edid_valid = dbuf[0x818 + 0x0d0];
+
+			memcpy(&max_pclk_khz, dbuf + 0x818 + 0x080, 4);
+			memcpy(&edid_sz, dbuf + 0x818 + 0x0ce, 2);
+			free(dbuf);
+			if (max_pclk_khz < 100000u || conn_b != 1 || edid_valid != 1 ||
+			    edid_sz < 128)
+				MS_FAIL(15);
+			(void)connected;
+		}
 	}
 
 	/* 5. VALIDATE_MODE_INDEX (cmd 7, 720 B) & VALIDATE_MODE (cmd 8, 640 B). */
 	{
-		uint8_t mbuf[720], vbuf[640];
-		uint32_t idx = 0, hv = 0, vv = 0;
+		uint8_t mbuf[720], mbuf1[720], mbuf_end[720], vbuf[640];
+		uint32_t idx0 = 0, idx1 = 1, idx_end = 99;
+		uint16_t hv0 = 0, vv0 = 0, hv1 = 0, vv1 = 0;
 
+		/* Stock 580: modeIndex is at req+188 (+0xbc); reply at +0xd0 has
+		 * +0 end, +1 valid, +8 NvModeTimings (hVisible @ +12 u16, vVisible @ +22 u16). */
 		memset(mbuf, 0, sizeof(mbuf));
 		memcpy(mbuf + 0, &dev_h, 4);
 		memcpy(mbuf + 4, &disp_h, 4);
 		memcpy(mbuf + 8, &dpy_id, 4);
-		memcpy(mbuf + 0x10, &idx, 4);
+		memcpy(mbuf + 188, &idx0, 4);
 		if (nvkms_call(ms_fd, 7, mbuf, sizeof(mbuf)) != 0)
 			MS_FAIL(16);
-		memcpy(&hv, mbuf + 0xd0 + 0x0c, 4);
-		memcpy(&vv, mbuf + 0xd0 + 0x20, 4);
-		if (mbuf[0xd0] != 1 || mbuf[0xd0 + 0x1f8] != 0 || hv != 1920 || vv != 1080)
+		memcpy(&hv0, mbuf + 0xd0 + 8 + 12, 2);
+		memcpy(&vv0, mbuf + 0xd0 + 8 + 22, 2);
+		if (mbuf[0xd0 + 0] != 0 || mbuf[0xd0 + 1] != 1 || hv0 != 1920 || vv0 != 1080)
+			MS_FAIL(17);
+
+		/* Verify a second distinct index (1) and end-of-list (99). */
+		memset(mbuf1, 0, sizeof(mbuf1));
+		memcpy(mbuf1 + 0, &dev_h, 4);
+		memcpy(mbuf1 + 4, &disp_h, 4);
+		memcpy(mbuf1 + 8, &dpy_id, 4);
+		memcpy(mbuf1 + 188, &idx1, 4);
+		if (nvkms_call(ms_fd, 7, mbuf1, sizeof(mbuf1)) != 0)
+			MS_FAIL(16);
+		memcpy(&hv1, mbuf1 + 0xd0 + 8 + 12, 2);
+		memcpy(&vv1, mbuf1 + 0xd0 + 8 + 22, 2);
+		if (mbuf1[0xd0 + 0] != 0 || mbuf1[0xd0 + 1] != 1 ||
+		    hv1 == 0 || vv1 == 0 ||
+		    memcmp(mbuf + 0xd0 + 8, mbuf1 + 0xd0 + 8, 48) == 0)
+			MS_FAIL(17);
+
+		memset(mbuf_end, 0, sizeof(mbuf_end));
+		memcpy(mbuf_end + 0, &dev_h, 4);
+		memcpy(mbuf_end + 4, &disp_h, 4);
+		memcpy(mbuf_end + 8, &dpy_id, 4);
+		memcpy(mbuf_end + 188, &idx_end, 4);
+		if (nvkms_call(ms_fd, 7, mbuf_end, sizeof(mbuf_end)) != 0 ||
+		    mbuf_end[0xd0 + 0] != 1 || mbuf_end[0xd0 + 1] != 0)
 			MS_FAIL(17);
 
 		/* Validate mode timing copied directly from VALIDATE_MODE_INDEX reply. */
@@ -1488,7 +1533,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(vbuf + 0, &dev_h, 4);
 		memcpy(vbuf + 4, &disp_h, 4);
 		memcpy(vbuf + 8, &dpy_id, 4);
-		memcpy(vbuf + 0xc0, mbuf + 0xd0 + 0x08, 48);
+		memcpy(vbuf + 0xc0, mbuf + 0xd0 + 8, 48);
 		if (nvkms_call(ms_fd, 8, vbuf, sizeof(vbuf)) != 0 || vbuf[0x120] != 1)
 			MS_FAIL(18);
 	}
@@ -1600,8 +1645,13 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		}
 		free(sm);
 
+		/* Nonzero event interest returns honest EOPNOTSUPP until chardev producers exist;
+		 * clearing interest mask to 0 succeeds. */
 		memset(evi, 0, sizeof(evi));
 		memcpy(evi + 0, &mask, 4);
+		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) == 0 || errno != EOPNOTSUPP)
+			MS_FAIL(32);
+		memset(evi, 0, sizeof(evi));
 		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) != 0)
 			MS_FAIL(32);
 
@@ -1733,10 +1783,33 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(vbuf + 12, &dpy_attr, 4);
 		if (nvkms_call(ms_fd, 24, vbuf, sizeof(vbuf)) != 0)
 			MS_FAIL(49);
-		memcpy(&min_v, vbuf + 24, 8);
-		memcpy(&max_v, vbuf + 32, 8);
-		if (min_v != -1024 || max_v != 1023)
-			MS_FAIL(50);
+		{
+			uint32_t vtype = 0;
+
+			memcpy(&vtype, vbuf + 20, 4);
+			memcpy(&min_v, vbuf + 24, 8);
+			memcpy(&max_v, vbuf + 32, 8);
+			/* Stock NvKmsAttributeValidValuesCommonReply: readable=1, writable=1,
+			 * type=NV_KMS_ATTRIBUTE_TYPE_RANGE (3), min=-1024, max=1023. */
+			if (vbuf[16] != 1 || vbuf[17] != 1 || vtype != 3u ||
+			    min_v != -1024 || max_v != 1023)
+				MS_FAIL(50);
+		}
+		/* Stock DIGITAL_SIGNAL (attr 19) returns DISPLAYPORT (2) on virtual DP. */
+		{
+			uint32_t ds_attr = 19u;
+
+			memset(gbuf, 0, sizeof(gbuf));
+			memcpy(gbuf + 0, &dev_h, 4);
+			memcpy(gbuf + 4, &disp_h, 4);
+			memcpy(gbuf + 8, &dpy_id, 4);
+			memcpy(gbuf + 12, &ds_attr, 4);
+			if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
+				MS_FAIL(47);
+			memcpy(&got_v, gbuf + 16, 8);
+			if (got_v != 2)
+				MS_FAIL(48);
+		}
 
 		set_v = 42;
 		memset(sbuf, 0, sizeof(sbuf));
@@ -1823,17 +1896,11 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memset(rf, 0, sizeof(rf));
 			memcpy(rf + 0, &dev_h, 4);
 			memcpy(rf + 4, &surf_h, 4);
-			if (nvkms_call(ms_fd, 44, rf, sizeof(rf)) != 0)
+			/* Deferred request FIFO has no consumer yet -> honest EOPNOTSUPP. */
+			if (nvkms_call(ms_fd, 44, rf, sizeof(rf)) == 0 || errno != EOPNOTSUPP)
 				MS_FAIL(62);
-			memcpy(&fifo_h, rf + 8, 4);
-			if (fifo_h == 0)
-				MS_FAIL(63);
-
-			memset(uf, 0, sizeof(uf));
-			memcpy(uf + 0, &dev_h, 4);
-			memcpy(uf + 4, &fifo_h, 4);
-			if (nvkms_call(ms_fd, 45, uf, sizeof(uf)) != 0)
-				MS_FAIL(64);
+			(void)uf;
+			(void)fifo_h;
 		}
 
 		memset(asg, 0, sizeof(asg));
@@ -1974,29 +2041,27 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			MS_FAIL(86);
 		(void)mstate;
 
+		/* FlipLock & VblankSem controls report honest EOPNOTSUPP until HW wired. */
 		memset(flg, 0, sizeof(flg));
 		memcpy(flg + 0, &dev_h, 4);
 		memcpy(flg + 4, &disp_h, 4);
 		memcpy(flg + 8, &head, 4);
 		memcpy(flg + 12, &grp, 4);
-		if (nvkms_call(ms_fd, 59, flg, sizeof(flg)) != 0)
+		if (nvkms_call(ms_fd, 59, flg, sizeof(flg)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(87);
 
 		memset(evsem, 0, sizeof(evsem));
 		memcpy(evsem + 0, &dev_h, 4);
 		memcpy(evsem + 4, &disp_h, 4);
 		memcpy(evsem + 8, &head, 4);
-		if (nvkms_call(ms_fd, 60, evsem, sizeof(evsem)) != 0)
+		if (nvkms_call(ms_fd, 60, evsem, sizeof(evsem)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(88);
-		memcpy(&vbsem_h, evsem + 324, 4);
-		if (vbsem_h == 0)
-			MS_FAIL(89);
 
 		memset(avsem, 0, sizeof(avsem));
 		memcpy(avsem + 0, &dev_h, 4);
 		memcpy(avsem + 4, &disp_h, 4);
 		memcpy(avsem + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 62, avsem, sizeof(avsem)) != 0)
+		if (nvkms_call(ms_fd, 62, avsem, sizeof(avsem)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(90);
 
 		memset(dvsem, 0, sizeof(dvsem));
@@ -2004,14 +2069,14 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(dvsem + 4, &disp_h, 4);
 		memcpy(dvsem + 8, &head, 4);
 		memcpy(dvsem + 12, &vbsem_h, 4);
-		if (nvkms_call(ms_fd, 61, dvsem, sizeof(dvsem)) != 0)
+		if (nvkms_call(ms_fd, 61, dvsem, sizeof(dvsem)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(91);
 
 		memset(c63, 0, sizeof(c63));
 		memcpy(c63 + 0, &dev_h, 4);
 		memcpy(c63 + 4, &disp_h, 4);
 		memcpy(c63 + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) != 0)
+		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(92);
 
 		memset(c64, 0, sizeof(c64));

@@ -2547,13 +2547,15 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
-	drm_crtc_vblank_off(crtc);
+	/* Detach scanout window and wait for Core UPDATE completion before
+	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	if (nv_dev->kms_dev) {
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 0;
 		nv_kms.commit_head(nv_dev->kms_dev, &commit);
 	}
+	drm_crtc_vblank_off(crtc);
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,

@@ -216,7 +216,8 @@ extern int nv_rs_nvkms_sg_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id)
 extern int nv_rs_nvkms_sg_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
                                   u32 acquirer_rm_device_id, u64 grant_file_id, u32 *out_handle);
 extern void nv_rs_nvkms_sg_commit(u64 grant_file_id);
-extern void nv_rs_nvkms_sg_rollback(u64 acquirer_file_id, u32 device_handle, u32 handle);
+extern void nv_rs_nvkms_sg_rollback(u64 grant_file_id, u64 acquirer_file_id,
+				    u32 device_handle, u32 handle);
 extern int nv_rs_nvkms_sg_release(u64 acquirer_file_id, u32 device_handle, u32 handle);
 extern int nv_rs_nvkms_sg_join(u64 file_id, u32 device_handle, u32 handle, u32 member_id);
 extern int nv_rs_nvkms_sg_leave(u64 file_id, u32 device_handle, u32 handle, u32 member_id);

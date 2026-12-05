@@ -6,7 +6,7 @@
 //! - Vblank Sync Objects & Semaphore Controls, Fliplock, Mux & Cmd 63/64 (cmds 54–64)
 //! - Per-file Event Queue & Unicast Event State (cmds 32–34)
 
-use super::{EBUSY, EINVAL, ENOSPC, EPERM, MAX_HEADS_PER_DISP, MAX_RM_DEVICES};
+use super::{EBUSY, EINVAL, ENOSPC, EOPNOTSUPP, EPERM, MAX_HEADS_PER_DISP, MAX_RM_DEVICES};
 
 /// Stock 580.178.04 `NvKmsPermissionsType` values (`nvkms-api.h` / `nvidia-drm-ioctl.h`):
 /// `1 = FLIPPING`, `2 = MODESET`, `3 = SUB_OWNER`.
@@ -87,6 +87,10 @@ struct PermGrantEntry {
 #[derive(Debug, Clone, Copy)]
 struct PermAcquireEntry {
     in_use: bool,
+    /// True until `commit_acquire` runs after userspace reply copyout succeeds;
+    /// keeps tentative authority hidden from `has_permission` and uniquely identifies
+    /// the in-flight acquisition for rollback.
+    pending_commit: bool,
     acquirer_file_id: u64,
     acquirer_device_handle: u32,
     owner_file_id: u64,
@@ -123,6 +127,7 @@ impl PermissionTable {
             }; MAX_PERM_GRANTS],
             acquires: [PermAcquireEntry {
                 in_use: false,
+                pending_commit: false,
                 acquirer_file_id: 0,
                 acquirer_device_handle: 0,
                 owner_file_id: 0,
@@ -222,6 +227,7 @@ impl PermissionTable {
         let g = &mut self.grants[gi];
         let a = &mut self.acquires[ai];
         a.in_use = true;
+        a.pending_commit = true;
         a.acquirer_file_id = acquirer_file_id;
         a.acquirer_device_handle = acquirer_device_handle;
         a.owner_file_id = g.owner_file_id;
@@ -236,9 +242,15 @@ impl PermissionTable {
         Ok(g.perm_type)
     }
 
-    /// Finalizes `ACQUIRE_PERMISSIONS` after reply copyout succeeds, releasing the reserved
-    /// one-shot grant slot.
+    /// Finalizes `ACQUIRE_PERMISSIONS` after reply copyout succeeds: publishes the
+    /// tentative acquired permission row and releases the reserved one-shot grant slot.
     pub fn commit_acquire(&mut self, grant_file_id: u64) {
+        for a in &mut self.acquires {
+            if a.in_use && a.pending_commit && a.grant_file_id == grant_file_id {
+                a.pending_commit = false;
+                break;
+            }
+        }
         for g in &mut self.grants {
             if g.in_use && g.pending_commit && g.grant_file_id == grant_file_id {
                 g.in_use = false;
@@ -249,8 +261,8 @@ impl PermissionTable {
     }
 
     /// Transactional rollback for `ACQUIRE_PERMISSIONS` if reply copyout faults:
-    /// removes the acquired row and un-reserves the grant slot so retry succeeds even
-    /// when the grant table is full.
+    /// removes ONLY the tentative acquired row and un-reserves the grant slot if it
+    /// is still live (never touching earlier committed rows or restoring revoked rights).
     pub fn rollback_acquire(
         &mut self,
         acquirer_file_id: u64,
@@ -259,11 +271,13 @@ impl PermissionTable {
     ) {
         for a in &mut self.acquires {
             if a.in_use
+                && a.pending_commit
                 && a.acquirer_file_id == acquirer_file_id
                 && a.acquirer_device_handle == acquirer_device_handle
                 && a.grant_file_id == grant_file_id
             {
                 a.in_use = false;
+                a.pending_commit = false;
                 break;
             }
         }
@@ -295,15 +309,17 @@ impl PermissionTable {
         if payload_is_zero(revoke_payload) {
             return Ok(());
         }
+        // Apply subtraction to both open and pending_commit reserved grants so rollback
+        // cannot restore explicitly revoked rights.
         for g in &mut self.grants {
             if g.in_use
-                && !g.pending_commit
                 && g.owner_file_id == owner_file_id
                 && g.rm_device_id == rm_device_id
                 && g.perm_type == perm_type
                 && subtract_payload(&mut g.payload, revoke_payload)
             {
                 g.in_use = false;
+                g.pending_commit = false;
             }
         }
         for a in &mut self.acquires {
@@ -314,6 +330,7 @@ impl PermissionTable {
                 && subtract_payload(&mut a.payload, revoke_payload)
             {
                 a.in_use = false;
+                a.pending_commit = false;
             }
         }
         Ok(())
@@ -346,11 +363,9 @@ impl PermissionTable {
                 && g.rm_device_id == rm_device_id
                 && ((type_mask & (1u32 << g.perm_type)) != 0)
             {
-                if dpy_mask == 0 {
+                if dpy_mask == 0 || subtract_payload(&mut g.payload, &dpy_sub) {
                     g.in_use = false;
                     g.pending_commit = false;
-                } else if !g.pending_commit && subtract_payload(&mut g.payload, &dpy_sub) {
-                    g.in_use = false;
                 }
             }
         }
@@ -362,6 +377,7 @@ impl PermissionTable {
             {
                 if dpy_mask == 0 || subtract_payload(&mut a.payload, &dpy_sub) {
                     a.in_use = false;
+                    a.pending_commit = false;
                 }
             }
         }
@@ -371,6 +387,7 @@ impl PermissionTable {
     pub fn has_permission(&self, file_id: u64, rm_device_id: u32, perm_type: u32) -> bool {
         for a in &self.acquires {
             if a.in_use
+                && !a.pending_commit
                 && a.acquirer_file_id == file_id
                 && a.rm_device_id == rm_device_id
                 && a.perm_type == perm_type
@@ -394,6 +411,7 @@ impl PermissionTable {
                     || (a.owner_file_id == file_id && a.owner_device_handle == device_handle))
             {
                 a.in_use = false;
+                a.pending_commit = false;
             }
         }
     }
@@ -402,11 +420,13 @@ impl PermissionTable {
         for g in &mut self.grants {
             if g.in_use && (g.owner_file_id == file_id || g.grant_file_id == file_id) {
                 g.in_use = false;
+                g.pending_commit = false;
             }
         }
         for a in &mut self.acquires {
             if a.in_use && (a.acquirer_file_id == file_id || a.owner_file_id == file_id) {
                 a.in_use = false;
+                a.pending_commit = false;
             }
         }
     }
@@ -426,7 +446,6 @@ struct DeferredFifoEntry {
 }
 
 pub struct DeferredFifoRegistry {
-    next_handle: u32,
     entries: [DeferredFifoEntry; MAX_DEFERRED_FIFOS],
 }
 
@@ -439,7 +458,6 @@ impl Default for DeferredFifoRegistry {
 impl DeferredFifoRegistry {
     pub const fn new() -> Self {
         Self {
-            next_handle: 1,
             entries: [DeferredFifoEntry {
                 in_use: false,
                 file_id: 0,
@@ -459,26 +477,9 @@ impl DeferredFifoRegistry {
         if file_id == 0 || device_handle == 0 || surface_handle == 0 {
             return Err(EINVAL);
         }
-        let mut free_idx = None;
-        for (idx, e) in self.entries.iter().enumerate() {
-            if !e.in_use && free_idx.is_none() {
-                free_idx = Some(idx);
-            }
-        }
-        let idx = free_idx.ok_or(ENOSPC)?;
-        let handle = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1);
-        if self.next_handle == 0 {
-            self.next_handle = 1;
-        }
-        self.entries[idx] = DeferredFifoEntry {
-            in_use: true,
-            file_id,
-            device_handle,
-            surface_handle,
-            fifo_handle: handle,
-        };
-        Ok(handle)
+        // No deferred-request FIFO consumer is wired yet; validate inputs and report
+        // honest -EOPNOTSUPP without allocating an unusable handle.
+        Err(EOPNOTSUPP)
     }
 
     pub fn unregister(
@@ -574,7 +575,6 @@ struct SwapGroupAcquireEntry {
     acquirer_device_handle: u32,
     acquirer_handle: u32,
     group_id: u32,
-    grant_file_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -629,7 +629,6 @@ impl SwapGroupRegistry {
                 acquirer_device_handle: 0,
                 acquirer_handle: 0,
                 group_id: 0,
-                grant_file_id: 0,
             }; MAX_SWAP_GROUP_ACQUIRES],
             members: [SwapGroupMemberEntry {
                 in_use: false,
@@ -858,7 +857,6 @@ impl SwapGroupRegistry {
             acquirer_device_handle,
             acquirer_handle: handle,
             group_id: gid,
-            grant_file_id,
         };
         // Reserve the grant slot until reply copyout commits or rolls back.
         self.grants[gi].pending_commit = true;
@@ -878,33 +876,35 @@ impl SwapGroupRegistry {
     }
 
     /// Transactional rollback for `ACQUIRE_SWAP_GROUP` if reply copyout faults:
-    /// removes the acquired handle and un-reserves the grant slot only if the underlying
-    /// swap group is still live (never restoring a dangling grant for a freed group).
-    pub fn rollback_acquire(&mut self, acquirer_file_id: u64, device_handle: u32, handle: u32) {
-        let mut target = None;
-        for (idx, ac) in self.acquires.iter().enumerate() {
+    /// removes any matching acquired handle and resolves the reserved grant directly by
+    /// `grant_file_id` (even if acquirer device teardown already cleared the acquired row),
+    /// un-reserving it only when the underlying swap group is still live.
+    pub fn rollback_acquire(
+        &mut self,
+        grant_file_id: u64,
+        acquirer_file_id: u64,
+        device_handle: u32,
+        handle: u32,
+    ) {
+        for ac in &mut self.acquires {
             if ac.in_use
                 && ac.acquirer_file_id == acquirer_file_id
                 && ac.acquirer_device_handle == device_handle
                 && ac.acquirer_handle == handle
             {
-                target = Some((idx, *ac));
-                break;
-            }
-        }
-        let Some((ai, ac)) = target else {
-            return;
-        };
-        self.acquires[ai].in_use = false;
-        let mut group_alive = false;
-        for g in &self.groups {
-            if g.in_use && g.group_id == ac.group_id {
-                group_alive = true;
+                ac.in_use = false;
                 break;
             }
         }
         for gr in &mut self.grants {
-            if gr.in_use && gr.pending_commit && gr.grant_file_id == ac.grant_file_id {
+            if gr.in_use && gr.pending_commit && gr.grant_file_id == grant_file_id {
+                let mut group_alive = false;
+                for g in &self.groups {
+                    if g.in_use && g.group_id == gr.group_id {
+                        group_alive = true;
+                        break;
+                    }
+                }
                 if group_alive {
                     gr.pending_commit = false;
                 } else {
@@ -1258,13 +1258,31 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
         12 => Some((
             0,
             NvkmsAttrValidValues {
+                value_type: 2,
+                flags: ro,
+                min_or_mask: 0,
+                max_val: 1,
+            },
+        )), // ImageSharpeningAvailable
+        13 => Some((
+            0,
+            NvkmsAttrValidValues {
+                value_type: 0,
+                flags: ro,
+                min_or_mask: 0,
+                max_val: 100,
+            },
+        )), // ImageSharpeningDefault
+        14 => Some((
+            0,
+            NvkmsAttrValidValues {
                 value_type: 0,
                 flags: rw,
                 min_or_mask: 0,
-                max_val: 3,
+                max_val: 2,
             },
         )), // RequestedColorSpace
-        13 => Some((
+        15 => Some((
             0,
             NvkmsAttrValidValues {
                 value_type: 0,
@@ -1273,7 +1291,7 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
                 max_val: 3,
             },
         )), // CurrentColorSpace
-        14 => Some((
+        16 => Some((
             0,
             NvkmsAttrValidValues {
                 value_type: 0,
@@ -1282,7 +1300,7 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
                 max_val: 1,
             },
         )), // RequestedColorRange
-        15 => Some((
+        17 => Some((
             0,
             NvkmsAttrValidValues {
                 value_type: 0,
@@ -1290,35 +1308,35 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
                 min_or_mask: 0,
                 max_val: 1,
             },
-        )), // CurrentColorRange
-        16 => Some((
+        )), // CurrentColorRange (stock enum ID 17)
+        18 => Some((
             8,
             NvkmsAttrValidValues {
                 value_type: 0,
                 flags: ro,
                 min_or_mask: 6,
-                max_val: 12,
+                max_val: 10,
             },
-        )), // CurrentColorBpc
-        17 => Some((
-            5,
-            NvkmsAttrValidValues {
-                value_type: 0,
-                flags: ro,
-                min_or_mask: 0,
-                max_val: 7,
-            },
-        )), // DigitalSignal (DP)
-        18 => Some((
-            1,
-            NvkmsAttrValidValues {
-                value_type: 0,
-                flags: ro,
-                min_or_mask: 0,
-                max_val: 2,
-            },
-        )), // DigitalLinkType
+        )), // CurrentColorBpc (stock enum ID 18)
         19 => Some((
+            2,
+            NvkmsAttrValidValues {
+                value_type: 0,
+                flags: ro,
+                min_or_mask: 0,
+                max_val: 4,
+            },
+        )), // DigitalSignal (stock enum ID 19; 2 = DISPLAYPORT)
+        20 => Some((
+            0,
+            NvkmsAttrValidValues {
+                value_type: 0,
+                flags: ro,
+                min_or_mask: 0,
+                max_val: 3,
+            },
+        )), // DigitalLinkType (stock enum ID 20; 0 = SINGLE)
+        21 => Some((
             20,
             NvkmsAttrValidValues {
                 value_type: 0,
@@ -1326,8 +1344,8 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
                 min_or_mask: 0,
                 max_val: 30,
             },
-        )), // DisplayportLinkRate
-        20 => Some((
+        )), // DisplayportLinkRate (stock enum ID 21)
+        22 => Some((
             540,
             NvkmsAttrValidValues {
                 value_type: 0,
@@ -1335,26 +1353,8 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
                 min_or_mask: 0,
                 max_val: 2000,
             },
-        )), // DisplayportLinkRate10MHz
-        21 => Some((
-            1,
-            NvkmsAttrValidValues {
-                value_type: 0,
-                flags: ro,
-                min_or_mask: 0,
-                max_val: 4,
-            },
-        )), // DisplayportConnectorType
-        22 | 23 => Some((
-            0,
-            NvkmsAttrValidValues {
-                value_type: 2,
-                flags: ro,
-                min_or_mask: 0,
-                max_val: 1,
-            },
-        )), // DisplayportIsMultiStream / SinkIsAudioCapable
-        24 => Some((
+        )), // DisplayportLinkRate10MHz (stock enum ID 22)
+        23 => Some((
             0,
             NvkmsAttrValidValues {
                 value_type: 2,
@@ -1362,17 +1362,26 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
                 min_or_mask: 0,
                 max_val: 1,
             },
-        )), // NoScanout
-        25 => Some((
-            1,
+        )), // DisplayportForceEnableFec (stock enum ID 23)
+        24..=28 => Some((
+            0,
             NvkmsAttrValidValues {
                 value_type: 0,
                 flags: ro,
                 min_or_mask: 0,
-                max_val: 4,
+                max_val: 2,
             },
-        )), // NumberOfHardwareHeadsUsed
-        26 => Some((
+        )), // FramelockDisplayConfig / UpdateGlsFramelock / RasterLock / UpdateFliplock / UpdateStereo
+        29 => Some((
+            0,
+            NvkmsAttrValidValues {
+                value_type: 0,
+                flags: rw,
+                min_or_mask: 0,
+                max_val: 3,
+            },
+        )), // Dpms (stock enum ID 29)
+        30 => Some((
             48,
             NvkmsAttrValidValues {
                 value_type: 0,
@@ -1380,25 +1389,34 @@ pub const fn dpy_attr_spec(attr: u32) -> Option<(i64, NvkmsAttrValidValues)> {
                 min_or_mask: 0,
                 max_val: 240,
             },
-        )), // VrrMinRefreshRate
-        27 | 28 => Some((
-            60_000,
+        )), // VrrMinRefreshRate (stock enum ID 30)
+        31 => Some((
+            1,
             NvkmsAttrValidValues {
                 value_type: 0,
                 flags: ro,
                 min_or_mask: 0,
-                max_val: 480_000,
+                max_val: 4,
             },
-        )), // RefreshRate / FrameRate (mHz)
-        29..=MAX_DPY_ATTR_ID => Some((
+        )), // DisplayportConnectorType (stock enum ID 31)
+        32 | 33 => Some((
             0,
             NvkmsAttrValidValues {
-                value_type: 0,
-                flags: rw,
+                value_type: 2,
+                flags: ro,
                 min_or_mask: 0,
-                max_val: 100,
+                max_val: 1,
             },
-        )),
+        )), // DisplayportIsMultiStream / SinkIsAudioCapable (stock enum IDs 32, 33)
+        MAX_DPY_ATTR_ID => Some((
+            1,
+            NvkmsAttrValidValues {
+                value_type: 0,
+                flags: ro,
+                min_or_mask: 0,
+                max_val: 4,
+            },
+        )), // NumberOfHardwareHeadsUsed (stock enum ID 34)
         _ => None,
     }
 }
@@ -1546,6 +1564,11 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
+        // BacklightBrightness (attr 0) has no hardware PWM/DPCD backlight backend wired yet;
+        // do not mutate readback state and report honest -EOPNOTSUPP.
+        if attr == 0 {
+            return Err(EOPNOTSUPP);
+        }
         let mut free_idx = None;
         for (idx, e) in self.dpy_attrs.iter_mut().enumerate() {
             if e.in_use && e.rm_device_id == rm_device_id && e.dpy_id == dpy_id && e.attr == attr {
@@ -1596,6 +1619,11 @@ impl DisplayControlState {
         }
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
+        }
+        // BacklightBrightness (attr 0) has no hardware PWM/DPCD backlight backend wired yet;
+        // do not mutate readback state and report honest -EOPNOTSUPP.
+        if attr == 0 {
+            return Err(EOPNOTSUPP);
         }
         let mut free_idx = None;
         for (idx, e) in self.disp_attrs.iter_mut().enumerate() {
@@ -1809,7 +1837,8 @@ impl DisplayControlState {
             return Err(EINVAL);
         }
         if target_state != 0 {
-            self.mux_state[rm_device_id as usize] = target_state;
+            // Hardware display mux switching is not yet wired; do not pretend a switch succeeded.
+            return Err(EOPNOTSUPP);
         }
         Ok(())
     }
@@ -1947,7 +1976,8 @@ mod tests {
             Ok(PERM_TYPE_MODESET)
         );
         assert_eq!(out_payload, ms_payload);
-        assert!(pt.has_permission(30, 0, PERM_TYPE_MODESET));
+        // Tentative acquisition stays hidden until commit_acquire publishes it.
+        assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
         // Reserved slot cannot be re-acquired while copyout is in progress.
         assert_eq!(pt.acquire(30, 2, 0, 20, &mut out_payload), Err(EINVAL));
         // Transactional rollback un-reserves exact slot even if other grants fill the table.
@@ -1958,6 +1988,7 @@ mod tests {
             Ok(PERM_TYPE_MODESET)
         );
         pt.commit_acquire(20);
+        assert!(pt.has_permission(30, 0, PERM_TYPE_MODESET));
         assert_eq!(pt.acquire(30, 2, 0, 20, &mut out_payload), Err(EINVAL));
 
         // FLIPPING byte-level layer mask (e.g. head 0 layer 0 = 0x01, head 1 layer 0 = 0x01,
@@ -2004,6 +2035,47 @@ mod tests {
         );
         assert!(!pt.has_permission(31, 0, PERM_TYPE_FLIPPING));
 
+        // Tentative SUB_OWNER acquisition must not expose authority until commit_acquire.
+        let zero_payload = [0u8; PERM_PAYLOAD_BYTES];
+        assert_eq!(
+            pt.grant(10, 2, 0, 23, PERM_TYPE_SUB_OWNERSHIP, &zero_payload),
+            Ok(())
+        );
+        assert_eq!(
+            pt.acquire(32, 3, 0, 23, &mut out_payload),
+            Ok(PERM_TYPE_SUB_OWNERSHIP)
+        );
+        assert!(!pt.has_permission(32, 0, PERM_TYPE_SUB_OWNERSHIP));
+        pt.commit_acquire(23);
+        assert!(pt.has_permission(32, 0, PERM_TYPE_SUB_OWNERSHIP));
+
+        // Masked revoke during pending_commit reduces the reserved grant so rollback cannot restore revoked bits.
+        let mut ms2 = [0u8; PERM_PAYLOAD_BYTES];
+        ms2[0] = 0x03;
+        assert_eq!(pt.grant(10, 2, 0, 24, PERM_TYPE_MODESET, &ms2), Ok(()));
+        assert_eq!(
+            pt.acquire(33, 4, 0, 24, &mut out_payload),
+            Ok(PERM_TYPE_MODESET)
+        );
+        assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0x01), Ok(()));
+        pt.rollback_acquire(33, 4, 24);
+        assert_eq!(
+            pt.acquire(33, 4, 0, 24, &mut out_payload),
+            Ok(PERM_TYPE_MODESET)
+        );
+        assert_eq!(out_payload[0], 0x02);
+        pt.commit_acquire(24);
+
+        // Reusing the same grant_file_id after commit must not roll back the earlier committed row.
+        assert_eq!(pt.grant(10, 2, 0, 24, PERM_TYPE_MODESET, &ms2), Ok(()));
+        assert_eq!(
+            pt.acquire(33, 4, 0, 24, &mut out_payload),
+            Ok(PERM_TYPE_MODESET)
+        );
+        pt.rollback_acquire(33, 4, 24);
+        assert!(pt.has_permission(33, 0, PERM_TYPE_MODESET));
+        assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0), Ok(()));
+
         // Type-only revoke (dpy_mask == 0) removes all matching permissions regardless of payload.
         assert_eq!(
             pt.grant(10, 2, 0, 22, PERM_TYPE_MODESET, &ms_payload),
@@ -2023,14 +2095,10 @@ mod tests {
     #[test]
     fn deferred_fifo_register_unregister_and_cleanup() {
         let mut reg = DeferredFifoRegistry::new();
-        let h1 = reg.register(10, 1, 5).unwrap();
-        assert!(reg.exists(10, 1, h1));
-        assert_eq!(reg.unregister(10, 1, h1), Ok(()));
-        assert!(!reg.exists(10, 1, h1));
-        assert_eq!(reg.unregister(10, 1, h1), Err(EINVAL));
-        let h2 = reg.register(10, 1, 6).unwrap();
-        reg.release_file(10);
-        assert!(!reg.exists(10, 1, h2));
+        assert_eq!(reg.register(0, 1, 5), Err(EINVAL));
+        assert_eq!(reg.register(10, 1, 5), Err(EOPNOTSUPP));
+        assert!(!reg.exists(10, 1, 1));
+        assert_eq!(reg.unregister(10, 1, 1), Err(EINVAL));
     }
 
     #[test]
@@ -2049,13 +2117,14 @@ mod tests {
         let ah = sg.acquire(20, 2, 0, 99).unwrap();
         // Reserved slot cannot be re-acquired before commit/rollback.
         assert_eq!(sg.acquire(20, 2, 0, 99), Err(EINVAL));
-        // Rollback un-reserves exact slot for retry.
-        sg.rollback_acquire(20, 2, ah);
-        let ah = sg.acquire(20, 2, 0, 99).unwrap();
+        // Rollback un-reserves exact slot for retry even if acquirer device tore down first.
+        sg.release_device(20, 2);
+        sg.rollback_acquire(99, 20, 2, ah);
+        let ah = sg.acquire(20, 3, 0, 99).unwrap();
         sg.commit_acquire(99);
-        assert_eq!(sg.join(20, 2, ah, 88), Ok(()));
+        assert_eq!(sg.join(20, 3, ah, 88), Ok(()));
         // Releasing acquired handle removes its memberships without needing explicit leave.
-        assert_eq!(sg.release(20, 2, ah), Ok(()));
+        assert_eq!(sg.release(20, 3, ah), Ok(()));
         assert_eq!(sg.leave(10, 1, h, 77), Ok(()));
         assert_eq!(sg.free(10, 1, h), Ok(()));
         assert_eq!(sg.free(10, 1, h), Err(EINVAL));
@@ -2064,13 +2133,17 @@ mod tests {
         assert_eq!(sg.grant(10, 1, h2, 100), Ok(()));
         let ah2 = sg.acquire(20, 2, 0, 100).unwrap();
         assert_eq!(sg.free(10, 1, h2), Ok(()));
-        sg.rollback_acquire(20, 2, ah2);
+        sg.rollback_acquire(100, 20, 2, ah2);
         assert_eq!(sg.grant_rm_device(100), Err(EINVAL));
     }
 
     #[test]
     fn display_attrs_vblank_mux_and_cmd64_state() {
         let mut st = DisplayControlState::new();
+        assert_eq!(st.set_dpy_attr(0, 1, 0, 50), Err(EOPNOTSUPP)); // BacklightBrightness unsupported
+        assert_eq!(st.get_dpy_attr(0, 1, 0), Ok(100)); // unchanged default
+        assert_eq!(st.get_dpy_attr(0, 1, 17), Ok(0)); // CurrentColorRange
+        assert_eq!(st.get_dpy_attr(0, 1, 19), Ok(2)); // DigitalSignal = DISPLAYPORT
         assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(0)); // DigitalVibrance default
         assert_eq!(st.set_dpy_attr(0, 1, 10, 256), Ok(()));
         assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(256));
@@ -2090,10 +2163,10 @@ mod tests {
 
         assert_eq!(st.set_fliplock_group(0, 0, 3), Ok(()));
         assert_eq!(st.get_mux_state(0), Ok(1));
-        assert_eq!(st.switch_mux(0, 2), Ok(()));
-        assert_eq!(st.get_mux_state(0), Ok(2));
+        assert_eq!(st.switch_mux(0, 2), Err(EOPNOTSUPP));
+        assert_eq!(st.get_mux_state(0), Ok(1));
         assert_eq!(st.switch_mux(0, 0), Ok(()));
-        assert_eq!(st.get_mux_state(0), Ok(2));
+        assert_eq!(st.get_mux_state(0), Ok(1));
         assert_eq!(st.switch_mux(0, 3), Err(EINVAL));
 
         assert!(!st.is_cmd64_marked(0, 5));

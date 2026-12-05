@@ -601,10 +601,14 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     # - 12, 13: hardware LUT programming / LUT notifier
     # - 14: hardware base-channel idle wait
     # - 28..31: Quadro Sync framelock (numFrameLocks == 0)
+    # - 33: chardev event interest producer (nonzero mask returns -EOPNOTSUPP)
     # - 35, 36: 3DVision dongle/Aegis
+    # - 44, 45: deferred request FIFO consumer
     # - 48, 49, 50: multi-member SwapGroup join/leave/clip
     # - 54, 55: physical display mux switch/query
     # - 56, 57: Tegra/host1x vblank sync objects
+    # - 59: cross-head hardware fliplock synchronization
+    # - 60..63: surface-backed vblank semaphore controls
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
@@ -614,7 +618,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         5: ("nv_rs_nvkms_validate_query_dpy_static_data(", "test_query_dpy_static_data"),
         6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
-        8: ("nv_rs_nvkms_mode_validate(", "test_validate_mode"),
+        8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
         11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
         16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
@@ -629,7 +633,6 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         26: ("nv_rs_nvkms_disp_attr_get(", "test_get_disp_attribute"),
         27: ("nv_rs_nvkms_disp_attr_valid(", "test_get_disp_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
-        33: ("nv_rs_nvkms_event_interest_ok(", "test_declare_event_interest"),
         34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
         37: ("nv_rs_nvkms_validate_set_layer_position(", "test_set_layer_position"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
@@ -638,19 +641,12 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         41: ("nv_rs_nvkms_perm_acquire(", "test_acquire_permissions"),
         42: ("nv_rs_nvkms_perm_revoke(", "test_revoke_permissions"),
         43: ("nv_rs_nvkms_validate_query_dpy_crc32(", "test_query_dpy_crc32"),
-        44: ("nv_rs_nvkms_fifo_register(", "test_register_deferred_request_fifo"),
-        45: ("nv_rs_nvkms_fifo_unregister(", "test_unregister_deferred_request_fifo"),
         46: ("nv_rs_nvkms_sg_alloc(", "test_alloc_swap_group"),
         47: ("nv_rs_nvkms_sg_free(", "test_free_swap_group"),
         51: ("nv_rs_nvkms_sg_grant(", "test_grant_swap_group"),
         52: ("nv_rs_nvkms_sg_acquire(", "test_acquire_swap_group"),
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
         58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
-        59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
-        60: ("nv_rs_nvkms_vblank_sem_en(", "test_enable_vblank_sem_control"),
-        61: ("nv_rs_nvkms_vblank_sem_dis(", "test_disable_vblank_sem_control"),
-        62: ("nv_rs_nvkms_vblank_sem_accel(", "test_accel_vblank_sem_controls"),
-        63: ("nv_rs_nvkms_validate_580_cmd_63(", "test_580_cmd_63"),
         64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }

@@ -2861,12 +2861,13 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_commit(grant_file_id: u64) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_sg_rollback(
+    grant_file_id: u64,
     acquirer_file_id: u64,
     device_handle: u32,
     handle: u32,
 ) {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    reg.rollback_acquire(acquirer_file_id, device_handle, handle);
+    reg.rollback_acquire(grant_file_id, acquirer_file_id, device_handle, handle);
 }
 
 #[unsafe(no_mangle)]
