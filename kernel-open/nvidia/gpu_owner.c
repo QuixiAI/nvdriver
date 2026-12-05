@@ -106,7 +106,7 @@ MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82) int
 bool nv_rs_gp104_runtime_boost(void) { return gp104_runtime_boost; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
-MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
+MODULE_PARM_DESC(gp102_events, "GP102 (and GP104 with gp104_runtime_boost=1) runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
 unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
