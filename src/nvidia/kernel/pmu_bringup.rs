@@ -91,6 +91,14 @@ unsafe extern "C" {
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_log(from_khz: u32, to_khz: u32, from_ndiv: u32, to_ndiv: u32, lock_us: u32);
+    fn nv_rs_hbm_clock_outcome_log(
+        outcome: u32,
+        requested_ndiv: u32,
+        current_khz: u32,
+        fault_kind: u32,
+        fault_fbpa: u32,
+        fault_value: u32,
+    );
     fn nv_rs_hbm_clock_backoff_log(
         from_khz: u32,
         to_khz: u32,
@@ -3651,9 +3659,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         c6,
                                     );
                                 }
-                                let _ = hbm_session.restore(io.registers, |us| unsafe {
-                                    nv_rs_os_busy_us(us)
-                                });
+                                if let Some(base) = hbm_session.baseline {
+                                    if !hbm_session.restore(io.registers, |us| unsafe {
+                                        nv_rs_os_busy_us(us)
+                                    }) {
+                                        log_hbm_outcome(
+                                            &hbm_session,
+                                            nv_rs_core::gpu::hbm_clock::HbmOutcome::ClockUnknown,
+                                            base.ndiv(),
+                                        );
+                                    }
+                                }
                                 if let Some(state) = stock_vf.as_ref() {
                                     if !stock_vf_dead {
                                         let ended = stock_vf_end(&mut io, state);
@@ -3692,6 +3708,29 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
         } else {
             self.steps |= STEP_SEC2_UNLOAD;
         }
+    }
+}
+
+/// Logs a GV100 HBM2 session outcome other than a verified unlock (which has its own lines).
+#[cfg(not(nv_rs_edu_guest))]
+fn log_hbm_outcome(
+    session: &nv_rs_core::gpu::hbm_clock::HbmSession,
+    outcome: nv_rs_core::gpu::hbm_clock::HbmOutcome,
+    requested_ndiv: u8,
+) {
+    let (kind, fbpa, value) = match session.survey_fault {
+        Some(fault) => (fault.kind as u32, u32::from(fault.fbpa), fault.value),
+        None => (0, 0, 0),
+    };
+    unsafe {
+        nv_rs_hbm_clock_outcome_log(
+            outcome as u32,
+            u32::from(requested_ndiv),
+            session.current_khz,
+            kind,
+            fbpa,
+            value,
+        );
     }
 }
 
