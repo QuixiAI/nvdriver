@@ -2088,7 +2088,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
-            facts.vbios_ecc_capable = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+            facts.vbios_ecc_capable =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
@@ -3009,6 +3010,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare_alloc(
 pub unsafe extern "C" fn nv_rs_rmapi_prepare(
     node: *mut Node,
     owner: u64,
+    file_owner: u64,
     admin: bool,
     control_node: bool,
     gpu_access: u32,
@@ -3049,7 +3051,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             escape,
             control_node,
         };
-        match (&*node).prepare(&call, block(top, top_length)) {
+        match (&*node).prepare_with_file_owner(&call, file_owner, block(top, top_length)) {
             Step::Finish(value) => {
                 ptr::write(result, value);
                 1

@@ -251,6 +251,28 @@ fn set_quad(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+fn parse_version_major(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut major = 0u32;
+    let mut digits = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' {
+            break;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        major = major.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        digits += 1;
+        i += 1;
+    }
+    (digits > 0).then_some(major)
+}
+
 /// Offset of the NV status in the escape block, by escape and block size.
 pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
     match (escape, size) {
@@ -505,32 +527,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if len == 0 {
             len = self.version_store().copy_version(&mut buf);
         }
-        if len == 0 {
-            return None;
-        }
-        let mut major = 0u32;
-        let mut digits = 0usize;
-        let mut i = 0usize;
-        while i < len {
-            let b = buf[i];
-            if b == b'.' {
-                break;
-            }
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            major = major.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-            digits += 1;
-            i += 1;
-        }
-        (digits > 0).then_some(major)
+        parse_version_major(&buf[..len])
     }
 
-    /// `true` when this file's userspace is R620 or later (`620.x`, `630.x`, ... `6xx`), the first
-    /// release line whose `NV_CHANNEL_ALLOC_PARAMS` carries `hHandleVASpace`.
+    /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
+    /// the first release line whose `NV_CHANNEL_ALLOC_PARAMS` carries `hHandleVASpace`.
+    ///
+    /// Inspects `file_owner` (the physical issuing fd) first so a registered control file that
+    /// negotiated R580 does not inherit a different version from `caller_owner`. When `file_owner`
+    /// never negotiated (e.g. a device node fd `/dev/nvidia0` registered via `NV_ESC_REGISTER_FD`
+    /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
+    /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
+    /// caller keeps the 368-byte R580 layout even on a host advertising R620.
+    pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
+        let mut buf = [0u8; 64];
+        let mut len = self.copy_negotiated_version(file_owner, &mut buf);
+        if len == 0 && file_owner != caller_owner {
+            len = self.copy_negotiated_version(caller_owner, &mut buf);
+        }
+        parse_version_major(&buf[..len]).is_some_and(|major| major >= 620)
+    }
+
+    /// `true` when this file explicitly negotiated R620 or later (`620.x`, `630.x`, ...).
     pub fn userspace_from_r620(&self, owner: u64) -> bool {
-        self.negotiated_major(owner)
-            .is_some_and(|major| major >= 620)
+        self.userspace_from_r620_for(owner, owner)
     }
 
     /// `true` when the `NV_ESC_RM_ALLOC` in `top` names a parent on a GPU whose objects GSP-RM builds,
@@ -610,6 +630,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     pub fn prepare(&self, call: &Call, top: &mut [u8]) -> Step {
+        self.prepare_with_file_owner(call, call.caller.owner, top)
+    }
+
+    /// [`Self::prepare`] using `file_owner` (the physical issuing fd) for per-file userspace ABI
+    /// selection while keeping `call.caller.owner` (which may be a `NV_ESC_REGISTER_FD` target)
+    /// for RM handle checks.
+    pub fn prepare_with_file_owner(&self, call: &Call, file_owner: u64, top: &mut [u8]) -> Step {
         let Call {
             caller,
             escape,
@@ -647,7 +674,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // offsets. A user that negotiated no version, or a GPU whose objects the
                         // native server builds, keeps the table's R580 size.
                         let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
-                            && self.userspace_from_r620(caller.owner)
+                            && self.userspace_from_r620_for(file_owner, caller.owner)
                             && self.alloc_parent_is_gsp(top)
                         {
                             r620_translate::SIZE_620_CHANNEL_ALLOC as u32
@@ -4185,6 +4212,70 @@ mod version_negotiation_tests {
         }
         // Other classes are untouched: the subdevice's `NV2080_ALLOC_PARAMETERS` is 4 bytes.
         assert_eq!(alloc_on_device(0x2080, r620_owner), 4);
+    }
+
+    #[test]
+    fn rm_alloc_channel_params_size_uses_physical_file_owner_and_requires_negotiation() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        // Configure an R620-advertising host to verify unnegotiated callers stay at 368 B.
+        node.configure_version_for_test(false, true, b"620.73.04");
+        let (owner_a, owner_b, unneg_reg_fd, plain_fd) =
+            (0x7001u64, 0x7002u64, 0x7003u64, 0x7004u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, owner_a, true, 0, b"620.73.04").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, owner_b, true, 0, b"580.178.04").0,
+            0
+        );
+
+        let mut ga102 = ga102_gpu();
+        ga102.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2204_10de,
+            0x2204_10de,
+            0xa1,
+        ));
+        node.gpus.add(ga102).unwrap();
+        node.gpu_open(0).unwrap();
+        let client = 0xc100_0002u32;
+        alloc_root(&mut node, owner_a, client);
+        let device = alloc_device(&mut node, owner_a, client);
+
+        let prepare_channel = |caller_owner: u64, file_owner: u64, control_node: bool| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, device);
+            set_word(&mut top, 8, 0xc56f_0002);
+            set_word(&mut top, 12, 0xc56f);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let call = Call {
+                caller: Caller {
+                    owner: caller_owner,
+                    pid: 0,
+                    admin: false,
+                    gpu_access: 1,
+                    pinned: false,
+                },
+                escape: escape::RM_ALLOC,
+                control_node,
+            };
+            match node.prepare_with_file_owner(&call, file_owner, &mut top) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        // Registered control file B negotiated R580 against R620 owner A: must use B's 368 B ABI.
+        assert_eq!(prepare_channel(owner_a, owner_b, true), 368);
+        // Reverse: R620 file A registered to R580 owner B uses A's 376 B ABI.
+        assert_eq!(prepare_channel(owner_b, owner_a, true), 376);
+        // Unnegotiated control fd registered to R620 control file A inherits A's explicit 376 B ABI.
+        assert_eq!(prepare_channel(owner_a, unneg_reg_fd, true), 376);
+        // Unnegotiated standalone file keeps 368 B even when the host advertises 620.73.04.
+        assert_eq!(prepare_channel(plain_fd, plain_fd, true), 368);
+        assert!(!node.userspace_from_r620(plain_fd));
     }
 
     fn ga102_gpu() -> system::Gpu {
