@@ -372,6 +372,10 @@ static unsigned int v100_vf_settle = 1;
 module_param(v100_vf_settle, uint, 0644);
 MODULE_PARM_DESC(v100_vf_settle, "On cards with a PMU seed: a new curve point is applied once it has been the plan this many readings in a row (1..60). Above 1 a card between two grid points no longer changes rail and clocks at every reading; a new v100_p0_gpc_ndiv is still applied at once");
 u32 nv_rs_v100_vf_settle(void) { return READ_ONCE(v100_vf_settle); }
+static unsigned int v100_vf_ndiv = 0;
+module_param(v100_vf_ndiv, uint, 0644);
+MODULE_PARM_DESC(v100_vf_ndiv, "Test-only runtime ladder for the stock V/F path: target GPC divider (0 = use v100_p0_gpc_ndiv). 74..233, 7.5 MHz per step; 74=555 MHz, 120=900, 150=1125, 170=1275, 184=1380. The tick follows a changed value at once");
+u32 nv_rs_v100_vf_ndiv(void) { return READ_ONCE(v100_vf_ndiv); }
 void nv_rs_stock_vf_log(u32 gpu_id, u32 gpc_khz, u32 rail_uv, u32 boot_uv)
 {
     pr_info("nvidia_rs: GV100 PMU V/F active gpu=0x%08x: GPC %u.%u MHz, LOGIC rail %u uV (boot %u uV)\n",

@@ -188,6 +188,7 @@ unsafe extern "C" {
     fn nv_rs_stock_vf_log(gpu_id: u32, gpc_khz: u32, rail_uv: u32, boot_uv: u32);
     fn nv_rs_v100_pmu_vfe_enable() -> bool;
     fn nv_rs_v100_p0_gpc_max_ndiv() -> u32;
+    fn nv_rs_v100_vf_ndiv() -> u32;
     fn nv_rs_v100_vf_period() -> u32;
     fn nv_rs_v100_vf_settle() -> u32;
     fn nv_rs_v100_p0_rail_extra_uv() -> u32;
@@ -5529,7 +5530,16 @@ fn stock_vf_read(io: &mut PmuIo<'_, '_>, len: usize, stage: u32) -> Result<(), N
 #[inline(never)]
 fn stock_vf_target_khz(pci: *mut c_void) -> u32 {
     let max = unsafe { nv_rs_v100_p0_gpc_max_ndiv() }.clamp(74, 233) as u16;
-    nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(effective_v100_p0_gpc_ndiv(pci).clamp(74, max))
+    // Test-only runtime ladder knob: 0 uses the pinned v100_p0_gpc_ndiv. The
+    // tick re-reads this every second, so a window can step 74 -> 120 -> 150
+    // -> 170 -> 184 without reloading a module whose unload needs a cold boot.
+    let test = unsafe { nv_rs_v100_vf_ndiv() };
+    let ndiv = if test == 0 {
+        effective_v100_p0_gpc_ndiv(pci).clamp(74, max)
+    } else {
+        (test.min(u32::from(max)) as u16).clamp(74, max)
+    };
+    nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(ndiv)
 }
 
 /// Fingerprint, then the groups: every window is cleared before the seed's
@@ -5605,46 +5615,24 @@ fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// The stock's runtime VFE re-init: the P-state group subset, PERF 2 enable,
-/// then the monitored equations. The INIT replay may skip PERF 2 on a PCIe
-/// VBIOS that answers NOT_SUPPORTED there; at runtime the same request
+/// The stock's runtime VFE re-init: the whole start sequence, then PERF 2
+/// enable and the monitored equations. The INIT replay may skip PERF 2 on a
+/// PCIe VBIOS that answers NOT_SUPPORTED there; at runtime the same request
 /// succeeds (GPU0 oracle, 2026-12-05) and the class-5 curve becomes valid.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn stock_vf_runtime_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     use nv_rs_core::gpu::gv100_pmu_stock as stock;
-    // Exact order of the stock runtime VFE re-init (GPU0 oracle, 2026-12-05):
-    // PERF 0x1b, 0x19, 0x1a; PMGR 0x26..0x29; VOLT 0x12; THERM 6,3;
-    // THERM 0x23; CLK 1,2,4,5,6; PERF 2; PERF 0x0d. All status 0.
-    let mut stage = 0x300u32;
-    for &index in [1usize, 2, 3, 5, 6, 7, 8, 10].iter() {
-        let len = stock::step_request(stock::Step::Group(index), field!(io, power_req_buf))
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        stock_vf_command(io, len, stage)?;
-        stage += 1;
-    }
-    for &step in [stock::START[13], stock::START[14]].iter() {
+    // The stock runtime VFE re-init replays the whole start sequence, not the
+    // subset named in the first trace summary: all 22 group posts (including
+    // Perf 0x1c/0x1b and Pmgr 0x2a), VOLT 3, THERM 6/3 and 0x0a/4, CLK 0x0a
+    // twice, then PERF 2 and PERF 0x0d (GPU0 oracle, 2026-12-05, t=0.96-1.01 s;
+    // every status 0). The subset left the PMU without that client state, and
+    // PERF 2 answered 0x56.
+    for (index, &step) in stock::START.iter().enumerate().take(stock::START.len() - 2) {
         let len = stock::step_request(step, field!(io, power_req_buf))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        stock_vf_command(io, len, stage)?;
-        stage += 1;
-    }
-    let len = stock::step_request(stock::Step::Group(14), field!(io, power_req_buf))
-        .ok_or(NvStatus::INVALID_ARGUMENT)?;
-    stock_vf_command(io, len, stage)?;
-    stage += 1;
-    for &index in [16usize, 17, 19, 20, 21].iter() {
-        let len = stock::step_request(stock::Step::Group(index), field!(io, power_req_buf))
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        stock_vf_command(io, len, stage)?;
-        stage += 1;
-    }
-    // START[29] is PERF function 2 (VFE enable); START[30] is PERF 0x0d.
-    for &step in [stock::START[29], stock::START[30]].iter() {
-        let len = stock::step_request(step, field!(io, power_req_buf))
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        stock_vf_command(io, len, stage)?;
-        stage += 1;
+        stock_vf_command(io, len, 0x300 + index as u32)?;
     }
     Ok(())
 }
