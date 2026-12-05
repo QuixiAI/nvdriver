@@ -1140,6 +1140,31 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
+        // NV2080_CTRL_CMD_PERF_BOOST (0x2080200a): CPU-RM control (no ROUTE_TO_PHYSICAL flag).
+        // OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a)
+        // on the caller's own (client, subdevice) so GSP-RM tracks per-client boosts independently.
+        // Return GSP-RM's status directly rather than falling back to the software no-op stub.
+        fw::CMD_PERF_BOOST if m.class == 0x2080 => {
+            let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
+            let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
+                Ok(v) => v,
+                Err(st) => {
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+            };
+            let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+            let st = status(r);
+            trace(
+                b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
+                object,
+                flags,
+                duration,
+                st,
+            );
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested, up to 32 entries in v1);
         // GSP-RM gets BIOS_GET_INFO_V2 (0x20800810: count, 15 inline { index, data }; 124 bytes) in bounded
         // chunks of at most 15 entries so live VBIOS values are returned for all valid v1 list lengths.
@@ -1236,7 +1261,10 @@ pub(crate) fn pre(
                 let end = (start + r620::GR_INFO_MAX_580).min(total_fwd);
                 let v2 = scratch(r620::SIZE_580_GR_INFO_V2);
                 r620::gr_info_encode_batch(&plan, start, end, nested, &params[16..32], v2);
-                let r = g.rm_control(client, object, 0x2080_1228, v2);
+                // Decode only a complete 488-byte reply: `rm_control` returns `Ok(0)` without
+                // replacing `v2` on a short copyback, which would decode the zeroed request.
+                let r =
+                    require_copyback(g.rm_control_with_copyback(client, object, 0x2080_1228, v2));
                 if r != Ok(0) {
                     let st = status(r);
                     wr(top, 28, st);
@@ -5726,6 +5754,11 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
+/// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
+pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+}
+
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;
@@ -6268,11 +6301,38 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
+/// Turns a `rm_control_with_copyback` result into an RM status only when a `status == 0`
+/// reply actually copied back the full parameter buffer; a short copyback returns
+/// `ST_INVALID_STATE` so callers never decode stale/zeroed request bytes.
+fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
+    match r {
+        Ok((0, true)) => Ok(0),
+        Ok((0, false)) => Ok(ST_INVALID_STATE),
+        Ok((st, _)) => Ok(st),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    #[test]
+    fn require_copyback_rejects_short_zero_status_reply() {
+        assert_eq!(require_copyback(Ok((0, true))), Ok(0));
+        assert_eq!(require_copyback(Ok((0, false))), Ok(ST_INVALID_STATE));
+        assert_eq!(
+            require_copyback(Ok((ST_INVALID_ARGUMENT, false))),
+            Ok(ST_INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            require_copyback(Ok((ST_NOT_SUPPORTED, true))),
+            Ok(ST_NOT_SUPPORTED)
+        );
+        assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
+    }
 
     #[test]
     fn staged_error_distinguishes_stopped_transport_from_post_publish_enodev() {
