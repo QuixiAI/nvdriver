@@ -1607,7 +1607,16 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
             CeMapping::from_present_mask(0x01, 0x01),
         ),
         (GP100, P100_PCIE, [BAD; 6], BAD, 3, default),
-        (GP100, 0x15f9_10de, [BAD; 6], BAD, BAD, default),
+        // SXM2: as the PCIe card while no NVLink link is active, the default otherwise
+        (
+            GP100,
+            0x15f9_10de,
+            [BAD; 6],
+            BAD,
+            BAD,
+            CeMapping::from_present_mask(0x07, 0),
+        ),
+        (GP100, 0x15f9_10de, [BAD; 6], BAD, 3, default),
         // GP104 keeps its own default (2 shared GRCEs + 2 async CEs); only GP100 PCIe is 0x07.
         (
             0x1340_00a1,
