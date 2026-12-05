@@ -1508,6 +1508,17 @@ pub(crate) unsafe fn set_vaspace_page_directory(
     unsafe { set_vaspace_page_directory_full(client, handle, root_phys, 512, true) }
 }
 
+/// [`set_vaspace_page_directory`] for a UVM tree whose pages are all in video memory
+/// (`uvm_pt_vidmem`): the instance-block PDB then targets video memory with VOL clear.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_vaspace_page_directory_video(
+    client: u32,
+    handle: u32,
+    root: u64,
+) -> nv_rs_abi::NvStatus {
+    unsafe { set_vaspace_page_directory_full(client, handle, Some(root), 512, false) }
+}
+
 /// Commits or revokes an externally owned `0x90f1` VA space page directory with explicit
 /// entry count and aperture (`sysmem = true` for coherent system memory, `false` for vidmem).
 #[cfg(not(nv_rs_edu_guest))]
@@ -2577,6 +2588,89 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     _channel_insts: &[u64],
 ) {
 }
+
+/// `uvm_pt_vidmem`: the engine's activation number when GPU `gpu_id` can hold UVM client
+/// page tables in video memory (a live Pascal engine). Caller holds the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pt_vidmem_epoch(gpu_id: u32) -> Option<u32> {
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id)?.uvm_pt_vidmem_epoch() }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_pt_vidmem_epoch(_gpu_id: u32) -> Option<u32> {
+    None
+}
+
+/// `uvm_pt_vidmem`: one fresh 4 KiB VRAM page (not zeroed). Caller holds the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pt_alloc_vram(gpu_id: u32) -> Option<u64> {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)?
+            .alloc_uvm_pt_page()
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_pt_alloc_vram(_gpu_id: u32) -> Option<u64> {
+    None
+}
+
+/// `uvm_pt_vidmem`: PRAMIN writes of `count` words at `phys`, then a read-back of the last.
+/// Caller holds the RM API lock (the PRAMIN window is shared with the RM's own users).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pt_write(
+    gpu_id: u32,
+    phys: u64,
+    count: usize,
+    word: &mut dyn FnMut(usize) -> u32,
+) -> Result<(), i32> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .ok_or(-19)?
+            .write_uvm_pt_words(phys, count, word)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_pt_write(
+    _gpu_id: u32,
+    _phys: u64,
+    _count: usize,
+    _word: &mut dyn FnMut(usize) -> u32,
+) -> Result<(), i32> {
+    Err(-19)
+}
+
+/// `uvm_pt_vidmem`: FB flush after page-table writes, before a TLB invalidate.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pt_flush(gpu_id: u32) -> Result<(), i32> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .ok_or(-19)?
+            .flush_uvm_pt()
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_pt_flush(_gpu_id: u32) -> Result<(), i32> {
+    Err(-19)
+}
+
+/// `uvm_pt_vidmem` diagnostics: a bringup note on GPU `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pt_note(gpu_id: u32, code: u32, value: u32) {
+    unsafe {
+        if let Some(eng) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) {
+            eng.uvm_pt_note(code, value);
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_pt_note(_gpu_id: u32, _code: u32, _value: u32) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) {

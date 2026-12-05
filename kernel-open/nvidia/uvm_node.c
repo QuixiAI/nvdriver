@@ -23,6 +23,12 @@
 
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 
+static unsigned int uvm_pt_vidmem;
+module_param(uvm_pt_vidmem, uint, 0400);
+MODULE_PARM_DESC(uvm_pt_vidmem, "Pascal only: 1 = every page-table page of a UVM client address space (root and all lower levels) in video memory, PDEs with the video aperture and VOL clear, instance-block PDB targeting video memory with VOL clear; 2 = the same with VOL set in the PDEs (as NVIDIA's public UVM source writes them); 0 = page tables in system memory as before; other values are taken as 0 (default: 0)");
+unsigned int nv_rs_uvm_pt_vidmem(void);
+unsigned int nv_rs_uvm_pt_vidmem(void) { return uvm_pt_vidmem; }
+
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);

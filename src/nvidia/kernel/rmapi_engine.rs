@@ -7,7 +7,7 @@
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
@@ -536,7 +536,17 @@ pub struct LiveEngine {
     pub fan_policy: FanPolicyState,
     pub last_pmu_rpc: [u8; 16],
     pub last_throttle: ThermalThrottleLevel,
+    /// `uvm_pt_vidmem`: the activation this engine is in (a fresh number on every
+    /// `activate_legacy`), so VRAM page-table pages kept for reuse are never handed out
+    /// across a re-activation that reset the VRAM allocator.
+    pub uvm_pt_epoch: u32,
 }
+
+/// Source of [`LiveEngine::uvm_pt_epoch`]; 0 is never handed out.
+static UVM_PT_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// `uvm_pt_vidmem` page-table pages live inside the window `flush_tlb` takes as video memory.
+const UVM_PT_VRAM_WINDOW: u64 = 512 * 1024 * 1024;
 
 impl LiveEngine {
     pub const fn new() -> Self {
@@ -605,6 +615,7 @@ impl LiveEngine {
             fan_policy: FanPolicyState::passive_board(),
             last_pmu_rpc: [0; 16],
             last_throttle: ThermalThrottleLevel::Nominal,
+            uvm_pt_epoch: 0,
         }
     }
 
@@ -3340,6 +3351,88 @@ impl LiveEngine {
         result
     }
 
+    /// `uvm_pt_vidmem`: the activation number when this engine can hold UVM client page tables
+    /// in video memory (a live Pascal engine), else `None`.
+    pub fn uvm_pt_vidmem_epoch(&self) -> Option<u32> {
+        (self.active
+            && !self.pci.is_null()
+            && self.uvm_pt_epoch != 0
+            && matches!(self.arch_mode, EngineArchMode::Pascal(_)))
+        .then_some(self.uvm_pt_epoch)
+    }
+
+    /// `uvm_pt_vidmem`: one 4 KiB page of video memory for a UVM client page table, from the
+    /// internal top-down allocator, inside the window `flush_tlb` treats as video memory.
+    /// Not zeroed here: the caller writes the whole page before anything points at it.
+    pub fn alloc_uvm_pt_page(&mut self) -> Option<u64> {
+        self.uvm_pt_vidmem_epoch()?;
+        let cursor = self.vram_cursor;
+        let page = self.alloc_vram(0x1000, 0x1000)?;
+        if page < self.vram_floor || page >= self.vram_floor.saturating_add(UVM_PT_VRAM_WINDOW) {
+            self.vram_cursor = cursor;
+            return None;
+        }
+        Some(page)
+    }
+
+    /// `uvm_pt_vidmem`: writes `count` words, `word(0..count)`, at `phys` through the PRAMIN
+    /// window with the discipline of [`Self::pramin_zero_pascal_checked`] (window saved, each
+    /// selection read back, the saved window restored and read back) and reads the last word
+    /// back. The range must not cross a 64 KiB window (a page-table page never does).
+    #[inline(never)]
+    pub fn write_uvm_pt_words(
+        &self,
+        phys: u64,
+        count: usize,
+        word: &mut dyn FnMut(usize) -> u32,
+    ) -> Result<(), i32> {
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = count as u64 * 4;
+        if phys & 3 != 0 || (phys & 0xffff) + bytes > 0x1_0000 {
+            return Err(-22);
+        }
+        self.uvm_pt_vidmem_epoch().ok_or(-19)?;
+        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let result = (|| {
+            let window = u32::try_from(phys >> 16).map_err(|_| -22)?;
+            self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+            if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                return Err(-5);
+            }
+            let base = PRAMIN_BASE + (phys & 0xffff);
+            let mut last = 0;
+            for index in 0..count {
+                last = word(index);
+                self.write_pascal_register(base + index as u64 * 4, last)?;
+            }
+            if self.read_pci_checked(base + (count as u64 - 1) * 4) != Some(last) {
+                return Err(-5);
+            }
+            Ok(())
+        })();
+        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+            return Err(-5);
+        }
+        result
+    }
+
+    /// `uvm_pt_vidmem`: the FB flush that makes PRAMIN page-table writes visible to the MMU
+    /// before a TLB invalidate.
+    pub fn flush_uvm_pt(&self) -> Result<(), i32> {
+        self.uvm_pt_vidmem_epoch().ok_or(-19)?;
+        self.flush_pascal_bar1()
+    }
+
+    /// `uvm_pt_vidmem` diagnostics as a bringup note of this GPU.
+    pub fn uvm_pt_note(&self, code: u32, value: u32) {
+        if !self.pci.is_null() {
+            unsafe { nv_rs_bringup_note(self.pci, code, value) };
+        }
+    }
+
     /// Wait for usable MMU register state and bounded queue progress.
     fn wait_pascal_mmu(&self, mask: u32) -> Result<(), i32> {
         for _ in 0..10_000 {
@@ -3629,6 +3722,7 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.uvm_pt_epoch = UVM_PT_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {

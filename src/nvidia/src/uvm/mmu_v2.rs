@@ -108,6 +108,19 @@ pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
     addr_bits | aperture | PDE_VOL_TRUE
 }
 
+/// A version-2 PDE (PDE3..PDE1, or the small half of PDE0) to a table in video memory with
+/// VOL as given: [`make_single_pde`] with the video aperture, VOL cleared unless `volatile`.
+/// Used by nvidia_rs's `uvm_pt_vidmem` mode, which keeps client page tables in video memory.
+#[inline]
+pub const fn make_video_pde(phys: u64, volatile: bool) -> u64 {
+    let pde = make_single_pde(phys, true);
+    if volatile {
+        pde
+    } else {
+        pde & !PDE_VOL_TRUE
+    }
+}
+
 /// Exact `small_half_pde_pascal` (upper 64 bits of the 128-bit PDE0 dual entry, pointing to 4K PTEs).
 #[inline]
 pub const fn make_dual_pde_small(phys: u64, is_video: bool) -> u64 {
@@ -242,6 +255,18 @@ mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+
+    #[test]
+    fn video_pde_encodings() {
+        // video aperture (2:1 = 1), address 0x201000 >> 12 at bits 8.., VOL bit 3 as asked
+        assert_eq!(make_video_pde(0x20_1000, false), 0x2_0102);
+        assert_eq!(make_video_pde(0x20_1000, true), 0x2_010a);
+        assert_eq!(make_video_pde(0x3_fdb8_6000, false), (0x3f_db86 << 8) | 2);
+        assert_eq!(
+            make_video_pde(0x20_1000, true),
+            make_single_pde(0x20_1000, true)
+        );
+    }
 
     #[test]
     fn exact_pascal_volta_pte_encodings() {
