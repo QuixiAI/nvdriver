@@ -2041,6 +2041,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
+        // A cold GP100 (CSTATUS not yet established by DEVINIT) must never have
+        // the synthetic 16 GiB fallback published as its framebuffer size: the
+        // PMU and any runtime consumer would DMA against unposted VRAM. The boot
+        // path already rejects GP100 with unprobed VRAM; this is the last gate
+        // before the size is published to the RM node and UVM.
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+            && (!vram_probed || vram_bytes < 256 * 1024 * 1024)
+        {
+            return Err(-5);
+        }
         let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes
         } else {

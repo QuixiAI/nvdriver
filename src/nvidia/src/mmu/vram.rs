@@ -264,6 +264,33 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+#[test]
+fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
+    use crate::gpu::chip_arch::ArchFamily;
+
+    // Owner PH400 field evidence: after VFIO reset + R580 cold init the working
+    // driver reads CSTATUS (0x100ce0) as 0x209 on the 16 GiB P100. Base 32,
+    // exponent 9: 32 << 29 == 16 GiB, ECC bit (30) clear.
+    assert_eq!(usable_bytes(0x209), 16 * 1024 * 1024 * 1024);
+    // Same board with ECC enabled (bit 30) reserves one sixteenth: 15 GiB.
+    assert_eq!(usable_bytes(0x4000_0209), 15 * 1024 * 1024 * 1024);
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Pascal, |reg| (reg == 0x100ce0).then_some(0x209)),
+        Some(16 * 1024 * 1024 * 1024)
+    );
+    // nvdriver's observed pre-DEVINIT cold read: CSTATUS zero. This must reject
+    // VRAM admission, never fall through to a synthetic size.
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Pascal, |reg| (reg == 0x100ce0).then_some(0)),
+        None
+    );
+    // A lost BAR0 must reject admission as well.
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Pascal, |_| Some(u32::MAX)),
+        None
+    );
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
