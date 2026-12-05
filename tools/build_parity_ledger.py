@@ -444,6 +444,9 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
             if fn_name == "nv_rs_drm_eopnotsupp":
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
+            elif sym in ("nv_drm_get_crtc_crc32_ioctl", "nv_drm_get_crtc_crc32_v2_ioctl"):
+                status = "PARTIAL"
+                note = f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name}; hardware CRC register readout not yet implemented)"
             elif fn_body and re.search(r"\bret\s*=\s*-EOPNOTSUPP\s*;\s*\}\s*out:", fn_body):
                 status = "PARTIAL"
                 note = f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name} returns -EOPNOTSUPP)"
@@ -603,6 +606,8 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     # - 28..31: Quadro Sync framelock (numFrameLocks == 0)
     # - 33: chardev event interest producer (nonzero mask returns -EOPNOTSUPP)
     # - 35, 36: 3DVision dongle/Aegis
+    # - 37: hardware window layer positioning (returns -EOPNOTSUPP until wired to scanout)
+    # - 43: hardware CRC register readout (currently reports supported = 0)
     # - 44, 45: deferred request FIFO consumer
     # - 48, 49, 50: multi-member SwapGroup join/leave/clip
     # - 54, 55: physical display mux switch/query
@@ -634,13 +639,11 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         27: ("nv_rs_nvkms_disp_attr_valid(", "test_get_disp_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
         34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
-        37: ("nv_rs_nvkms_validate_set_layer_position(", "test_set_layer_position"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
         39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
         40: ("nv_rs_nvkms_perm_grant(", "test_grant_permissions"),
         41: ("nv_rs_nvkms_perm_acquire(", "test_acquire_permissions"),
         42: ("nv_rs_nvkms_perm_revoke(", "test_revoke_permissions"),
-        43: ("nv_rs_nvkms_validate_query_dpy_crc32(", "test_query_dpy_crc32"),
         46: ("nv_rs_nvkms_sg_alloc(", "test_alloc_swap_group"),
         47: ("nv_rs_nvkms_sg_free(", "test_free_swap_group"),
         51: ("nv_rs_nvkms_sg_grant(", "test_grant_swap_group"),

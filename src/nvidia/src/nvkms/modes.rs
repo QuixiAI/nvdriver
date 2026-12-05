@@ -570,19 +570,22 @@ fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
 struct ModeSelector {
     target_index: u32,
     count: u32,
-    seen_lo: [u32; 16],
-    seen_hi: [u32; 16],
+    seen_lo: [u32; 48],
+    seen_hi: [u32; 48],
     seen_len: usize,
     matched: Option<NvkmsModeTiming>,
 }
 
 impl ModeSelector {
+    #[inline(always)]
     fn new(target_index: u32) -> Self {
         Self {
             target_index,
             count: 0,
-            seen_lo: [0; 16],
-            seen_hi: [0; 16],
+            // Initialize via `black_box(0)` so LLVM does not lower large stack array
+            // zeroing into a `memset` libcall (disallowed in kernel-open/nvidia/nv-rust.o_binary).
+            seen_lo: [core::hint::black_box(0u32); 48],
+            seen_hi: [core::hint::black_box(0u32); 48],
             seen_len: 0,
             matched: None,
         }

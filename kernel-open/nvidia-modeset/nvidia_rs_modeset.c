@@ -5648,8 +5648,6 @@ static long nv_rs_modeset_set_layer_position(struct nv_rs_modeset_file *f,
 		s16 x;
 		s16 y;
 	} req;
-	struct nv_rs_kms_device *kms_dev = NULL;
-	u32 zero = 0;
 	int rc;
 
 	if (!p->address || p->size != 1196u)
@@ -5662,17 +5660,8 @@ static long nv_rs_modeset_set_layer_position(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_has_disp_head(f, req.device_handle, req.disp_handle, req.head))
 		return -EINVAL;
-	if (nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, NULL, &kms_dev) &&
-	    kms_dev) {
-		mutex_lock(&nv_rs_kms_lock);
-		kms_dev->heads[req.head].layer_x = req.x;
-		kms_dev->heads[req.head].layer_y = req.y;
-		mutex_unlock(&nv_rs_kms_lock);
-		kms_close_device(kms_dev);
-	}
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 1192u, &zero, sizeof(zero)))
-		return -EFAULT;
-	return 0;
+	/* Hardware window layer positioning is not yet wired to scanout commit. */
+	return -EOPNOTSUPP;
 }
 
 static long nv_rs_modeset_register_deferred_request_fifo(struct nv_rs_modeset_file *f,

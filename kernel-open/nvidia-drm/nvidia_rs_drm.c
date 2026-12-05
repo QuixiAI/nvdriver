@@ -2521,14 +2521,16 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 
-	if (!crtc_state || !crtc_state->enable)
+	if (!crtc_state)
+		return 0;
+	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
+		return -EINVAL;
+	if (!crtc_state->enable)
 		return 0;
 	if (crtc_state->active &&
 	    (crtc_state->adjusted_mode.hdisplay == 0 ||
 	     crtc_state->adjusted_mode.vdisplay == 0 ||
 	     crtc_state->adjusted_mode.clock == 0))
-		return -EINVAL;
-	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
 	return 0;
 }

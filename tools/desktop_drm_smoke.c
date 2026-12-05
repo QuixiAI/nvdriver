@@ -831,6 +831,10 @@ static int check_crtc_crc32(int fd, struct smoke_result *r)
 
 	memset(&v2, 0, sizeof(v2));
 	v2.crtc_id = r->first_crtc_id;
+	/* Pre-fill nonzero sentinels to prove the ioctl actively writes supported=0. */
+	v2.crc32.compositorCrc32.supported = 1;
+	v2.crc32.rasterGeneratorCrc32.supported = 1;
+	v2.crc32.outputCrc32.supported = 1;
 	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &v2) != 0)
 		return 0;
 
@@ -1735,7 +1739,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(lpos + 0, &dev_h, 4);
 		memcpy(lpos + 4, &disp_h, 4);
 		memcpy(lpos + 8, &head, 4);
-		if (nvkms_call(ms_fd, 37, lpos, 1196) != 0) {
+		if (nvkms_call(ms_fd, 37, lpos, 1196) == 0 || errno != EOPNOTSUPP) {
 			free(lpos);
 			MS_FAIL(44);
 		}
