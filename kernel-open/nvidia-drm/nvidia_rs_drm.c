@@ -2362,6 +2362,15 @@ typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
 typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 
+/* Linux 6.1 renamed DRM_PLANE_HELPER_NO_SCALING (1 << 16) to DRM_PLANE_NO_SCALING. */
+#ifndef DRM_PLANE_NO_SCALING
+#ifdef DRM_PLANE_HELPER_NO_SCALING
+#define DRM_PLANE_NO_SCALING DRM_PLANE_HELPER_NO_SCALING
+#else
+#define DRM_PLANE_NO_SCALING (1 << 16)
+#endif
+#endif
+
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
 {

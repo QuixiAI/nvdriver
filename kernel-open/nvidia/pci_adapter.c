@@ -600,11 +600,13 @@ int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 }
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
-    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
 #if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
     return -ENODEV;
 #else
     int error = 0;
+
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1_wc) error = -EBUSY;

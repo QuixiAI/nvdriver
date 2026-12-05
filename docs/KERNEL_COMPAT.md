@@ -32,6 +32,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`, `rom_fw_adapter.c` |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |
+| `DRM_PLANE_HELPER_NO_SCALING` → `DRM_PLANE_NO_SCALING` | `#ifndef DRM_PLANE_NO_SCALING` (**6.1**) | `nvidia-drm/nvidia_rs_drm.c` |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
