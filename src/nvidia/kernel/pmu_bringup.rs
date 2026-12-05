@@ -2029,22 +2029,26 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
     // Nothing reads the state before this.
     unsafe { Persist::initialise(persist.as_ptr(), 0) };
     let mut io = PmuIo { registers, parts };
-    // #136 / #484: capture the GV100 VBIOS now, while the PMU is stopped (reading the PROM
-    // while it runs halted it on its next command, VFIO VM). Used when `v100_pmu_power=1`
-    // or automatically as fallback when baseboard INA3221 is absent; dropped immediately
-    // after `runtime_ina3221_init` when not needed.
+    // #136 / #484: capture the GV100 VBIOS now, while the PMU is confirmed stopped/halted
+    // (reading the PROM while a PMU is running halts it on its next command, VFIO VM).
+    // Used when `v100_pmu_power=1` or automatically as fallback when baseboard INA3221 is
+    // absent; dropped immediately after `runtime_ina3221_init` when not needed.
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let captured = pmu_vbios_capture(&mut io);
-        // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
-        // GV100, which is expected and not logged.
-        if let Err(e) = captured.as_ref() {
-            if *e != 2 {
-                let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
+        let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0);
+        let pmu_stopped = cpuctl == 0 || (cpuctl & 0x10) != 0;
+        if unsafe { nv_rs_v100_pmu_power() } || pmu_stopped {
+            let captured = pmu_vbios_capture(&mut io);
+            // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
+            // GV100, which is expected and not logged.
+            if let Err(e) = captured.as_ref() {
+                if *e != 2 {
+                    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                    unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
+                }
             }
+            *field!(io, pmu_vbios) = captured.ok();
         }
-        *field!(io, pmu_vbios) = captured.ok();
     }
     // KernelFifo+170 (core `gr_fecs_start::subcontext_count`): the original
     // reads it once, before the FIFO load, and keeps the value.
