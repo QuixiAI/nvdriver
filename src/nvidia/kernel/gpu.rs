@@ -89,6 +89,9 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // GP100 runtime fallback reasons already warned about on this bind
+    // (`nv_rs_core::gpu::gp100_fallback::Fallback::bit`).
+    gp100_fallback_warned: AtomicU32,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -491,6 +494,16 @@ impl GpuLease {
                 let _ = retain_gp100_baseline_for_identity(id, dsn, boot0, coeff.0);
             }
         }
+    }
+    /// Marks `bit` (a GP100 runtime fallback reason) as warned on this bind; true the first
+    /// time only, so each reason logs one warning per device and bind.
+    pub(crate) fn first_gp100_fallback_warning(&self, bit: u32) -> bool {
+        let previous = unsafe {
+            (*self.raw.as_ptr())
+                .gp100_fallback_warned
+                .fetch_or(bit, Ordering::AcqRel)
+        };
+        previous & bit == 0
     }
     /// Clears the retained GP100 HBMPLL baseline once hardware restore has been verified.
     pub(crate) fn clear_gp100_hbm_baseline(&self) {
@@ -898,6 +911,7 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp100_fallback_warned: AtomicU32::new(0),
             })
         }
     }
@@ -1001,6 +1015,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp100_fallback_warned),
+                self.gp100_fallback_warned,
             );
         }
     }

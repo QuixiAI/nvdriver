@@ -1534,6 +1534,60 @@ void nv_rs_firmware_release(void *handle)
 {
     release_firmware(handle);
 }
+/* Process context. Whether one firmware file can be loaded: 0 or the request errno (-ENOENT
+ * when it is missing). No warning and the buffer is released at once; used only to name the
+ * missing file after a GP100 runtime fallback. */
+int nv_rs_firmware_probe(struct nv_rs_pci *pci, const char *name)
+{
+    const struct firmware *firmware;
+    int error;
+    if (!pci || !name)
+        return -EINVAL;
+    might_sleep();
+    error = firmware_request_nowarn(&firmware, name, nv_rs_pci_device(pci));
+    if (!error)
+        release_firmware(firmware);
+    return error;
+}
+/* The GP100 signed runtime was not taken (adapter_start.rs gp100_runtime_fallback; reasons and
+ * notes in nv_rs_core::gpu::gp100_fallback). Rust calls this once per reason per device and
+ * bind. reason 2: a usable VRAM, b WPR shadow, c legacy window floor (MiB). reasons 3 and 4:
+ * a files missing, b files probed, c 1 when none was found; name the first missing file or
+ * NULL. */
+void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 b, u32 c,
+                                      const char *name)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    const char *step = reason == 3 ? "GR netlist" : "FECS/GPCCS/ACR";
+
+    if (!device)
+        return;
+    switch (reason) {
+    case 1:
+        dev_warn(device, "GP100 runtime path not taken: this first open does not run on the GPU's runtime thread (nvidia_rs_rtN), e.g. a direct open of the device node; legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n");
+        break;
+    case 2:
+        dev_warn(device, "GP100 runtime path not taken: usable VRAM %u MiB is too small (WPR shadow at %u MiB is not above the legacy window floor at %u MiB; more than 1024 MiB needed, check vram_limit_mb); legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
+                 a, b, c);
+        break;
+    case 3:
+    case 4:
+        if (c)
+            dev_warn(device, "GP100 runtime path not taken: firmware directory nvidia/gp100 is missing or empty (none of its %u files found, %s step); install linux-firmware's nvidia/gp100 files and reload nvidia_rs; legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
+                     b, step);
+        else if (name)
+            dev_warn(device, "GP100 runtime path not taken: firmware %s is missing (%u of %u nvidia/gp100 files missing, %s step); install linux-firmware's nvidia/gp100 files and reload nvidia_rs; legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
+                     name, a, b, step);
+        else
+            dev_warn(device, "GP100 runtime path not taken: an nvidia/gp100 firmware request failed with ENOENT (%s step), but all %u files load now; check linux-firmware's nvidia/gp100 files and reload nvidia_rs; legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
+                     step, b);
+        break;
+    default:
+        dev_warn(device, "GP100 runtime path not taken (reason %u); legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
+                 reason);
+        break;
+    }
+}
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 unsigned long nv_rs_gpu_registry_lock(void)

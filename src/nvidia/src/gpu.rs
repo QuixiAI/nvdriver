@@ -75,6 +75,7 @@ pub mod gp100_clock_tables;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
 pub mod gp100_cold_post;
+pub mod gp100_fallback;
 pub mod gp100_guard;
 pub mod gp100_halt;
 pub mod gp100_inforom;

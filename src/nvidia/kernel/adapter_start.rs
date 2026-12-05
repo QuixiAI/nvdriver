@@ -2601,10 +2601,70 @@ fn note_gp100_copy_engines(pci: *mut core::ffi::c_void, guard: &mut LockedGpuReg
     }
 }
 
+/// The GP100 signed runtime was not taken and the caller falls back to the legacy Pascal path,
+/// on which FECS/GPCCS never start. Always the reason's bring-up note
+/// (`nv_rs_core::gpu::gp100_fallback::note`); once per device and bind a kernel warning with the
+/// reason in words (`nv_rs_gp100_runtime_fallback_log`). `detail` is the log's three numbers;
+/// for the firmware reasons they come from a probe of the nvidia/gp100 set, which only requests
+/// files (no register access). Always `Ok(false)`, the value the exit returned before.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp100_runtime_fallback(
+    lease: &GpuLease,
+    reason: nv_rs_core::gpu::gp100_fallback::Fallback,
+    mut detail: [u32; 3],
+) -> Result<bool, i32> {
+    use nv_rs_core::gpu::gp100_fallback::{Fallback, Survey, FIRMWARE};
+    unsafe extern "C" {
+        fn nv_rs_firmware_probe(pci: *mut core::ffi::c_void, name: *const u8) -> i32;
+        fn nv_rs_gp100_runtime_fallback_log(
+            pci: *mut core::ffi::c_void,
+            reason: u32,
+            a: u32,
+            b: u32,
+            c: u32,
+            name: *const u8,
+        );
+    }
+    let pci = lease.pci_token();
+    let mut name = core::ptr::null();
+    let value = match reason {
+        Fallback::NotRuntimeThread => 0,
+        Fallback::VramTooSmall => detail[0],
+        Fallback::GrFirmwareMissing | Fallback::AcrFirmwareMissing => {
+            let survey = Survey::run(|file| unsafe { nv_rs_firmware_probe(pci, file.as_ptr()) });
+            if let Some(file) = survey.first_name() {
+                name = file.as_ptr();
+            }
+            detail = [
+                survey.missing,
+                FIRMWARE.len() as u32,
+                u32::from(survey.directory_missing()),
+            ];
+            survey.note_value()
+        }
+    };
+    unsafe { nv_rs_bringup_note(pci, reason.note(), value) };
+    if lease.first_gp100_fallback_warning(reason.bit()) {
+        unsafe {
+            nv_rs_gp100_runtime_fallback_log(
+                pci,
+                reason as u32,
+                detail[0],
+                detail[1],
+                detail[2],
+                name,
+            )
+        };
+    }
+    Ok(false)
+}
+
 /// GP100 (Tesla P100): the signed runtime with the gm200-style ACR on the PMU and the GP100 GR
 /// tables. No PMU clock or boost path exists for this chip; the opt-in HBM2 clock (#207) is applied
 /// before the bring-up and restored after teardown, as on the legacy GP100 path. Missing
-/// nvidia/gp100 firmware (-2) falls back to the legacy path.
+/// nvidia/gp100 firmware (-2) falls back to the legacy path. Every fallback (`Ok(false)`) goes
+/// through `gp100_runtime_fallback`, which says why in a note and a kernel warning.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn try_gp100_signed_runtime(
@@ -2612,12 +2672,13 @@ fn try_gp100_signed_runtime(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
 ) -> Result<bool, i32> {
     use crate::gp107_firmware;
+    use nv_rs_core::gpu::gp100_fallback::Fallback;
     unsafe extern "C" {
         fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
     }
     let pci = lease.pci_token();
     if !unsafe { nv_rs_runtime_is_current(pci) } {
-        return Ok(false);
+        return gp100_runtime_fallback(lease, Fallback::NotRuntimeThread, [0; 3]);
     }
     let (fb_bytes, debug, rtos_hwcfg) = {
         let mut guard = unsafe { lease.lock_register_io()? };
@@ -2654,20 +2715,31 @@ fn try_gp100_signed_runtime(
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
     let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
-        return Ok(false);
+        let mib = |bytes: u64| (bytes >> 20) as u32;
+        return gp100_runtime_fallback(
+            lease,
+            Fallback::VramTooSmall,
+            [mib(fb_bytes), mib(shadow), mib(runtime_floor)],
+        );
     }
     let graphics = match unsafe { crate::gp100_gr::NonContextInit::request(pci, true) } {
         Ok(graphics) => graphics,
-        Err(-2) => return Ok(false),
-        Err(error) => return Err(error),
+        Err(error) => match Fallback::for_missing_firmware(true, error) {
+            Some(reason) => return gp100_runtime_fallback(lease, reason, [0; 3]),
+            None => return Err(error),
+        },
     };
     let graphics = gp107_firmware::PascalGraphics::Gp100(&graphics);
     // With gp100_pmu_rtos every failure, a missing gp100.fw included, fails the start instead
     // of falling back, so one dmesg tells which path ran.
     let firmware = match unsafe { gp107_firmware::prepare_gm200(pci, shadow, debug, rtos_hwcfg) } {
         Ok(firmware) => firmware,
-        Err(-2) if rtos_hwcfg.is_none() => return Ok(false),
-        Err(error) => return Err(error),
+        Err(error) => match Fallback::for_missing_firmware(false, error) {
+            Some(reason) if rtos_hwcfg.is_none() => {
+                return gp100_runtime_fallback(lease, reason, [0; 3]);
+            }
+            _ => return Err(error),
+        },
     };
     note_gp107_firmware(pci, &firmware)?;
     {

@@ -22,6 +22,9 @@ void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 rec
 int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **data,
                            size_t *size, void **handle);
 void nv_rs_firmware_release(void *handle);
+int nv_rs_firmware_probe(struct nv_rs_pci *pci, const char *name);
+void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 b, u32 c,
+                                      const char *name);
 void nv_rs_rm_api_lock(void);
 void nv_rs_rm_api_unlock(void);
 unsigned long nv_rs_gpu_registry_lock(void);
