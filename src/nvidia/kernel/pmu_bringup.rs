@@ -5452,12 +5452,18 @@ fn pmu_voltage_command(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pmu_volt_query_logic_rail(io: &mut PmuIo<'_, '_>) -> Result<u32, NvStatus> {
+fn runtime_pmu_volt_query_logic_rail_raw(io: &mut PmuIo<'_, '_>) -> Result<u32, NvStatus> {
     let mut rpc = pmu_volt::build_volt_rail_get_voltage_rpc(pmu_volt::LOGIC_RAIL_INDEX);
     pmu_voltage_command(io, &mut rpc, 0, 0x20)?;
     let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&rpc);
-    // Diagnostic: the raw reply word, before the plausibility gate.
     io.parts.notes.note(NOTE_STOCK_VF + 0xe7, uv);
+    Ok(uv)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_query_logic_rail(io: &mut PmuIo<'_, '_>) -> Result<u32, NvStatus> {
+    let uv = runtime_pmu_volt_query_logic_rail_raw(io)?;
     if !pmu_volt::plausible_observed_logic_rail_uv(uv) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -5735,9 +5741,13 @@ fn stock_vf_begin(
         stock_vf_prepare(io, &seed)?;
         stock_vf_start(io)?;
     }
-    // The firmware's own reading of the rail must agree with the boot PWM.
-    if runtime_pmu_volt_query_logic_rail(io)? != initial_uv {
-        return Err(bad);
+    // The original's get-voltage handler returns the raw reply word. On this
+    // PCIe VBIOS at the INIT point it is a code (0xc0), not uV, while the
+    // PWM-derived rail is 718750; the SXM2 fork's equality check cannot gate
+    // the start here. Record both and let the change's rail readback verify.
+    let observed = runtime_pmu_volt_query_logic_rail_raw(io)?;
+    if observed != initial_uv {
+        io.parts.notes.note(NOTE_STOCK_VF + 0xee, initial_uv);
     }
     let extra_uv = unsafe { nv_rs_v100_p0_rail_extra_uv() };
     let change = stock_vf_plan(io, target_khz, extra_uv)?;
