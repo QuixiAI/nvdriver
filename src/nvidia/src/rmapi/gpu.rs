@@ -3799,11 +3799,30 @@ pub fn gr_info_for_arch(
 
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
 pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
+    gr_caps_v2_for_arch([0x140, 0, 0], params)
+}
+
+/// 0x20801227 for the chip of `arch` (`GpuFacts::arch`): `capsTbl` (23 bytes,
+/// `NV0080_CTRL_GR_CAPS_TBL_SIZE`) and `bCapsPopulated` (+0x28).
+///
+/// GP100: the table NVIDIA's 580.178.04 returns on both Tesla P100s (stage3h control log).
+/// It differs from GV100's in byte 1 (0x62, not 0x2e) and byte 20 (0xe4, not 0x04). The
+/// public headers no longer name the caps bits. Every other chip keeps GV100's table.
+pub fn gr_caps_v2_for_arch(arch: [u32; 3], params: &mut [u8]) -> NvStatus {
     const GV100_GR_CAPS: [u8; 23] = [
         0xb0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00,
         0x10, 0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
     ];
-    for (i, &b) in GV100_GR_CAPS.iter().enumerate() {
+    const GP100_GR_CAPS: [u8; 23] = [
+        0xb0, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00,
+        0x10, 0x10, 0x00, 0x80, 0x00, 0xe4, 0x80, 0x00,
+    ];
+    let caps = if (arch[0], arch[1]) == (0x130, 0) {
+        &GP100_GR_CAPS
+    } else {
+        &GV100_GR_CAPS
+    };
+    for (i, &b) in caps.iter().enumerate() {
         params[i] = b;
     }
     params[0x28] = 1;
@@ -8402,7 +8421,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(params),
+                Some(_) => gr_caps_v2_for_arch(gpu.arch(), params),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {

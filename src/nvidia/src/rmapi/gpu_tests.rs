@@ -8883,6 +8883,30 @@ fn gp100_name_and_part_number_from_pci_table_and_vbios_sku_gv100_unchanged() {
     assert_eq!(&params[4..8], b"896\0");
 }
 
+/// NVIDIA's 580.178.04 GR caps table on both Tesla P100s (0x20801227, stage3h control
+/// log); GV100 keeps its table.
+#[test]
+fn gp100_gr_caps_v2_match_stock() {
+    use crate::rmapi::gpu::{gr_caps_v2, gr_caps_v2_for_arch};
+
+    let mut p100 = [0u8; 48];
+    assert_eq!(gr_caps_v2_for_arch([0x130, 0, 0xa1], &mut p100), status::OK);
+    assert_eq!(
+        p100[..24],
+        [
+            0xb0, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08,
+            0x00, 0x10, 0x10, 0x00, 0x80, 0x00, 0xe4, 0x80, 0x00, 0x00,
+        ]
+    );
+    assert_eq!(p100[0x28], 1);
+    let mut gv100 = [0u8; 48];
+    assert_eq!(gr_caps_v2(&mut gv100), status::OK);
+    assert_eq!((gv100[1], gv100[20], gv100[0x28]), (0x2e, 0x04, 1));
+    let mut gp104 = [0u8; 48];
+    assert_eq!(gr_caps_v2_for_arch([0x130, 4, 0xa1], &mut gp104), status::OK);
+    assert_eq!(gp104, gv100);
+}
+
 /// NVIDIA's 580.178.04 short name on both Tesla P100 PCIe 16 GB cards is "GP100GL-A"
 /// (0x20800111). A GP100 with another device id, and GV100, keep their strings.
 #[test]
