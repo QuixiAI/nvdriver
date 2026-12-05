@@ -800,7 +800,7 @@ static u32 kms_find_device_instance(u32 gpu_id)
 	return inst;
 }
 
-static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
+static void kms_init_rm_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
 	u8 dev_params[56];
@@ -827,6 +827,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
 			  0x2080U, &sub_params);
 	if (st != 0)
+		return;
+
+	/* Headless / display-less GPUs need h_client + 0x0080/0x2080 for RM FD
+	 * memory import/export, but have no display engine objects to allocate. */
+	if (!dev->caps.display_present)
 		return;
 
 	/* NV04_DISPLAY_COMMON (0x0073) -> routed to GSP-RM on Turing-Blackwell. */
@@ -953,7 +958,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		if (rc == 0) {
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
-				kms_init_rm_display_session(dev);
+				kms_init_rm_session(dev);
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -978,7 +983,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->caps.sector_layout = 1;
 	}
 
-	if (dev->num_heads == 0) {
+	if (dev->caps.display_present && dev->num_heads == 0) {
 		dev->num_heads = dev->caps.max_heads;
 		if (dev->num_heads == 0 || dev->num_heads > NV_RS_KMS_MAX_HEADS)
 			dev->num_heads = 1;
@@ -991,7 +996,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 					 0x60000UL);
 	}
 
-	if (dev->rm_open) {
+	if (dev->rm_open && dev->caps.display_present) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
 			1, gpu_id, 0xffffffffU, 0,
 			(unsigned long)kms_hotplug_irq_trampoline,
