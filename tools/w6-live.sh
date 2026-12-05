@@ -14,7 +14,7 @@ NDIVS=${NDIVS:-"74"}
 STEP_WAIT=${STEP_WAIT:-8}
 QA=/home/master/.cache/driver-qa
 STAMP=$(date +%Y%m%d-%H%M%S)
-LOG=$QA/w5-$STAMP.log
+LOG=$QA/w6-$STAMP.log
 exec >>"$LOG" 2>&1
 mark() { echo "$(date +%H:%M:%S) $*"; sync; }
 notes() {

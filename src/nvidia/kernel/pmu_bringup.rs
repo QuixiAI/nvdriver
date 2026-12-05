@@ -5637,14 +5637,16 @@ fn stock_vf_runtime_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     // _nv015015rm posts a 0x10-byte request with unit 0x13, function 0x0b and
     // a zero payload. Without it the VFE engine has no invalidated/rebuilt
     // equation state and PERF 2 returns 0x56.
-    let invalidate = unsafe { nv_rs_v100_vfe_invalidate() };
+    // W6 showed the first runtime group (Perf 0x1c) rejected with 0x56 before
+    // the pre-PERF-2 invalidate was reached, so post VFE_INVALIDATE first: it
+    // clears the cached VFE state that the group re-post is validating against.
+    if unsafe { nv_rs_v100_vfe_invalidate() } {
+        let step = stock::Step::Function(stock::UNIT_PERF, 0x0b, 0x10, &[]);
+        let len = stock::step_request(step, field!(io, power_req_buf))
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        stock_vf_command(io, len, 0x3f0)?;
+    }
     for (index, &step) in stock::START.iter().enumerate().take(stock::START.len() - 2) {
-        if invalidate && matches!(step, stock::Step::Function(stock::UNIT_PERF, 0x02, ..)) {
-            let step = stock::Step::Function(stock::UNIT_PERF, 0x0b, 0x10, &[]);
-            let len = stock::step_request(step, field!(io, power_req_buf))
-                .ok_or(NvStatus::INVALID_ARGUMENT)?;
-            stock_vf_command(io, len, 0x3f0)?;
-        }
         let len = stock::step_request(step, field!(io, power_req_buf))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         stock_vf_command(io, len, 0x300 + index as u32)?;
