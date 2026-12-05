@@ -343,15 +343,27 @@ fn run_gp100(
     // a board the system POST finished: its reset sequence would restart PMU firmware that is
     // running. A POST read that fails or answers the invalid-MMIO sentinel is not evidence of a
     // cold board either, so it is refused rather than treated as 0.
-    let post = match gp100_cold_devinit_pio::RegisterIo::read32(&mut GuardIo(&mut *guard), 0x0022_240c)
-    {
-        Ok(word) if word != u32::MAX && (word >> 20) != 0xbad => word,
-        _ => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, 0x11) };
-            return 0x8000_0000 | 0x11;
+    // Until Devinit has run, this register sits behind the PRI path the framebuffer answers with
+    // a bus error: on the P100 this read returns 0xbadf1100. That is the cold signal, not a fault
+    // to refuse — a board that had completed POST would answer a real word. Record the sample so
+    // the log shows which branch ran, and only take the "already POSTed" path on a real value.
+    let post = match RegisterIo::read32(&mut *guard, 0x0022_240c) {
+        Ok(word) if word != u32::MAX && (word >> 20) != 0xbad => Some(word),
+        other => {
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_ERROR,
+                    match other {
+                        Ok(word) => word,
+                        Err(status) => status.0,
+                    },
+                )
+            };
+            None
         }
     };
-    if post & 2 != 0 {
+    if matches!(post, Some(word) if word & 2 != 0) {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_005c, 0xffff_ffff) };
         return posted_tail(guard, pci);
     }

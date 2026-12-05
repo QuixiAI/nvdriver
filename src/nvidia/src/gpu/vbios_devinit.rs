@@ -597,12 +597,28 @@ pub fn parse_pascal_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
 /// that image at 0xa00. This returns the declared id from the same view `parse_board_devinit`
 /// reads, and applies no minimum offset of its own.
 pub fn declared_pci_device(raw: &[u8]) -> Result<u16, Error> {
-    let map = PascalRom::new(raw)?;
-    let legacy = map.legacy();
-    let pcir = usize::from(rd16(legacy, 0x18)?);
-    // PCIR is 4-byte aligned; `+ 6` holds the device id as a 16-bit field.
-    let _ = rd16(legacy, pcir + 4)?;
-    rd16(legacy, pcir + 6)
+    // Prefer the parser's own view: a container can place the PCI image somewhere other than the
+    // start of the buffer.
+    if let Ok(map) = PascalRom::new(raw) {
+        if let Some(id) = pcir_device(map.legacy()) {
+            return Ok(id);
+        }
+    }
+    // The cold path reads a fixed 0x1fc00 window from PROM_BASE, which can end before a GP100
+    // board ROM's image chain does; `PascalRom::new` then refuses the whole buffer even though the
+    // PCI image it needs is present. Fall back to the raw PCIR pointer at 0x18.
+    pcir_device(raw).ok_or(Error::BadRomHeader)
+}
+
+/// Device id from the PCIR record the ROM's own offset 0x18 points at.
+fn pcir_device(rom: &[u8]) -> Option<u16> {
+    let pcir = usize::from(rd16(rom, 0x18).ok()?);
+    // PCIR is 4-byte aligned; `+ 4` is the revision/subclass word, `+ 6` the device id.
+    if pcir < 0x40 {
+        return None;
+    }
+    let _ = rd16(rom, pcir.checked_add(4)?).ok()?;
+    rd16(rom, pcir.checked_add(6)?).ok()
 }
 
 /// Test-only: the GP104 cold-devinit suite parses a captured board ROM with the P104 device

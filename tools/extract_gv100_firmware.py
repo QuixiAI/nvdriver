@@ -92,11 +92,15 @@ MINION_BUNDLES = (0x1143968,)
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
 #                     _nv052098rm (0x1143768 PMU LS), GP104 _nv055663rm
-#                     (0x11401d8 SEC2 HS bootstrap loader and its metadata)
+#                     (0x11401d8 SEC2 HS bootstrap loader and its metadata), and the
+#                     Devinit PMU loader at 0x11432e0
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
-    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+    # 0x11401d8 is _nv055663rm, the SEC2 HS bootstrap loader this branch's signed GP104 path
+    # requires; 0x11432e0 is upstream's Devinit PMU loader. Upstream replaced one with the other,
+    # which left the pack without a SEC2 loader, so keep both.
+    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11401d8, 0x11432e0),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
