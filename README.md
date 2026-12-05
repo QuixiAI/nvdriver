@@ -1,5 +1,18 @@
 # nvdriver
 
+# the nvidea quadro p2000 offical supported on my laptop the driver has given me display output 
+
+What doesn't (on 'GP107')
+Check	Stock 580.196.07	nvdriver 0.2.0
+nvidia-smi / NVML	works	GPU access blocked by the 'OS'
+CUDA cuInit	ok	rc=100 no CUDA-capable device
+CUDA context (launcher)	—	rc=999 unknown
+Vulkan	Quadro P2000	'none'
+D2D / H2D / D2H / memset	42.0 / 12.3 / 12.4 / 87.8 GB/s	— (no device)
+NVENC	API 13.0 (needs 13.1)	same, unusable
+
+
+
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
 > **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.
