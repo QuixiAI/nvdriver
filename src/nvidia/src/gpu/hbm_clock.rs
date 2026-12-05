@@ -287,8 +287,24 @@ pub fn survey_gv100_hbm(io: &mut impl RegisterIo) -> Option<HbmCoeff> {
 /// [`survey_gv100_hbm`] with the reason for a refusal: the same reads in the same order,
 /// reporting the first check that failed instead of collapsing every failure to `None`.
 pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, HbmSurveyFault> {
+    survey_gv100_hbm_checked_with_mask(io).map(|(coeff, _)| coeff)
+}
+
+fn survey_gv100_hbm_checked_with_mask(
+    io: &mut impl RegisterIo,
+) -> Result<(HbmCoeff, u16), HbmSurveyFault> {
     canary_fault(io)?;
     let enabled = gv100_enabled_fbpa_mask_checked(io)?;
+    let coeff = survey_gv100_hbm_for_mask(io, enabled)?;
+    Ok((coeff, enabled))
+}
+
+/// Surveys the FBPA partitions named by a non-zero `enabled` mask after `canary_fault` has
+/// already passed, finishing with the post-survey `PMC_BOOT_0` canary check.
+fn survey_gv100_hbm_for_mask(
+    io: &mut impl RegisterIo,
+    enabled: u16,
+) -> Result<HbmCoeff, HbmSurveyFault> {
     // The mask is non-zero; its lowest enabled partition is the reference coefficient.
     let reference = enabled.trailing_zeros() as usize;
     let mut first = 0u32;
@@ -318,6 +334,21 @@ pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, Hb
     Ok(HbmCoeff(first))
 }
 
+fn survey_gv100_hbm_with_fallback(
+    io: &mut impl RegisterIo,
+    fallback_mask: Option<u16>,
+) -> Result<HbmCoeff, HbmSurveyFault> {
+    canary_fault(io)?;
+    let enabled = match gv100_enabled_fbpa_mask_checked(io) {
+        Ok(mask) => mask,
+        Err(fault) => match fallback_mask.filter(|&m| m != 0) {
+            Some(cached) => cached,
+            None => return Err(fault),
+        },
+    };
+    survey_gv100_hbm_for_mask(io, enabled)
+}
+
 /// Writes `coeff` and waits for every enabled partition to lock and read it back.
 /// `Err(Some(fault))` means the `PMC_BOOT_0` canary or the enabled-partition mask refused the
 /// card before the write, so `coeff` was never written; `Err(None)` means it failed at or
@@ -325,11 +356,31 @@ pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, Hb
 fn program_coeff(
     io: &mut impl RegisterIo,
     coeff: HbmCoeff,
+    delay_us: impl FnMut(u32),
+) -> Result<u32, Option<HbmSurveyFault>> {
+    program_coeff_with_fallback(io, coeff, None, delay_us)
+}
+
+/// Like [`program_coeff`], but when `fallback_mask` is `Some(non_zero)` (rollback / teardown
+/// restore of a previously surveyed card), a transient read failure on the static floorsweep
+/// fuses falls back to the cached silicon mask rather than blocking the baseline restore.
+/// The `PMC_BOOT_0` canary is still strictly enforced before any write.
+fn program_coeff_with_fallback(
+    io: &mut impl RegisterIo,
+    coeff: HbmCoeff,
+    fallback_mask: Option<u16>,
     mut delay_us: impl FnMut(u32),
 ) -> Result<u32, Option<HbmSurveyFault>> {
     canary_fault(io).map_err(Some)?;
-    // Resolved before the write: a card whose enabled partitions cannot be told is not written.
-    let enabled = gv100_enabled_fbpa_mask_checked(io).map_err(Some)?;
+    // Resolved before the write: a card whose enabled partitions cannot be told is not written,
+    // unless a rollback/restore already holds the silicon's verified floorsweep mask.
+    let enabled = match gv100_enabled_fbpa_mask_checked(io) {
+        Ok(mask) => mask,
+        Err(fault) => match fallback_mask.filter(|&m| m != 0) {
+            Some(cached) => cached,
+            None => return Err(Some(fault)),
+        },
+    };
     io.write32(HBMPLL_COEFF_MC, coeff.0).map_err(|_| None)?;
     // Post-write PRI probe on the first enabled partition; partition 0 may be fused off (#399).
     safe_read(io, fbpa_coeff(enabled.trailing_zeros() as usize)).ok_or(None)?;
@@ -352,8 +403,8 @@ fn program_coeff(
             }
         }
         if all_locked {
-            return match survey_gv100_hbm(io) {
-                Some(confirmed) if confirmed == coeff => Ok(elapsed_us),
+            return match survey_gv100_hbm_with_fallback(io, fallback_mask) {
+                Ok(confirmed) if confirmed == coeff => Ok(elapsed_us),
                 _ => Err(None),
             };
         }
@@ -395,8 +446,8 @@ fn unlock_gv100_hbm_noted(
         return (HbmUnlockStatus::Skipped, Some(fault));
     }
     let target = target_ndiv.min(MAX_SAFE_NDIV);
-    let from = match survey_gv100_hbm_checked(io) {
-        Ok(from) => from,
+    let (from, enabled) = match survey_gv100_hbm_checked_with_mask(io) {
+        Ok(surveyed) => surveyed,
         Err(fault) => return (HbmUnlockStatus::FailedRolledBack, Some(fault)),
     };
     if from.mdiv() != STOCK_MDIV
@@ -414,7 +465,7 @@ fn unlock_gv100_hbm_noted(
         Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
         // The rollback runs either way; a canary refusal before the target write is kept so
         // a verified rollback of a target that was never written is not logged as one.
-        Err(refused) => match program_coeff(io, from, &mut delay_us) {
+        Err(refused) => match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
             Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
             Err(_) => (HbmUnlockStatus::FailedUnverified { from }, refused),
         },
@@ -452,8 +503,8 @@ fn set_gv100_hbm_ndiv_noted(
         return (HbmUnlockStatus::Skipped, None);
     }
     let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
-    let from = match survey_gv100_hbm_checked(io) {
-        Ok(from) => from,
+    let (from, enabled) = match survey_gv100_hbm_checked_with_mask(io) {
+        Ok(surveyed) => surveyed,
         Err(fault) => return (HbmUnlockStatus::FailedRolledBack, Some(fault)),
     };
     if from.mdiv() != STOCK_MDIV
@@ -471,7 +522,7 @@ fn set_gv100_hbm_ndiv_noted(
         Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
         // The rollback runs either way; a canary refusal before the target write is kept so
         // a verified rollback of a target that was never written is not logged as one.
-        Err(refused) => match program_coeff(io, from, &mut delay_us) {
+        Err(refused) => match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
             Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
             Err(_) => (HbmUnlockStatus::FailedUnverified { from }, refused),
         },
@@ -716,6 +767,9 @@ pub struct HbmSession {
     /// or the effective target of a step (for `v100_hbm_ndiv = 0` with a baseline, the
     /// baseline NDIV being restored). Zero only when no target was requested.
     pub target_ndiv: u8,
+    /// Enabled FBPA partition mask cached from the baseline survey so a transient fuse-read
+    /// glitch at teardown cannot block restoring the card to `baseline`.
+    pub enabled_fbpa_mask: Option<u16>,
 }
 
 /// What an [`HbmSession`] step did to the HBM2 clock, for the kernel log (#399).
@@ -762,8 +816,8 @@ impl HbmSession {
         target_ndiv: u8,
         mut delay_us: impl FnMut(u32),
     ) -> (Self, HbmUnlockStatus) {
-        let base = match survey_gv100_hbm_checked(io) {
-            Ok(base) => base,
+        let (base, enabled_mask) = match survey_gv100_hbm_checked_with_mask(io) {
+            Ok(surveyed) => surveyed,
             Err(fault) => {
                 let mut backoff = HbmAutoBackoff::new(STOCK_V100_NDIV);
                 backoff.user_ndiv = target_ndiv;
@@ -775,6 +829,7 @@ impl HbmSession {
                         backoff,
                         survey_fault: Some(fault),
                         target_ndiv,
+                        enabled_fbpa_mask: None,
                     },
                     HbmUnlockStatus::FailedRolledBack,
                 );
@@ -794,6 +849,7 @@ impl HbmSession {
                         backoff,
                         survey_fault: None,
                         target_ndiv,
+                        enabled_fbpa_mask: Some(enabled_mask),
                     },
                     st,
                 )
@@ -808,6 +864,7 @@ impl HbmSession {
                         backoff,
                         survey_fault: None,
                         target_ndiv,
+                        enabled_fbpa_mask: Some(enabled_mask),
                     },
                     st,
                 )
@@ -820,6 +877,7 @@ impl HbmSession {
                     backoff,
                     survey_fault: fault,
                     target_ndiv,
+                    enabled_fbpa_mask: Some(enabled_mask),
                 },
                 st,
             ),
@@ -843,6 +901,7 @@ impl HbmSession {
                         backoff,
                         survey_fault,
                         target_ndiv,
+                        enabled_fbpa_mask: Some(enabled_mask),
                     },
                     st,
                 )
@@ -855,6 +914,7 @@ impl HbmSession {
                     backoff,
                     survey_fault: fault,
                     target_ndiv,
+                    enabled_fbpa_mask: Some(enabled_mask),
                 },
                 st,
             ),
@@ -1019,20 +1079,31 @@ impl HbmSession {
         let Some(base) = self.baseline else {
             return false;
         };
-        if !restore_gv100_hbm(io, base, &mut delay_us) {
+        if let Err(fault) =
+            program_coeff_with_fallback(io, base, self.enabled_fbpa_mask, &mut delay_us)
+        {
             self.state = HbmSessionState::ClockUnknown;
             self.current_khz = 0;
+            self.survey_fault = fault;
             return false;
         }
-        match survey_gv100_hbm(io) {
-            Some(cur) if cur.ndiv() == base.ndiv() => {
+        match survey_gv100_hbm_with_fallback(io, self.enabled_fbpa_mask) {
+            Ok(cur) if cur.ndiv() == base.ndiv() => {
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();
+                self.survey_fault = None;
                 true
             }
-            _ => {
+            Ok(_) => {
                 self.state = HbmSessionState::ClockUnknown;
                 self.current_khz = 0;
+                self.survey_fault = None;
+                false
+            }
+            Err(fault) => {
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+                self.survey_fault = Some(fault);
                 false
             }
         }
@@ -2290,6 +2361,39 @@ mod tests {
         assert_eq!(gpu.gpu.gpu.writes, 1);
         assert_eq!(gpu.gpu.gpu.coeff[4..], [0x0001_4102; 12]);
         assert_eq!(sess.current_khz, 877_500);
+    }
+
+    #[test]
+    fn gv100_hbm_restore_uses_cached_mask_when_fuse_read_glitches_but_honors_canary() {
+        let mut gpu = cmp_100_210_three_stack();
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { .. }));
+        assert_eq!(sess.enabled_fbpa_mask, Some(0xfff0));
+        assert_eq!(gpu.coeff[4..], [0x0001_5202; 12]);
+
+        // Even if FUSE_OPT_FBIO or PTOP_SCAL_NUM_FBPAS reads back a PRI error at teardown,
+        // restore() falls back to the cached floorsweep mask and restores the baseline.
+        gpu.fbio_fuse = 0xbadf_1100;
+        gpu.num_fbpas = 0xbadf_2010;
+        assert!(sess.restore(&mut gpu, |_| {}));
+        assert_eq!(gpu.coeff[4..], [0x0001_4102; 12]);
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(sess.survey_fault, None);
+
+        // If PMC_BOOT_0 fails the canary, restore() still refuses without writing.
+        gpu.boot0 = 0xffff_ffff;
+        let writes_before = gpu.writes;
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert_eq!(gpu.writes, writes_before);
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert_eq!(
+            sess.survey_fault,
+            Some(HbmSurveyFault {
+                kind: HbmSurveyFaultKind::CanaryMismatch,
+                fbpa: HbmSurveyFault::NO_FBPA,
+                value: 0xffff_ffff,
+            })
+        );
     }
 
     #[test]
