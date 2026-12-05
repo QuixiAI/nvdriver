@@ -5574,12 +5574,96 @@ fn stock_vf_prepare(
     Ok(())
 }
 
+/// A raw stock INIT-client command. Flag byte 2 is the original's Perf-range
+/// form; `execute_stock_raw` posts it unchanged.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stock_vf_raw_command(
+    io: &mut PmuIo<'_, '_>,
+    high: bool,
+    len: usize,
+    stage: u32,
+) -> Result<(), NvStatus> {
+    let rpc = field!(io, power_req_buf);
+    let Some(request) = rpc.get_mut(..len) else {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    };
+    let queue = if high {
+        pmu_fbq::Queue::High
+    } else {
+        pmu_fbq::Queue::Low
+    };
+    let res = field!(io, transport).execute_stock_raw(io, queue, request);
+    io.parts.notes.note(
+        0x564f_0100 + stage,
+        match res {
+            Ok(s) => s.0,
+            Err(s) => 0x8000_0000 | s.0,
+        },
+    );
+    match res {
+        Ok(NvStatus::OK) => Ok(()),
+        Ok(s) | Err(s) => Err(s),
+    }
+}
+
+/// The INIT client commands the closed driver interleaves between the Pmgr
+/// groups and the Volt groups. Captured from a VFIO first open of the origin
+/// on this card; the unit-0x06 function-1 command is omitted because the
+/// origin also gets 0x56 from it. These are the commands nvdriver's replay
+/// was missing when PERF 2 answered 0x56 at runtime.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stock_vf_interleaved(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+    use nv_rs_core::gpu::gv100_pmu_stock as stock;
+    for (index, raw) in stock::INTERLEAVED.iter().enumerate() {
+        let len = raw.bytes.len();
+        let rpc = field!(io, power_req_buf);
+        let Some(request) = rpc.get_mut(..len) else {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        };
+        let mut i = 0usize;
+        while i < len {
+            request[i] = black_box(raw.bytes[i]);
+            i += 1;
+        }
+        stock_vf_raw_command(io, raw.high, len, 0x300 + index as u32)?;
+    }
+    Ok(())
+}
+
+/// The class-0x19 PERF load the origin posts between PERF 2 and the equations.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stock_vf_perf_class19(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+    use nv_rs_core::gpu::gv100_pmu_stock as stock;
+    let len = stock::PERF_CLASS19.len();
+    let rpc = field!(io, power_req_buf);
+    let Some(request) = rpc.get_mut(..len) else {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    };
+    let mut i = 0usize;
+    while i < len {
+        request[i] = black_box(stock::PERF_CLASS19[i]);
+        i += 1;
+    }
+    stock_vf_raw_command(io, false, len, 0x340)
+}
+
 /// The original's start sequence up to the PERF load.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     use nv_rs_core::gpu::gv100_pmu_stock as stock;
+    let mut interleaved = false;
     for (index, &step) in stock::START.iter().enumerate().take(stock::START.len() - 2) {
+        // Commands 10-16 of the origin's INIT client loop sit between the
+        // Pmgr groups and the first Volt group. Without them the PMU accepts
+        // the group posts but PERF 2 later answers 0x56.
+        if index == 9 && !interleaved {
+            stock_vf_interleaved(io)?;
+            interleaved = true;
+        }
         // PERF function 2 is the VFE enable. The PCIe VBIOS's PMU rejects it
         // at the INIT point, and the transport marks the sequence failed, so
         // the original's log-and-continue cannot be reproduced by sending it
@@ -5590,6 +5674,8 @@ fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
             && !unsafe { nv_rs_v100_pmu_vfe_enable() }
         {
             io.parts.notes.note(NOTE_STOCK_VF + 0xe6, 0x200 + index as u32);
+            // The origin follows PERF 2 with the class-0x19 Perf load.
+            stock_vf_perf_class19(io)?;
             continue;
         }
         let len = stock::step_request(step, field!(io, power_req_buf))
@@ -5611,6 +5697,10 @@ fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
                     .note(NOTE_STOCK_VF + 0xe5, 0x200 + index as u32);
             }
             Err(status) => return Err(status),
+        }
+        if matches!(step, stock::Step::Function(stock::UNIT_PERF, 0x02, ..)) {
+            // The origin sends the class-0x19 Perf load after PERF 2.
+            stock_vf_perf_class19(io)?;
         }
     }
     Ok(())

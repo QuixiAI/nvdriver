@@ -33,9 +33,14 @@ for i in $(seq 1 30); do
 done
 echo "gpu1_used=${used:-?}"
 
+# The stock module load alone does not open the GPU; NVML's first open triggers
+# the Perf Load. Create the control/GPU nodes explicitly (the initramfs has no
+# udev/nvidia-modprobe) and ask nvidia-smi to enumerate.
+GUEST_CMD=${GUEST_CMD:-'echo VFIO_STOCK_FIRST_OPEN; echo "driver=$(readlink /sys/bus/pci/devices/0000:01:00.0/driver)"; mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null; mknod -m 666 /dev/nvidia0 c 195 0 2>/dev/null; /usr/bin/nvidia-smi -L; echo smi_rc=$?; sleep 2'}
+
 python3 tools/vm/run_vfio_guest.py \
   --bdf "$BDF" --driver stock --timeout 600 --trace-regions \
-  --cmd 'echo VFIO_STOCK_FIRST_OPEN; sleep 5'
+  --cmd "$GUEST_CMD"
 rc=$?
 echo "vfio-first-open rc=$rc"
 echo "guest log: reports/vfio-guest-$(echo "$BDF" | tr ':.' '__')-stock.log"

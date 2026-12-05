@@ -491,3 +491,32 @@ fn the_rail_may_sit_a_few_steps_either_side_of_the_request() {
     assert!(!rail_follows(850_000, 0));
     assert!(rail_follows(12_500, 0));
 }
+
+#[test]
+fn interleaved_first_open_requests_are_well_formed() {
+    // The six INIT-client commands the origin sends between the Pmgr groups
+    // and the Volt groups, captured through VFIO on GPU1 on 2026-12-05.
+    assert_eq!(INTERLEAVED.len(), 6);
+    let mut high = 0;
+    for raw in INTERLEAVED.iter() {
+        assert!(raw.bytes.len() >= 0x10);
+        assert_eq!(raw.bytes[4], STATUS_PRESET);
+        assert!(raw.bytes[1] < 0x22);
+        if raw.high {
+            high += 1;
+        }
+    }
+    assert_eq!(high, 1, "only the I2C function 0x20 goes to the HPQ");
+    assert_eq!(INTERLEAVED[0].bytes.len(), 0x34);
+    assert_eq!(INTERLEAVED[1].bytes.len(), 0x1c);
+    assert_eq!(INTERLEAVED[2].bytes.len(), 0x1c);
+    assert_eq!(INTERLEAVED[3].bytes.len(), 0x40);
+    assert_eq!(INTERLEAVED[4].bytes.len(), 0xc0);
+    assert_eq!(INTERLEAVED[4].bytes[0] & 3, 2, "Perf-range flag form");
+    assert_eq!(INTERLEAVED[5].bytes.len(), 0xd4);
+
+    assert_eq!(PERF_CLASS19.len(), 0x44);
+    assert_eq!(PERF_CLASS19[1], UNIT_PERF);
+    assert_eq!(PERF_CLASS19[0x10], 0x19);
+    assert_eq!(PERF_CLASS19[0x11], 1);
+}

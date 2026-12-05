@@ -693,6 +693,31 @@ impl Transport {
         scratch: Option<&[u8]>,
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_data_mode(io, queue, request, scratch, scratch_bytes, false)
+    }
+
+    /// `_nv052461rm` for a stock first-open client command. The original's
+    /// INIT client loop posts the Perf-range command with flag byte 2; the
+    /// generic path treats 2 as the callback form and refuses it before the
+    /// PMU can see it. This variant posts the bytes unchanged.
+    pub fn execute_stock_raw<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_data_mode(io, queue, request, None, 0, true)
+    }
+
+    fn execute_with_scratch_data_mode<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch: Option<&[u8]>,
+        scratch_bytes: usize,
+        allow_flag2: bool,
+    ) -> Result<NvStatus, NvStatus> {
         if self.failed {
             return Err(INVALID_STATE);
         }
@@ -712,6 +737,7 @@ impl Transport {
         match request[0] & 3 {
             0 => {}
             1 => return Ok(NO_CALLBACK),
+            _ if allow_flag2 => {}
             _ => {
                 io.command_step(unit, function, 1, NOT_SUPPORTED);
                 return Err(NOT_SUPPORTED);
