@@ -82,13 +82,22 @@ if dmesg | grep -q "414300ff dead0007"; then
   mark "DEAD0007 after rs unload: no stock rebind, no warm reboot; leaving GPU1 unbound"
   exit 3
 fi
-echo "$BDF" > /sys/bus/pci/drivers/nvidia/bind 2>/dev/null; mark "rebind stock rc=$?"
-sleep 2
-modprobe nvidia_modeset 2>/dev/null; modprobe nvidia_drm modeset=1 2>/dev/null
-if dmesg | grep -q "414300ff dead0007"; then
-  mark "DEAD0007 after stock rebind: cold boot required; not starting lmchat"
-  exit 3
+# The stock driver's per-device rebind after an unbind NULL-derefs the
+# kernel on this platform (0000:02:00.0, 2026-12-05 10:23:59). Do not
+# rebind by default: leave the card unbound and restore it with a full
+# PSU cold boot. REBIND_STOCK=1 opts back into the old path.
+if [ "${REBIND_STOCK:-0}" = "1" ]; then
+  echo "$BDF" > /sys/bus/pci/drivers/nvidia/bind 2>/dev/null; mark "rebind stock rc=$?"
+  sleep 2
+  modprobe nvidia_modeset 2>/dev/null; modprobe nvidia_drm modeset=1 2>/dev/null
+  if dmesg | grep -q "414300ff dead0007"; then
+    mark "DEAD0007 after stock rebind: cold boot required; not starting lmchat"
+    exit 3
+  fi
+  systemctl start nvidia-persistenced.service netdata.service lmchat.service 2>/dev/null
+else
+  mark "stock rebind disabled (known kernel NULL deref): GPU1 stays unbound; cold boot required to restore"
+  systemctl start nvidia-persistenced.service netdata.service 2>/dev/null
 fi
-systemctl start nvidia-persistenced.service netdata.service lmchat.service 2>/dev/null
 mark "rollback gpu1=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1 2>/dev/null | tr -d ' ')"
 mark "W3A end"
