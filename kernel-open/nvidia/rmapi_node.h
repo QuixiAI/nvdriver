@@ -4,6 +4,15 @@
 struct device;
 struct pci_dev;
 struct nv_rs_gpu_owner;
+
+/* Raw PMC_BOOT_0 families whose live engine owns a dedicated Pascal BAR1 USERD root.
+ * GP102 keeps its established fallback; GP106 (0x136) must match the Rust engine route. */
+static inline int nv_rs_pascal_userd_family(u32 boot0)
+{
+    u32 family = (boot0 >> 20) & 0x1ff;
+    return family == 0x130 || family == 0x134 || family == 0x136 || family == 0x137;
+}
+
 /* RM API nodes of the Rust driver: the control node /dev/nvidia-rs-rmapi-ctl and one device
  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
  * original's nodes as far as the implementation notes say; they do not use the original's
