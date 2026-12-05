@@ -332,6 +332,11 @@ keeps the device bound while the worker retires, and the write can be retried.
 If firmware retirement fails and the driver reports that a reboot is required,
 it retains the hardware backing and keeps the module pinned. Reboot before
 trying to bind this GPU again or unload the module.
+### GP104 recovery after a Devinit DMA timeout
+
+If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
+
+Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
