@@ -3385,6 +3385,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .unwrap_or(entry.instance))
     }
 
+    /// Mirrors a forwarded GSP-RM `0x0080` device (recorded only in `self.classes` by
+    /// `on_gsp_legacy_object_alloc`) into `self.server` so `import_resource` and `RM_FREE`
+    /// accept `device` as a valid parent.
+    fn ensure_server_device(&mut self, caller: &Caller, client: u32, device: u32) -> NvStatus {
+        if self.server.resource_meta(client, device).is_none()
+            && self
+                .classes
+                .find(client, device)
+                .is_some_and(|e| e.kind == Kind::Device)
+        {
+            let mut dev_h = device;
+            if let Err(st) = self
+                .server
+                .import_resource(caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
+            {
+                return st;
+            }
+        }
+        status::OK
+    }
+
     /// Registers an externally allocated VRAM range (e.g. `nvidia_rs_modeset.ko` KMS scanout
     /// buffer) under `(client, device, handle)` as a `duped` `0x0040` (`NV01_MEMORY_LOCAL_USER`)
     /// video memory object so `0x3d05` (`EXPORT_OBJECT_TO_FD`) / `0x3d06` (`IMPORT_OBJECT_FROM_FD`)
@@ -3410,23 +3431,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: u32::MAX,
             pinned: false,
         };
-        // On a live GSP-RM `gsp_bringup` session, a forwarded `NV_KMS_H_DEVICE`
-        // (`0x0080`) alloc is tracked in `self.classes` by `on_gsp_legacy_object_alloc`
-        // without creating a `Server` resource entry. Mirror it into `self.server`
-        // so `import_resource` and `RM_FREE` recognize `device` as a valid parent.
-        if self.server.resource_meta(client, device).is_none()
-            && self
-                .classes
-                .find(client, device)
-                .is_some_and(|e| e.kind == Kind::Device)
-        {
-            let mut dev_h = device;
-            if let Err(st) = self
-                .server
-                .import_resource(&caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
-            {
-                return st;
-            }
+        let st = self.ensure_server_device(&caller, client, device);
+        if st != status::OK {
+            return st;
         }
         let mut h = handle;
         if let Err(st) = self.server.import_resource(
@@ -3518,23 +3525,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: u32::MAX,
             pinned: false,
         };
-        // On a live GSP-RM `gsp_bringup` session, a forwarded `NV_KMS_H_DEVICE`
-        // (`0x0080`) alloc is tracked in `self.classes` by `on_gsp_legacy_object_alloc`
-        // without creating a `Server` resource entry. Mirror it into `self.server`
-        // so `import_resource` and `RM_FREE` recognize `device` as a valid parent.
-        if self.server.resource_meta(client, device).is_none()
-            && self
-                .classes
-                .find(client, device)
-                .is_some_and(|e| e.kind == Kind::Device)
-        {
-            let mut dev_h = device;
-            if let Err(st) = self
-                .server
-                .import_resource(&caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
-            {
-                return st;
-            }
+        let st = self.ensure_server_device(&caller, client, device);
+        if st != status::OK {
+            return st;
         }
         let mut h = handle;
         if let Err(st) = self.server.import_resource(
@@ -3704,6 +3697,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(exp) = self.exports.slots[slot_idx] else {
             return Err(status::INVALID_PARAMETER);
         };
+        let st = self.ensure_server_device(caller, dst_client, dst_parent);
+        if st != status::OK {
+            return Err(st);
+        }
         let obj = self.server.import_resource(
             caller,
             dst_client,
@@ -3724,6 +3721,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             mem.handle = obj.handle;
             mem.duped = true;
             if self.classes.memory.insert(mem).is_err() {
+                self.server.remove_resource(obj.client, obj.handle);
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
@@ -3732,6 +3730,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
         if self.classes.insert_entry(dup_entry).is_err() {
+            if exp.mem.is_some() {
+                let _ = self.classes.memory.remove(obj.client, obj.handle);
+            }
+            self.server.remove_resource(obj.client, obj.handle);
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {

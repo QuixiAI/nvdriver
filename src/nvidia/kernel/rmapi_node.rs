@@ -1277,6 +1277,8 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_object(client, object);
             let _ = (&mut *ptr).classes.remove_entry(client, object);
+            let _ = (&mut *ptr).classes.memory.remove(client, object);
+            (&mut *ptr).server.remove_resource(client, object);
         }
     }
 }
