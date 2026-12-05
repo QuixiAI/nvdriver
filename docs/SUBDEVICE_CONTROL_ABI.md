@@ -5,7 +5,7 @@ wants the card's name strings and engine list back. It records where three commo
 commands live in this driver's dispatch tables, what their reply buffers look like, and two
 shapes of mistake that are easy to make and silent when they happen.
 
-Everything in [Facts](#facts) is read from this repository at base `d3c2897b6d0a5f367123043dda5603a73f926018`
+Everything in [Facts](#facts) is read from this repository at base `45104b98`
 (file:line citations inline). Everything in [Worked example](#worked-example-tu104) is output from our own
 client on a TU104 and is illustrative only — it is not part of the ABI contract and not blob content.
 
@@ -19,9 +19,9 @@ The dispatch tables register all three under NVOC class **`0x4b01b3`** — the i
 
 | Command | Registered row | Handler |
 |---|---|---|
-| `0x20800110` `GPU_GET_NAME_STRING` | `src/nvidia/src/rmapi/control_table.rs:565` | `src/nvidia/src/rmapi/gpu.rs:3008` (`gpu_name_string`) |
-| `0x20800111` `GPU_GET_SHORT_NAME_STRING` | `src/nvidia/src/rmapi/control_table.rs:566` | `src/nvidia/src/rmapi/gpu.rs:3064` (`gpu_short_name_string`) |
-| `0x20800170` `GPU_GET_ENGINES_V2` | `src/nvidia/src/rmapi/control_table.rs:623` | `src/nvidia/src/rmapi/providers/kernel_ce.rs:300` (`engines`) |
+| `0x20800110` `GPU_GET_NAME_STRING` | `src/nvidia/src/rmapi/control_table.rs:565` | `src/nvidia/src/rmapi/gpu.rs:3050` (`gpu_name_string`) |
+| `0x20800111` `GPU_GET_SHORT_NAME_STRING` | `src/nvidia/src/rmapi/control_table.rs:566` | `src/nvidia/src/rmapi/gpu.rs:3110` (`gpu_short_name_string`) |
+| `0x20800170` `GPU_GET_ENGINES_V2` | `src/nvidia/src/rmapi/control_table.rs:623` | `src/nvidia/src/rmapi/providers/kernel_ce.rs:313` (`engines`) |
 
 Dispatch resolves a command against the addressed object's class and then its ancestors
 (`src/nvidia/src/rmapi/server.rs:341-352`). If you send any of these three to the *device*
@@ -38,15 +38,16 @@ subdevice you already hold".
 
 ### 2. Reply buffers: two name commands, two different layouts
 
-`gpu_name_string` (handler cited above) writes a flags word first and the name starting at
-offset 4 of the parameter buffer:
+`gpu_name_string` (handler cited above) preserves the caller-supplied `u32` flags word at
+offset 0 and writes the name starting at offset 4 of the parameter buffer:
 
-- reads `u32` flags at offset 0 (`gpu.rs:3012`)
-- writes the string at offset 4 for flag 0 (narrow) and as UTF-16LE at offset 4 for flag 1
-  (`gpu.rs:3039-3058`; buffer length minus the leading word bounds the copy)
+- reads `u32` flags at offset 0 (`gpu.rs:3054`; leaves bytes `0..4` intact)
+- zeroes `params[4..]` and writes the string at offset 4 for flag 0 (narrow) or as UTF-16LE
+  at offset 4 for flag 1 (`gpu.rs:3085-3106`; buffer length minus the leading word bounds
+  the copy)
 
 `gpu_short_name_string` has no such preamble: the short name starts at offset **0**
-(`gpu.rs:3081-3085`; the whole buffer is cleared first).
+(`gpu.rs:3110-3136`; the whole buffer is cleared first).
 
 A single `strcpy`-shaped routine pointed at offset 4 serves `0x110` but breaks `0x111`: its
 first four bytes are left as the zeroes `clear` wrote, with the short name stranded at offset 4 —
@@ -61,9 +62,13 @@ table is exhausted or the buffer runs out, then writes the final count into the 
 
 - word 0: number of engine words that follow (`count`)
 - words 1..=count: engine type values, in table order
-- everything after word `count` is left untouched — pre-filling the buffer with a sentinel is
-  safe and is how the handler's own offline test proves the boundary (`kernel_ce.rs:331-340`;
-  sentinel bytes remain beyond the written range)
+- on the pre-GSP `engines()` path, everything after word `count` is left untouched — pre-filling
+  the buffer with a sentinel is safe and is how the handler's own offline test proves the boundary
+  (`kernel_ce.rs`; sentinel bytes remain beyond the written range)
+- on GSP-RM parts, `ga10x_objects::kernel_view()` (`src/nvidia/kernel/ga10x_objects.rs:2095-2112`)
+  post-filters GSP-RM's `n`-entry reply down to the `k` exposed engines, zeroes the `n - k`
+  vacated slots `k..n`, and overwrites word 0 with `k`; any trailing zero words seen after word
+  `k` on a GSP-RM reply are compacted/filtered slots rather than a guaranteed sentinel terminator
 
 Reading past word `1 + count` yields whatever the client put there, not information about the
 GPU. Size the buffer from the table bound (`param_size` 340 B per the registered row), not
