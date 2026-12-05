@@ -175,6 +175,42 @@ pub enum Protection {
     ReadWriteAtomic,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExternalHostMapFailure {
+    pub status: NvStatus,
+    pub stage: &'static core::ffi::CStr,
+    pub mapped_bytes: u64,
+}
+
+/// Map an aligned external host allocation one 4 KiB page at a time. Keep the
+/// original RM status and count only successful PTE writes on this GPU.
+#[inline]
+pub fn map_external_host_pages(
+    length: u64,
+    mut page_dma: impl FnMut(u64) -> Option<u64>,
+    mut write_pte: impl FnMut(u64, u64) -> bool,
+) -> Result<(), ExternalHostMapFailure> {
+    let mut done = 0;
+    while done < length {
+        let Some(dma) = page_dma(done / PAGE_SIZE_4K) else {
+            return Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: done,
+            });
+        };
+        if !write_pte(done, dma) {
+            return Err(ExternalHostMapFailure {
+                status: status::NO_MEMORY,
+                stage: c"host-pte",
+                mapped_bytes: done,
+            });
+        }
+        done += PAGE_SIZE_4K;
+    }
+    Ok(())
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -210,6 +246,8 @@ pub trait Backend {
     /// memory a mapping in it reaches is not freed while the mapping is there. Not in stock
     /// (see `channel_stop`).
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// The external map request needs a free bookkeeping slot on this GPU.
+    fn external_map_table_full(&mut self, _gpu: u8) {}
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
     /// of overlapping mappings: `DupMemory`, placement and size checks,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
@@ -1217,10 +1255,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
             let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
             if split_status != status::OK {
+                if split_status == status::NO_MEMORY {
+                    backend.external_map_table_full(gpu.id);
+                }
                 result = split_status;
                 break;
             }
             let Some(slot) = self.maps.iter().position(Option::is_none) else {
+                backend.external_map_table_full(gpu.id);
                 result = status::NO_MEMORY;
                 break;
             };

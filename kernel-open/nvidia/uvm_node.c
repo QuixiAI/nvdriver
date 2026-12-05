@@ -21,6 +21,13 @@
 #include "rmapi_node.h"
 #include "uvm_node.h"
 
+#define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
+struct nv_rs_external_map_diagnostic {
+    const char *stage;
+    s32 gpu_minor;
+    u64 mapped_bytes;
+};
+
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 
 extern size_t nv_rs_uvm_file_size(void);
@@ -29,7 +36,7 @@ extern int nv_rs_uvm_file_init(void *file);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
-                                bool mm_same, void *mm_other);
+                                bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
@@ -475,6 +482,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     size_t size = 0;
     u8 *buf = NULL;
     int route, rc;
+    struct nv_rs_external_map_diagnostic diagnostic = { 0 };
 
     if (!handle)
         return -EBADFD;
@@ -510,7 +518,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         kvfree(buf);
         return -ERESTARTSYS;
     }
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other);
+    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, &diagnostic);
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
@@ -522,7 +530,16 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 memcpy(&a0, buf, sizeof(a0));
             if (size >= 16)
                 memcpy(&a1, buf + 8, sizeof(a1));
-            pr_info("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
+            if (cmd == NV_RS_UVM_MAP_EXTERNAL_ALLOCATION) {
+                if (diagnostic.stage)
+                    pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x stage=%s gpu_minor=%d mapped_bytes=%llu requested_bytes=%llu\n",
+                                        cmd, rc, rm_st, diagnostic.stage, diagnostic.gpu_minor,
+                                        diagnostic.mapped_bytes, a1);
+                else
+                    pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x requested_bytes=%llu\n",
+                                        cmd, rc, rm_st, a1);
+            } else
+                pr_info("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
