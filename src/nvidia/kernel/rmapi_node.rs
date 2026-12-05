@@ -3568,7 +3568,9 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                         u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
-                    .is_some();
+                    .is_some_and(|m| {
+                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    });
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
@@ -3755,7 +3757,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
-                    .is_some();
+                    .is_some_and(|m| {
+                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    });
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
