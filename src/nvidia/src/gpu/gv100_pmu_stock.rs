@@ -486,7 +486,10 @@ pub struct Settle {
 
 impl Settle {
     pub const fn new() -> Self {
-        Self { pending: None, seen: 0 }
+        Self {
+            pending: None,
+            seen: 0,
+        }
     }
 
     /// `true` when `planned` is to be applied now.
