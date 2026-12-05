@@ -1797,8 +1797,15 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
          * but exclude this owner from the queue used for recoverable work. */
         owner->reboot_retained = true;
         owner_cleanup_finished();
-        dev_err(nv_rs_pci_device(owner->pci),
-                "nvidia_rs: GP107 retirement failed, reboot required before reuse or unload\n");
+        if (module_is_live(THIS_MODULE))
+            dev_err(nv_rs_pci_device(owner->pci),
+                    "nvidia_rs: GP107 retirement failed, reboot required before reuse or unload\n");
+        else
+            /* Module exit: the reference the quarantine takes
+             * (FirmwareReservation::retain) failed, so the unload goes on
+             * and the quarantine dies with the module. */
+            dev_err(nv_rs_pci_device(owner->pci),
+                    "nvidia_rs: GP107 retirement failed during module unload; the quarantine does not survive it: reboot before loading nvidia_rs again\n");
     }
     nv_rs_gpu_release_driver(owner->gpu);
 }
