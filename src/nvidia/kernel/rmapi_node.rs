@@ -1952,6 +1952,51 @@ pub(crate) unsafe fn activate_runtime(
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+/// hwmon only: reads the thermal sensor (`0x20400`, as [`update_live_telemetry`] does) and
+/// publishes the temperature without touching the node's facts, so the runtime park loop
+/// can call it on a tick where an ioctl holds the node mutex. An out-of-range or unreadable
+/// sensor publishes nothing, and hwmon then ages the last value out.
+pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+        }
+        #[cfg(not(test))]
+        unsafe extern "C" {
+            fn nv_rs_hwmon_update_sample(
+                gpu_id: u32,
+                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+            );
+        }
+        if pci.is_null() {
+            return;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return;
+        }
+        // A failed read leaves 0, which is not a temperature.
+        let mut raw = 0u32;
+        let _ = nv_rs_pci_read32(pci, 0x2_0400, &mut raw);
+        let Some(temp_c) = nv_rs_core::gpu::hwmon_telemetry::sensor_celsius(raw) else {
+            return;
+        };
+        let sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
+            Some(temp_c),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        if sample.valid_mask != 0 {
+            #[cfg(not(test))]
+            nv_rs_hwmon_update_sample(gpu_id, &sample);
+        }
+    }
+}
+
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,

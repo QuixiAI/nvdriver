@@ -2293,6 +2293,12 @@ fn park_legacy_runtime(
                     if nv_rs_rmapi_node_trylock() != 0 {
                         crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
                         nv_rs_rmapi_node_unlock();
+                    } else {
+                        // An ioctl holds the node mutex (a CUDA program start holds it for
+                        // seconds). The facts wait for the next tick, but hwmon serves a
+                        // temperature for 2 s only: publish the sensor alone, which needs
+                        // neither the facts nor the PRAMIN window.
+                        crate::rmapi_node::publish_temperature_only(pci);
                     }
                 }
                 3 => nv_rs_runtime_hshub_complete(pci, -95),
