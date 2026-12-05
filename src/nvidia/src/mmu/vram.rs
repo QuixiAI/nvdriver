@@ -332,6 +332,49 @@ fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
     }
 }
 
+/// Select the raw framebuffer size published to the RM node and UVM.
+///
+/// GP100 sizes arrive already admitted and clamped by the caller and are
+/// passed through unchanged - the synthetic 16 GiB fallback must never
+/// re-promote them. Every other legacy chip keeps the historical fallback
+/// for sizes below 256 MiB.
+pub fn legacy_raw_vram(chip: crate::gpu::legacy_hal::chip::ChipId, bytes: u64) -> u64 {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    if chip == ChipId::Gp100 || bytes >= 256 << 20 {
+        bytes
+    } else {
+        16 << 30
+    }
+}
+
+/// Legacy USERD-BAR1 initialization eligibility (base semantics).
+///
+/// The Pascal USERD array is placed in BAR1 only when the size was
+/// physically probed and the clamped size is at least 256 MiB. GP100
+/// capacity admission is a separate gate (see legacy_runtime_capacity);
+/// this predicate is unchanged from the base driver for every legacy chip.
+pub const fn legacy_userd_eligible(probed: bool, clamped_bytes: u64) -> bool {
+    probed && clamped_bytes >= 256 << 20
+}
+
+#[test]
+fn legacy_raw_vram_never_re_promotes_an_admitted_gp100_size() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    assert_eq!(legacy_raw_vram(Gp100, 128 << 20), 128 << 20);
+    assert_eq!(legacy_raw_vram(Gp100, 16 << 30), 16 << 30);
+    assert_eq!(legacy_raw_vram(Gp104, 128 << 20), 16 << 30);
+    assert_eq!(legacy_raw_vram(Gp104, 8 << 30), 8 << 30);
+    assert_eq!(legacy_raw_vram(Gm200, 0), 16 << 30);
+}
+
+#[test]
+fn legacy_userd_eligibility_keeps_base_semantics() {
+    assert!(legacy_userd_eligible(true, 16 << 30));
+    assert!(!legacy_userd_eligible(true, 128 << 20));
+    assert!(!legacy_userd_eligible(false, 16 << 30));
+    assert!(!legacy_userd_eligible(false, 0));
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,

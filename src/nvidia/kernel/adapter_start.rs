@@ -2307,8 +2307,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
     });
     // Capacity admission precedes every dependent hardware setup (PCIe and HBM
-    // restore/tune below): a cold GP100 with no physical probe must fail here,
-    // before any obligation is created. The configured vram_limit_mb clamp is
+    // restore/tune below): a cold GP100 with no physical probe fails here with
+    // -5 before any NEW obligation is created. Pre-existing retained state is
+    // not orphaned: a pending HBM/GDDR5X baseline stays owned by the lease and
+    // is retried on the next open, and the wrapper-owned flush page is retired
+    // or retained by its own path - this early return does not claim complete
+    // initial hardware quiescence. The configured vram_limit_mb clamp is
     // applied after admission, so a probed board with a small administrative
     // limit stays admitted and is clamped, never rejected.
     let probed = probed_vram_bytes.is_some();
@@ -2321,6 +2325,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Some(bytes) => bytes,
         None => return Err(-5),
     };
+    // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
+    // (physically probed and clamped to at least 256 MiB); it is deliberately
+    // independent of the GP100 admission gate above.
+    let userd_eligible =
+        nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), vram_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -2492,7 +2501,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                probed,
+                userd_eligible,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
