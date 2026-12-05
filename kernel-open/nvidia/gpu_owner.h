@@ -49,6 +49,7 @@ u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_v100_vf_ndiv(void);
+bool nv_rs_v100_vfe_invalidate(void);
 u32 nv_rs_v100_p0_volt_uv(void);
 bool nv_rs_v100_volt_test_vector(void);
 bool nv_rs_v100_volt_live_vector(void);

@@ -189,6 +189,7 @@ unsafe extern "C" {
     fn nv_rs_v100_pmu_vfe_enable() -> bool;
     fn nv_rs_v100_p0_gpc_max_ndiv() -> u32;
     fn nv_rs_v100_vf_ndiv() -> u32;
+    fn nv_rs_v100_vfe_invalidate() -> bool;
     fn nv_rs_v100_vf_period() -> u32;
     fn nv_rs_v100_vf_settle() -> u32;
     fn nv_rs_v100_p0_rail_extra_uv() -> u32;
@@ -5629,7 +5630,21 @@ fn stock_vf_runtime_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     // twice, then PERF 2 and PERF 0x0d (GPU0 oracle, 2026-12-05, t=0.96-1.01 s;
     // every status 0). The subset left the PMU without that client state, and
     // PERF 2 answered 0x56.
+    //
+    // GV100 VFE init also posts PERF 0x0b (VFE_INVALIDATE) before the VFE
+    // enable: nvgpu's gv100_perf_pmu_vfe_load uses
+    // NV_PMU_RPC_ID_PERF_VFE_INVALIDATE (0x0b), and the OEM builder
+    // _nv015015rm posts a 0x10-byte request with unit 0x13, function 0x0b and
+    // a zero payload. Without it the VFE engine has no invalidated/rebuilt
+    // equation state and PERF 2 returns 0x56.
+    let invalidate = unsafe { nv_rs_v100_vfe_invalidate() };
     for (index, &step) in stock::START.iter().enumerate().take(stock::START.len() - 2) {
+        if invalidate && matches!(step, stock::Step::Function(stock::UNIT_PERF, 0x02, ..)) {
+            let step = stock::Step::Function(stock::UNIT_PERF, 0x0b, 0x10, &[]);
+            let len = stock::step_request(step, field!(io, power_req_buf))
+                .ok_or(NvStatus::INVALID_ARGUMENT)?;
+            stock_vf_command(io, len, 0x3f0)?;
+        }
         let len = stock::step_request(step, field!(io, power_req_buf))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         stock_vf_command(io, len, 0x300 + index as u32)?;

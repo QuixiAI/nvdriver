@@ -356,6 +356,10 @@ static bool v100_pmu_vfe_enable = true;
 module_param(v100_pmu_vfe_enable, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_vfe_enable, "Send the Perf function-2 VFE enable in the stock PMU start sequence (default: 1). The PCIe VBIOS's PMU rejects it at the INIT point and the transport marks the sequence failed, so set 0 to omit it there and let the runtime re-init enable it");
 bool nv_rs_v100_pmu_vfe_enable(void) { return v100_pmu_vfe_enable; }
+static bool v100_vfe_invalidate = false;
+module_param(v100_vfe_invalidate, bool, 0644);
+MODULE_PARM_DESC(v100_vfe_invalidate, "Post PERF function 0x0b (VFE_INVALIDATE) before the runtime VFE enable (default: 0). The OEM builder _nv015015rm posts a 0x10-byte unit-0x13/function-0x0b request; nvgpu's GV100 VFE load uses NV_PMU_RPC_ID_PERF_VFE_INVALIDATE (0x0b)");
+bool nv_rs_v100_vfe_invalidate(void) { return v100_vfe_invalidate; }
 static unsigned int v100_p0_gpc_max_ndiv = 204;
 module_param(v100_p0_gpc_max_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_max_ndiv, "Upper bound for v100_p0_gpc_ndiv on cards with a PMU seed (7.5 MHz per step; 204=1530 MHz, the original's P0; up to 233=1747.5 MHz, the top of the PMU's own V/F curve). The rail follows the curve and never exceeds the PMU's reliability ceiling; power and temperature are the operator's to watch");
