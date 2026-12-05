@@ -5468,13 +5468,21 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
 }
 
 #[test]
-fn pascal_gr_tpc_mask_only_returns_zero_for_inactive_gp104_gpcs() {
+fn pascal_gr_tpc_mask_answers_zero_only_for_the_chips_that_walk_their_gpc_slots() {
     // Physical GPCs 1 and 3 survive. Logical GPCs 0 and 1 address their
-    // packed TPC masks, while logical index 3 is out of range.
+    // packed TPC masks, while logical index 3 is out of range. Both selectors that ask this
+    // question -- CMD_GR_TPC_MASK (0x2080122b) and the forwarding CMD_GPU_GET_FERMI_TPC_INFO
+    // (0x20800138) -- must answer alike.
     let fs = GrFloorsweeping::from_registers(&[4, 5, 0b0101, 0, 0b10, 0, 0b1000, 0, 0]);
     assert_eq!(fs.gpc_mask, 0b1010);
+    // (boot0, PCI device id, topology, status of a selector past the active topology). The zero
+    // mask with NV_OK is the stock selector 0x1f's answer on GP104 (0x130:4, verified); the Pascal
+    // runtime needs it on GP100 (0x130:0) too, because CUDA walks the chip's six GPC slots and
+    // fails device discovery on INVALID_ARGUMENT past the active count; #545's generalization
+    // brings GP102 (0x130:2) and GP106 (0x130:6) into the same signed runtime. GP107 (0x130:7) is
+    // outside the rule and keeps INVALID_ARGUMENT.
     for (boot0, pci_id, topology, inactive_status) in [
-        (0x1340_00a1, 0x1b87, Some(fs), status::OK),
+        (0x1340_00a1, 0x1b87, Some(fs), status::OK), // GP104
         (
             0x1340_00a1,
             0x1b87,
@@ -5482,9 +5490,10 @@ fn pascal_gr_tpc_mask_only_returns_zero_for_inactive_gp104_gpcs() {
             status::OK,
         ),
         (0x1340_00a1, 0x1b87, None, status::NOT_SUPPORTED),
-        (0x1300_00a1, 0x15f8, Some(fs), status::INVALID_ARGUMENT),
-        (0x1370_00a1, 0x1cba, Some(fs), status::INVALID_ARGUMENT),
-        (0x1360_00a1, 0x1c07, Some(fs), status::INVALID_ARGUMENT),
+        (0x1300_00a1, 0x15f8, Some(fs), status::OK), // GP100
+        (0x1320_00a1, 0x1b06, Some(fs), status::OK), // GP102
+        (0x1360_00a1, 0x1c07, Some(fs), status::OK), // GP106
+        (0x1370_00a1, 0x1cba, Some(fs), status::INVALID_ARGUMENT), // GP107
     ] {
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
@@ -5512,22 +5521,35 @@ fn pascal_gr_tpc_mask_only_returns_zero_for_inactive_gp104_gpcs() {
             escape: escape::RM_CONTROL,
             control_node: true,
         };
+        // The forwarding selector takes gpcId at +0x0 and writes tpcMask at +0x4.
+        let mut forwarded_req = req;
+        forwarded_req[8..12].copy_from_slice(&CMD_GPU_GET_FERMI_TPC_INFO.to_le_bytes());
+        forwarded_req[24..28].copy_from_slice(&8u32.to_le_bytes());
         let sentinel = 0xdead_beefu32;
         for gpc_id in [0u32, 1, 2, 3, u32::MAX] {
-            let mut params = std::vec![0u8; 24];
-            params[0x10..0x14].copy_from_slice(&gpc_id.to_le_bytes());
-            params[0x14..0x18].copy_from_slice(&sentinel.to_le_bytes());
-            let (rc, reply) = escape_call(&mut node, &call, &req, &mut params);
             let (expected_status, expected_mask) = match (topology, gpc_id) {
                 (Some(fs), 0) if fs.gpc_mask != 0 => (status::OK, 0x1d),
                 (Some(fs), 1) if fs.gpc_mask != 0 => (status::OK, 0x17),
                 _ if inactive_status == status::OK => (status::OK, 0),
                 _ => (inactive_status, sentinel),
             };
+            let mut params = std::vec![0u8; 24];
+            params[0x10..0x14].copy_from_slice(&gpc_id.to_le_bytes());
+            params[0x14..0x18].copy_from_slice(&sentinel.to_le_bytes());
+            let (rc, reply) = escape_call(&mut node, &call, &req, &mut params);
             assert_eq!(
                 (rc, word(&reply, 28), word(&params, 0x14)),
                 (0, expected_status.0, expected_mask),
-                "PCI device {pci_id:#x}, GPC {gpc_id:#x}",
+                "0x2080122b, PCI device {pci_id:#x}, GPC {gpc_id:#x}",
+            );
+            let mut forwarded = std::vec![0u8; 8];
+            forwarded[0..4].copy_from_slice(&gpc_id.to_le_bytes());
+            forwarded[4..8].copy_from_slice(&sentinel.to_le_bytes());
+            let (rc, reply) = escape_call(&mut node, &call, &forwarded_req, &mut forwarded);
+            assert_eq!(
+                (rc, word(&reply, 28), word(&forwarded, 4)),
+                (0, expected_status.0, expected_mask),
+                "0x20800138, PCI device {pci_id:#x}, GPC {gpc_id:#x}",
             );
         }
     }

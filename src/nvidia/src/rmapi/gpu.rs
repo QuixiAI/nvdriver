@@ -3214,13 +3214,18 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 /// architecture.
 ///
 /// `CMD_GPU_GET_FERMI_TPC_INFO` (0x20800138) forwards to `CMD_GR_TPC_MASK` (0x2080122b), so both
-/// ask this one question. A valid selector returns its mask. A selector past the active topology
-/// answers zero on GP104 (`0x130:4`), as stock selector 0x1f does, and is refused elsewhere.
+/// ask this one question and both are answered here. A valid selector returns its mask. A selector
+/// past the active topology answers zero on the chips whose libcuda discovery walks every GPC slot
+/// of the chip and treats INVALID_ARGUMENT past the active count as a failed device discovery:
+/// GP104 (`0x130:4`), whose zero is the stock selector 0x1f's and is verified; GP100 (`0x130:0`),
+/// the Pascal runtime's own branch; and GP102/GP106 (`0x130:2`/`0x130:6`), which #545's
+/// generalization brings into the same signed runtime (stock parity is verified on GP104 only).
+/// Every other architecture keeps INVALID_ARGUMENT, GP107 (`0x130:7`) included.
 pub fn tpc_mask_for(facts: &GpuFacts, fs: &GrFloorsweeping, gpc_id: u32) -> Option<u32> {
     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
         return Some(fs.tpc_masks[gpc_id as usize]);
     }
-    if facts.arch()[..2] == [0x130, 4] {
+    if facts.arch()[0] == 0x130 && matches!(facts.arch()[1], 0 | 2 | 4 | 6) {
         return Some(0);
     }
     None
@@ -8605,24 +8610,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x2080014c `_nv057905rm` [A]: marks FB+0x422 if params[0] != 0, returns NV_OK.
             CMD_GPU_SET_FB_422 => status::OK,
             // 0x2080122b `_nv058182rm` [D]: per-GPC TPC mask at +0x14 for gpcId at +0x10.
+            // The rule, the selector past the active topology included, lives in `tpc_mask_for`,
+            // which the forwarding 0x20800138 uses too, so both selectors answer alike.
             CMD_GR_TPC_MASK => match &gpu.gr_fs {
-                Some(fs) => {
-                    let gpc_id = get(params, 0x10);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+                Some(fs) => match tpc_mask_for(&gpu, fs, get(params, 0x10)) {
+                    Some(mask) => {
+                        put(params, 0x14, mask);
                         status::OK
-                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 0 | 2 | 4 | 6) {
-                        // GP100, GP102, GP104 and GP106 answer a zero TPC mask with NV_OK, as
-                        // the stock selector 0x1f does: CUDA walks every GPC slot of the
-                        // chip and treats INVALID_ARGUMENT past the active count as a
-                        // failed device discovery. (A GTX 1070 discovery queries inactive
-                        // GPCs; original-handler parity there is unverified.)
-                        put(params, 0x14, 0);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
                     }
-                }
+                    None => status::INVALID_ARGUMENT,
+                },
                 None => status::NOT_SUPPORTED,
             },
             CMD_GRMGR_FS_INFO => match &gpu.gr_fs {
