@@ -664,7 +664,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_GR_INFO && params.len() == 32 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x3a && list_ptr != 0).then(|| Nested {
+            // 580 max is 0x3a (58); R620 620.73.04 raised NV0080_CTRL_GR_INFO_MAX_SIZE to 0x3f (63).
+            return (count != 0 && count <= 0x3f && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -3243,6 +3244,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_fn,
                     callback_arg,
                     os_record,
+                    order: 0,
                 };
                 if !self.classes.add_semsurf_waiter(waiter) {
                     return status::NO_MEMORY;
