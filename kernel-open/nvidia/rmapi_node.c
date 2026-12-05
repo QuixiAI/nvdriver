@@ -727,6 +727,7 @@ struct nv_rs_rmapi_alloc {
      * (nv_rs_rmapi_pin_scan). */
     struct nv_rs_rmapi_alloc **sources;
     u64 source_count;
+    u32 external_gpu_id;
     u64 *external_dma_addrs;
     struct nv_rs_ext_release_work *external_rel_work;
     void *kernel;
@@ -2443,6 +2444,7 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     alloc->user_pinned = true;
     alloc->writable = true;
     alloc->external_dma = true;
+    alloc->external_gpu_id = gpu_id;
     alloc->external_dma_addrs = dma_addrs;
     alloc->external_rel_work = rel_work;
 
@@ -2767,6 +2769,12 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     if (alloc->external_dma) {
+        if (gpu_id != alloc->external_gpu_id) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (dev)
+                put_device(dev);
+            return NV_RS_STATUS_INVALID_ARGUMENT;
+        }
         *dma_out = alloc->external_dma_addrs[page_index];
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (dev)
@@ -2857,6 +2865,12 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     if (alloc->external_dma) {
+        if (gpu_id != alloc->external_gpu_id) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (dev)
+                put_device(dev);
+            return NV_RS_STATUS_INVALID_ARGUMENT;
+        }
         for (i = 0; i < count; i++)
             dmas_out[i] = alloc->external_dma_addrs[start_page + i];
         mutex_unlock(&nv_rs_rmapi_alloc_lock);

@@ -3410,6 +3410,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: u32::MAX,
             pinned: false,
         };
+        // On a live GSP-RM `gsp_bringup` session, a forwarded `NV_KMS_H_DEVICE`
+        // (`0x0080`) alloc is tracked in `self.classes` by `on_gsp_legacy_object_alloc`
+        // without creating a `Server` resource entry. Mirror it into `self.server`
+        // so `import_resource` and `RM_FREE` recognize `device` as a valid parent.
+        if self.server.resource_meta(client, device).is_none()
+            && self
+                .classes
+                .find(client, device)
+                .is_some_and(|e| e.kind == Kind::Device)
+        {
+            let mut dev_h = device;
+            if let Err(st) = self
+                .server
+                .import_resource(&caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
+            {
+                return st;
+            }
+        }
         let mut h = handle;
         if let Err(st) = self.server.import_resource(
             &caller,
@@ -3500,6 +3518,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: u32::MAX,
             pinned: false,
         };
+        // On a live GSP-RM `gsp_bringup` session, a forwarded `NV_KMS_H_DEVICE`
+        // (`0x0080`) alloc is tracked in `self.classes` by `on_gsp_legacy_object_alloc`
+        // without creating a `Server` resource entry. Mirror it into `self.server`
+        // so `import_resource` and `RM_FREE` recognize `device` as a valid parent.
+        if self.server.resource_meta(client, device).is_none()
+            && self
+                .classes
+                .find(client, device)
+                .is_some_and(|e| e.kind == Kind::Device)
+        {
+            let mut dev_h = device;
+            if let Err(st) = self
+                .server
+                .import_resource(&caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
+            {
+                return st;
+            }
+        }
         let mut h = handle;
         if let Err(st) = self.server.import_resource(
             &caller,
@@ -5318,5 +5354,36 @@ mod version_negotiation_tests {
         );
         assert_eq!(word(&free_imp, 12), status::OK.0);
         assert_eq!(&os.unlocked[..os.unlocked_len], &[0xCAFE]);
+
+        // Forwarded GSP-RM device (recorded only in `classes` via
+        // `on_gsp_legacy_object_alloc`, absent from `server`) must also be accepted
+        // as a valid parent when registering external DMA-BUF user pages.
+        let gsp_owner = 0x3003;
+        let gsp_client = 0xc1d0_0003u32;
+        let gsp_dev = 0x0080_0099u32;
+        let gsp_tmp = 0x1000_0099u32;
+        alloc_root(&mut node, gsp_owner, gsp_client);
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client: gsp_client,
+                handle: gsp_dev,
+                parent: gsp_client,
+                kind: Kind::Device,
+                gpu_id: 0,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                va_mode: 0,
+                va_plain: false,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        assert_eq!(
+            node.register_external_user_pages(gsp_client, gsp_dev, gsp_tmp, 0, 0xBEEF, 0x1000),
+            status::OK
+        );
     }
 }
