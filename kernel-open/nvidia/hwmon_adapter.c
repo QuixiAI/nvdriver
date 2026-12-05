@@ -29,23 +29,16 @@
 #include "hwmon_adapter.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
-/* Maximum accepted active poll interval. It is chosen so that the
- * active served-age bound below can never expire a healthy provider's
- * reading between two polls: 2 * NV_RS_HWMON_POLL_MAX_MS + 1000 ms is
- * the uncapped active age formula, and the 2000 ms cap dominates only
- * for intervals above this maximum. Larger configured intervals are
- * clamped here (not refused), so operators keep functioning polling
- * and never see artificial no-data gaps from their own interval. */
-#define NV_RS_HWMON_POLL_MAX_MS 500u
+#define NV_RS_HWMON_POLL_MAX_MS 60000u
 /* Served-age bounds. Both are below the 2.5 s acquisition window the
  * owner's thermal controller accepts (its stale threshold), so a
  * successful hwmon read can satisfy the controller's freshness
- * contract. */
+ * contract. The bounds are never extended to bridge a long polling
+ * interval: a configured hwmon_poll_ms above the active bound
+ * legitimately returns -ENODATA between eligible acquisitions rather
+ * than serving stale data. */
 #define NV_RS_HWMON_MIRROR_MAX_AGE_MS 2000u
 #define NV_RS_HWMON_ACTIVE_MAX_AGE_MS 2000u
-static_assert(NV_RS_HWMON_ACTIVE_MAX_AGE_MS >=
-                      2u * NV_RS_HWMON_POLL_MAX_MS + 1000u,
-              "accepted poll intervals must stay fresh under the served-age bound");
 #define NV_RS_HWMON_LIVE_MASK                                             \
     (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER |                   \
      NV_RS_HWMON_VALID_VOLT | NV_RS_HWMON_VALID_GPC_CLK |                 \
@@ -86,7 +79,7 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
 MODULE_PARM_DESC(hwmon_poll_ms,
-                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; values above 500 ms are clamped so the 2 s served-age bound never expires a healthy provider's reading between polls)");
+                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap)");
 
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);

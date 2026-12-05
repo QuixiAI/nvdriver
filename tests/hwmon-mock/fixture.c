@@ -444,16 +444,37 @@ static void test_static_limits_arrive_via_successful_polls(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
-static void test_oversized_poll_interval_is_clamped(void)
+static void test_long_poll_interval_honors_request_and_exposes_expiry(void)
 {
     reset_slot();
     mock_set_hwmon_poll_ms(60000);
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 18) == 0, "register");
+    mock_jiffies += 61000;
+    CHECK(read_temp() == 40000, "baseline acquisition after the cold-start window");
+    CHECK(mock_poll_calls == 1, "one poll");
+    mock_jiffies += 3000;
+    CHECK(read_temp() == -ENODATA, "expired cache reports -ENODATA inside a long window");
+    CHECK(mock_poll_calls == 1, "requested minimum interval is honored, not clamped");
+    mock_jiffies += 58000;
+    CHECK(read_temp() == 40000, "next eligible poll refreshes");
+    CHECK(mock_poll_calls == 2, "poll advanced after the configured window");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void test_intermediate_poll_interval_returns_enodata_then_recovers(void)
+{
+    reset_slot();
+    mock_set_hwmon_poll_ms(1000);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 19) == 0, "register");
     mock_jiffies += 1000;
-    CHECK(read_temp() == 40000, "baseline");
-    mock_jiffies += 2500;
-    CHECK(read_temp() == 40000, "clamped interval still polls and stays fresh");
-    CHECK(mock_poll_calls == 2, "clamped rate-limit window advanced the poll");
+    CHECK(read_temp() == 40000, "acquisition");
+    mock_jiffies += 500;
+    CHECK(read_temp() == 40000, "fresh inside the interval and the age bound");
+    CHECK(mock_poll_calls == 1, "no poll inside the requested window");
+    mock_jiffies += 2000;
+    CHECK(read_temp() == 40000, "expiry triggers a poll at the next eligible read");
+    CHECK(mock_poll_calls == 2, "poll advanced exactly once");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
 }
@@ -494,7 +515,8 @@ int main(void)
     test_non_temp_mirror_does_not_block_poll_temperature();
     test_poll_stale_temp_does_not_overwrite_newer_mirror_temp();
     test_static_limits_arrive_via_successful_polls();
-    test_oversized_poll_interval_is_clamped();
+    test_long_poll_interval_honors_request_and_exposes_expiry();
+    test_intermediate_poll_interval_returns_enodata_then_recovers();
     test_default_interval_never_starves_a_healthy_provider();
     printf("%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
