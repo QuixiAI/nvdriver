@@ -8883,6 +8883,43 @@ fn gp100_name_and_part_number_from_pci_table_and_vbios_sku_gv100_unchanged() {
     assert_eq!(&params[4..8], b"896\0");
 }
 
+/// NVIDIA's 580.178.04 FB info on both Tesla P100 PCIe 16 GB cards (0x20801303, stage3h
+/// control log): L2 cache 4 MiB (index 0x1b) and 32 LTS (index 0x23); the neighbouring
+/// indices of the same requests (bus width, FBP count and mask, LTC count) are unchanged.
+#[test]
+fn gp100_fb_info_l2_size_and_lts_count_match_stock() {
+    use crate::rmapi::gpu::{fb_info_v2_with_usable, gp100_fb_info_overrides};
+
+    let bars = PciBars {
+        bar0: 0xa900_0000,
+        bar0_size: 0x100_0000,
+        bar1: 0x3800_0000_0000,
+        bar1_size: 0x4_0000_0000,
+        bar2: 0x3840_0000_0000,
+        bar2_size: 0x200_0000,
+    };
+    let request = |indexes: &[u32]| {
+        let mut params = std::vec![0u8; 1028];
+        params[0..4].copy_from_slice(&(indexes.len() as u32).to_le_bytes());
+        for (i, idx) in indexes.iter().enumerate() {
+            params[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+        }
+        params
+    };
+    let indexes = [0x0b, 0x19, 0x1b, 0x1a, 0x22, 0x23];
+    let mut gv100 = request(&indexes);
+    assert_eq!(fb_info_v2_with_usable(&bars, 16u64 << 30, 0, &mut gv100), status::OK);
+    let values = |p: &[u8]| [0, 1, 2, 3, 4, 5].map(|i| word(p, 8 + 8 * i));
+    assert_eq!(values(&gv100), [0x1000, 8, 0x60_0000, 0xff, 0x10, 0x40]);
+    let mut p100 = gv100.clone();
+    gp100_fb_info_overrides(&mut p100[4..], indexes.len());
+    assert_eq!(values(&p100), [0x1000, 8, 0x40_0000, 0xff, 0x10, 0x20]);
+    // A count past the end of the list stops at the list's end.
+    let mut short = request(&[0x1b]);
+    gp100_fb_info_overrides(&mut short[4..12], 5);
+    assert_eq!(word(&short, 8), 0x40_0000);
+}
+
 /// NVIDIA's 580.178.04 GR caps table on both Tesla P100s (0x20801227, stage3h control
 /// log); GV100 keeps its table.
 #[test]

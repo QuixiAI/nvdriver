@@ -3412,6 +3412,27 @@ fn fb_info_entry(
     Some(val)
 }
 
+/// GP100 values of two `NV2080_CTRL_FB_INFO` indices in a `{ index, data }` list of `count`
+/// entries (the list of 0x20801303 at +4, or the nested list of 0x20801301), as NVIDIA's
+/// 580.178.04 answers them on both Tesla P100 PCIe 16 GB cards (stage3h control log):
+/// `NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE` (0x1b) 4 MiB, not GV100's 6 MiB, and
+/// `NV2080_CTRL_FB_INFO_INDEX_LTS_COUNT` (0x23) 32 (16 LTCs, two slices each), not 64.
+/// Every other entry is left as `fb_info_entry` answered it.
+pub fn gp100_fb_info_overrides(list: &mut [u8], count: usize) {
+    for i in 0..count {
+        let base = 8 * i;
+        if base + 8 > list.len() {
+            break;
+        }
+        let value = match get(list, base) {
+            0x1b => 0x40_0000,
+            0x23 => 0x20,
+            _ => continue,
+        };
+        put(list, base + 4, value);
+    }
+}
+
 pub fn fb_info_v2_with_usable(
     bars: &PciBars,
     usable_vram_bytes: u64,
@@ -7862,7 +7883,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     match stats {
                         Ok((used, largest_free)) => {
                             if method.id == CMD_FB_INFO_V1 {
-                                fb_info_v1_with_stats(
+                                let st = fb_info_v1_with_stats(
                                     bars,
                                     usable_vram,
                                     explicit_heap,
@@ -7870,16 +7891,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     largest_free,
                                     params,
                                     self.nested,
-                                )
+                                );
+                                if st == status::OK && gpu.is_gp100() {
+                                    gp100_fb_info_overrides(self.nested, get(params, 0) as usize);
+                                }
+                                st
                             } else {
-                                fb_info_v2_with_stats(
+                                let st = fb_info_v2_with_stats(
                                     bars,
                                     usable_vram,
                                     explicit_heap,
                                     used,
                                     largest_free,
                                     params,
-                                )
+                                );
+                                if st == status::OK && gpu.is_gp100() {
+                                    let count = get(params, 0) as usize;
+                                    gp100_fb_info_overrides(&mut params[4..], count);
+                                }
+                                st
                             }
                         }
                         Err(st) => st,
