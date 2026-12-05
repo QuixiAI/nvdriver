@@ -444,6 +444,36 @@ static void test_static_limits_arrive_via_successful_polls(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_oversized_poll_interval_is_clamped(void)
+{
+    reset_slot();
+    mock_set_hwmon_poll_ms(60000);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 18) == 0, "register");
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 40000, "baseline");
+    mock_jiffies += 2500;
+    CHECK(read_temp() == 40000, "clamped interval still polls and stays fresh");
+    CHECK(mock_poll_calls == 2, "clamped rate-limit window advanced the poll");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void test_default_interval_never_starves_a_healthy_provider(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 19) == 0, "register");
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 40000, "first acquisition");
+    CHECK(mock_poll_calls == 1, "one poll so far");
+    mock_jiffies += 400;
+    CHECK(read_temp() == 40000, "reading inside the poll window stays valid");
+    CHECK(mock_poll_calls == 1, "no poll inside the rate-limit window");
+    mock_jiffies += 200;
+    CHECK(read_temp() == 40000, "next window re-polls and stays fresh");
+    CHECK(mock_poll_calls == 2, "poll advanced exactly once");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 int main(void)
 {
     failures = 0;
@@ -464,6 +494,8 @@ int main(void)
     test_non_temp_mirror_does_not_block_poll_temperature();
     test_poll_stale_temp_does_not_overwrite_newer_mirror_temp();
     test_static_limits_arrive_via_successful_polls();
+    test_oversized_poll_interval_is_clamped();
+    test_default_interval_never_starves_a_healthy_provider();
     printf("%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }
