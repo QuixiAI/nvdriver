@@ -1453,6 +1453,7 @@ pub(crate) fn pre(
             }
             let r = g.rm_control(client, object, 0x2080_0102, v2);
             if r == Ok(0) {
+                answer_dmabuf_capability(v2);
                 for i in 0..n {
                     wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
                 }
@@ -1701,6 +1702,9 @@ pub(crate) fn pre(
             let _ = (m.gpu, sample);
         }
     }
+    if copied_back && cmd == 0x2080_0102 {
+        answer_dmabuf_capability(params);
+    }
     wr(top, 28, 0);
     Some(0)
 }
@@ -1759,6 +1763,7 @@ fn forward_r620_resized_gsp(
             start = end;
         }
         r620::gpu_info_v2_fill_r620_only(&plan, params);
+        answer_dmabuf_capability(params);
         wr(top, 28, 0);
         return Some(0);
     }
@@ -6310,6 +6315,23 @@ fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
         Ok((0, false)) => Ok(ST_INVALID_STATE),
         Ok((st, _)) => Ok(st),
         Err(e) => Err(e),
+    }
+}
+
+/// NV2080_CTRL_CMD_GPU_GET_INFO_V2 reply (gpuInfoListSize@0, {index, data}[]@4):
+/// NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY (0x3d) is answered by NVIDIA's kernel-side RM, not
+/// by GSP-RM (subdevice_ctrl_gpu_kernel.c: YES when osDmabufIsSupported()); GSP-RM has no dma-buf
+/// and says NO. nvdriver exports dma-bufs itself (NV_ESC_EXPORT_TO_DMABUF_FD), so it answers as
+/// the kernel-side RM does. Applied to V1 queries too, which are translated to V2.
+fn answer_dmabuf_capability(v2: &mut [u8]) {
+    if v2.len() < 4 {
+        return;
+    }
+    let n = (rd(v2, 0) as usize).min((v2.len() - 4) / 8);
+    for i in 0..n {
+        if rd(v2, 4 + i * 8) == 0x3d {
+            wr(v2, 8 + i * 8, 1);
+        }
     }
 }
 
