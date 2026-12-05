@@ -169,13 +169,16 @@ static unsigned long nv_rs_hwmon_live_ttl_jiffies(unsigned int poll_ms)
 }
 
 /* A live reading is only served while the last publication that
- * carried its channel is younger than the bounded served-age window. */
+ * carried its channel is younger than the bounded served-age window.
+ * The unsigned jiffies difference is wrap-safe over the full counter
+ * width; on every supported target (x86_64, arm64) that is 64 bits
+ * of jiffies, so an ancient stamp can never compare young. */
 static bool nv_rs_hwmon_age_fresh(const struct nv_rs_hwmon_slot *slot,
                                   unsigned long stamp)
 {
     unsigned long ttl = nv_rs_hwmon_live_ttl_jiffies(READ_ONCE(hwmon_poll_ms));
 
-    return time_before(jiffies, stamp + ttl);
+    return (unsigned long)(jiffies - stamp) < ttl;
 }
 
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
@@ -241,14 +244,15 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
      * publication that touched a channel while the poll was in flight
      * (including in the same jiffy as the poll start) wins for that
      * channel. A failed result invalidates every live channel it
-     * covers. A successful result applies the channels it carries;
-     * channels it did not acquire are left alone while their cached
-     * value is still within the served age (a partial batch must not
-     * erase a fresh mirror value), and are cleared only once that
-     * cached value is already stale. Provider sample contents are
-     * never consulted on failure. Static limit attributes are
-     * preserved across failures and are applied from successful poll
-     * results as before. */
+     * covers. A successful result applies the channels it carries and
+     * conservatively invalidates the channels it did not acquire:
+     * with the current provider API an absent channel cannot be told
+     * apart from a failed acquisition, so error semantics are
+     * preserved until the provider supplies per-channel
+     * acquisition/error status. Provider sample contents are never
+     * consulted on failure. Static limit attributes are preserved
+     * across failures and are applied from successful poll results
+     * as before. */
     spin_lock_irqsave(&slot->sample_lock, flags);
     for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
         u32 bit = nv_rs_hwmon_live_bits[i];
@@ -261,13 +265,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
             s.valid_mask = bit;
             nv_rs_hwmon_apply_sample(slot, &s);
             slot->live_stamps[i] = jiffies;
-        } else if (rc != 0) {
-            atomic_andnot(bit, &slot->valid_mask);
-        } else if (!nv_rs_hwmon_age_fresh(slot, slot->live_stamps[i])) {
-            /* Successful poll that did not acquire this channel:
-             * distinguish "not acquired" from "determined invalid"
-             * and clear the cached value only when it is already
-             * past its served age. */
+        } else {
             atomic_andnot(bit, &slot->valid_mask);
         }
     }
@@ -327,14 +325,12 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     unsigned long stamp;
     unsigned long flags;
     u32 mask;
-    u64 seq;
     long value = 0;
 
     nv_rs_hwmon_maybe_refresh(slot);
     spin_lock_irqsave(&slot->sample_lock, flags);
     mask = (u32)atomic_read(&slot->valid_mask);
     stamp = slot->live_stamps[idx];
-    seq = slot->pub_seq[idx];
     switch (idx) {
     case NV_RS_HWMON_LIVE_TEMP:
         value = atomic_read(&slot->temp_mc);
@@ -361,21 +357,19 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
         value = atomic_read(&slot->pstate);
         break;
     }
-    spin_unlock_irqrestore(&slot->sample_lock, flags);
-
-    if (!(mask & bit))
-        return -ENODATA;
-    if (!nv_rs_hwmon_age_fresh(slot, stamp)) {
+    if (!(mask & bit) || !nv_rs_hwmon_age_fresh(slot, stamp)) {
         /* A stale channel stays invalid: clear its valid bit so a
-         * jiffies wraparound cannot revive an ancient reading. Only
-         * clear if no publication refreshed the channel since the
-         * snapshot. */
-        spin_lock_irqsave(&slot->sample_lock, flags);
-        if (slot->pub_seq[idx] == seq)
+         * jiffies wraparound cannot revive an ancient reading. The
+         * clear happens inside the same critical section that
+         * observed the stale age, so a concurrently published sample
+         * (poll or mirror) is never discarded. */
+        if (mask & bit)
             atomic_andnot(bit, &slot->valid_mask);
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return -ENODATA;
     }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+
     if (bit == NV_RS_HWMON_VALID_POWER && value <= 0)
         return -ENODATA;
     *val = value;
@@ -461,9 +455,9 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
                                   char *buf)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
-    (void)attr;
     long v;
     int rc;
+    (void)attr;
 
     if (!slot)
         return -EINVAL;
@@ -479,9 +473,9 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
                                   char *buf)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
-    (void)attr;
     long v;
     int rc;
+    (void)attr;
 
     if (!slot)
         return -EINVAL;
@@ -497,9 +491,9 @@ static ssize_t gpu_util_pct_show(struct device *dev,
                                  char *buf)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
-    (void)attr;
     long v;
     int rc;
+    (void)attr;
 
     if (!slot)
         return -EINVAL;
@@ -515,9 +509,9 @@ static ssize_t mem_util_pct_show(struct device *dev,
                                  char *buf)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
-    (void)attr;
     long v;
     int rc;
+    (void)attr;
 
     if (!slot)
         return -EINVAL;
@@ -533,9 +527,9 @@ static ssize_t pstate_show(struct device *dev,
                            char *buf)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
-    (void)attr;
     long v;
     int rc;
+    (void)attr;
 
     if (!slot)
         return -EINVAL;

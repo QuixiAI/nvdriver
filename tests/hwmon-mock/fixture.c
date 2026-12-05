@@ -200,9 +200,7 @@ static void test_partial_sample_without_temperature(void)
     mock_jiffies += 1000;
     sample_power_only();
     CHECK(read_power() == 28000000, "power from partial sample");
-    CHECK(read_temp() == 40000, "fresh temperature survives a partial poll");
-    mock_jiffies += 1000;
-    CHECK(read_temp() == -ENODATA, "stale temperature cleared by a later partial poll");
+    CHECK(read_temp() == -ENODATA, "missing temperature invalidates the channel");
     mock_jiffies += 1000;
     sample_temp(41000);
     CHECK(read_temp() == 41000, "temperature recovers");
@@ -509,7 +507,7 @@ static void test_cold_start_acquires_immediately(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
-static void test_stale_clear_survives_jiffies_wraparound(void)
+static void test_stale_and_dormant_channels_never_serve_beyond_the_bound(void)
 {
     struct nv_rs_hwmon_sample m;
 
@@ -523,9 +521,9 @@ static void test_stale_clear_survives_jiffies_wraparound(void)
     mock_jiffies += 100;
     CHECK(read_temp() == 40000, "fresh reading");
     mock_jiffies += 4000;
-    CHECK(read_temp() == -ENODATA, "stale reading invalidated on expiry");
-    mock_jiffies += 4294967296UL; /* a full 32-bit jiffies wrap */
-    CHECK(read_temp() == -ENODATA, "cleared channel cannot revive after wraparound");
+    CHECK(read_temp() == -ENODATA, "observed expiry invalidates the channel");
+    mock_jiffies += 9223372036854775808UL; /* a huge dormant offset */
+    CHECK(read_temp() == -ENODATA, "cleared channel cannot revive after a dormant period");
     nv_rs_hwmon_update_sample(20, &m);
     CHECK(read_temp() == 40000, "a new publication restores the channel");
     nv_rs_hwmon_unregister_dev(&mock_dev);
@@ -556,7 +554,7 @@ int main(void)
     test_intermediate_poll_interval_returns_enodata_then_recovers();
     test_default_interval_never_starves_a_healthy_provider();
     test_cold_start_acquires_immediately();
-    test_stale_clear_survives_jiffies_wraparound();
+    test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     printf("%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }
