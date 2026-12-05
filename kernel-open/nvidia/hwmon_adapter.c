@@ -94,6 +94,7 @@ struct nv_rs_hwmon_slot {
     spinlock_t sample_lock;
     u64 mirror_seq;
     bool has_poll;
+    bool attempted;
     unsigned long last_poll_jiffies;
     unsigned long live_stamps[NV_RS_HWMON_LIVE_COUNT];
     u64 pub_seq[NV_RS_HWMON_LIVE_COUNT];
@@ -194,16 +195,18 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         poll_ms = NV_RS_HWMON_POLL_MAX_MS;
     ttl = msecs_to_jiffies(poll_ms);
 
-    /* Rate-limit attempts on last_poll_jiffies alone so a failing cold
-     * start retries at most once per window. A failed poll does not
-     * count as a successful poll; unsupported providers are retried
-     * instead of latched, so a runtime that starts later still
-     * acquires. */
-    if (time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl))
+    /* Rate-limit repeated attempts with the poll interval, but never
+     * gate the very first attempt: a freshly registered slot must
+     * acquire immediately (the zero-initialized attempt timestamp is
+     * a sentinel, not a real attempt). Failures and unsupported
+     * providers stay rate-limited once an attempt has happened. */
+    if (READ_ONCE(slot->attempted) &&
+        time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl))
         return;
 
     mutex_lock(&slot->poll_lock);
-    if (time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl)) {
+    if (READ_ONCE(slot->attempted) &&
+        time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl)) {
         mutex_unlock(&slot->poll_lock);
         return;
     }
@@ -228,6 +231,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
          * normally. */
         nv_rs_rmapi_node_unlock();
         WRITE_ONCE(slot->last_poll_jiffies, jiffies);
+        WRITE_ONCE(slot->attempted, true);
         mutex_unlock(&slot->poll_lock);
         return;
     }
@@ -271,6 +275,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 
     /* Rate-limit the next attempt regardless of the outcome. */
     WRITE_ONCE(slot->last_poll_jiffies, jiffies);
+    WRITE_ONCE(slot->attempted, true);
     if (rc == 0)
         WRITE_ONCE(slot->has_poll, true);
     mutex_unlock(&slot->poll_lock);
@@ -550,6 +555,7 @@ int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
     slot->has_poll = false;
+    slot->attempted = false;
     slot->last_poll_jiffies = 0;
     memset(slot->live_stamps, 0, sizeof(slot->live_stamps));
     memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
@@ -708,6 +714,7 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
                  * exclusively from a publication that carries
                  * VALID_TEMP. */
                 WRITE_ONCE(slot->last_poll_jiffies, jiffies);
+                WRITE_ONCE(slot->attempted, true);
                 return;
             }
         }

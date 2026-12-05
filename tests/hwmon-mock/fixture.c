@@ -495,6 +495,18 @@ static void test_default_interval_never_starves_a_healthy_provider(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_cold_start_acquires_immediately(void)
+{
+    reset_slot();
+    mock_jiffies = 100; /* before the poll interval elapses since boot */
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 20) == 0, "register");
+    CHECK(read_temp() == 40000, "first read acquires immediately, no sentinel throttle");
+    CHECK(mock_poll_calls == 1, "exactly one poll");
+    CHECK(read_temp() == 40000, "fresh reading served");
+    CHECK(mock_poll_calls == 1, "no second poll inside the window");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 int main(void)
 {
     failures = 0;
@@ -518,6 +530,7 @@ int main(void)
     test_long_poll_interval_honors_request_and_exposes_expiry();
     test_intermediate_poll_interval_returns_enodata_then_recovers();
     test_default_interval_never_starves_a_healthy_provider();
+    test_cold_start_acquires_immediately();
     printf("%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }
