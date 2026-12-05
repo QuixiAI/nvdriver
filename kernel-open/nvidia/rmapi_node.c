@@ -72,6 +72,7 @@ struct nv_rs_rmapi_gpu {
     u16 subsystem_vendor, subsystem;
     u8 revision;
     u32 boot0;
+    u32 pci_class;
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 extern size_t nv_rs_rmapi_state_size(void);
@@ -4424,6 +4425,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .bar2 = desc->bar2, .bar2_size = desc->bar2_size,
         .subsystem_vendor = desc->subsystem_vendor, .subsystem = desc->subsystem,
         .revision = desc->revision, .boot0 = desc->boot0,
+        .pci_class = desc->pci_class,
     };
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
@@ -4603,6 +4605,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .subsystem_vendor = pdev->subsystem_vendor,
         .subsystem = pdev->subsystem_device,
         .revision = pdev->revision,
+        .pci_class = pdev->class,
         .irq = pdev->irq,
         .bar0 = pci_resource_start(pdev, 0),
         .bar0_size = pci_resource_len(pdev, 0),
