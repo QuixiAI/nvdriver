@@ -1218,6 +1218,8 @@ extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 
 					      u64 *out_aligned_size);
 extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
 						   u64 *out_pages_count);
+extern int nv_rs_drm_validate_gem_export_dmabuf(u8 modeset_enabled, u32 pad, u32 obj_type,
+						u64 nvkms_params_ptr, u64 nvkms_params_size);
 
 static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
 					      struct drm_file *file_priv)
@@ -1486,6 +1488,7 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 	struct drm_gem_object *obj;
 	struct nv_rs_gem_object *nv_gem;
 	u32 export_fd = 0;
+	u32 obj_type;
 	int idx, ret = 0;
 
 	if (!drm_dev_enter(dev, &idx))
@@ -1500,10 +1503,25 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		return -ENOENT;
 	}
 	nv_gem = to_nv_gem(obj);
-	if (nv_gem->kind != NV_RS_GEM_DMABUF) {
-		ret = -EINVAL;
-		goto out;
+	switch (nv_gem->kind) {
+	case NV_RS_GEM_NVKMS:
+		obj_type = NV_GEM_OBJECT_NVKMS;
+		break;
+	case NV_RS_GEM_DMABUF:
+		obj_type = NV_GEM_OBJECT_DMABUF;
+		break;
+	case NV_RS_GEM_USERMEMORY:
+		obj_type = NV_GEM_OBJECT_USERMEMORY;
+		break;
+	default:
+		obj_type = NV_GEM_OBJECT_UNKNOWN;
+		break;
 	}
+
+	ret = nv_rs_drm_validate_gem_export_dmabuf(modeset ? 1 : 0, p->__pad, obj_type,
+						   p->nvkms_params_ptr, p->nvkms_params_size);
+	if (ret)
+		goto out;
 	if (!p->nvkms_params_ptr || p->nvkms_params_size != sizeof(u32) ||
 	    !nv_dev->kms_dev || !nv_gem->import_sgt || !nv_gem->import_sgt->sgl ||
 	    obj->size == 0 || (obj->size & (PAGE_SIZE - 1))) {
@@ -2405,6 +2423,9 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
+	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
+	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
+		return -EINVAL;
 	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 	if (!crtc_state)
 		return 0;
@@ -2475,6 +2496,23 @@ static void nv_rs_crtc_disable_vblank(struct drm_crtc *crtc)
 		nv_kms.disable_vblank(nv_dev->kms_dev, to_nv_crtc(crtc)->head);
 }
 
+static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
+				   nv_rs_drm_atomic_state_t *state)
+{
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (!crtc_state || !crtc_state->enable)
+		return 0;
+	if (crtc_state->active &&
+	    (crtc_state->adjusted_mode.hdisplay == 0 ||
+	     crtc_state->adjusted_mode.vdisplay == 0 ||
+	     crtc_state->adjusted_mode.clock == 0))
+		return -EINVAL;
+	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
+		return -EINVAL;
+	return 0;
+}
+
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 				     nv_rs_drm_atomic_state_t *state)
 {
@@ -2486,15 +2524,22 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				      nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
+	unsigned long flags;
 
-	(void)state;
 	drm_crtc_vblank_off(crtc);
 	if (nv_dev->kms_dev) {
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 0;
 		nv_kms.commit_head(nv_dev->kms_dev, &commit);
+	}
+	if (crtc_state && crtc_state->event) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, crtc_state->event);
+		crtc_state->event = NULL;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
 
@@ -2571,18 +2616,20 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		nv_kms.commit_head(nv_dev->kms_dev, &commit);
 	}
 
-	if (crtc->state && crtc->state->event) {
+	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
+		if (crtc_state->active && !crtc_state->async_flip &&
+		    drm_crtc_vblank_get(crtc) == 0)
+			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
 		else
-			drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
+			drm_crtc_send_vblank_event(crtc, crtc_state->event);
+		crtc_state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
 
 static const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs = {
+	.atomic_check   = nv_rs_crtc_atomic_check,
 	.atomic_enable  = nv_rs_crtc_atomic_enable,
 	.atomic_disable = nv_rs_crtc_atomic_disable,
 	.atomic_flush   = nv_rs_crtc_atomic_flush,
@@ -2736,6 +2783,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.max_height = 16384;
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
+	dev->mode_config.async_page_flip = true;
 	dev->mode_config.funcs = &nv_rs_mode_config_funcs;
 
 	nv_rs_fill_modifiers(nv_dev);
