@@ -183,13 +183,21 @@ pub struct ExternalHostMapFailure {
 }
 
 /// Map an aligned external host allocation one 4 KiB page at a time. Keep the
-/// original RM status and count only successful PTE writes on this GPU.
+/// original RM status and count only successful PTE writes on this GPU so callers
+/// can roll back `[base, base + failure.mapped_bytes)` and flush the GPU TLB.
 #[inline]
 pub fn map_external_host_pages(
     length: u64,
     mut page_dma: impl FnMut(u64) -> Option<u64>,
     mut write_pte: impl FnMut(u64, u64) -> bool,
 ) -> Result<(), ExternalHostMapFailure> {
+    if !length.is_multiple_of(PAGE_SIZE_4K) {
+        return Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        });
+    }
     let mut done = 0;
     while done < length {
         let Some(dma) = page_dma(done / PAGE_SIZE_4K) else {

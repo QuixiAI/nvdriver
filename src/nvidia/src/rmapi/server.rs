@@ -15,7 +15,7 @@ use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
-use crate::rmapi::{escape, status};
+use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
 
 /// `_nv054244rm` passes this base to `_nv056365rm` (serverSetClientHandleBase).
@@ -1138,7 +1138,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if params.len() != expected {
-            return status::INVALID_ARGUMENT;
+            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
+            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
+            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
+                && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
+            if !r620_channel {
+                return status::INVALID_ARGUMENT;
+            }
         }
         if request.flags & ALLOC_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;

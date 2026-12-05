@@ -9649,7 +9649,43 @@ fn forward_alloc_escape(
         }
         return st;
     }
-    let st = forward_gsp_rm_alloc_raw(session, host, ws, client, parent, object, class, params);
+    let translate_r620_channel = session.abi == GspAbiVersion::R580
+        && nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
+        && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
+    let st = if translate_r620_channel {
+        let Ok(mut v580) =
+            HeapBuf::allocate(nv_rs_core::rmapi::r620_translate::SIZE_580_CHANNEL_ALLOC)
+        else {
+            return nv_rs_core::rmapi::status::NO_MEMORY;
+        };
+        match nv_rs_core::rmapi::r620_translate::channel_alloc_r620_to_580(
+            params,
+            v580.as_mut_slice(),
+        ) {
+            Err(code) => NvStatus(code),
+            Ok(()) => {
+                let st = forward_gsp_rm_alloc_raw(
+                    session,
+                    host,
+                    ws,
+                    client,
+                    parent,
+                    object,
+                    class,
+                    v580.as_mut_slice(),
+                );
+                if st == NvStatus::OK {
+                    let _ = nv_rs_core::rmapi::r620_translate::channel_alloc_580_cid_to_r620(
+                        v580.as_mut_slice(),
+                        params,
+                    );
+                }
+                st
+            }
+        }
+    } else {
+        forward_gsp_rm_alloc_raw(session, host, ws, client, parent, object, class, params)
+    };
     if st == NvStatus::OK && class == 0x90f1 {
         let pde_st = setup_split_vas_after_alloc(session, host, ws, client, parent, object, params);
         if pde_st != NvStatus::OK {

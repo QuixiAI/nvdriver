@@ -3772,7 +3772,34 @@ fn post_alloc(
             let g = ga10x::get(par.gpu)?;
             let len = params.len().min(0x400);
             let p = scratch(len);
-            fw::copy(p, &params[..len]);
+            // An R620+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20);
+            // the kernel-side channel path reads the R580 layout, so translate it first.
+            let r620_alloc = is_gsp_channel_class(class)
+                && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
+            if is_gsp_channel_class(class) {
+                trace(
+                    b"channel alloc params (bytes, R620 struct, userspace major, +0x20)\0",
+                    params.len() as u32,
+                    u32::from(r620_alloc),
+                    node.negotiated_major(owner).unwrap_or(0),
+                    rd(params, 0x20),
+                );
+                trace(
+                    b"channel alloc params (+0x24, +0x40, +0x44, +0x48)\0",
+                    rd(params, 0x24),
+                    rd(params, 0x40),
+                    rd(params, 0x44),
+                    rd(params, 0x48),
+                );
+            }
+            if r620_alloc {
+                if nv_rs_core::rmapi::r620_translate::channel_alloc_r620_to_580(params, p).is_err()
+                {
+                    return Some(ST_INVALID_ARGUMENT);
+                }
+            } else {
+                fw::copy(p, &params[..len]);
+            }
             let r = if class == 0xa06c {
                 objs::tsg_alloc(g, client, parent, object, p)
             } else if class == 0x9067 {
@@ -3805,7 +3832,13 @@ fn post_alloc(
             // back to the caller: the context share's subcontext id, a channel's ChID only (the kernel-side fields
             // of NV_CHANNEL_ALLOC_PARAMS stay ours, as with NVIDIA's kernel side)
             if is_gsp_channel_class(class) {
-                wr(params, 0x84, rd(p, 0x84));
+                let cid = rd(p, nv_rs_core::rmapi::r620_translate::CHANNEL_580_CID);
+                let at = if r620_alloc {
+                    nv_rs_core::rmapi::r620_translate::CHANNEL_620_CID
+                } else {
+                    nv_rs_core::rmapi::r620_translate::CHANNEL_580_CID
+                };
+                wr(params, at, cid);
             } else if class == 0x9067 {
                 wr(params, 8, rd(p, 8));
             }

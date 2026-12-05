@@ -1019,6 +1019,28 @@ fn external_host_page_failure_reports_completed_bytes_on_this_gpu() {
         Ok(())
     );
     assert_eq!(visited, [(0, 17), (PAGE_SIZE, 18)]);
+
+    // Unaligned lengths are rejected up front without touching any DMA or PTE callback.
+    let (mut touched_dma, mut touched_pte) = (false, false);
+    assert_eq!(
+        map_external_host_pages(
+            PAGE_SIZE + 1,
+            |_| {
+                touched_dma = true;
+                Some(0x1000)
+            },
+            |_, _| {
+                touched_pte = true;
+                true
+            }
+        ),
+        Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        })
+    );
+    assert!(!touched_dma && !touched_pte);
 }
 
 #[test]

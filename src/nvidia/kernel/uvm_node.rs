@@ -1101,6 +1101,12 @@ impl Backend for KernelUvmBackend {
             }
             return Ok(status::OK);
         }
+        if (base & (PAGE_4K - 1)) != 0
+            || (offset & (PAGE_4K - 1)) != 0
+            || (length & (PAGE_4K - 1)) != 0
+        {
+            return Ok(status::INVALID_ARGUMENT);
+        }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
         let result = map_external_host_pages(
@@ -1115,6 +1121,10 @@ impl Backend for KernelUvmBackend {
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );
         if let Err(failure) = result {
+            if failure.mapped_bytes > 0 {
+                tree.unmap_range(base, failure.mapped_bytes);
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            }
             self.diagnostic = ExternalMapDiagnostic {
                 stage: failure.stage.as_ptr(),
                 gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
@@ -1217,6 +1227,12 @@ impl Backend for KernelUvmBackend {
                 Protection::ReadWriteAtomic,
                 true,
             ) {
+                if i > 0 {
+                    for j in 0..i {
+                        tree.unmap_page_4k(va + j * PAGE_4K);
+                    }
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                }
                 return Ok(status::NO_MEMORY);
             }
         }
@@ -1572,7 +1588,12 @@ impl Backend for KernelUvmBackend {
         };
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let tree_owner = tree.owner;
+        if !length.is_multiple_of(PAGE_4K) {
+            return Ok(status::INVALID_ADDRESS);
+        }
         let pages = length / PAGE_4K;
+        // Preflight range lookup and DMA translation before writing any PTE so
+        // an invalid tail page never leaves a partial prefix mapped.
         for i in 0..pages {
             let Some(va) = i.checked_mul(PAGE_4K).and_then(|d| base.checked_add(d)) else {
                 return Ok(status::INVALID_ADDRESS);
@@ -1597,7 +1618,24 @@ impl Backend for KernelUvmBackend {
             if phys == 0 {
                 return Ok(status::INVALID_ADDRESS);
             }
+        }
+        for i in 0..pages {
+            let va = base + i * PAGE_4K;
+            let Some(range) = table.iter().find(|r| {
+                r.active
+                    && (tree_owner == 0 || r.owner == tree_owner)
+                    && va >= r.base
+                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+            }) else {
+                return Ok(status::INVALID_ADDRESS);
+            };
+            let page_idx = ((va - range.base) / PAGE_4K) as usize;
+            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
             if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+                if i > 0 {
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                }
                 return Ok(status::NO_MEMORY);
             }
         }

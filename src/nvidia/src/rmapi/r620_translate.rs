@@ -78,6 +78,109 @@ const NVLINK_LINKS_OFFSET_620: usize = 40;
 pub const SIZE_580_BINAPI_108: usize = 992;
 pub const SIZE_620_BINAPI_108: usize = 1_376;
 
+// `NV_CHANNEL_ALLOC_PARAMS` (`NV_CHANNEL_ALLOC_PARAMS_MESSAGE_ID` `0x906f`, shared by every
+// channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`).
+pub const SIZE_580_CHANNEL_ALLOC: usize = 368;
+pub const SIZE_620_CHANNEL_ALLOC: usize = 376;
+/// `hVASpace` — “pointer-based VASpace” in both; R620 added `hHandleVASpace` beside it.
+const CHANNEL_VASPACE: usize = 0x1c;
+const CHANNEL_620_HANDLE_VASPACE: usize = 0x20;
+/// `hUserdMemory[NV_MAX_SUBDEVICES]` (`NV_MAX_SUBDEVICES` is 8 in both): +0x20 in R580, +0x24 in R620.
+const CHANNEL_580_USERD_HANDLES: usize = 0x20;
+const CHANNEL_620_USERD_HANDLES: usize = 0x24;
+/// `userdOffset[NV_MAX_SUBDEVICES]` (8-aligned): +0x40 in R580, +0x48 in R620.
+const CHANNEL_580_USERD_OFFSETS: usize = 0x40;
+const CHANNEL_620_USERD_OFFSETS: usize = 0x48;
+const CHANNEL_USERD_OFFSETS_BYTES: usize = 64;
+/// `engineType` onward: +0x80 in R580, +0x88 in R620 (everything through `tpcConfigID`).
+const CHANNEL_580_TAIL: usize = 0x80;
+const CHANNEL_620_TAIL: usize = 0x88;
+/// `tpcConfigID` ends at +0x174 in R620; the 4 bytes of struct tail padding that follow it are not
+/// data, and R580 has no such field after its own `tpcConfigID` at +0x168.
+const CHANNEL_620_TAIL_END: usize = SIZE_620_CHANNEL_ALLOC - 4;
+/// `cid`: +0x84 in R580, +0x8c in R620 (the one field the kernel writes back).
+pub const CHANNEL_580_CID: usize = 0x84;
+pub const CHANNEL_620_CID: usize = 0x8c;
+
+/// `true` when `class` is one of the GPFIFO channel classes in `resources` whose parameter
+/// block is `NV_CHANNEL_ALLOC_PARAMS` (368 bytes in R580, 376 bytes in R620).
+pub const fn is_channel_alloc_class(class: u32) -> bool {
+    matches!(
+        class,
+        0x906f
+            | 0xa06f
+            | 0xa16f
+            | 0xb06f
+            | 0xc06f
+            | 0xc36f
+            | 0xc46f
+            | 0xc56f
+            | 0xc86f
+            | 0xc96f
+            | 0xca6f
+    )
+}
+
+/// Copies the `cid` allocated by R580 GSP-RM (`+0x84`) back into the caller's R620
+/// `NV_CHANNEL_ALLOC_PARAMS` buffer (`+0x8c`), leaving all other R620 fields intact.
+#[inline(never)]
+pub fn channel_alloc_580_cid_to_r620(v580_reply: &[u8], r620_out: &mut [u8]) -> Result<(), u32> {
+    if v580_reply.len() < CHANNEL_580_CID + 4 || r620_out.len() < CHANNEL_620_CID + 4 {
+        return Err(status::INVALID_ARGUMENT.0);
+    }
+    wr32(r620_out, CHANNEL_620_CID, rd32(v580_reply, CHANNEL_580_CID));
+    Ok(())
+}
+
+/// Translates an R620 (`620.73.04`) `NV_CHANNEL_ALLOC_PARAMS` (376 bytes) into the R580 layout the
+/// whole kernel-side channel path (`gsp_route::channel`, `ga10x_objects::channel_alloc`) reads.
+///
+/// R620 inserted `NvHandle hHandleVASpace` directly after `hVASpace`, which shifts `hUserdMemory[]`
+/// by 4 bytes and every later field (`userdOffset[]`, `engineType`, `cid`, `hObjectEccError`, the
+/// four `NV_MEMORY_DESC_PARAMS` and the CC fields) by 8. Without this, an R620 caller's USERD handle
+/// at +0x24 is read from +0x20 and the channel allocation is refused with `NV_ERR_INVALID_ARGUMENT`.
+#[inline(never)]
+pub fn channel_alloc_r620_to_580(r620_in: &[u8], v580_out: &mut [u8]) -> Result<(), u32> {
+    // R620's own struct tail (`tpcConfigID` at +0x170) is not a field R580 has, so a truncated
+    // 0x170-byte source still carries everything that translates.
+    if r620_in.len() < CHANNEL_620_TAIL
+        || r620_in.len() < CHANNEL_620_USERD_OFFSETS + CHANNEL_USERD_OFFSETS_BYTES
+        || v580_out.len() < SIZE_580_CHANNEL_ALLOC
+    {
+        return Err(status::INVALID_ARGUMENT.0);
+    }
+    zero(&mut v580_out[..SIZE_580_CHANNEL_ALLOC]);
+    // hObjectError .. hVASpace (+0x00..=+0x1f) keep their offsets.
+    copy(
+        &mut v580_out[..CHANNEL_580_USERD_HANDLES],
+        &r620_in[..CHANNEL_580_USERD_HANDLES],
+    );
+    // R580 has one VA space field and R620 two: a caller that named only the handle-based one keeps
+    // its VA space instead of being given the kernel-side one.
+    if rd32(v580_out, CHANNEL_VASPACE) == 0 {
+        let handle = rd32(r620_in, CHANNEL_620_HANDLE_VASPACE);
+        if handle != 0 {
+            wr32(v580_out, CHANNEL_VASPACE, handle);
+        }
+    }
+    copy(
+        &mut v580_out[CHANNEL_580_USERD_HANDLES..CHANNEL_580_USERD_OFFSETS],
+        &r620_in[CHANNEL_620_USERD_HANDLES..CHANNEL_620_USERD_OFFSETS],
+    );
+    copy(
+        &mut v580_out
+            [CHANNEL_580_USERD_OFFSETS..CHANNEL_580_USERD_OFFSETS + CHANNEL_USERD_OFFSETS_BYTES],
+        &r620_in
+            [CHANNEL_620_USERD_OFFSETS..CHANNEL_620_USERD_OFFSETS + CHANNEL_USERD_OFFSETS_BYTES],
+    );
+    let tail_end = CHANNEL_620_TAIL_END.min(r620_in.len());
+    copy(
+        &mut v580_out[CHANNEL_580_TAIL..CHANNEL_580_TAIL + (tail_end - CHANNEL_620_TAIL)],
+        &r620_in[CHANNEL_620_TAIL..tail_end],
+    );
+    Ok(())
+}
+
 pub const GR_INFO_MAX_580: usize = 58;
 pub const GR_INFO_MAX_620: usize = 63;
 /// Highest `NV0080_CTRL_GR_INFO_INDEX_*` supported by 580.178.04 (`0x00..=0x39`, 58 items).
@@ -578,6 +681,87 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec;
+
+    #[test]
+    fn channel_alloc_shifts_handle_vaspace_and_userd_fields() {
+        // Fill the 376-byte R620 struct with a distinct byte per offset so any shift shows up.
+        let mut r620 = [0u8; SIZE_620_CHANNEL_ALLOC];
+        for (off, b) in r620.iter_mut().enumerate() {
+            *b = (off & 0xff) as u8;
+        }
+        wr32(&mut r620, 0x00, 0x4e4d_0001); // hObjectError (same offset in both)
+        wr32(&mut r620, 0x14, 0x0020_0510); // flags
+        wr32(&mut r620, CHANNEL_VASPACE, 0x0000_0000); // pointer-based VA space unset
+        wr32(&mut r620, CHANNEL_620_HANDLE_VASPACE, 0x90f1_0007); // handle-based VA space
+        wr32(&mut r620, CHANNEL_620_USERD_HANDLES, 0x4e4d_00a1);
+        wr32(&mut r620, CHANNEL_620_USERD_OFFSETS, 0x0000_0400);
+        wr32(&mut r620, CHANNEL_620_USERD_OFFSETS + 4, 0);
+        wr32(&mut r620, 0x88, 4); // engineType GR0
+        wr32(&mut r620, CHANNEL_620_CID, 0xdead_0000); // caller's stale cid
+        wr32(&mut r620, 0x94, 0x4e4d_00e1); // hObjectEccError
+        wr32(&mut r620, 0x98, 0x0000_1234); // instanceMem.base lo
+        wr32(&mut r620, 0x170, 0x0000_00aa); // tpcConfigID
+
+        let mut v580 = [0u8; SIZE_580_CHANNEL_ALLOC];
+        channel_alloc_r620_to_580(&r620, &mut v580).unwrap();
+
+        // Unshifted prefix.
+        assert_eq!(rd32(&v580, 0x00), 0x4e4d_0001);
+        assert_eq!(rd32(&v580, 0x14), 0x0020_0510);
+        // The handle-based VA space fills the single R580 field.
+        assert_eq!(rd32(&v580, CHANNEL_VASPACE), 0x90f1_0007);
+        // The USERD handle R620 wrote at +0x24 is what `gsp_route::channel`'s +0x20 read needs.
+        assert_eq!(rd32(&v580, CHANNEL_580_USERD_HANDLES), 0x4e4d_00a1);
+        assert_eq!(rd32(&v580, CHANNEL_580_USERD_OFFSETS), 0x0000_0400);
+        assert_eq!(rd32(&v580, 0x80), 4);
+        assert_eq!(rd32(&v580, CHANNEL_580_CID), 0xdead_0000);
+        assert_eq!(rd32(&v580, 0x8c), 0x4e4d_00e1);
+        assert_eq!(rd32(&v580, 0x90), 0x0000_1234);
+        assert_eq!(rd32(&v580, 0x168), 0x0000_00aa);
+        // R580 has no `tpcConfigID` follow-on and no `hHandleVASpace`: the tail padding stays 0.
+        assert_eq!(rd32(&v580, 0x16c), 0);
+
+        // A caller that named the pointer-based VA space keeps it.
+        wr32(&mut r620, 0x00, 0);
+        wr32(&mut r620, CHANNEL_VASPACE, 0x90f1_0009);
+        channel_alloc_r620_to_580(&r620, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, CHANNEL_VASPACE), 0x90f1_0009);
+
+        // Both unset stays 0 (the kernel then supplies its own device VA space).
+        wr32(&mut r620, CHANNEL_VASPACE, 0);
+        wr32(&mut r620, CHANNEL_620_HANDLE_VASPACE, 0);
+        channel_alloc_r620_to_580(&r620, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, CHANNEL_VASPACE), 0);
+
+        // A short buffer is refused instead of read out of bounds.
+        assert_eq!(
+            channel_alloc_r620_to_580(&r620[..CHANNEL_620_USERD_OFFSETS], &mut v580).err(),
+            Some(status::INVALID_ARGUMENT.0)
+        );
+        assert_eq!(
+            channel_alloc_r620_to_580(&r620, &mut v580[..SIZE_580_CHANNEL_ALLOC - 1]).err(),
+            Some(status::INVALID_ARGUMENT.0)
+        );
+
+        // A 0x170-byte source (R620 struct read without its 4-byte `tpcConfigID` tail) still
+        // carries every field that translates.
+        assert_eq!(channel_alloc_r620_to_580(&r620[..0x170], &mut v580), Ok(()));
+        assert_eq!(rd32(&v580, CHANNEL_580_USERD_HANDLES), 0x4e4d_00a1);
+        assert_eq!(rd32(&v580, 0x80), 4);
+        assert_eq!(rd32(&v580, 0x90), 0x0000_1234);
+
+        // `cid` returned by R580 GSP-RM at +0x84 maps back to R620 +0x8c without disturbing +0x84.
+        wr32(&mut v580, CHANNEL_580_CID, 0x0000_002a);
+        wr32(&mut r620, CHANNEL_580_CID, 0xdead_beef);
+        wr32(&mut r620, CHANNEL_620_CID, 0);
+        assert_eq!(channel_alloc_580_cid_to_r620(&v580, &mut r620), Ok(()));
+        assert_eq!(rd32(&r620, CHANNEL_620_CID), 0x0000_002a);
+        assert_eq!(rd32(&r620, CHANNEL_580_CID), 0xdead_beef);
+        assert!(is_channel_alloc_class(0xc56f));
+        assert!(is_channel_alloc_class(0xca6f));
+        assert!(!is_channel_alloc_class(0x2080));
+        assert!(!is_channel_alloc_class(0xa06c));
+    }
 
     #[test]
     fn target_size_matches_only_r620_resized_controls() {
