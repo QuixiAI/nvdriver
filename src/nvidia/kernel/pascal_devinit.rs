@@ -304,6 +304,50 @@ fn run_gp100(
     pci: *mut c_void,
     rom_bytes: &[u8],
 ) -> u32 {
+    /// Capacity as the GPU reports it, or a failure code. A transport error is not a capacity:
+    /// `unwrap_or(u32::MAX)` fed `usable_bytes(0xffffffff)`, a large non-zero value, so a read
+    /// that never happened looked like a successful devinit.
+    fn capacity(io: &mut impl gp100_cold_devinit_pio::RegisterIo) -> Result<u32, u32> {
+        match io.read32(0x10_0ce0) {
+            Ok(word) if word != u32::MAX && (word >> 20) != 0xbad => Ok(word),
+            _ => Err(0x27),
+        }
+    }
+
+    /// A board the system POST already initialized: report its capacity and touch nothing.
+    fn posted_tail(guard: &mut LockedGpuRegisters, pci: *mut c_void) -> u32 {
+        let mut io = GuardIo(guard);
+        let fb = match capacity(&mut io) {
+            Ok(fb) => fb,
+            Err(code) => {
+                unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, code) };
+                return 0x8000_0000 | code;
+            }
+        };
+        unsafe { nv_rs_bringup_note(pci, NOTE_FB, fb) };
+        if nv_rs_core::mmu::vram::usable_bytes(fb) == 0 {
+            return 0x8000_0000 | 0x26;
+        }
+        0
+    }
+
+    // `PostState` has no "already POSTed" variant, so do not enter the cold executor at all for
+    // a board the system POST finished: its reset sequence would restart PMU firmware that is
+    // running. A POST read that fails or answers the invalid-MMIO sentinel is not evidence of a
+    // cold board either, so it is refused rather than treated as 0.
+    let post = match gp100_cold_devinit_pio::RegisterIo::read32(&mut GuardIo(&mut *guard), 0x0022_240c)
+    {
+        Ok(word) if word != u32::MAX && (word >> 20) != 0xbad => word,
+        _ => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, 0x11) };
+            return 0x8000_0000 | 0x11;
+        }
+    };
+    if post & 2 != 0 {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_005c, 0xffff_ffff) };
+        return posted_tail(guard, pci);
+    }
+
     // GP100 has its own validated cold sequence. The executor parses and validates the plan
     // itself, so a malformed ROM is refused before the first PMU write.
     let mut backend = gp100_cold_devinit_pio::Backend::driver_owned(GuardIo(&mut *guard));
@@ -311,7 +355,13 @@ fn run_gp100(
     let mut io = backend.into_inner();
     match outcome {
         Ok(()) => {
-            let fb = gp100_cold_devinit_pio::RegisterIo::read32(&mut io, 0x10_0ce0).unwrap_or(u32::MAX);
+            let fb = match capacity(&mut io) {
+                Ok(fb) => fb,
+                Err(code) => {
+                    unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, code) };
+                    return 0x8000_0000 | code;
+                }
+            };
             unsafe { nv_rs_bringup_note(pci, NOTE_FB, fb) };
             if nv_rs_core::mmu::vram::usable_bytes(fb) == 0 {
                 return 0x8000_0000 | 0x26;
