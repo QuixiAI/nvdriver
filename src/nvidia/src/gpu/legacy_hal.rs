@@ -1202,6 +1202,11 @@ pub mod mmu_v2_pascal {
 
     /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
     /// Writes BOTH `0x100cb8` (`INVALIDATE_PDB`) and `0x100cec` (`INVALIDATE_UPPER_PDB`).
+    ///
+    /// The space-ready phase (`NV_PFB_PRI_MMU_CTRL & 0x00ff_0000 != 0`) precedes the
+    /// writes and the two `0x70000` flushes follow the ACK; `mmu::rm_tlb::Invalidate`
+    /// holds the full phase model and `rmapi_engine::invalidate_pascal_tlb` runs it.
+    /// ALL_PDB is never part of that sequence: the original invalidates one directory.
     pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 4] {
         let pdb_lo = (((p.pdb_phys >> 12) as u32) << 4) | ((p.pdb_is_sysmem as u32) << 1);
         let pdb_hi = ((p.pdb_phys >> 40) as u32) & 0x000f_ffff;
@@ -1231,10 +1236,14 @@ pub mod mmu_v2_pascal {
                 reg: NV_PFB_PRI_MMU_INVALIDATE,
                 val: inv_val,
             },
+            // Bit 15 of `NV_PFB_PRI_MMU_CTRL` is the ACK and is SET once the
+            // invalidation has been acknowledged: the stock mmiotrace reads
+            // `0x208001` after the trigger and proceeds. Waiting for it to clear
+            // exhausts on real Pascal silicon.
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
                 mask: 1 << 15,
-                expect: 0,
+                expect: 1 << 15,
             },
         ]
     }

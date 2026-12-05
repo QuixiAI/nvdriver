@@ -3117,36 +3117,7 @@ impl LiveEngine {
                 return self.flush_bus_checked(require_ack);
             }
             EngineArchMode::Pascal(_) => {
-                let ops =
-                    mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
-                        pdb_phys,
-                        pdb_is_sysmem,
-                        all_va: true,
-                        all_pdb: true,
-                        replay_mode: 0,
-                        sys_membar: true,
-                        ack_type: 1,
-                        cache_level: 0,
-                    });
-                for op in ops {
-                    if !self.first_pascal_submit_recorded
-                        && let MmioOp::Poll32 { reg, mask, expect } = op
-                    {
-                        let (value, readable) = self.poll_legacy_mmio(reg, mask, expect);
-                        let note = if !readable || value == u32::MAX || value >> 20 == 0xbad {
-                            0x4c47_7903 // Unusable final MMU_CTRL read.
-                        } else if (value & mask) == expect {
-                            0x4c47_7901 // Poll matched.
-                        } else {
-                            0x4c47_7902 // Poll exhausted.
-                        };
-                        self.pascal_tlb_before_submit = Some((note, value));
-                        Self::invalidate_poll_result(value, readable, mask, expect, require_ack)?;
-                    } else {
-                        self.exec_invalidate_mmio(op, require_ack)?;
-                    }
-                }
-                return self.flush_bus_checked(require_ack);
+                return self.invalidate_pascal_tlb(pdb_phys, pdb_is_sysmem, require_ack);
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
@@ -3158,6 +3129,57 @@ impl LiveEngine {
         self.write_pascal_register(0x10_0cbc, 0x8000_00c3).map_err(|_| TlbInvalidateError::BusLost)?;
         self.wait_invalidate_bits(0x8000, require_ack)?;
         // GV100 requires 2 post-invalidate membars to flush HSHUB (`uvm_volta.c:73-76`, bug 1975028).
+        self.flush_bus_checked(require_ack)?;
+        self.flush_bus_checked(require_ack)
+    }
+
+    /// The Pascal invalidation of `_nv040941rm`, as the three phases the recovered
+    /// HAL walks (`mmu::rm_tlb::Invalidate`): the space reports ready through bits
+    /// 16..23 of `NV_PFB_PRI_MMU_CTRL`, the trigger carries TRIGGER|ALL_VA|
+    /// SYS_MEMBAR|ACK for the one page directory being invalidated — never ALL_PDB,
+    /// which the stock trace does not use even once — and completion is the ACK,
+    /// bit 15 SET, which the two `0x70000` flushes then retire.
+    ///
+    /// The runtime path used to send ALL_PDB and wait for bit 15 to CLEAR, with no
+    /// space phase. That inverts the ACK: on both P100 and P104 the poll exhausted
+    /// on `0x00208001`, the value the stock trace reads and accepts, and
+    /// `invalidate_pascal_bar1` below has always waited for the bit to be set.
+    #[inline(never)]
+    fn invalidate_pascal_tlb(
+        &mut self,
+        pdb_phys: u64,
+        pdb_is_sysmem: bool,
+        require_ack: bool,
+    ) -> Result<(), TlbInvalidateError> {
+        /// `NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT`, the Pascal ACK line.
+        const ACK: u32 = 1 << 15;
+        /// TRIGGER (31), ALL_VA (0), SYS_MEMBAR (6), ACK field 8:7 = 1.
+        const TRIGGER_ALL_VA_ACK: u32 = 0x8000_00c1;
+        self.wait_invalidate_bits(0x00ff_0000, require_ack)?;
+        let lo = (((pdb_phys >> 12) as u32) << 4) | ((pdb_is_sysmem as u32) << 1);
+        let hi = ((pdb_phys >> 40) as u32) & 0x000f_ffff;
+        self.write_pascal_register(0x10_0cb8, lo)
+            .map_err(|_| TlbInvalidateError::BusLost)?;
+        self.write_pascal_register(0x10_0cec, hi)
+            .map_err(|_| TlbInvalidateError::BusLost)?;
+        self.write_pascal_register(0x10_0cbc, TRIGGER_ALL_VA_ACK)
+            .map_err(|_| TlbInvalidateError::BusLost)?;
+        let mut seen = 0u32;
+        let mut acked = false;
+        for _ in 0..10_000 {
+            seen = self.read_invalidate_register(0x10_0c80)?;
+            if seen & ACK != 0 {
+                acked = true;
+                break;
+            }
+        }
+        if !self.first_pascal_submit_recorded {
+            let note = if acked { 0x4c47_7901 } else { 0x4c47_7902 };
+            self.pascal_tlb_before_submit = Some((note, seen));
+        }
+        if require_ack && !acked {
+            return Err(TlbInvalidateError::NoAck);
+        }
         self.flush_bus_checked(require_ack)?;
         self.flush_bus_checked(require_ack)
     }
