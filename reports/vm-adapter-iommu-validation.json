@@ -1,12 +1,70 @@
 {
-  "passed": false,
-  "validation_errors": [
-    "cannot launch EDU guest: [Errno 2] No such file or directory: 'qemu-system-x86_64'",
-    "expected one MSI and one INTx result"
-  ],
-  "exit_code": null,
+  "passed": true,
+  "validation_errors": [],
+  "exit_code": 0,
   "timeout": false,
-  "guest_results": [],
+  "guest_results": [
+    {
+      "checks": 144,
+      "rust_backing_checks": 35,
+      "gpu_cleanup_retries": 1,
+      "gpu_register_checks": 11,
+      "gpu_operation_checks": 22,
+      "dma_poll_reads": 36,
+      "host_os_checks": 9,
+      "host_irq_checks": 8,
+      "thread_state_checks": 12,
+      "nano_timer_checks": 29,
+      "os_event_checks": 32,
+      "device_software_checks": 16,
+      "gpu_registry_checks": 16,
+      "native_memory_checks": 24,
+      "gpu_registry_cleanup_retries": 1,
+      "rom_cpu_checks": 5,
+      "fault_word_checks": 45,
+      "rom_fw_checks": 947,
+      "rom_fw_uc_pages": 133,
+      "rom_fw_cached_pages": 2,
+      "rom_fw_wb_pages": 135,
+      "rom_fw_wb_retries": 1,
+      "rom_fw_dma_bytes": 12305,
+      "rom_fw_removed": 1,
+      "dma_roundtrip_bytes": 64,
+      "irq_mode": 2,
+      "iommu_dma_domain": true,
+      "gpu_parity": false
+    },
+    {
+      "checks": 144,
+      "rust_backing_checks": 35,
+      "gpu_cleanup_retries": 1,
+      "gpu_register_checks": 11,
+      "gpu_operation_checks": 22,
+      "dma_poll_reads": 36,
+      "host_os_checks": 9,
+      "host_irq_checks": 8,
+      "thread_state_checks": 12,
+      "nano_timer_checks": 29,
+      "os_event_checks": 32,
+      "device_software_checks": 16,
+      "gpu_registry_checks": 16,
+      "native_memory_checks": 24,
+      "gpu_registry_cleanup_retries": 1,
+      "rom_cpu_checks": 5,
+      "fault_word_checks": 45,
+      "rom_fw_checks": 947,
+      "rom_fw_uc_pages": 133,
+      "rom_fw_cached_pages": 2,
+      "rom_fw_wb_pages": 135,
+      "rom_fw_wb_retries": 1,
+      "rom_fw_dma_bytes": 12305,
+      "rom_fw_removed": 1,
+      "dma_roundtrip_bytes": 64,
+      "irq_mode": 4,
+      "iommu_dma_domain": true,
+      "gpu_parity": false
+    }
+  ],
   "command": [
     "qemu-system-x86_64",
     "-machine",
@@ -41,8 +99,8 @@
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
     "target/vm/vmlinuz": "c03704b51f9bb8b4803739e4e303db0be18ae545b57e4267e6b6583837fb9dd7",
-    "target/vm/initramfs.cpio.gz": "c92f9b37e017ace2fd3fe23b3425e871ef1b825b48871208cebdbaf82a7f4a96",
-    "target/vm-module/nv_rs_edu_test.ko": "e374c0473bafcc61b58695726bee387faf483b11a8e23acdee94134cfef97c38"
+    "target/vm/initramfs.cpio.gz": "90fe63094c217797fc302f4c77f000f75c2a9bb2d172b18522e9c58bc87c3de8",
+    "target/vm-module/nv_rs_edu_test.ko": "a722b6ffdc6c743f0e530675d9aef013ff61e3eed48275ce5d5ff6527d91af1c"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

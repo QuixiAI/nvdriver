@@ -52,6 +52,40 @@ pub(crate) fn clear_devinit_epoch(pci: *mut c_void) {
     }
 }
 
+/// Has this board already had a replay in this boot?
+///
+/// `run_on_legacy_path` is one-shot per board, but a card can be re-opened by a fresh
+/// `GpuLease` without being reset. In that case the epoch is still held and the framebuffer is
+/// still whatever the earlier attempt left, so a second replay would write to a PMU the first
+/// run may have left partly started. The caller has to refuse rather than continue.
+pub(crate) fn replay_already_attempted(pci: *mut c_void) -> bool {
+    let me = pci as u64;
+    me != 0
+        && DEVINIT_EPOCH
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == me)
+}
+
+/// Claim a slot in the one-shot epoch for this board.
+///
+/// Shared by both Pascal executors so the latch has one definition. Scans every slot: the
+/// register lock serialises one owner's work, not the epoch, so a lost compare_exchange moves
+/// to the next free slot instead of failing a board whose slot is still free.
+fn claim_epoch(pci: *mut c_void) -> bool {
+    let me = pci as u64;
+    if me == 0 {
+        return false;
+    }
+    let claimed = DEVINIT_EPOCH.iter().any(|slot| {
+        slot.load(Ordering::Acquire) == me
+            || slot
+                .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    });
+    unsafe { nv_rs_bringup_note(pci, NOTE_LATCH, u32::from(claimed)) };
+    claimed
+}
+
 const NOTE_LATCH: u32 = 0x4c47_005b;
 const NOTE_PHASE: u32 = 0x4c47_005c;
 const NOTE_ERROR: u32 = 0x4c47_005d;
@@ -62,6 +96,16 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
+    fn nv_rs_pci_device_id(pci: *mut c_void) -> u16;
+}
+
+/// PCI device id of the function this module is bound to, as the adapter sees it.
+///
+/// This is the value a ROM's PCIR record has to match. Decoding the same field from the
+/// buffer and calling it "the device" would compare the ROM against itself.
+fn bound_device(pci: *mut c_void) -> Option<u16> {
+    let id = unsafe { nv_rs_pci_device_id(pci) };
+    (id != 0).then_some(id)
 }
 
 /// Owned kernel heap buffer for the ROM image. Allocated and freed outside the register
@@ -99,19 +143,14 @@ impl Drop for RomBuffer {
     }
 }
 
-/// PCI device id declared by the ROM's own PCIR record. Decoded from the captured bytes,
-/// never by another MMIO read: the PCIR record is 4-byte aligned but `pcir + 6` is not, and
-/// the PCI adapter rejects an unaligned 32-bit access.
+/// PCI device id declared by the ROM's own PCIR record.
+///
+/// Decoded through the same locator the parser uses (`declared_pci_device`), not by reading raw
+/// offset 0x18: an NVGI container puts the PCI image elsewhere, and the parser accepts ROMs this
+/// function used to reject. Keeping one decoder means the kernel's identity check and the
+/// executor cannot disagree about which board a ROM describes.
 fn rom_device(rom_bytes: &[u8]) -> Option<u16> {
-    let pcir = u16::from_le_bytes([*rom_bytes.get(0x18)?, *rom_bytes.get(0x19)?]) as usize;
-    let at = pcir.checked_add(6)?;
-    if pcir < 0x40 || at + 2 > rom_bytes.len() {
-        return None;
-    }
-    Some(u16::from_le_bytes([
-        *rom_bytes.get(at)?,
-        *rom_bytes.get(at + 1)?,
-    ]))
+    nv_rs_core::gpu::vbios_devinit::declared_pci_device(rom_bytes).ok()
 }
 
 /// The ROM signature must be present where the reader looked.
@@ -119,6 +158,7 @@ fn rom_signature_ok(rom_bytes: &[u8]) -> bool {
     rom_bytes.len() >= 4 && rom_bytes[0] == 0x55 && rom_bytes[1] == 0xaa
 }
 
+/// Read the board ROM out of the PROM window into `buffer`.
 fn read_board_rom(guard: &mut LockedGpuRegisters, buffer: &mut [u8]) -> Result<(), NvStatus> {
     for (index, chunk) in buffer.chunks_exact_mut(4).enumerate() {
         let word = RegisterIo::read32(guard, rom::PROM_BASE + (index as u32) * 4)?;
@@ -154,7 +194,6 @@ impl gp100_cold_devinit_pio::RegisterIo for GuardIo<'_> {
     }
 }
 
-/// Adapter for the GP104 cold executor, which takes its own `DevinitIo`.
 struct LegacyIo<'a> {
     guard: &'a mut LockedGpuRegisters,
     pci: *mut c_void,
@@ -209,14 +248,7 @@ impl DevinitIo for LegacyIo<'_> {
         // Two boards can reach this line at the same time: `lock_register_io` serialises one
         // owner's register work, not the epoch. Scan every slot so a lost compare_exchange
         // moves to the next free one instead of failing a board whose slot is still free.
-        let claimed = DEVINIT_EPOCH.iter().any(|slot| {
-            slot.load(Ordering::Acquire) == me
-                || slot
-                    .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-        });
-        unsafe { nv_rs_bringup_note(self.pci, NOTE_LATCH, u32::from(claimed)) };
-        if !claimed {
+        if !claim_epoch(self.pci) {
             return Err(NvStatus(0x16));
         }
         self.consumed = true;
@@ -259,10 +291,15 @@ pub(crate) fn run_on_legacy_path(guard: &mut LockedGpuRegisters, chip: ChipId) -
     let Some(declared) = rom_device(rom_buffer.as_slice()) else {
         return 0x8000_0000 | 0x23;
     };
+    // `declared` only selects the executor. The provenance check has to compare it against
+    // the device this module is actually bound to, so the bound id is what gets passed on.
+    let Some(bound) = bound_device(pci) else {
+        return 0x8000_0000 | 0x25;
+    };
     match chip {
         ChipId::Gp100 if declared == 0x15f8 => run_gp100(guard, pci, rom_buffer.as_slice()),
         ChipId::Gp104 if declared == 0x1b87 => {
-            run_gp104(guard, pci, rom_buffer.as_slice(), declared)
+            run_gp104(guard, pci, rom_buffer.as_slice(), bound)
         }
         // A ROM that names another board, or a chip this module has no executor for, is
         // refused before any PMU write rather than routed through a sibling sequence.
@@ -275,6 +312,60 @@ fn run_gp100(
     pci: *mut c_void,
     rom_bytes: &[u8],
 ) -> u32 {
+    /// Capacity as the GPU reports it, or a failure code. A transport error is not a capacity:
+    /// `unwrap_or(u32::MAX)` fed `usable_bytes(0xffffffff)`, a large non-zero value, so a read
+    /// that never happened looked like a successful devinit.
+    fn capacity(io: &mut impl gp100_cold_devinit_pio::RegisterIo) -> Result<u32, u32> {
+        match io.read32(0x10_0ce0) {
+            Ok(word) if word != u32::MAX && (word >> 20) != 0xbad => Ok(word),
+            _ => Err(0x27),
+        }
+    }
+
+    /// A board the system POST already initialized: report its capacity and touch nothing.
+    fn posted_tail(guard: &mut LockedGpuRegisters, pci: *mut c_void) -> u32 {
+        let mut io = GuardIo(guard);
+        let fb = match capacity(&mut io) {
+            Ok(fb) => fb,
+            Err(code) => {
+                unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, code) };
+                return 0x8000_0000 | code;
+            }
+        };
+        unsafe { nv_rs_bringup_note(pci, NOTE_FB, fb) };
+        if nv_rs_core::mmu::vram::usable_bytes(fb) == 0 {
+            return 0x8000_0000 | 0x26;
+        }
+        0
+    }
+
+    // `PostState` has no "already POSTed" variant, so do not enter the cold executor at all for
+    // a board the system POST finished: its reset sequence would restart PMU firmware that is
+    // running. A POST read that fails or answers the invalid-MMIO sentinel is not evidence of a
+    // cold board either, so it is refused rather than treated as 0.
+    let post = match gp100_cold_devinit_pio::RegisterIo::read32(&mut GuardIo(&mut *guard), 0x0022_240c)
+    {
+        Ok(word) if word != u32::MAX && (word >> 20) != 0xbad => word,
+        _ => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, 0x11) };
+            return 0x8000_0000 | 0x11;
+        }
+    };
+    if post & 2 != 0 {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_005c, 0xffff_ffff) };
+        return posted_tail(guard, pci);
+    }
+
+    // Claim the one-shot epoch before the executor touches the PMU. The GP104 path does this
+    // in `quarantine_before_pmu_write`, a `DevinitIo` hook the GP100 executor never calls, so
+    // without the claim here a run that failed after partial progress could be retried in the
+    // same boot. The claim stays set: `clear_devinit_epoch` releases it only on a fresh cold
+    // state (module unload or a successful runtime init).
+    if !claim_epoch(pci) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, 0x12) };
+        return 0x8000_0000 | 0x12;
+    }
+
     // GP100 has its own validated cold sequence. The executor parses and validates the plan
     // itself, so a malformed ROM is refused before the first PMU write.
     let mut backend = gp100_cold_devinit_pio::Backend::driver_owned(GuardIo(&mut *guard));
@@ -282,7 +373,13 @@ fn run_gp100(
     let mut io = backend.into_inner();
     match outcome {
         Ok(()) => {
-            let fb = gp100_cold_devinit_pio::RegisterIo::read32(&mut io, 0x10_0ce0).unwrap_or(u32::MAX);
+            let fb = match capacity(&mut io) {
+                Ok(fb) => fb,
+                Err(code) => {
+                    unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, code) };
+                    return 0x8000_0000 | code;
+                }
+            };
             unsafe { nv_rs_bringup_note(pci, NOTE_FB, fb) };
             if nv_rs_core::mmu::vram::usable_bytes(fb) == 0 {
                 return 0x8000_0000 | 0x26;

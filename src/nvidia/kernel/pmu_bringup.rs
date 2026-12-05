@@ -3267,9 +3267,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         c6,
                                     );
                                 }
-                                let _ = hbm_session.restore(io.registers, |us| unsafe {
-                                    nv_rs_os_busy_us(us)
-                                });
+                                if let Some(base) = hbm_session.baseline {
+                                    if !hbm_session.restore(io.registers, |us| unsafe {
+                                        nv_rs_os_busy_us(us)
+                                    }) {
+                                        log_hbm_outcome(
+                                            &hbm_session,
+                                            nv_rs_core::gpu::hbm_clock::HbmOutcome::ClockUnknown,
+                                            base.ndiv(),
+                                        );
+                                    }
+                                }
                                 if let Some(saved_p0) = p0_restore {
                                     nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                                         io.registers,

@@ -588,6 +588,27 @@ pub fn parse_pascal_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
     parse_pascal_devinit_map(PascalRom::new(raw)?)
 }
 
+/// PCI device id declared by the ROM's own PCIR record, located the same way the parser locates
+/// it.
+///
+/// The kernel's cold-devinit path has to check that a board ROM belongs to the device it is
+/// bound to, before any PMU write. It cannot re-implement the lookup: the PCIR pointer lives at
+/// offset 0x18 of the *located PCI image*, not of the raw buffer, and an NVGI container can put
+/// that image at 0xa00. This returns the declared id from the same view `parse_board_devinit`
+/// reads, and applies no minimum offset of its own.
+pub fn declared_pci_device(raw: &[u8]) -> Result<u16, Error> {
+    let map = PascalRom::new(raw)?;
+    let legacy = map.legacy();
+    let pcir = usize::from(rd16(legacy, 0x18)?);
+    // PCIR is 4-byte aligned; `+ 6` holds the device id as a 16-bit field.
+    let _ = rd16(legacy, pcir + 4)?;
+    rd16(legacy, pcir + 6)
+}
+
+/// Test-only: the GP104 cold-devinit suite parses a captured board ROM with the P104 device
+/// id. The production build reaches the same parser through `parse_board_devinit` and the
+/// device id decoded from the ROM, so this entry point is not linked into the module.
+#[cfg(test)]
 pub(crate) fn parse_gp104_board_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
     parse_board_devinit(raw, 0x1b87)
 }
