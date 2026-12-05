@@ -214,6 +214,20 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         seq_before[i] = slot->pub_seq[i];
     spin_unlock_irqrestore(&slot->sample_lock, flags);
     rc = nv_rs_ga10x_hwmon_poll(gpu_id, &sample);
+    if (rc == -ENODEV) {
+        /* No active acquisition attempt was possible: no GA10x/GSP
+         * owner exists, either because this GPU is mirror-only (e.g.
+         * GP100) or because the runtime has not started yet. This is
+         * not an acquired-channel error: recent mirror publications
+         * are retained and expire by their own per-channel age
+         * bound. The provider is retried on the next window and is
+         * never latched, so a runtime that appears later acquires
+         * normally. */
+        nv_rs_rmapi_node_unlock();
+        WRITE_ONCE(slot->last_poll_jiffies, jiffies);
+        mutex_unlock(&slot->poll_lock);
+        return;
+    }
 
     /* The attempted acquisition is authoritative per channel, with
      * publication ordering by per-channel publication sequence: any

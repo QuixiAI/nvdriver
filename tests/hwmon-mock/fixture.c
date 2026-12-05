@@ -311,7 +311,7 @@ static void test_temperature_age_is_independent_of_other_telemetry(void)
     mock_set_hwmon_poll_ms(500);
 }
 
-static void test_unsupported_polling_is_retried_and_recovers(void)
+static void test_unsupported_polling_keeps_bounded_mirror_and_recovers(void)
 {
     struct nv_rs_hwmon_sample m;
 
@@ -323,15 +323,17 @@ static void test_unsupported_polling_is_retried_and_recovers(void)
     nv_rs_hwmon_update_sample(11, &m);
     mock_poll_rc = -ENODEV;
     mock_jiffies += 1000;
-    CHECK(read_temp() == -ENODATA, "ENODEV invalidates stale mirror data");
+    CHECK(read_temp() == 40000, "recent mirror sample retained on ENODEV");
     CHECK(mock_poll_calls == 1, "one unsupported attempt");
-    mock_jiffies += 1000;
-    CHECK(read_temp() == -ENODATA, "still no data without a fresh publication");
+    mock_jiffies += 500;
+    CHECK(read_temp() == 40000, "mirror sample retained within its age bound");
     CHECK(mock_poll_calls == 2, "unsupported provider is retried, not latched");
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "mirror expiry still applies without fresh publications");
     mock_poll_rc = 0;
     mock_jiffies += 1000;
     CHECK(read_temp() == 40000, "recovery once the provider appears");
-    CHECK(mock_poll_calls == 3, "active poll resumed");
+    CHECK(mock_poll_calls == 4, "active poll resumed");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -455,7 +457,7 @@ int main(void)
     test_static_limits_survive_failures();
     test_limits_only_mirror_does_not_suppress_invalidation();
     test_temperature_age_is_independent_of_other_telemetry();
-    test_unsupported_polling_is_retried_and_recovers();
+    test_unsupported_polling_keeps_bounded_mirror_and_recovers();
     test_mark_polled_never_claims_temperature_freshness();
     test_failed_poll_ignores_untrusted_sample_bits();
     test_mirror_is_incremental();

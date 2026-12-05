@@ -22,6 +22,9 @@ typedef unsigned short umode_t;
 #define smp_rmb() do { } while (0)
 #define smp_wmb() do { } while (0)
 
+#define CONFIG_HWMON 1
+#define IS_ENABLED(config) 1
+
 #define HZ 1000
 static unsigned long mock_jiffies;
 #define jiffies mock_jiffies
