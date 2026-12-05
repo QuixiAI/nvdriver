@@ -143,19 +143,14 @@ impl Drop for RomBuffer {
     }
 }
 
-/// PCI device id declared by the ROM's own PCIR record. Decoded from the captured bytes,
-/// never by another MMIO read: the PCIR record is 4-byte aligned but `pcir + 6` is not, and
-/// the PCI adapter rejects an unaligned 32-bit access.
+/// PCI device id declared by the ROM's own PCIR record.
+///
+/// Decoded through the same locator the parser uses (`declared_pci_device`), not by reading raw
+/// offset 0x18: an NVGI container puts the PCI image elsewhere, and the parser accepts ROMs this
+/// function used to reject. Keeping one decoder means the kernel's identity check and the
+/// executor cannot disagree about which board a ROM describes.
 fn rom_device(rom_bytes: &[u8]) -> Option<u16> {
-    let pcir = u16::from_le_bytes([*rom_bytes.get(0x18)?, *rom_bytes.get(0x19)?]) as usize;
-    let at = pcir.checked_add(6)?;
-    if pcir < 0x40 || at + 2 > rom_bytes.len() {
-        return None;
-    }
-    Some(u16::from_le_bytes([
-        *rom_bytes.get(at)?,
-        *rom_bytes.get(at + 1)?,
-    ]))
+    nv_rs_core::gpu::vbios_devinit::declared_pci_device(rom_bytes).ok()
 }
 
 /// The ROM signature must be present where the reader looked.
@@ -163,6 +158,7 @@ fn rom_signature_ok(rom_bytes: &[u8]) -> bool {
     rom_bytes.len() >= 4 && rom_bytes[0] == 0x55 && rom_bytes[1] == 0xaa
 }
 
+/// Read the board ROM out of the PROM window into `buffer`.
 fn read_board_rom(guard: &mut LockedGpuRegisters, buffer: &mut [u8]) -> Result<(), NvStatus> {
     for (index, chunk) in buffer.chunks_exact_mut(4).enumerate() {
         let word = RegisterIo::read32(guard, rom::PROM_BASE + (index as u32) * 4)?;
@@ -198,7 +194,6 @@ impl gp100_cold_devinit_pio::RegisterIo for GuardIo<'_> {
     }
 }
 
-/// Adapter for the GP104 cold executor, which takes its own `DevinitIo`.
 struct LegacyIo<'a> {
     guard: &'a mut LockedGpuRegisters,
     pci: *mut c_void,
