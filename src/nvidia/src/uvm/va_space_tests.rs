@@ -156,6 +156,9 @@ impl Backend for Mock {
         }
         Ok(())
     }
+    fn external_map_table_full(&mut self, gpu: u8) {
+        self.log.push(format!("external map table full gpu={gpu}"));
+    }
     fn map_external(
         &mut self,
         token: u64,
@@ -923,6 +926,99 @@ fn external_ranges_follow_uvm_create_external_range_and_uvm_free() {
     // A range without mappings is freed without GPU work.
     assert!(mock.log.is_empty());
     assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+}
+
+#[test]
+fn external_map_reports_table_exhaustion_only_for_bookkeeping() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            128 * PAGE_SIZE
+        ),
+        0
+    );
+    // First mapping contains three pages so a later interior remap needs a split slot.
+    assert_eq!(map(&mut file, &mut mock, base, 3 * PAGE_SIZE, &attrs, 1), 0);
+    for i in 3..66 {
+        assert_eq!(
+            map(
+                &mut file,
+                &mut mock,
+                base + i * PAGE_SIZE,
+                PAGE_SIZE,
+                &attrs,
+                1
+            ),
+            0
+        );
+    }
+    mock.taken();
+    for i in [66, 1] {
+        assert_eq!(
+            map(
+                &mut file,
+                &mut mock,
+                base + i * PAGE_SIZE,
+                PAGE_SIZE,
+                &attrs,
+                1
+            ),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(mock.taken(), ["external map table full gpu=0"]);
+    }
+    // Replacing a whole mapping frees one slot. A backend OOM must not claim table exhaustion.
+    mock.fail = Some(("map_external", status::NO_MEMORY));
+    assert_eq!(
+        map(&mut file, &mut mock, base, 3 * PAGE_SIZE, &attrs, 1),
+        status::NO_MEMORY.0
+    );
+    assert!(!mock.taken().iter().any(|msg| msg.contains("table full")));
+}
+
+#[test]
+fn external_host_page_failure_reports_completed_bytes_on_this_gpu() {
+    for page in [0, 2] {
+        let dma_failure =
+            map_external_host_pages(4 * PAGE_SIZE, |i| (i != page).then_some(i), |_, _| true);
+        assert_eq!(
+            dma_failure,
+            Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: page * PAGE_SIZE,
+            })
+        );
+        let pte_failure =
+            map_external_host_pages(4 * PAGE_SIZE, Some, |offset, _| offset != page * PAGE_SIZE);
+        assert_eq!(
+            pte_failure,
+            Err(ExternalHostMapFailure {
+                status: status::NO_MEMORY,
+                stage: c"host-pte",
+                mapped_bytes: page * PAGE_SIZE,
+            })
+        );
+    }
+    let mut visited = Vec::new();
+    assert_eq!(
+        map_external_host_pages(
+            2 * PAGE_SIZE,
+            |i| Some(17 + i),
+            |offset, dma| {
+                visited.push((offset, dma));
+                true
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(visited, [(0, 17), (PAGE_SIZE, 18)]);
 }
 
 #[test]

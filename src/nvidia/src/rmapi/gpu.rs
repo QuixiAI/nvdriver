@@ -3089,6 +3089,7 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
             0x1d81 => b"NVIDIA TITAN V",
             0x1dba => b"Quadro GV100",
             0x1b38 => b"Tesla P40",
+            0x1b06 => b"NVIDIA GeForce GTX 1080 Ti",
             0x2504 => b"NVIDIA GeForce RTX 3060",
             _ => {
                 let arch = (gpu.boot0 >> 20) & 0x1ff;
@@ -3144,6 +3145,7 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         0x120..=0x12f => b"GM20x",
         0x130 => b"GP100",
         0x132 if gpu.pci_device_id >> 16 == 0x1b38 => b"GP102GL-A",
+        0x132 if gpu.pci_device_id >> 16 == 0x1b06 => b"GP102-A",
         0x131..=0x13f => b"GP10x",
         0x140..=0x14f => b"GV100GL-A",
         0x15b => b"GV11B",
