@@ -76,6 +76,16 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
+    fn nv_rs_pci_device_id(pci: *mut c_void) -> u16;
+}
+
+/// PCI device id of the function this module is bound to, as the adapter sees it.
+///
+/// This is the value a ROM's PCIR record has to match. Decoding the same field from the
+/// buffer and calling it "the device" would compare the ROM against itself.
+fn bound_device(pci: *mut c_void) -> Option<u16> {
+    let id = unsafe { nv_rs_pci_device_id(pci) };
+    (id != 0).then_some(id)
 }
 
 /// Owned kernel heap buffer for the ROM image. Allocated and freed outside the register
@@ -273,10 +283,15 @@ pub(crate) fn run_on_legacy_path(guard: &mut LockedGpuRegisters, chip: ChipId) -
     let Some(declared) = rom_device(rom_buffer.as_slice()) else {
         return 0x8000_0000 | 0x23;
     };
+    // `declared` only selects the executor. The provenance check has to compare it against
+    // the device this module is actually bound to, so the bound id is what gets passed on.
+    let Some(bound) = bound_device(pci) else {
+        return 0x8000_0000 | 0x25;
+    };
     match chip {
         ChipId::Gp100 if declared == 0x15f8 => run_gp100(guard, pci, rom_buffer.as_slice()),
         ChipId::Gp104 if declared == 0x1b87 => {
-            run_gp104(guard, pci, rom_buffer.as_slice(), declared)
+            run_gp104(guard, pci, rom_buffer.as_slice(), bound)
         }
         // A ROM that names another board, or a chip this module has no executor for, is
         // refused before any PMU write rather than routed through a sibling sequence.

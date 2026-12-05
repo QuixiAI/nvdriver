@@ -124,6 +124,11 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 {
     return p ? &p->pdev->dev : NULL;
 }
+
+unsigned short nv_rs_pci_device_id(struct nv_rs_pci *p)
+{
+    return p ? p->pdev->device : 0;
+}
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
