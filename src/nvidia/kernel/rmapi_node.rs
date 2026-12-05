@@ -688,6 +688,32 @@ pub(crate) unsafe fn register_modeset_video_mem(
     }
 }
 
+/// Registers an externally backed `0x71` (`NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`) `UserPages`
+/// object (e.g. an imported PRIME DMA-BUF scatterlist) in `RMAPI_NODE_PTR` so `0x3d05` /
+/// `0x3d06` (`EXPORT_OBJECT_TO_FD` / `IMPORT_OBJECT_FROM_FD`) share its backing and pin its
+/// lifetime until the export FD and all imported RM handles are released.
+///
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_reg_ext_user_pages(
+    client: u32,
+    device: u32,
+    handle: u32,
+    gpu_id: u32,
+    token: u64,
+    bytes: u64,
+) -> u32 {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() {
+            return 0x56;
+        }
+        (&mut *RMAPI_NODE_PTR)
+            .register_external_user_pages(client, device, handle, gpu_id, token, bytes)
+            .0
+    }
+}
+
 /// Returns `true` when `(client, handle)` is a physically contiguous `0x40` video allocation.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn is_video_memory_contiguous(client: u32, handle: u32) -> bool {
