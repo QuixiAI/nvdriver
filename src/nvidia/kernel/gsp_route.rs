@@ -5607,6 +5607,11 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
+/// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
+pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+}
+
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;

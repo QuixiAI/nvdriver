@@ -158,6 +158,18 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
     Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
 }
 
+/// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
+/// next multiple of 16 MiB, so that one mapping stays small. `None`: nothing left that the window shows.
+pub const fn bar1_zero_len(at: u64, end: u64, mapped: u64) -> Option<u64> {
+    const CHUNK: u64 = 16 << 20;
+    let end = if end < mapped { end } else { mapped };
+    if at >= end {
+        return None;
+    }
+    let (left, chunk) = (end - at, CHUNK - at % CHUNK);
+    Some(if left < chunk { left } else { chunk })
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -2566,6 +2578,31 @@ mod tests {
         assert!(is_gsp_media_class(0xc4d1)); // Ampere NVJPG
         assert!(is_gsp_media_class(0xc6fa)); // Ampere OFA
         assert!(!is_gsp_media_class(0xc7c0)); // Compute, not media
+    }
+
+    #[test]
+    fn bar1_zero_len_covers_exactly_what_the_window_shows() {
+        const MIB: u64 = 1 << 20;
+        let pieces = |at: u64, end: u64, mapped: u64| {
+            let (mut at, mut v) = (at, Vec::new());
+            while let Some(len) = bar1_zero_len(at, end, mapped) {
+                v.push((at, len));
+                at += len;
+            }
+            v
+        };
+        // A cursor, and a block that starts and ends inside a 16 MiB piece.
+        assert_eq!(pieces(0x5000, 0x6000, 8192 * MIB), [(0x5000, 0x1000)]);
+        assert_eq!(
+            pieces(15 * MIB, 33 * MIB, 8192 * MIB),
+            [(15 * MIB, MIB), (16 * MIB, 16 * MIB), (32 * MIB, MIB)]
+        );
+        // A 256 MiB window: up to its end, and nothing above it.
+        assert_eq!(pieces(255 * MIB, 300 * MIB, 256 * MIB), [(255 * MIB, MIB)]);
+        assert_eq!(pieces(256 * MIB, 300 * MIB, 256 * MIB), []);
+        // No window, an empty block.
+        assert_eq!(pieces(0, MIB, 0), []);
+        assert_eq!(pieces(MIB, MIB, 256 * MIB), []);
     }
 
     #[test]

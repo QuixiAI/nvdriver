@@ -116,3 +116,8 @@ NV_RS_DMA_FENCE_H := $(srctree)/include/linux/dma-fence.h
 ifeq ($(shell grep -q 'dma_fence_init64' $(NV_RS_DMA_FENCE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DMA_FENCE_INIT64
 endif
+
+NV_RS_LINUX_FS_H := $(srctree)/include/linux/fs.h
+ifeq ($(shell grep -Eq 'file_ref_t[[:space:]]+f_ref;' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FILE_REF
+endif

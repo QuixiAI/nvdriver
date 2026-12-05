@@ -3411,11 +3411,20 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
 
     // 5. Multi-arch short name string (no hardcoded "GV100GL-A")
     let mut s = [0u8; 64];
-    assert_eq!(gpu_short_name_string(0x1400_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1400_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..9], b"GV100GL-A");
-    assert_eq!(gpu_short_name_string(0x1720_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1720_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..5], b"GA10x");
-    assert_eq!(gpu_short_name_string(0x1920_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1920_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..5], b"AD10x");
 }
 
@@ -8525,6 +8534,29 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
     );
 }
 
+/// Both strings as stock 580.178.04 returns them on a physical Tesla P40.
+#[test]
+fn tesla_p40_name_strings_match_stock() {
+    use crate::rmapi::gpu::{gpu_name_string, gpu_short_name_string};
+
+    let p40 = GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x11d9_10de, 0xa1);
+    let mut name = [0xaau8; 132];
+    name[..4].fill(0);
+    assert_eq!(gpu_name_string(&p40, &mut name), status::OK);
+    assert_eq!(&name[4..14], b"Tesla P40\0");
+
+    let mut short = [0xaau8; 64];
+    assert_eq!(gpu_short_name_string(&p40, &mut short), status::OK);
+    assert_eq!(&short[..10], b"GP102GL-A\0");
+
+    // Another GP102 board keeps the generic strings.
+    let other = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+    assert_eq!(gpu_name_string(&other, &mut name), status::OK);
+    assert_eq!(&name[4..24], b"NVIDIA Pascal GP10x\0");
+    assert_eq!(gpu_short_name_string(&other, &mut short), status::OK);
+    assert_eq!(&short[..6], b"GP10x\0");
+}
+
 #[test]
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{
@@ -8573,7 +8605,7 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     );
 
     let mut short = [0u8; 64];
-    assert_eq!(gpu_short_name_string(facts.boot0, &mut short), status::OK);
+    assert_eq!(gpu_short_name_string(&facts, &mut short), status::OK);
     let snul = short.iter().position(|&b| b == 0).unwrap();
     assert_eq!(&short[..snul], b"GV11B");
 
@@ -11081,7 +11113,7 @@ fn coderabbit_r2_security_va_sem_mapper_and_dma_fixes() {
         share_top[0..4].copy_from_slice(&c_a.to_le_bytes());
         share_top[4..8].copy_from_slice(&0x90f1_0001u32.to_le_bytes());
         share_top[8..12].copy_from_slice(&c_b.to_le_bytes());
-        share_top[16..20].copy_from_slice(&((1u32 << 16) | 1u32).to_le_bytes()); // PBVM / client share
+        share_top[16..20].copy_from_slice(&1u32.to_le_bytes()); // RS_SHARE_TYPE_ALL, action 0 (plain share)
         let mut writes = UserWrites::default();
         assert_eq!(
             node.execute(
@@ -11191,7 +11223,7 @@ fn coderabbit_r2_security_va_sem_mapper_and_dma_fixes() {
         share_top[0..4].copy_from_slice(&c_a.to_le_bytes());
         share_top[4..8].copy_from_slice(&0x90f1_0010u32.to_le_bytes());
         share_top[8..12].copy_from_slice(&c_b.to_le_bytes());
-        share_top[16..20].copy_from_slice(&((1u32 << 16) | 1u32).to_le_bytes());
+        share_top[16..20].copy_from_slice(&1u32.to_le_bytes());
         let mut writes = UserWrites::default();
         assert_eq!(
             node.execute(

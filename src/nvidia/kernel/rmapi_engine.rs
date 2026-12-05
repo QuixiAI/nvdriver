@@ -6645,7 +6645,15 @@ impl Engine for LiveEnginePool {
                     nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind),
                 )
             }
-            None => status::OK,
+            None => {
+                #[cfg(not(nv_rs_edu_guest))]
+                match crate::gsp_route::zero_video(gpu, offset, bytes) {
+                    Some(true) => return status::OK,
+                    Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+                    None => {}
+                }
+                status::OK
+            }
         }
     }
 
