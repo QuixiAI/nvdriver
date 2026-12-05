@@ -52,8 +52,11 @@ def run_guest(card, expected):
     bdf = require_pci(card)
     if not Path("/llama/llama-completion").is_file():
         raise Refused("read-only llama payload is absent")
-    subprocess.run(["/bin/insmod", str(MODULE), f"pci_target={bdf}",
-                    "runtime_engines=1", "driver_version=580.178.04"], check=True, timeout=15)
+    params = ["/bin/insmod", str(MODULE), f"pci_target={bdf}",
+              "runtime_engines=1", "driver_version=580.178.04"]
+    if card == "gp100" and "pascal_gp100_cold_post=1" in Path("/proc/cmdline").read_text().split():
+        params.append("gp100_cold_post=1")
+    subprocess.run(params, check=True, timeout=15)
     for name in ("nvidia-rs-rmapi-ctl", "nvidia-rs-rmapi-gpu0", "nvidia-rs-uvm"):
         if not stat.S_ISCHR((Path("/dev") / name).stat().st_mode):
             raise Refused(f"missing native RM/UVM node {name}")
