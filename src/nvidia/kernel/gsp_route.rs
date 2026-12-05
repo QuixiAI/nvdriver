@@ -710,15 +710,29 @@ pub(crate) fn pre(
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
-        if object != client {
-            let freed_modeset_ctx = purge_modeset_object(client, object);
-            if freed_modeset_ctx {
+        // Authorize caller ownership of `client` before mutating host modeset state or
+        // unbinding display instance memory (matches `Server::free` ownership rules).
+        let caller_owns_client = node.server.client_owner(client) == Some(owner)
+            || find_root_by_client(client).is_some_and(|r| r.owner == owner);
+        if object != client && caller_owns_client {
+            let mut unbound_ctxs = [0u32; 16];
+            let (freed_modeset_ctx, n_unbound) =
+                purge_modeset_object(client, object, &mut unbound_ctxs);
+            if freed_modeset_ctx || n_unbound > 0 {
                 if let Some(root) = find_root_by_client(client) {
                     if let Some(g) = ga10x::get(root.gpu) {
-                        disp_instmem_unbind_all(g, client, object);
+                        if freed_modeset_ctx {
+                            disp_instmem_unbind_all(g, client, object);
+                        }
+                        for &h_ctx in &unbound_ctxs[..n_unbound] {
+                            disp_instmem_unbind_all(g, client, h_ctx);
+                        }
                     }
                 }
-                if find(client, object).is_none() && node.classes.find(client, object).is_none() {
+                if freed_modeset_ctx
+                    && find(client, object).is_none()
+                    && node.classes.find(client, object).is_none()
+                {
                     wr(top, 12, 0);
                     return Some(0);
                 }
@@ -753,13 +767,10 @@ pub(crate) fn pre(
         if let Some(en) = node.classes.find(h_client, h_ctxdma) {
             if en.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma
                 && find_root(en.gpu_id, h_client).is_some_and(|r| r.owner == owner)
+                && disp_channel_num(node, h_client, h_channel).is_some()
             {
                 if let Some(g) = ga10x::get(en.gpu_id) {
-                    let st = if disp_channel_num(node, h_client, h_channel).is_some() {
-                        disp_instmem_bind(g, node, en.gpu_id, h_client, h_ctxdma, h_channel)
-                    } else {
-                        nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0
-                    };
+                    let st = disp_instmem_bind(g, node, en.gpu_id, h_client, h_ctxdma, h_channel);
                     wr(top, 0x0c, st);
                     return Some(0);
                 }
@@ -6022,7 +6033,7 @@ fn record_modeset_mem(
     phys_addr: u64,
     size: u64,
     pte_kind: u32,
-) {
+) -> bool {
     unsafe {
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let idx = tbl
@@ -6039,11 +6050,21 @@ fn record_modeset_mem(
                 size,
                 pte_kind,
             };
+            true
+        } else {
+            false
         }
     }
 }
 
-fn record_modeset_ctx(client: u32, h_ctxdma: u32, h_mem: u32, flags: u32, offset: u64, limit: u64) {
+fn record_modeset_ctx(
+    client: u32,
+    h_ctxdma: u32,
+    h_mem: u32,
+    flags: u32,
+    offset: u64,
+    limit: u64,
+) -> bool {
     unsafe {
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
         let idx = tbl
@@ -6060,6 +6081,9 @@ fn record_modeset_ctx(client: u32, h_ctxdma: u32, h_mem: u32, flags: u32, offset
                 offset,
                 limit,
             };
+            true
+        } else {
+            false
         }
     }
 }
@@ -6093,8 +6117,13 @@ fn lookup_modeset_ctxdma(
     }
 }
 
-fn purge_modeset_object(client: u32, object: u32) -> bool {
+/// Purges modeset bookkeeping for `object` (either a ContextDma handle or a backing memory
+/// handle). When `object` is a backing memory handle, also clears any referencing ContextDma
+/// entries and writes their handles into `out_dep_ctxs` so the caller unbinds them from
+/// display instance memory before the VRAM/sysmem frames return to the allocator.
+fn purge_modeset_object(client: u32, object: u32, out_dep_ctxs: &mut [u32; 16]) -> (bool, usize) {
     let mut removed_ctx = false;
+    let mut dep_count = 0usize;
     unsafe {
         for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
             if c.used && c.client == client && c.h_ctxdma == object {
@@ -6102,13 +6131,26 @@ fn purge_modeset_object(client: u32, object: u32) -> bool {
                 removed_ctx = true;
             }
         }
+        let mut removed_mem = false;
         for m in (*core::ptr::addr_of_mut!(MODESET_MEMS)).iter_mut() {
             if m.used && m.client == client && m.h_mem == object {
                 m.used = false;
+                removed_mem = true;
+            }
+        }
+        if removed_mem {
+            for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
+                if c.used && c.client == client && c.h_mem == object {
+                    if dep_count < out_dep_ctxs.len() {
+                        out_dep_ctxs[dep_count] = c.h_ctxdma;
+                        dep_count += 1;
+                    }
+                    c.used = false;
+                }
             }
         }
     }
-    removed_ctx
+    (removed_ctx, dep_count)
 }
 
 fn find_root_by_client(client: u32) -> Option<Mirror> {
@@ -6218,14 +6260,17 @@ pub(crate) fn modeset_gsp_register_mem(
     if r != Ok(0) {
         return status(r);
     }
-    record_modeset_mem(
+    if !record_modeset_mem(
         h_client,
         h_memory,
         rm_class == 0x0082,
         phys_addr,
         size,
         pte_kind,
-    );
+    ) {
+        let _ = g.rm_free(h_client, h_device, h_memory);
+        return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+    }
     record(
         g,
         Mirror {
@@ -6286,21 +6331,25 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
                 == 0
                 && info.size != 0
             {
-                record_modeset_mem(
+                if !record_modeset_mem(
                     h_client,
                     h_memory,
                     true,
                     info.vram_offset,
                     info.size,
                     u32::from(info.pte_kind),
-                );
+                ) {
+                    return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+                }
                 has_mem = true;
             }
         }
         if !has_mem {
             return nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
         }
-        record_modeset_ctx(h_client, h_ctxdma, h_memory, flags, offset, limit);
+        if !record_modeset_ctx(h_client, h_ctxdma, h_memory, flags, offset, limit) {
+            return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+        }
         return 0;
     }
     // Fallback for non-instmem channels: allocate `0x0002` on GSP-RM.
@@ -6323,7 +6372,10 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if r != Ok(0) {
         return status(r);
     }
-    record_modeset_ctx(h_client, h_ctxdma, h_memory, flags, offset, limit);
+    if !record_modeset_ctx(h_client, h_ctxdma, h_memory, flags, offset, limit) {
+        let _ = g.rm_free(h_client, h_device, h_ctxdma);
+        return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+    }
     record(
         g,
         Mirror {

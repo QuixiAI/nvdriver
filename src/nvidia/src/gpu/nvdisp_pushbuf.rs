@@ -1632,5 +1632,38 @@ mod tests {
         let ctrl_or_hdr = inc_method_hdr(0x2404, 1);
         let ctrl_or_pos = w.iter().position(|&v| v == ctrl_or_hdr).unwrap();
         assert_eq!(w[ctrl_or_pos + 1], 0x0000_0051);
+
+        // Exercise Ada 0xc67e Window flip encoding (pitch storage = 0x00, ContextDma + off >> 8).
+        let mut win_buf = [0u32; 32];
+        let mut win_pb = PushBuf::new(&mut win_buf);
+        let flip = WindowFlip {
+            width: 3840,
+            height: 2160,
+            cropped_w: 3840,
+            cropped_h: 2160,
+            out_w: 3840,
+            out_h: 2160,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            block_linear: false,
+            log2_gobs_per_block_y: 4,
+            pitch_bytes_or_blocks: 3840 * 4,
+            ctx_dma_iso: 0x0003_0042,
+            surface_addr: 0x0010_0000,
+            aperture: C9_ADDR_LO_APERTURE_VIDMEM,
+            clamp_limited_range: false,
+            control: 0,
+            update_flags: 0,
+        };
+        encode_window_flip(&mut win_pb, ArchFamily::Ada, &flip).unwrap();
+        let wwords = win_pb.written();
+        let find_win = |off: u32| -> Option<u32> {
+            wwords
+                .windows(2)
+                .find(|p| p[0] == inc_method_hdr(off, 1))
+                .map(|p| p[1])
+        };
+        assert_eq!(find_win(WIN_SET_STORAGE), Some(0x00));
+        assert_eq!(find_win(WIN_SET_CTX_DMA_ISO_0), Some(0x0003_0042));
+        assert_eq!(find_win(WIN_SET_OFFSET_ISO_0), Some(0x0010_0000 >> 8));
     }
 }

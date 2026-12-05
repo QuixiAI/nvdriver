@@ -1314,6 +1314,21 @@ impl Ga10xGsp {
                     active_release = gsp_image::GspFwRelease::V580_178_04;
                     self.release = active_release;
                     rc = 0;
+                    // On GA10x, `prepare_vbios()` already built bundled booter load/unload
+                    // images for the initial release; rebuild both so booter binaries and
+                    // signatures stay paired with the fallback 580.178.04 release.
+                    if self.fw_family
+                        == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
+                    {
+                        self.booter_load.buf.free(&mut self.dma);
+                        self.booter_load.patched = false;
+                        self.booter_unload.buf.free(&mut self.dma);
+                        self.booter_unload.patched = false;
+                        if let Err(e) = self.booter_build(0).and_then(|_| self.booter_build(1)) {
+                            unsafe { nv_rs_firmware_release(handle) };
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }

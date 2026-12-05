@@ -251,12 +251,14 @@ if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
             fi
         done
         if [ -n "${MISSING_ADA_FW}" ]; then
+            RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
+            [ -n "${RM_OBJ_HINT}" ] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
             echo ""
             echo "WARNING: Ada Lovelace (RTX 40 series, PCI ${PCI_BDF} dev=${PCI_DEV_HEX}) detected, but"
             echo "         /lib/firmware/nvidia/ad102/gsp/ is missing:${MISSING_ADA_FW}"
             echo "         Extract 580 Ada GSP boot/scrubber ucode before booting:"
             echo "           sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py \\"
-            echo "               --rm-object /usr/src/nvidia-*/nvidia/nv-kernel.o_binary \\"
+            echo "               --rm-object \"${RM_OBJ_HINT}\" \\"
             echo "               --chip ad102 --out-dir /lib/firmware/nvidia"
         fi
     fi

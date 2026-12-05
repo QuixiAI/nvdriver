@@ -37,8 +37,18 @@ if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
             fi
         done
         if [ -n "${MISSING_ADA_FW}" ]; then
-            echo "warning: Ada Lovelace GPU (${PCI_BDF}, dev=${PCI_DEV_HEX}) is missing /lib/firmware/nvidia/ad102/gsp/:${MISSING_ADA_FW}" >&2
-            echo "         Run: sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py --rm-object /usr/src/nvidia-*/nvidia/nv-kernel.o_binary --chip ad102 --out-dir /lib/firmware/nvidia" >&2
+            RM_OBJ_HINT="/usr/src/nvidia-${DRIVER_VER}/nvidia/nv-kernel.o_binary"
+            if [ ! -r "${RM_OBJ_HINT}" ]; then
+                RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
+                [ -n "${RM_OBJ_HINT}" ] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
+            fi
+            echo "error: Ada Lovelace GPU (${PCI_BDF}, dev=${PCI_DEV_HEX}) is missing /lib/firmware/nvidia/ad102/gsp/:${MISSING_ADA_FW}" >&2
+            echo "       Extract 580 Ada GSP boot/scrubber ucode before cutting over the live desktop:" >&2
+            echo "         sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py --rm-object \"${RM_OBJ_HINT}\" --chip ad102 --out-dir /lib/firmware/nvidia" >&2
+            if [ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ]; then
+                echo "       Refusing to stop GDM/unbind stock nvidia without required cold-boot firmware (set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
+                exit 1
+            fi
         fi
     fi
 fi

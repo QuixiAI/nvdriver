@@ -711,14 +711,20 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 		if (!nv_gem->kms_mem)
 			return -EINVAL;
 		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
+			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
+			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
 			u64 off_bytes;
 
-			if (vma->vm_pgoff > (nv_gem->kms_mem->size >> PAGE_SHIFT))
+			if (vma->vm_pgoff < node_start)
 				return -EINVAL;
-			off_bytes = (u64)vma->vm_pgoff << PAGE_SHIFT;
+			rel_pgoff = vma->vm_pgoff - node_start;
+			if (rel_pgoff > (nv_gem->kms_mem->size >> PAGE_SHIFT))
+				return -EINVAL;
+			off_bytes = (u64)rel_pgoff << PAGE_SHIFT;
 			if (size > nv_gem->kms_mem->size - off_bytes)
 				return -EINVAL;
+			vma->vm_pgoff = rel_pgoff;
 #if defined(NV_RS_HAVE_VM_FLAGS_SET)
 			vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 #else
@@ -727,7 +733,7 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 			return io_remap_pfn_range(vma, vma->vm_start,
 						  (nv_gem->kms_mem->bar1_phys >> PAGE_SHIFT) +
-						  vma->vm_pgoff,
+						  rel_pgoff,
 						  size, vma->vm_page_prot);
 		}
 		if (!nv_gem->kms_mem->pages)
@@ -2765,7 +2771,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
 	dev->mode_config.preferred_depth = 24;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0)
 	dev->mode_config.allow_fb_modifiers = true;
 #endif
 	dev->mode_config.funcs = &nv_rs_mode_config_funcs;
