@@ -33,8 +33,11 @@ use crate::gpu::LockedGpuRegisters;
 /// One latch per live GPU, keyed by the PCI token. A single global value was wrong for a
 /// mixed machine: the first P100 claimed it, and a P102, which needs the same GM200-order
 /// replay through a different executor, was then refused as if it had already been replayed.
-static DEVINIT_EPOCH: [AtomicU64; crate::rmapi_engine::MAX_LIVE_GPUS] =
-    [const { AtomicU64::new(0) }; crate::rmapi_engine::MAX_LIVE_GPUS];
+/// One slot per live GPU. Kept local to this module because the guest harness includes it by
+/// path without `rmapi_engine`; `epoch_slots_match_the_engine` fails if the two ever differ.
+const DEVINIT_EPOCH_SLOTS: usize = 8;
+static DEVINIT_EPOCH: [AtomicU64; DEVINIT_EPOCH_SLOTS] =
+    [const { AtomicU64::new(0) }; DEVINIT_EPOCH_SLOTS];
 
 /// Release the latch for a board that has reached a fresh cold state (module unload, or a
 /// successful runtime init). Without this, a card that was re-bound after a failed replay
@@ -324,5 +327,16 @@ fn run_gp104(
             unsafe { nv_rs_bringup_note(pci, NOTE_ERROR, code) };
             0x8000_0000 | code
         }
+    }
+}
+
+#[cfg(test)]
+mod epoch_slots {
+    /// The latch has to cover every live GPU, exactly like the engine's registry. It is a
+    /// separate constant only because the guest harness includes this file without
+    /// `rmapi_engine`; this guards the two from drifting apart.
+    #[test]
+    fn epoch_slots_match_the_engine() {
+        assert_eq!(super::DEVINIT_EPOCH_SLOTS, crate::rmapi_engine::MAX_LIVE_GPUS);
     }
 }
