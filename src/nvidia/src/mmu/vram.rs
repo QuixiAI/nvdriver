@@ -190,6 +190,9 @@ pub fn maxwell_local_memory_range_bytes(raw: u32) -> u64 {
     usable_bytes(raw) + upper
 }
 
+/// Sizes outside 64 MiB..=4 TiB are treated as unreadable.
+const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64 << 42);
+
 /// 3-tier VRAM sizing across Maxwell–Blackwell:
 /// - Maxwell (`GM10x`/`GM20x`): `_nv005925rm` wires `_nv041677rm` (NOT_SUPPORTED, no read); the
 ///   size is the per-FBPA `NV_PFBPA_CSTATUS` sum of `_nv043986rm`/`_nv043987rm`
@@ -208,7 +211,11 @@ pub fn read_vram_bytes_for_family(
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match family {
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
-            match read_maxwell_fb_bytes(family == ArchFamily::Maxwell2, &mut read32) {
+            // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
+            // 0x100ce0 fallback rather than fail the final range check.
+            match read_maxwell_fb_bytes(family == ArchFamily::Maxwell2, &mut read32)
+                .filter(|b| VRAM_BYTES_PLAUSIBLE.contains(b))
+            {
                 Some(bytes) => bytes,
                 None => {
                     maxwell_local_memory_range_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
@@ -228,7 +235,7 @@ pub fn read_vram_bytes_for_family(
             u64::from(raw & 0x000f_ffff) << 20
         }
     };
-    if (0x0400_0000..=(1u64 << 42)).contains(&bytes) {
+    if VRAM_BYTES_PLAUSIBLE.contains(&bytes) {
         Some(bytes)
     } else {
         None
@@ -945,6 +952,38 @@ mod tests {
         );
         // The lower range of 0x100ce0 on the same card is the 3.5 GiB segment, not the total.
         assert_eq!(usable_bytes(0x2058_1386), 3584u64 << 20);
+    }
+
+    #[test]
+    fn maxwell_undersized_fbpa_sum_falls_back_to_the_programmed_range() {
+        use crate::gpu::chip_arch::ArchFamily;
+        // Four partitions answering 8 MiB each sum to 32 MiB, below the plausible floor:
+        // the programmed 0x100ce0 range (3584 + 512 MiB) must be used, not "unknown".
+        const UNDERSIZED: &[(u32, u32)] = &[
+            (0x0002_2438, 0x4),
+            (0x0002_243c, 0x4),
+            (0x0002_2458, 0x1),
+            (0x0002_2450, 0x2),
+            (0x0002_1d70, 0x0),
+            (0x0002_1d74, 0x0),
+            (0x0002_1d78, 0x0),
+            (0x0002_1d7c, 0x0),
+            (0x0002_1c14, 0x0),
+            (0x0002_1d38, 0x0),
+            (0x0011_020c, 0x8),
+            (0x0011_120c, 0x8),
+            (0x0011_220c, 0x8),
+            (0x0011_320c, 0x8),
+            (0x0010_0ce0, 0x2058_1386),
+        ];
+        assert_eq!(
+            read_maxwell_fb_bytes(true, maxwell_regs(UNDERSIZED)),
+            Some(32u64 << 20)
+        );
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Maxwell2, maxwell_regs(UNDERSIZED)),
+            Some(4096u64 << 20)
+        );
     }
 
     #[test]
