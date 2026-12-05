@@ -789,6 +789,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return err;
     }
+    if (READ_ONCE(owner->runtime_task) || smp_load_acquire(&owner->runtime_stopping)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
@@ -867,15 +873,19 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     /* Lockless read so PM runtime suspend callbacks never block on runtime_lock
      * while startup holds it waiting for the worker's power reference. */
     return smp_load_acquire(&owner->runtime_started) ||
-           atomic_read(&owner->runtime_starting) > 0;
+           atomic_read(&owner->runtime_starting) > 0 ||
+           smp_load_acquire(&owner->runtime_stopping);
 }
 
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
+                                              unsigned int timeout_ms, bool wait_forever)
 {
+    bool retired = true;
+
     if (!owner)
-        return;
+        return true;
     mutex_lock(&owner->runtime_lock);
-    if (READ_ONCE(owner->runtime_started)) {
+    if (READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task)) {
         struct task_struct *task = READ_ONCE(owner->runtime_task);
 
         /* Mark teardown in progress and drop runtime_started before waking the
@@ -886,23 +896,49 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        /* The runtime worker does not pin THIS_MODULE (to avoid the #491/#528
-         * rmmod self-pin deadlock), so we must wait for it to retire and join
-         * via kthread_stop() before returning to PCI removal / module exit. */
-        while (!wait_for_completion_timeout(&owner->runtime_stopped,
-                                            msecs_to_jiffies(10000))) {
-            dev_warn(nv_rs_pci_device(owner->pci),
-                     "nvidia_rs: runtime stop still waiting for worker exit\n");
+        if (wait_forever) {
+            /* The runtime worker does not pin THIS_MODULE (to avoid the #491/#528
+             * rmmod self-pin deadlock), so PCI removal / module exit must wait
+             * until it retires and join via kthread_stop() before returning. */
+            while (!wait_for_completion_timeout(&owner->runtime_stopped,
+                                                msecs_to_jiffies(10000))) {
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: runtime stop still waiting for worker exit\n");
+            }
+        } else {
+            retired = wait_for_completion_timeout(&owner->runtime_stopped,
+                                                  msecs_to_jiffies(timeout_ms)) != 0;
+            if (!retired) {
+                /* Preserve runtime_task and runtime_stopping so a later
+                 * nv_rs_gpu_owner_runtime_stop() on removal still finishes the
+                 * join and no restart can overwrite the stop state. */
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: bounded runtime stop timed out after %ums; deferring worker join\n",
+                         timeout_ms);
+            }
         }
-        if (task) {
-            kthread_stop(task);
-            put_task_struct(task);
-            WRITE_ONCE(owner->runtime_task, NULL);
+        if (retired) {
+            if (task) {
+                kthread_stop(task);
+                put_task_struct(task);
+                WRITE_ONCE(owner->runtime_task, NULL);
+            }
+            owner->runtime_parked = false;
+            smp_store_release(&owner->runtime_stopping, false);
         }
-        owner->runtime_parked = false;
-        smp_store_release(&owner->runtime_stopping, false);
     }
     mutex_unlock(&owner->runtime_lock);
+    return retired;
+}
+
+void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+{
+    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true);
+}
+
+bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
+{
+    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false);
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)

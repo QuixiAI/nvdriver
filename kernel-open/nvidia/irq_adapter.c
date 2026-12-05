@@ -327,11 +327,14 @@ int nv_rs_irq_close(struct nv_rs_irq *owner)
                 owner->pinned_module = true;
             } else {
                 /* Module is already unloading so a pin cannot be acquired;
-                 * force-disable lines and free handlers so no callback can
-                 * outlive module text. */
+                 * silence the device and free handlers so no callback can
+                 * outlive module text. For shared INTx, disable INTx at the
+                 * PCI device command register without touching the shared line. */
                 unsigned int i;
                 WRITE_ONCE(owner->armed, false);
-                if (owner->lines_enabled) {
+                if (owner->mode == NV_RS_IRQ_INTX) {
+                    pci_intx(owner->pdev, 0);
+                } else if (owner->lines_enabled) {
                     for (i = 0; i < owner->count; i++)
                         disable_irq(owner->vectors[i].linux_irq);
                     owner->lines_enabled = false;

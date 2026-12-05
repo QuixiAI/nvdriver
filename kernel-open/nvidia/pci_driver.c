@@ -362,16 +362,16 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
-/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): quiesce
- * runtime engines and clear Bus Master Enable so kexec/reboot cannot observe
- * stray GPU DMA writes into host memory. */
+/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): clear Bus
+ * Master Enable first for immediate DMA containment, then attempt a bounded
+ * runtime-worker stop so a stalled worker cannot wedge shutdown or kexec. */
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
     pci_clear_master(pdev);
     udelay(1);
+    if (owner)
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
 }
 
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
@@ -379,11 +379,13 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    /* Contain DMA immediately before waiting on the runtime worker, and bound
+     * the wait so PCIe AER always receives the recovery decision promptly. */
+    pci_clear_master(pdev);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        nv_rs_gpu_owner_runtime_stop(owner);
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
-    pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     return PCI_ERS_RESULT_NEED_RESET;
