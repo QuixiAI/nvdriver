@@ -594,10 +594,16 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
 
     # Per-command live FFI + dedicated Rust unit test verification map:
     # a command is marked PORTED only when its live C handler invokes the named
-    # Rust FFI symbol, can reach a real non-stubbed success path, AND the
-    # corresponding dedicated unit test exists in nvkms/mod.rs.
-    # Commands 28..31 (Quadro Sync framelock) remain PARTIAL because no Quadro
-    # Sync framelock board backend is wired (numFrameLocks == 0).
+    # Rust FFI symbol, executes its real semantics (no -EOPNOTSUPP placeholder),
+    # AND the corresponding dedicated unit test exists in nvkms/mod.rs.
+    # Commands without hardware/full-decode backends remain honestly PARTIAL:
+    # - 9, 10, 15: userspace NVKMS full SetMode/SetCursorImage/Flip surface commit
+    # - 12, 13: hardware LUT programming / LUT notifier
+    # - 28..31: Quadro Sync framelock (numFrameLocks == 0)
+    # - 35, 36: 3DVision dongle/Aegis
+    # - 48, 49, 50: multi-member SwapGroup join/leave/clip
+    # - 54, 55: physical display mux switch/query
+    # - 56, 57: Tegra/host1x vblank sync objects
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
@@ -608,13 +614,8 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
         8: ("nv_rs_nvkms_mode_validate(", "test_validate_mode"),
-        9: ("nv_rs_nvkms_validate_set_mode(", "test_set_mode"),
-        10: ("nv_rs_nvkms_validate_set_cursor_image(", "test_set_cursor_image"),
         11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
-        12: ("nv_rs_nvkms_validate_set_lut(", "test_set_lut"),
-        13: ("nv_rs_nvkms_validate_check_lut_notifier(", "test_check_lut_notifier"),
         14: ("nv_rs_nvkms_validate_idle_base_channel(", "test_idle_base_channel"),
-        15: ("nv_rs_nvkms_validate_flip_580(", "test_flip"),
         16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
@@ -630,8 +631,6 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
         33: ("nv_rs_nvkms_event_interest_ok(", "test_declare_event_interest"),
         34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
-        35: ("nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(", "test_get_3dvision_dongle_param_bytes"),
-        36: ("nv_rs_nvkms_validate_set_3dvision_aegis_params(", "test_set_3dvision_aegis_params"),
         37: ("nv_rs_nvkms_validate_set_layer_position(", "test_set_layer_position"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
         39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
@@ -643,16 +642,9 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         45: ("nv_rs_nvkms_fifo_unregister(", "test_unregister_deferred_request_fifo"),
         46: ("nv_rs_nvkms_sg_alloc(", "test_alloc_swap_group"),
         47: ("nv_rs_nvkms_sg_free(", "test_free_swap_group"),
-        48: ("nv_rs_nvkms_sg_join(", "test_join_swap_group"),
-        49: ("nv_rs_nvkms_sg_leave(", "test_leave_swap_group"),
-        50: ("nv_rs_nvkms_sg_set_clip(", "test_set_swap_group_clip_list"),
         51: ("nv_rs_nvkms_sg_grant(", "test_grant_swap_group"),
         52: ("nv_rs_nvkms_sg_acquire(", "test_acquire_swap_group"),
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
-        54: ("nv_rs_nvkms_mux_switch(", "test_switch_mux"),
-        55: ("nv_rs_nvkms_mux_get(", "test_get_mux_state"),
-        56: ("nv_rs_nvkms_vblank_sync_en(", "test_enable_vblank_sync_object"),
-        57: ("nv_rs_nvkms_vblank_sync_dis(", "test_disable_vblank_sync_object"),
         58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
         59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
         60: ("nv_rs_nvkms_vblank_sem_en(", "test_enable_vblank_sem_control"),

@@ -825,7 +825,8 @@ static int check_crtc_crc32(int fd, struct smoke_result *r)
 
 	memset(&v1, 0, sizeof(v1));
 	v1.crtc_id = r->first_crtc_id;
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) != 0)
+	/* Without hardware CRC register readout, v1 returns EOPNOTSUPP and v2 reports supported=0. */
+	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == 0 || errno != EOPNOTSUPP)
 		return 0;
 
 	memset(&v2, 0, sizeof(v2));
@@ -833,10 +834,9 @@ static int check_crtc_crc32(int fd, struct smoke_result *r)
 	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &v2) != 0)
 		return 0;
 
-	return (v2.crc32.compositorCrc32.supported == 1 &&
-		v2.crc32.rasterGeneratorCrc32.supported == 1 &&
-		v2.crc32.outputCrc32.supported == 1 &&
-		v2.crc32.compositorCrc32.value == v1.crc32);
+	return (v2.crc32.compositorCrc32.supported == 0 &&
+		v2.crc32.rasterGeneratorCrc32.supported == 0 &&
+		v2.crc32.outputCrc32.supported == 0);
 }
 
 static int check_unique_id(int fd, const char *drm_path, struct smoke_result *r)
@@ -943,22 +943,34 @@ static int check_gem_export_dmabuf(int fd, const char *drm_path)
 		goto out;
 
 	if (id_p.object_type == NV_GEM_OBJECT_DMABUF) {
+		int rm_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
+		uint32_t exp_fd_u32;
+		uint8_t imp_raw[28];
+
+		if (rm_fd < 0)
+			goto out;
+		exp_fd_u32 = (uint32_t)rm_fd;
 		memset(&exp_p, 0, sizeof(exp_p));
 		exp_p.handle = imp_handle;
-		exp_p.nvkms_params_ptr = (uint64_t)(uintptr_t)&export_id;
-		exp_p.nvkms_params_size = sizeof(export_id);
-		if (ioctl(fd2, DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY, &exp_p) != 0 ||
-		    export_id == 0)
+		exp_p.nvkms_params_ptr = (uint64_t)(uintptr_t)&exp_fd_u32;
+		exp_p.nvkms_params_size = sizeof(exp_fd_u32);
+		if (ioctl(fd2, DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY, &exp_p) != 0) {
+			close(rm_fd);
 			goto out;
-
+		}
+		memset(imp_raw, 0, sizeof(imp_raw));
+		memcpy(imp_raw, &exp_fd_u32, sizeof(exp_fd_u32));
 		memset(&imp_p, 0, sizeof(imp_p));
 		imp_p.mem_size = mem_size;
-		imp_p.nvkms_params_ptr = (uint64_t)(uintptr_t)&export_id;
-		imp_p.nvkms_params_size = sizeof(export_id);
+		imp_p.nvkms_params_ptr = (uint64_t)(uintptr_t)imp_raw;
+		imp_p.nvkms_params_size = sizeof(imp_raw);
 		if (ioctl(fd2, DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY, &imp_p) != 0 ||
-		    imp_p.handle == 0)
+		    imp_p.handle == 0) {
+			close(rm_fd);
 			goto out;
+		}
 		reimp_handle = imp_p.handle;
+		close(rm_fd);
 	}
 
 	ok = 1;
@@ -1049,12 +1061,13 @@ static uint32_t find_primary_plane_id(int fd)
 	return 0;
 }
 
-static int wait_drm_flip_event(int fd, int timeout_ms)
+static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
 {
 	struct pollfd pfd;
 	uint8_t evbuf[256];
 	ssize_t n;
 	struct drm_event *ev;
+	struct drm_event_vblank *vbl;
 
 	pfd.fd = fd;
 	pfd.events = POLLIN;
@@ -1062,20 +1075,25 @@ static int wait_drm_flip_event(int fd, int timeout_ms)
 	if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN))
 		return 0;
 	n = read(fd, evbuf, sizeof(evbuf));
-	if (n < (ssize_t)sizeof(struct drm_event))
+	if (n < (ssize_t)sizeof(struct drm_event_vblank))
 		return 0;
 	ev = (struct drm_event *)evbuf;
-	return (ev->type == DRM_EVENT_FLIP_COMPLETE);
+	if (ev->type != DRM_EVENT_FLIP_COMPLETE ||
+	    ev->length < sizeof(struct drm_event_vblank) ||
+	    (ssize_t)ev->length > n)
+		return 0;
+	vbl = (struct drm_event_vblank *)evbuf;
+	return (vbl->user_data == expected_cookie);
 }
 
 static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 {
-	struct drm_mode_create_dumb dumb;
+	struct drm_mode_create_dumb dumb, dumb2;
 	struct drm_mode_destroy_dumb destroy;
-	struct drm_mode_fb_cmd2 fb;
+	struct drm_mode_fb_cmd2 fb, fb2;
 	struct drm_mode_create_blob blob;
 	struct drm_mode_destroy_blob dblob;
-	uint32_t plane_id, fb_id = 0, blob_id = 0;
+	uint32_t plane_id, fb_id = 0, fb_id2 = 0, blob_id = 0;
 	uint32_t p_conn_crtc, p_crtc_active, p_crtc_mode;
 	uint32_t p_fb, p_crtc, p_sx, p_sy, p_sw, p_sh, p_cx, p_cy, p_cw, p_ch;
 	uint32_t objs[3];
@@ -1130,11 +1148,28 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 		goto out_dumb;
 	fb_id = fb.fb_id;
 
+	memset(&dumb2, 0, sizeof(dumb2));
+	dumb2.width = r->first_mode.hdisplay;
+	dumb2.height = r->first_mode.vdisplay;
+	dumb2.bpp = 32;
+	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb2) != 0 || dumb2.handle == 0)
+		goto out_fb;
+
+	memset(&fb2, 0, sizeof(fb2));
+	fb2.width = dumb2.width;
+	fb2.height = dumb2.height;
+	fb2.pixel_format = NV_DRM_FORMAT_XRGB8888;
+	fb2.handles[0] = dumb2.handle;
+	fb2.pitches[0] = dumb2.pitch;
+	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb2) != 0 || fb2.fb_id == 0)
+		goto out_dumb2;
+	fb_id2 = fb2.fb_id;
+
 	memset(&blob, 0, sizeof(blob));
 	blob.data = (uint64_t)(uintptr_t)&r->first_mode;
 	blob.length = sizeof(r->first_mode);
 	if (ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob) != 0 || blob.blob_id == 0)
-		goto out_fb;
+		goto out_fb2;
 	blob_id = blob.blob_id;
 
 	objs[0] = r->first_connector_id; counts[0] = 1;
@@ -1166,20 +1201,21 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
 
-	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for vblank event. */
+	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for matching cookie. */
 	req.flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT;
 	req.user_data = 0x11223344ULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000))
+	if (!wait_drm_flip_event(fd, 1000, 0x11223344ULL))
 		goto out_blob;
 
-	/* 3. Live non-modeset atomic page flip + PAGE_FLIP_EVENT. */
+	/* 3. Live non-modeset atomic page flip switching to fb_id2 + PAGE_FLIP_EVENT. */
+	prop_vals[3] = fb_id2;
 	req.flags = DRM_MODE_PAGE_FLIP_EVENT;
 	req.user_data = 0x55667788ULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000))
+	if (!wait_drm_flip_event(fd, 1000, 0x55667788ULL))
 		goto out_blob;
 
 	/* 4. Atomic CRTC disable with PAGE_FLIP_EVENT (tests atomic_disable event delivery). */
@@ -1192,7 +1228,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	req.user_data = 0x99aabbccULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000))
+	if (!wait_drm_flip_event(fd, 1000, 0x99aabbccULL))
 		goto out_blob;
 
 	ok = 1;
@@ -1201,6 +1237,12 @@ out_blob:
 	memset(&dblob, 0, sizeof(dblob));
 	dblob.blob_id = blob_id;
 	(void)ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &dblob);
+out_fb2:
+	(void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id2);
+out_dumb2:
+	memset(&destroy, 0, sizeof(destroy));
+	destroy.handle = dumb2.handle;
+	(void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
 out_fb:
 	(void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id);
 out_dumb:
@@ -1210,22 +1252,46 @@ out_dumb:
 	return ok;
 }
 
+static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz);
+
 static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_id)
 {
 	struct drm_nvidia_grant_permissions_params gp;
 	struct drm_nvidia_revoke_permissions_params rp;
-	int perm_fd;
+	int perm_fd = -1, acq_fd = -1;
+	uint8_t alloc_buf[1512], ap[140];
+	uint32_t st = 99, dev_h = 0, acq_dev = 0, acq_pt = 0;
 	int ok = 0;
 
 	perm_fd = open(ms_path, O_RDWR | O_CLOEXEC);
-	if (perm_fd < 0)
-		return 0;
+	acq_fd = open(ms_path, O_RDWR | O_CLOEXEC);
+	if (perm_fd < 0 || acq_fd < 0)
+		goto out;
+
+	memset(alloc_buf, 0, sizeof(alloc_buf));
+	memcpy(alloc_buf, "580.178.04", 11);
+	if (nvkms_call(acq_fd, 0, alloc_buf, sizeof(alloc_buf)) != 0)
+		goto out;
+	memcpy(&st, alloc_buf + 624, 4);
+	memcpy(&dev_h, alloc_buf + 628, 4);
+	if (st != 0 || dev_h == 0)
+		goto out;
 
 	memset(&gp, 0, sizeof(gp));
 	gp.fd = perm_fd;
 	gp.dpyId = dpy_id ? dpy_id : 1u;
 	gp.type = 2u; /* MODESET */
 	if (ioctl(drm_fd, DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS, &gp) != 0)
+		goto out;
+
+	/* Verify the DRM-granted modeset fd is properly typed and acquirable via NVKMS. */
+	memset(ap, 0, sizeof(ap));
+	memcpy(ap + 0, &perm_fd, 4);
+	if (nvkms_call(acq_fd, 41, ap, sizeof(ap)) != 0)
+		goto out;
+	memcpy(&acq_dev, ap + 4, 4);
+	memcpy(&acq_pt, ap + 8, 4);
+	if (acq_dev != dev_h || acq_pt != 2u)
 		goto out;
 
 	memset(&rp, 0, sizeof(rp));
@@ -1236,7 +1302,10 @@ static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_i
 
 	ok = 1;
 out:
-	close(perm_fd);
+	if (acq_fd >= 0)
+		close(acq_fd);
+	if (perm_fd >= 0)
+		close(perm_fd);
 	return ok;
 }
 
@@ -1327,10 +1396,10 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			MS_FAIL(5);
 	}
 
-	/* 2. QUERY_DISP (cmd 2, 172 B). */
+	/* 2. QUERY_DISP (cmd 2, 172 B) & 3. QUERY_CONNECTOR_STATIC/DYNAMIC (cmds 3, 4). */
 	{
-		uint8_t buf[172];
-		uint32_t valid_dpys = 0, nconns = 0;
+		uint8_t buf[172], sbuf[44], dbuf[20];
+		uint32_t valid_dpys = 0, nconns = 0, rep_dpy = 0;
 
 		memset(buf, 0, sizeof(buf));
 		memcpy(buf + 0, &dev_h, 4);
@@ -1342,13 +1411,6 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(&conn_h, buf + 28, 4);
 		if (valid_dpys == 0 || nconns < 1 || conn_h == 0)
 			MS_FAIL(7);
-		dpy_id = valid_dpys;
-	}
-
-	/* 3. QUERY_CONNECTOR_STATIC_DATA (cmd 3, 44 B) & DYNAMIC_DATA (cmd 4, 20 B). */
-	{
-		uint8_t sbuf[44], dbuf[20];
-		uint32_t rep_dpy = 0;
 
 		memset(sbuf, 0, sizeof(sbuf));
 		memcpy(sbuf + 0, &dev_h, 4);
@@ -1357,8 +1419,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 3, sbuf, sizeof(sbuf)) != 0)
 			MS_FAIL(8);
 		memcpy(&rep_dpy, sbuf + 12, 4);
-		if (rep_dpy != dpy_id)
+		if (rep_dpy == 0 || (valid_dpys & rep_dpy) != rep_dpy)
 			MS_FAIL(9);
+		dpy_id = rep_dpy;
 
 		memset(dbuf, 0, sizeof(dbuf));
 		memcpy(dbuf + 0, &dev_h, 4);
@@ -1498,14 +1561,15 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			MS_FAIL(27);
 	}
 
-	/* 7. GRAB_OWNERSHIP (38) -> SET_MODE (9) -> DECLARE_EVENT_INTEREST (33)
-	 * -> FLIP (15) -> poll + GET_NEXT_EVENT (32). */
+	/* 7. GRAB_OWNERSHIP (38) -> SET_MODE validate-only (9, exact +0x04 commit / +0x08 mask)
+	 * -> DECLARE_EVENT_INTEREST (33) -> FLIP authorization & honest EOPNOTSUPP (15). */
 	{
 		uint8_t own[8], evi[8], flp[3112], ev[48];
 		uint8_t *sm;
-		uint32_t disps_mask = 1u, mask = 0x30u, nfh = 1u;
-		uint32_t sm_st = 99, ev_type = 0;
-		struct pollfd pfd;
+		uint32_t disps_mask = 1u, mask = 0x3fu, nfh = 1u;
+		uint32_t sentinel = 0xdeadbeefU, sm_st = 99;
+		uint8_t flip_head_buf[64];
+		uint64_t p_fh = (uint64_t)(uintptr_t)flip_head_buf;
 
 		memset(own, 0, sizeof(own));
 		memcpy(own + 0, &dev_h, 4);
@@ -1516,48 +1580,54 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (!sm)
 			MS_FAIL(29);
 		memcpy(sm + 0, &dev_h, 4);
-		memcpy(sm + 4, &disps_mask, 4);
+		sm[4] = 0; /* commit = 0 (validate-only) */
+		memcpy(sm + 8, &disps_mask, 4);
+		memcpy(sm + 0x26158, &sentinel, 4);
 		if (nvkms_call(ms_fd, 9, sm, 171936) != 0) {
 			free(sm);
 			MS_FAIL(30);
 		}
 		memcpy(&sm_st, sm + 0x26158, 4);
-		free(sm);
-		if (sm_st != 0)
+		if (sm_st != 0) {
+			free(sm);
 			MS_FAIL(31);
+		}
+		/* commit = 1 must honestly return EOPNOTSUPP rather than silently committing 1080p. */
+		sm[4] = 1;
+		if (nvkms_call(ms_fd, 9, sm, 171936) == 0 || errno != EOPNOTSUPP) {
+			free(sm);
+			MS_FAIL(31);
+		}
+		free(sm);
 
 		memset(evi, 0, sizeof(evi));
 		memcpy(evi + 0, &mask, 4);
 		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) != 0)
 			MS_FAIL(32);
 
-		uint8_t flip_head_buf[64];
-		uint64_t p_fh = (uint64_t)(uintptr_t)flip_head_buf;
-
+		/* Unauthorized non-owner ms_fd2 must fail FLIP with EPERM. */
 		memset(flip_head_buf, 0, sizeof(flip_head_buf));
 		memset(flp, 0, sizeof(flp));
-		memcpy(flp + 0, &dev_h, 4);
+		memcpy(flp + 0, &dev_h2, 4);
 		memcpy(flp + 0x08, &p_fh, 8);
 		memcpy(flp + 0x10, &nfh, 4);
-		flp[0x14] = 1; /* commit = 1 */
-		if (nvkms_call(ms_fd, 15, flp, sizeof(flp)) != 0)
+		flp[0x14] = 1;
+		if (nvkms_call(ms_fd2, 15, flp, sizeof(flp)) == 0 || errno != EPERM)
 			MS_FAIL(33);
 
-		pfd.fd = ms_fd;
-		pfd.events = POLLIN;
-		pfd.revents = 0;
-		if (poll(&pfd, 1, 200) <= 0 || !(pfd.revents & POLLIN))
+		/* Owner ms_fd gets honest EOPNOTSUPP until per-head surface decode is wired. */
+		memcpy(flp + 0, &dev_h, 4);
+		if (nvkms_call(ms_fd, 15, flp, sizeof(flp)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(34);
 
+		/* GET_NEXT_EVENT with no pending events succeeds with valid = 0. */
 		memset(ev, 0, sizeof(ev));
-		if (nvkms_call(ms_fd, 32, ev, sizeof(ev)) != 0)
+		if (nvkms_call(ms_fd, 32, ev, sizeof(ev)) != 0 || ev[8] != 0)
 			MS_FAIL(35);
-		memcpy(&ev_type, ev + 16, 4);
-		if (ev[8] != 1 || ev_type != 4u)
-			MS_FAIL(36);
 	}
 
-	/* 8. Cursor (10,11), LUT (12,13), IdleBase (14), DynDpy (16), LayerPos (37), CRC32 (43). */
+	/* 8. Cursor (10 EOPNOTSUPP, 11 live), LUT (12,13 EOPNOTSUPP), IdleBase (14),
+	 * DynDpy (16), LayerPos (37), CRC32 (43 supported=0). */
 	{
 		uint8_t cur[52], mcur[20], lut[72], clut[20], idle[36], ddpy[20], crc[36];
 		uint8_t *lpos;
@@ -1569,7 +1639,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(cur + 4, &disp_h, 4);
 		memcpy(cur + 8, &head, 4);
 		memcpy(cur + 12, &surf_h, 4);
-		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) != 0)
+		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(37);
 
 		memset(mcur, 0, sizeof(mcur));
@@ -1585,14 +1655,14 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(lut + 0, &dev_h, 4);
 		memcpy(lut + 4, &disp_h, 4);
 		memcpy(lut + 8, &head, 4);
-		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) != 0)
+		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(39);
 
 		memset(clut, 0, sizeof(clut));
 		memcpy(clut + 0, &dev_h, 4);
 		memcpy(clut + 4, &disp_h, 4);
 		memcpy(clut + 8, &head, 4);
-		if (nvkms_call(ms_fd, 13, clut, sizeof(clut)) != 0 || clut[16] != 1)
+		if (nvkms_call(ms_fd, 13, clut, sizeof(clut)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(40);
 
 		memset(idle, 0, sizeof(idle));
@@ -1626,7 +1696,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(crc + 4, &disp_h, 4);
 		memcpy(crc + 8, &head, 4);
 		if (nvkms_call(ms_fd, 43, crc, sizeof(crc)) != 0 ||
-		    crc[16] != 1 || crc[24] != 1 || crc[32] != 1)
+		    crc[16] != 0 || crc[24] != 0 || crc[32] != 0)
 			MS_FAIL(45);
 	}
 
@@ -1697,13 +1767,13 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memset(td1, 0, sizeof(td1));
 		memcpy(td1 + 0, &dev_h, 4);
 		memcpy(td1 + 4, &disp_h, 4);
-		if (nvkms_call(ms_fd, 35, td1, sizeof(td1)) != 0)
+		if (nvkms_call(ms_fd, 35, td1, sizeof(td1)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(55);
 
 		memset(td2, 0, sizeof(td2));
 		memcpy(td2 + 0, &dev_h, 4);
 		memcpy(td2 + 4, &disp_h, 4);
-		if (nvkms_call(ms_fd, 36, td2, sizeof(td2)) != 0)
+		if (nvkms_call(ms_fd, 36, td2, sizeof(td2)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(56);
 	}
 
@@ -1792,28 +1862,30 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			free(lsg);
 			MS_FAIL(71);
 		}
-		memcpy(jsg + 0, &dev_h2, 4);
-		memcpy(jsg + 4, &acq_sg_h, 4);
-		if (nvkms_call(ms_fd2, 48, jsg, 2568) != 0) {
-			free(jsg);
-			free(lsg);
-			MS_FAIL(72);
-		}
-		memset(clip, 0, sizeof(clip));
-		memcpy(clip + 0, &dev_h, 4);
-		memcpy(clip + 4, &sg_h, 4);
-		memcpy(clip + 8, &nclips, 4);
-		if (nvkms_call(ms_fd, 50, clip, sizeof(clip)) != 0) {
-			free(jsg);
-			free(lsg);
-			MS_FAIL(73);
-		}
-		memcpy(lsg + 0, &dev_h2, 4);
-		memcpy(lsg + 4, &acq_sg_h, 4);
-		if (nvkms_call(ms_fd2, 49, lsg, 1032) != 0) {
-			free(jsg);
-			free(lsg);
-			MS_FAIL(74);
+		{
+			uint32_t one = 1u;
+
+			memcpy(jsg + 0, &one, 4);
+			if (nvkms_call(ms_fd2, 48, jsg, 2568) == 0 || errno != EOPNOTSUPP) {
+				free(jsg);
+				free(lsg);
+				MS_FAIL(72);
+			}
+			memset(clip, 0, sizeof(clip));
+			memcpy(clip + 0, &dev_h, 4);
+			memcpy(clip + 4, &sg_h, 4);
+			memcpy(clip + 8, &nclips, 4);
+			if (nvkms_call(ms_fd, 50, clip, sizeof(clip)) == 0 || errno != EOPNOTSUPP) {
+				free(jsg);
+				free(lsg);
+				MS_FAIL(73);
+			}
+			memcpy(lsg + 0, &one, 4);
+			if (nvkms_call(ms_fd2, 49, lsg, 1032) == 0 || errno != EOPNOTSUPP) {
+				free(jsg);
+				free(lsg);
+				MS_FAIL(74);
+			}
 		}
 		free(jsg);
 		free(lsg);
@@ -1844,28 +1916,22 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(swm + 4, &disp_h, 4);
 		memcpy(swm + 8, &dpy_id, 4);
 		memcpy(swm + 12, &target, 4);
-		if (nvkms_call(ms_fd, 54, swm, sizeof(swm)) != 0)
+		if (nvkms_call(ms_fd, 54, swm, sizeof(swm)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(77);
 
 		memset(gm, 0, sizeof(gm));
 		memcpy(gm + 0, &dev_h, 4);
 		memcpy(gm + 4, &disp_h, 4);
 		memcpy(gm + 8, &dpy_id, 4);
-		if (nvkms_call(ms_fd, 55, gm, sizeof(gm)) != 0)
+		if (nvkms_call(ms_fd, 55, gm, sizeof(gm)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(78);
-		memcpy(&mstate, gm + 12, 4);
-		if (mstate != 2u)
-			MS_FAIL(79);
 
 		memset(evbs, 0, sizeof(evbs));
 		memcpy(evbs + 0, &dev_h, 4);
 		memcpy(evbs + 4, &disp_h, 4);
 		memcpy(evbs + 8, &head, 4);
-		if (nvkms_call(ms_fd, 56, evbs, sizeof(evbs)) != 0)
+		if (nvkms_call(ms_fd, 56, evbs, sizeof(evbs)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(80);
-		memcpy(&vbsync_h, evbs + 8, 4);
-		if (vbsync_h == 0)
-			MS_FAIL(81);
 
 		ev_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
 		if (ev_fd < 0)
@@ -1878,10 +1944,11 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 58, nvb, sizeof(nvb)) != 0)
 			MS_FAIL(83);
 
+		/* One-shot NOTIFY_VBLANK must deliver asynchronously on the next vblank. */
 		pfd.fd = ev_fd;
 		pfd.events = POLLIN;
 		pfd.revents = 0;
-		if (poll(&pfd, 1, 200) <= 0 || !(pfd.revents & POLLIN))
+		if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN))
 			MS_FAIL(84);
 
 		memset(cue, 0, sizeof(cue));
@@ -1894,8 +1961,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(dvbs + 4, &disp_h, 4);
 		memcpy(dvbs + 8, &head, 4);
 		memcpy(dvbs + 12, &vbsync_h, 4);
-		if (nvkms_call(ms_fd, 57, dvbs, sizeof(dvbs)) != 0)
+		if (nvkms_call(ms_fd, 57, dvbs, sizeof(dvbs)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(86);
+		(void)mstate;
 
 		memset(flg, 0, sizeof(flg));
 		memcpy(flg + 0, &dev_h, 4);

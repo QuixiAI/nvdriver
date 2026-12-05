@@ -178,6 +178,9 @@ pub const fn validate_mode_timing(
     if m.hsync_start <= m.hdisplay || m.hsync_end <= m.hsync_start || m.htotal <= m.hsync_end {
         return Err(EINVAL);
     }
+    if m.htotal > 0x7fff || m.vtotal > 0x7fff {
+        return Err(EINVAL);
+    }
     if m.vsync_start <= m.vdisplay || m.vsync_end <= m.vsync_start || m.vtotal <= m.vsync_end {
         return Err(EINVAL);
     }
@@ -229,12 +232,19 @@ pub fn parse_dtd(
         flags |= MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
     }
 
+    let interlaced = (flags & MODE_FLAG_INTERLACE) != 0;
     let hsync_start = hactive.saturating_add(hsync_off);
     let hsync_end = hsync_start.saturating_add(hsync_width);
     let htotal = hactive.saturating_add(hblank);
-    let vsync_start = vactive.saturating_add(vsync_off);
-    let vsync_end = vsync_start.saturating_add(vsync_width);
-    let vtotal = vactive.saturating_add(vblank);
+    // EDID DTDs encode vertical active/blank/sync in field lines for interlaced modes;
+    // normalize interlaced vertical dimensions to full frame lines (matching drm_edid / NVKMS).
+    let v_scale = if interlaced { 2u32 } else { 1u32 };
+    let vdisplay_frame = vactive.saturating_mul(v_scale);
+    let vsync_start = vdisplay_frame.saturating_add(vsync_off.saturating_mul(v_scale));
+    let vsync_end = vsync_start.saturating_add(vsync_width.saturating_mul(v_scale));
+    let vtotal = vdisplay_frame
+        .saturating_add(vblank.saturating_mul(v_scale))
+        .saturating_add(if interlaced { 1 } else { 0 });
 
     let timing = NvkmsModeTiming {
         pixel_clock_khz,
@@ -242,14 +252,18 @@ pub fn parse_dtd(
         hsync_start,
         hsync_end,
         htotal,
-        vdisplay: vactive,
+        vdisplay: vdisplay_frame,
         vsync_start,
         vsync_end,
         vtotal,
         flags,
         width_mm: if w_mm != 0 { w_mm } else { fallback_w_mm },
         height_mm: if h_mm != 0 { h_mm } else { fallback_h_mm },
-        refresh_mhz: compute_refresh_mhz(pixel_clock_khz, htotal, vtotal),
+        refresh_mhz: compute_refresh_mhz(
+            pixel_clock_khz,
+            htotal,
+            if interlaced { vtotal / 2 } else { vtotal },
+        ),
         preferred: if preferred { 1 } else { 0 },
         pad: [0; 3],
     };
@@ -316,12 +330,248 @@ fn synthesize_standard_timing(
     }
 }
 
-/// Compact dedup state (16 * 4 = 64 bytes) so LLVM emits inline zero-stores
-/// (never a `memset` call) and keeps kernel stack usage tiny.
+/// Exact CTA-861 Short Video Descriptor (VIC) timing lookup for common desktop/TV modes.
+fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
+    // (pclk_khz, hdisp, hss, hse, htot, vdisp, vss, vse, vtot, flags)
+    let (pclk, hd, hss, hse, ht, vd, vss, vse, vt, flags) = match vic {
+        1 => (
+            25_175,
+            640,
+            656,
+            752,
+            800,
+            480,
+            490,
+            492,
+            525,
+            MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
+        ),
+        2 | 3 => (
+            27_000,
+            720,
+            736,
+            798,
+            858,
+            480,
+            489,
+            495,
+            525,
+            MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
+        ),
+        4 => (
+            74_250,
+            1280,
+            1390,
+            1430,
+            1650,
+            720,
+            725,
+            730,
+            750,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        16 => (
+            148_500,
+            1920,
+            2008,
+            2052,
+            2200,
+            1080,
+            1084,
+            1089,
+            1125,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        19 => (
+            74_250,
+            1280,
+            1720,
+            1760,
+            1980,
+            720,
+            725,
+            730,
+            750,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        31 => (
+            148_500,
+            1920,
+            2448,
+            2492,
+            2640,
+            1080,
+            1084,
+            1089,
+            1125,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        32 => (
+            74_250,
+            1920,
+            2558,
+            2602,
+            2750,
+            1080,
+            1084,
+            1089,
+            1125,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        34 => (
+            74_250,
+            1920,
+            2008,
+            2052,
+            2200,
+            1080,
+            1084,
+            1089,
+            1125,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        63 => (
+            297_000,
+            1920,
+            2008,
+            2052,
+            2200,
+            1080,
+            1084,
+            1089,
+            1125,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        93 => (
+            297_000,
+            3840,
+            5116,
+            5204,
+            5500,
+            2160,
+            2168,
+            2178,
+            2250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        95 => (
+            297_000,
+            3840,
+            4016,
+            4104,
+            4400,
+            2160,
+            2168,
+            2178,
+            2250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        96 => (
+            594_000,
+            3840,
+            4896,
+            4984,
+            5280,
+            2160,
+            2168,
+            2178,
+            2250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        97 => (
+            594_000,
+            3840,
+            4016,
+            4104,
+            4400,
+            2160,
+            2168,
+            2178,
+            2250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        117 => (
+            1_188_000,
+            3840,
+            4896,
+            4984,
+            5280,
+            2160,
+            2168,
+            2178,
+            2250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        118 => (
+            1_188_000,
+            3840,
+            4016,
+            4104,
+            4400,
+            2160,
+            2168,
+            2178,
+            2250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        ),
+        _ => return None,
+    };
+    Some(NvkmsModeTiming {
+        pixel_clock_khz: pclk,
+        hdisplay: hd,
+        hsync_start: hss,
+        hsync_end: hse,
+        htotal: ht,
+        vdisplay: vd,
+        vsync_start: vss,
+        vsync_end: vse,
+        vtotal: vt,
+        flags,
+        width_mm: w_mm,
+        height_mm: h_mm,
+        refresh_mhz: compute_refresh_mhz(pclk, ht, vt),
+        preferred: 0,
+        pad: [0; 3],
+    })
+}
+
+/// Computes a 64-bit FNV-1a fingerprint across all selectable timing fields so distinct
+/// modes (e.g. 1920x1080@60Hz vs 1920x1080@62Hz) are never merged while exact duplicates are.
+fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
+    let fields = [
+        m.pixel_clock_khz,
+        m.hdisplay,
+        m.hsync_start,
+        m.hsync_end,
+        m.htotal,
+        m.vdisplay,
+        m.vsync_start,
+        m.vsync_end,
+        m.vtotal,
+        m.flags,
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < fields.len() {
+        let bytes = fields[i].to_le_bytes();
+        let mut b = 0;
+        while b < 4 {
+            h ^= bytes[b] as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            b += 1;
+        }
+        i += 1;
+    }
+    h
+}
+
+/// Compact exact-timing dedup state split into two 64-byte halves so LLVM emits inline
+/// stores (zero `memset` calls) and keeps kernel stack usage minimal.
 struct ModeSelector {
     target_index: u32,
     count: u32,
-    seen: [u32; 16],
+    seen_lo: [u32; 16],
+    seen_hi: [u32; 16],
     seen_len: usize,
     matched: Option<NvkmsModeTiming>,
 }
@@ -331,26 +581,27 @@ impl ModeSelector {
         Self {
             target_index,
             count: 0,
-            seen: [0; 16],
+            seen_lo: [0; 16],
+            seen_hi: [0; 16],
             seen_len: 0,
             matched: None,
         }
     }
 
     fn offer(&mut self, mode: NvkmsModeTiming) {
-        let h = (mode.hdisplay >> 1) & 0x1fff;
-        let v = (mode.vdisplay >> 1) & 0x1fff;
-        let hz = (mode.refresh_mhz / 5_000) & 0x3f;
-        let key = (h << 19) | (v << 6) | hz;
+        let key = mode_timing_hash(&mode);
+        let lo = key as u32;
+        let hi = (key >> 32) as u32;
         let mut i = 0;
         while i < self.seen_len {
-            if self.seen[i] == key {
+            if self.seen_lo[i] == lo && self.seen_hi[i] == hi {
                 return;
             }
             i += 1;
         }
-        if self.seen_len < self.seen.len() {
-            self.seen[self.seen_len] = key;
+        if self.seen_len < self.seen_lo.len() {
+            self.seen_lo[self.seen_len] = lo;
+            self.seen_hi[self.seen_len] = hi;
             self.seen_len += 1;
         }
         if self.count == self.target_index {
@@ -400,7 +651,32 @@ pub fn validate_mode_index_from_edid(
                 b += 1;
             }
             if sum == 0 && blk[0] == 0x02 {
-                let mut dtd_off = blk[2] as usize;
+                let dtd_start = (blk[2] as usize).min(127);
+                // 2a. CTA-861 Data Block Collection (bytes 4..dtd_start): decode Video Data
+                // Blocks (tag 2) Short Video Descriptors (VICs) for VIC-only modes (e.g. 4K60).
+                let mut pos = 4usize;
+                while pos < dtd_start {
+                    let hdr = blk[pos];
+                    let tag = (hdr >> 5) & 0x7;
+                    let len = (hdr & 0x1f) as usize;
+                    pos += 1;
+                    let end = pos.saturating_add(len).min(dtd_start);
+                    if tag == 2 {
+                        let mut j = pos;
+                        while j < end {
+                            let svd = blk[j];
+                            // CTA-861-G: 1..=64 mask bit 7 (native flag); 129..=192 also mask bit 7.
+                            let vic = if (svd & 0x7f) <= 64 { svd & 0x7f } else { svd };
+                            if let Some(m) = cta_vic_timing(vic, w_mm, h_mm) {
+                                sel.offer(m);
+                            }
+                            j += 1;
+                        }
+                    }
+                    pos = end;
+                }
+                // 2b. CTA-861 extension DTDs (bytes dtd_start..127).
+                let mut dtd_off = dtd_start;
                 while dtd_off >= 4 && dtd_off + 18 <= 127 {
                     if let Some(m) = parse_dtd(&blk[dtd_off..dtd_off + 18], w_mm, h_mm, false) {
                         sel.offer(m);
@@ -590,5 +866,79 @@ mod tests {
             ),
             Err(EINVAL)
         );
+        let mut bad_tot = good;
+        bad_tot.htotal = 0x8000;
+        assert_eq!(
+            validate_mode_timing(
+                &bad_tot,
+                MAX_DISPLAY_WIDTH,
+                MAX_DISPLAY_HEIGHT,
+                MAX_PIXEL_CLOCK_KHZ
+            ),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn distinct_refresh_rates_interlaced_dtd_and_cta_vic_modes_enumerate() {
+        // 1. 1920x1080@60Hz and 1920x1080@62Hz must stay distinct while exact duplicates collapse.
+        let mut sel = ModeSelector::new(1);
+        let m60 = FALLBACK_MODES[0];
+        let mut m62 = m60;
+        m62.pixel_clock_khz = 153_450;
+        m62.refresh_mhz = compute_refresh_mhz(m62.pixel_clock_khz, m62.htotal, m62.vtotal);
+        sel.offer(m60);
+        sel.offer(m60); // exact duplicate -> suppressed
+        sel.offer(m62); // distinct 62Hz -> preserved at index 1
+        assert_eq!(sel.count, 2);
+        assert_eq!(sel.matched.unwrap().pixel_clock_khz, 153_450);
+
+        // 2. Interlaced 1080i DTD (540 field lines) normalizes to 1080 frame lines.
+        let dtd_1080i: [u8; 18] = [
+            0x01, 0x1d, // 74.25 MHz
+            0x80, 0x18, 0x71, // hactive=1920, hblank=280
+            0x1c, 0x16, 0x20, // vactive=540 (field), vblank=22 (field)
+            0x58, 0x2c, // hsync_off=88, hsync_w=44
+            0x25, 0x00, // vsync_off=2, vsync_w=5
+            0x0f, 0x28, 0x21, 0x00, 0x00, 0x9e, // interlaced | digital separate +H +V
+        ];
+        let m1080i = parse_dtd(&dtd_1080i, 530, 300, false).expect("1080i DTD");
+        assert_eq!(m1080i.hdisplay, 1920);
+        assert_eq!(m1080i.vdisplay, 1080);
+        assert_eq!(m1080i.vtotal, 1125);
+        assert_ne!(m1080i.flags & MODE_FLAG_INTERLACE, 0);
+
+        // 3. CTA-861 Video Data Block VIC-only 4K60 (VIC 97) enumerates even when base block has 1080p60.
+        let mut edid = [0u8; 256];
+        edid[..128].copy_from_slice(&VIRTUAL_EDID);
+        edid[126] = 1; // 1 extension block
+        let mut sum: u8 = 0;
+        for b in &edid[..127] {
+            sum = sum.wrapping_add(*b);
+        }
+        edid[127] = 0u8.wrapping_sub(sum);
+        // CTA extension block with Video Data Block containing VIC 97 (3840x2160@60Hz).
+        edid[128] = 0x02; // CTA tag
+        edid[129] = 0x03; // rev 3
+        edid[130] = 6; // DTDs start at byte 6
+        edid[131] = 0x00;
+        edid[132] = (2 << 5) | 1; // Video Data Block, length 1
+        edid[133] = 97; // VIC 97 = 3840x2160@60
+        let mut esum: u8 = 0;
+        for b in &edid[128..255] {
+            esum = esum.wrapping_add(*b);
+        }
+        edid[255] = 0u8.wrapping_sub(esum);
+
+        let mut found_4k = false;
+        let mut idx = 0u32;
+        let mut mode = NvkmsModeTiming::default();
+        while validate_mode_index_from_edid(&edid, idx, &mut mode) == 0 && idx < 32 {
+            if mode.hdisplay == 3840 && mode.vdisplay == 2160 && mode.pixel_clock_khz == 594_000 {
+                found_4k = true;
+            }
+            idx += 1;
+        }
+        assert!(found_4k, "CTA VIC-only 4K60 must be enumerated");
     }
 }

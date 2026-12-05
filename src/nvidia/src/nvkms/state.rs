@@ -8,10 +8,11 @@
 
 use super::{EBUSY, EINVAL, ENOSPC, EPERM, MAX_HEADS_PER_DISP, MAX_RM_DEVICES};
 
-/// Valid `NvKmsPermissionsType` values (`1=SUB_OWNERSHIP, 2=MODESET, 3=FLIP`).
-pub const PERM_TYPE_SUB_OWNERSHIP: u32 = 1;
+/// Stock 580.178.04 `NvKmsPermissionsType` values (`nvkms-api.h` / `nvidia-drm-ioctl.h`):
+/// `1 = FLIPPING`, `2 = MODESET`, `3 = SUB_OWNER`.
+pub const PERM_TYPE_FLIPPING: u32 = 1;
 pub const PERM_TYPE_MODESET: u32 = 2;
-pub const PERM_TYPE_FLIP: u32 = 3;
+pub const PERM_TYPE_SUB_OWNERSHIP: u32 = 3;
 /// Valid bitmask in `REVOKE_PERMISSIONS` (`(1<<1)|(1<<2)|(1<<3) = 0x0e`, verified from `_nv000747kms`).
 pub const PERM_REVOKE_VALID_MASK: u32 = (1 << 1) | (1 << 2) | (1 << 3);
 
@@ -53,6 +54,8 @@ struct PermAcquireEntry {
     acquirer_file_id: u64,
     acquirer_device_handle: u32,
     owner_file_id: u64,
+    owner_device_handle: u32,
+    grant_file_id: u64,
     rm_device_id: u32,
     perm_type: u32,
     head_mask: u32,
@@ -88,6 +91,8 @@ impl PermissionTable {
                 acquirer_file_id: 0,
                 acquirer_device_handle: 0,
                 owner_file_id: 0,
+                owner_device_handle: 0,
+                grant_file_id: 0,
                 rm_device_id: 0,
                 perm_type: 0,
                 head_mask: 0,
@@ -114,7 +119,7 @@ impl PermissionTable {
         {
             return Err(EINVAL);
         }
-        if !(PERM_TYPE_SUB_OWNERSHIP..=PERM_TYPE_FLIP).contains(&perm_type) {
+        if !(PERM_TYPE_FLIPPING..=PERM_TYPE_SUB_OWNERSHIP).contains(&perm_type) {
             return Err(EINVAL);
         }
         let mut free_idx = None;
@@ -187,6 +192,8 @@ impl PermissionTable {
             acquirer_file_id,
             acquirer_device_handle,
             owner_file_id: g.owner_file_id,
+            owner_device_handle: g.owner_device_handle,
+            grant_file_id: g.grant_file_id,
             rm_device_id: g.rm_device_id,
             perm_type: g.perm_type,
             head_mask: g.head_mask,
@@ -195,6 +202,87 @@ impl PermissionTable {
         // Consume one-shot grant fd once acquired.
         self.grants[gi].in_use = false;
         Ok((g.perm_type, g.head_mask, g.dpy_mask))
+    }
+
+    /// Transactional rollback for `ACQUIRE_PERMISSIONS` if reply copyout faults:
+    /// removes the acquired row and restores the exact one-shot grant so retry succeeds.
+    pub fn rollback_acquire(
+        &mut self,
+        acquirer_file_id: u64,
+        acquirer_device_handle: u32,
+        grant_file_id: u64,
+    ) {
+        let mut target = None;
+        for (idx, a) in self.acquires.iter().enumerate() {
+            if a.in_use
+                && a.acquirer_file_id == acquirer_file_id
+                && a.acquirer_device_handle == acquirer_device_handle
+                && a.grant_file_id == grant_file_id
+            {
+                target = Some((idx, *a));
+                break;
+            }
+        }
+        let Some((ai, a)) = target else {
+            return;
+        };
+        self.acquires[ai].in_use = false;
+        for g in &mut self.grants {
+            if !g.in_use {
+                *g = PermGrantEntry {
+                    in_use: true,
+                    grant_file_id: a.grant_file_id,
+                    owner_file_id: a.owner_file_id,
+                    owner_device_handle: a.owner_device_handle,
+                    rm_device_id: a.rm_device_id,
+                    perm_type: a.perm_type,
+                    head_mask: a.head_mask,
+                    dpy_mask: a.dpy_mask,
+                };
+                break;
+            }
+        }
+    }
+
+    /// Selective revocation for `REVOKE_PERMISSIONS` when `typeMask == 0` (explicit
+    /// `NvKmsPermissions` record matching `perm_type`, `head_mask`, and `dpy_mask`).
+    pub fn revoke_explicit(
+        &mut self,
+        owner_file_id: u64,
+        rm_device_id: u32,
+        perm_type: u32,
+        head_mask: u32,
+        dpy_mask: u32,
+    ) -> Result<(), i32> {
+        if owner_file_id == 0
+            || rm_device_id >= MAX_RM_DEVICES
+            || !(PERM_TYPE_FLIPPING..=PERM_TYPE_SUB_OWNERSHIP).contains(&perm_type)
+        {
+            return Err(EINVAL);
+        }
+        for g in &mut self.grants {
+            if g.in_use
+                && g.owner_file_id == owner_file_id
+                && g.rm_device_id == rm_device_id
+                && g.perm_type == perm_type
+                && (head_mask == 0 || (g.head_mask & head_mask) != 0)
+                && (dpy_mask == 0 || (g.dpy_mask & dpy_mask) != 0)
+            {
+                g.in_use = false;
+            }
+        }
+        for a in &mut self.acquires {
+            if a.in_use
+                && a.owner_file_id == owner_file_id
+                && a.rm_device_id == rm_device_id
+                && a.perm_type == perm_type
+                && (head_mask == 0 || (a.head_mask & head_mask) != 0)
+                && (dpy_mask == 0 || (a.dpy_mask & dpy_mask) != 0)
+            {
+                a.in_use = false;
+            }
+        }
+        Ok(())
     }
 
     pub fn revoke(
@@ -278,8 +366,8 @@ impl PermissionTable {
         }
         for a in &mut self.acquires {
             if a.in_use
-                && a.acquirer_file_id == file_id
-                && a.acquirer_device_handle == device_handle
+                && ((a.acquirer_file_id == file_id && a.acquirer_device_handle == device_handle)
+                    || (a.owner_file_id == file_id && a.owner_device_handle == device_handle))
             {
                 a.in_use = false;
             }
@@ -461,6 +549,7 @@ struct SwapGroupAcquireEntry {
     acquirer_device_handle: u32,
     acquirer_handle: u32,
     group_id: u32,
+    grant_file_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -469,6 +558,7 @@ struct SwapGroupMemberEntry {
     group_id: u32,
     file_id: u64,
     device_handle: u32,
+    handle: u32,
     member_id: u32,
 }
 
@@ -513,12 +603,14 @@ impl SwapGroupRegistry {
                 acquirer_device_handle: 0,
                 acquirer_handle: 0,
                 group_id: 0,
+                grant_file_id: 0,
             }; MAX_SWAP_GROUP_ACQUIRES],
             members: [SwapGroupMemberEntry {
                 in_use: false,
                 group_id: 0,
                 file_id: 0,
                 device_handle: 0,
+                handle: 0,
                 member_id: 0,
             }; MAX_SWAP_GROUP_MEMBERS],
         }
@@ -738,9 +830,40 @@ impl SwapGroupRegistry {
             acquirer_device_handle,
             acquirer_handle: handle,
             group_id: gid,
+            grant_file_id,
         };
         self.grants[gi].in_use = false;
         Ok(handle)
+    }
+
+    /// Transactional rollback for `ACQUIRE_SWAP_GROUP` if reply copyout faults:
+    /// removes the acquired handle and restores the exact one-shot grant fd.
+    pub fn rollback_acquire(&mut self, acquirer_file_id: u64, device_handle: u32, handle: u32) {
+        let mut target = None;
+        for (idx, ac) in self.acquires.iter().enumerate() {
+            if ac.in_use
+                && ac.acquirer_file_id == acquirer_file_id
+                && ac.acquirer_device_handle == device_handle
+                && ac.acquirer_handle == handle
+            {
+                target = Some((idx, *ac));
+                break;
+            }
+        }
+        let Some((ai, ac)) = target else {
+            return;
+        };
+        self.acquires[ai].in_use = false;
+        for gr in &mut self.grants {
+            if !gr.in_use {
+                *gr = SwapGroupGrantEntry {
+                    in_use: true,
+                    grant_file_id: ac.grant_file_id,
+                    group_id: ac.group_id,
+                };
+                break;
+            }
+        }
     }
 
     pub fn release(
@@ -749,17 +872,32 @@ impl SwapGroupRegistry {
         device_handle: u32,
         handle: u32,
     ) -> Result<(), i32> {
+        let mut found_gid = None;
         for ac in &mut self.acquires {
             if ac.in_use
                 && ac.acquirer_file_id == acquirer_file_id
                 && ac.acquirer_device_handle == device_handle
                 && ac.acquirer_handle == handle
             {
+                found_gid = Some(ac.group_id);
                 ac.in_use = false;
-                return Ok(());
+                break;
             }
         }
-        Err(EINVAL)
+        let gid = found_gid.ok_or(EINVAL)?;
+        // Remove memberships acquired through this released handle without disturbing
+        // memberships held via another live handle on the same device.
+        for m in &mut self.members {
+            if m.in_use
+                && m.group_id == gid
+                && m.file_id == acquirer_file_id
+                && m.device_handle == device_handle
+                && m.handle == handle
+            {
+                m.in_use = false;
+            }
+        }
+        Ok(())
     }
 
     pub fn join(
@@ -778,6 +916,7 @@ impl SwapGroupRegistry {
                 && m.group_id == gid
                 && m.file_id == file_id
                 && m.device_handle == device_handle
+                && m.handle == handle
                 && m.member_id == member_id
             {
                 return Ok(());
@@ -792,6 +931,7 @@ impl SwapGroupRegistry {
             group_id: gid,
             file_id,
             device_handle,
+            handle,
             member_id,
         };
         Ok(())
@@ -812,6 +952,7 @@ impl SwapGroupRegistry {
                 && m.group_id == gid
                 && m.file_id == file_id
                 && m.device_handle == device_handle
+                && m.handle == handle
                 && (member_id == 0 || m.member_id == member_id)
             {
                 m.in_use = false;
@@ -1738,7 +1879,7 @@ mod tests {
         assert_eq!(pt.grant_rm_device(20), Ok(0));
         // Duplicate grant on same fd rejected.
         assert_eq!(
-            pt.grant(10, 1, 0, 20, PERM_TYPE_FLIP, 0x1, 0x1),
+            pt.grant(10, 1, 0, 20, PERM_TYPE_FLIPPING, 0x1, 0x1),
             Err(EINVAL)
         );
         // Wrong device fails acquire.
@@ -1747,7 +1888,25 @@ mod tests {
         assert_eq!(pt.acquire(30, 2, 0, 20), Ok((PERM_TYPE_MODESET, 0x1, 0x1)));
         assert!(pt.has_permission(30, 0, PERM_TYPE_MODESET));
         assert_eq!(pt.acquire(30, 2, 0, 20), Err(EINVAL));
-        // Revoke removes acquired permission.
+        // Transactional rollback restores exact grant for retry.
+        pt.rollback_acquire(30, 2, 20);
+        assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
+        assert_eq!(pt.acquire(30, 2, 0, 20), Ok((PERM_TYPE_MODESET, 0x1, 0x1)));
+        // Freeing grantor device clears acquired permissions from that device handle only.
+        assert_eq!(pt.grant(10, 2, 0, 21, PERM_TYPE_FLIPPING, 0x1, 0x1), Ok(()));
+        assert_eq!(pt.acquire(31, 3, 0, 21), Ok((PERM_TYPE_FLIPPING, 0x1, 0x1)));
+        pt.release_device(10, 1);
+        assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
+        assert!(pt.has_permission(31, 0, PERM_TYPE_FLIPPING));
+        // Explicit selective revocation (typeMask == 0).
+        assert_eq!(
+            pt.revoke_explicit(10, 0, PERM_TYPE_FLIPPING, 0x1, 0x1),
+            Ok(())
+        );
+        assert!(!pt.has_permission(31, 0, PERM_TYPE_FLIPPING));
+        // Revoke removes acquired permission by type mask.
+        assert_eq!(pt.grant(10, 2, 0, 22, PERM_TYPE_MODESET, 0x1, 0x1), Ok(()));
+        assert_eq!(pt.acquire(30, 2, 0, 22), Ok((PERM_TYPE_MODESET, 0x1, 0x1)));
         assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0x1), Ok(()));
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
         // Invalid revoke mask rejected.
@@ -1781,8 +1940,11 @@ mod tests {
         assert_eq!(sg.grant(10, 1, h, 99), Ok(()));
         assert_eq!(sg.grant_rm_device(99), Ok(0));
         let ah = sg.acquire(20, 2, 0, 99).unwrap();
+        // Rollback restores grant for retry.
+        sg.rollback_acquire(20, 2, ah);
+        let ah = sg.acquire(20, 2, 0, 99).unwrap();
         assert_eq!(sg.join(20, 2, ah, 88), Ok(()));
-        assert_eq!(sg.leave(20, 2, ah, 88), Ok(()));
+        // Releasing acquired handle removes its memberships without needing explicit leave.
         assert_eq!(sg.release(20, 2, ah), Ok(()));
         assert_eq!(sg.leave(10, 1, h, 77), Ok(()));
         assert_eq!(sg.free(10, 1, h), Ok(()));

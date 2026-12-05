@@ -2652,6 +2652,31 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_rollback(
+    acquirer_file_id: u64,
+    acquirer_device_handle: u32,
+    grant_file_id: u64,
+) {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
+    tbl.rollback_acquire(acquirer_file_id, acquirer_device_handle, grant_file_id);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_revoke_expl(
+    owner_file_id: u64,
+    rm_device_id: u32,
+    perm_type: u32,
+    head_mask: u32,
+    dpy_mask: u32,
+) -> i32 {
+    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
+    match tbl.revoke_explicit(owner_file_id, rm_device_id, perm_type, head_mask, dpy_mask) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_perm_revoke(
     owner_file_id: u64,
     rm_device_id: u32,
@@ -2816,6 +2841,16 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_acquire(
         }
         Err(e) => e,
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_sg_rollback(
+    acquirer_file_id: u64,
+    device_handle: u32,
+    handle: u32,
+) {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
+    reg.rollback_acquire(acquirer_file_id, device_handle, handle);
 }
 
 #[unsafe(no_mangle)]

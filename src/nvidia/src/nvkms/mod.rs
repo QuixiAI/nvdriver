@@ -1071,9 +1071,7 @@ pub const fn validate_declare_dynamic_dpy_interest(
 }
 
 /// Validates `NVKMS_IOCTL_GRANT_PERMISSIONS` (`cmd = 40`, 144 bytes).
-/// `perm_type`: 0 = ADMIN, 1 = MODESET, 2 = SUB_OWNER.
-/// Validates `NVKMS_IOCTL_GRANT_PERMISSIONS` (`cmd = 40`, 144 bytes).
-/// Stock 580.178.04 `NvKmsPermissionsType`: `1 = ADMIN`, `2 = MODESET`, `3 = SUB_OWNER`.
+/// Stock 580.178.04 `NvKmsPermissionsType`: `1 = FLIPPING`, `2 = MODESET`, `3 = SUB_OWNER`.
 pub const fn validate_grant_permissions(
     address: u64,
     size: u32,
@@ -1106,7 +1104,8 @@ pub const fn validate_acquire_permissions(
 }
 
 /// Validates `NVKMS_IOCTL_REVOKE_PERMISSIONS` (`cmd = 42`, 144 bytes).
-/// Stock 580.178.04 `_nv000747kms`: `typeMask` valid bits are `(1<<1)|(1<<2)|(1<<3) = 0x0e`.
+/// Stock 580.178.04 `nvkms-api.h`: `typeMask == 0` selects explicit `NvKmsPermissions` record
+/// revocation; non-zero `typeMask` valid bits are `(1<<1)|(1<<2)|(1<<3) = 0x0e`.
 pub const fn validate_revoke_permissions(
     address: u64,
     size: u32,
@@ -1115,7 +1114,6 @@ pub const fn validate_revoke_permissions(
 ) -> Result<(), i32> {
     if check_addr_and_size(address, size, 144).is_err()
         || device_handle == 0
-        || type_mask == 0
         || (type_mask & !0x0e) != 0
     {
         return Err(EINVAL);
@@ -1135,7 +1133,7 @@ pub const fn validate_query_dpy_crc32(
     if check_addr_and_size(address, size, 36).is_err()
         || device_handle == 0
         || disp_handle == 0
-        || head >= MAX_HEADS_PER_DISP
+        || head >= 4
     {
         return Err(EINVAL);
     }
@@ -2136,7 +2134,8 @@ mod tests {
     fn test_revoke_permissions() {
         assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x02), Ok(()));
         assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x0e), Ok(()));
-        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0), Err(EINVAL));
+        // typeMask == 0 selects explicit NvKmsPermissions record revocation.
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0), Ok(()));
         assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 1), Err(EINVAL));
         assert_eq!(
             validate_revoke_permissions(0x1000, 144, 1, 0x10),
@@ -2151,11 +2150,8 @@ mod tests {
     #[test]
     fn test_query_dpy_crc32() {
         assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 0), Ok(()));
-        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 7), Ok(()));
-        assert_eq!(
-            validate_query_dpy_crc32(0x1000, 36, 1, 1, MAX_HEADS_PER_DISP),
-            Err(EINVAL)
-        );
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 3), Ok(()));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 4), Err(EINVAL));
         assert_eq!(validate_query_dpy_crc32(0x1000, 32, 1, 1, 0), Err(EINVAL));
     }
 

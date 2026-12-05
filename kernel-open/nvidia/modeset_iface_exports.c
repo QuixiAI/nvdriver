@@ -195,6 +195,10 @@ extern int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_i
 extern int nv_rs_nvkms_perm_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
                                     u32 acquirer_rm_device_id, u64 grant_file_id,
                                     u32 *out_perm_type, u32 *out_head_mask, u32 *out_dpy_mask);
+extern void nv_rs_nvkms_perm_rollback(u64 acquirer_file_id, u32 acquirer_device_handle,
+                                      u64 grant_file_id);
+extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32 perm_type,
+                                        u32 head_mask, u32 dpy_mask);
 extern int nv_rs_nvkms_perm_revoke(u64 owner_file_id, u32 rm_device_id,
                                    u32 type_mask, u32 dpy_mask);
 extern u8 nv_rs_nvkms_perm_has(u64 file_id, u32 rm_device_id, u32 perm_type);
@@ -210,6 +214,7 @@ extern int nv_rs_nvkms_sg_grant(u64 owner_file_id, u32 device_handle, u32 handle
 extern int nv_rs_nvkms_sg_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id);
 extern int nv_rs_nvkms_sg_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
                                   u32 acquirer_rm_device_id, u64 grant_file_id, u32 *out_handle);
+extern void nv_rs_nvkms_sg_rollback(u64 acquirer_file_id, u32 device_handle, u32 handle);
 extern int nv_rs_nvkms_sg_release(u64 acquirer_file_id, u32 device_handle, u32 handle);
 extern int nv_rs_nvkms_sg_join(u64 file_id, u32 device_handle, u32 handle, u32 member_id);
 extern int nv_rs_nvkms_sg_leave(u64 file_id, u32 device_handle, u32 handle, u32 member_id);
@@ -434,6 +439,8 @@ EXPORT_SYMBOL(nv_rs_nvkms_event_interest_ok);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant_rm_dev);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_acquire);
+EXPORT_SYMBOL(nv_rs_nvkms_perm_rollback);
+EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke_expl);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_has);
 EXPORT_SYMBOL(nv_rs_nvkms_fifo_register);
@@ -443,6 +450,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_sg_free);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_grant);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_grant_rm_dev);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_acquire);
+EXPORT_SYMBOL(nv_rs_nvkms_sg_rollback);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_release);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_join);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_leave);
