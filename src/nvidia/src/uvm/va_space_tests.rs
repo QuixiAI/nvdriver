@@ -1019,6 +1019,28 @@ fn external_host_page_failure_reports_completed_bytes_on_this_gpu() {
         Ok(())
     );
     assert_eq!(visited, [(0, 17), (PAGE_SIZE, 18)]);
+
+    // Unaligned lengths are rejected up front without touching any DMA or PTE callback.
+    let (mut touched_dma, mut touched_pte) = (false, false);
+    assert_eq!(
+        map_external_host_pages(
+            PAGE_SIZE + 1,
+            |_| {
+                touched_dma = true;
+                Some(0x1000)
+            },
+            |_, _| {
+                touched_pte = true;
+                true
+            }
+        ),
+        Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        })
+    );
+    assert!(!touched_dma && !touched_pte);
 }
 
 #[test]
@@ -4085,4 +4107,95 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert_eq!(props.max_channel_va, 1 << 40);
     assert!(props.scoped_atomics_supported);
     assert!(props.replayable_faults_supported);
+}
+
+/// nvidia_rs dma-buf export by GPU address: an external mapping remembers the RM memory object behind it.
+#[test]
+fn external_object_finds_the_rm_memory_of_a_mapped_range() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    assert_eq!(file.external_object(0x2_0000_0000, 0x1000), None);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    // a range alone has no memory behind it
+    assert_eq!(file.external_object(0x2_0000_0000, 0x1000), None);
+    assert_eq!(
+        map(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
+    // map() maps hClient 0xc1d00001 / hMemory 0x5c000052 at offset 0
+    assert_eq!(
+        file.external_object(0x2_0000_0000, 0x40_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
+    assert_eq!(
+        file.external_object(0x2_0010_0000, 0x10_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x10_0000))
+    );
+    // past the end, outside, empty, overflowing
+    assert_eq!(file.external_object(0x2_003f_f000, 0x2000), None);
+    assert_eq!(file.external_object(0x1000, 0x1000), None);
+    assert_eq!(file.external_object(0x2_0000_0000, 0), None);
+    assert_eq!(file.external_object(u64::MAX - 0xfff, 0x2000), None);
+}
+
+/// A partial UVM_UNMAP_EXTERNAL splits a mapping (`uvm_ext_gpu_map_split`): each piece keeps the RM memory, and the
+/// piece after the hole starts further into it.
+#[test]
+fn external_object_follows_a_split_mapping() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    assert_eq!(
+        map(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
+    // punch [+1 MiB, +2 MiB) out of the middle
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &[
+                (0, &0x2_0010_0000u64.to_le_bytes()),
+                (8, &0x10_0000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        file.external_object(0x2_0000_0000, 0x10_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
+    assert_eq!(file.external_object(0x2_0010_0000, 0x1000), None);
+    assert_eq!(file.external_object(0x2_000f_f000, 0x2000), None);
+    assert_eq!(
+        file.external_object(0x2_0020_0000, 0x20_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x20_0000))
+    );
+    assert_eq!(
+        file.external_object(0x2_0030_0000, 0x1000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x30_0000))
+    );
 }
