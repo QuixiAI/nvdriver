@@ -3190,10 +3190,25 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Hold the CEs in reset if the map changes: a GPU handed over
                                     // warm from stock nvidia.ko has PCE 8 unassigned, and it only
                                     // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    let _ = nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
+                                    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
                                         io.registers,
                                         topo,
                                         |us| unsafe { nv_rs_os_busy_us(us) },
+                                    )
+                                    .is_err()
+                                    {
+                                        // Do not continue bring-up with CE0..CE8 left disabled.
+                                        return;
+                                    }
+                                } else if unsafe { nv_rs_nvlink_enabled() }
+                                    && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
+                                        io.registers,
+                                    )
+                                {
+                                    // Clear any prebonded entry-4 map when NVLink boot did not
+                                    // succeed so LCE0/LCE1 keep valid PCE mappings.
+                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
+                                        io.registers,
                                     );
                                 }
                                 // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)

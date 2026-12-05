@@ -1156,11 +1156,11 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     entry: &Gv100PceLceTopoEntry,
     mut delay_us: D,
-) -> u32 {
-    let pmc = rd(regs, PMC_ENABLE);
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    let pmc = regs.read32(PMC_ENABLE)?;
     if !gv100_pce2lce_matches(regs, entry) && pmc != u32::MAX {
-        wr(regs, PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE);
-        let _ = rd(regs, PMC_ENABLE);
+        regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
+        let _ = regs.read32(PMC_ENABLE)?;
         delay_us(20);
         wr(regs, CE_GRCE_CONFIG_0, 0);
         wr(regs, CE_GRCE_CONFIG_1, 0);
@@ -1169,11 +1169,11 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
         }
         wr(regs, CE_GRCE_CONFIG_0, entry.grce_config[0]);
         wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
-        wr(regs, PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE);
-        let _ = rd(regs, PMC_ENABLE);
+        regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
+        let _ = regs.read32(PMC_ENABLE)?;
         delay_us(20);
     }
-    configure_gv100_ce_pce2lce_for_topology(regs, entry)
+    Ok(configure_gv100_ce_pce2lce_for_topology(regs, entry))
 }
 
 /// Programs GV100 `NV_CE_PCE2LCE_CONFIG(0..8)`, `NV_CE_GRCE_CONFIG(0..1)`, and CE prod/pipelined
@@ -1360,7 +1360,7 @@ mod tests {
         };
         let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[4];
         let mut delays = 0;
-        reset_and_configure_gv100_ce_pce2lce(&mut regs, entry, |_| delays += 1);
+        reset_and_configure_gv100_ce_pce2lce(&mut regs, entry, |_| delays += 1).unwrap();
         assert_eq!(regs.pce2lce, GV100_NVLINK_PCE2LCE);
         assert_eq!(regs.pmc, 0x1fec_dff1 | PMC_ENABLE_ALL_CE);
         assert_eq!(delays, 2);
@@ -1396,7 +1396,8 @@ mod tests {
         let mut delays = 0;
         reset_and_configure_gv100_ce_pce2lce(&mut regs, &GV100_PCE2LCE_TOPOLOGY_TABLE[4], |_| {
             delays += 1
-        });
+        })
+        .unwrap();
         assert_eq!(delays, 0);
         // CEs running: never touch the map here.
         let mut regs = CeRegs {
@@ -1420,7 +1421,8 @@ mod tests {
         let mut delays = 0;
         reset_and_configure_gv100_ce_pce2lce(&mut regs, &GV100_PCE2LCE_TOPOLOGY_TABLE[4], |_| {
             delays += 1
-        });
+        })
+        .unwrap();
         assert_eq!(delays, 0);
         assert!(regs.log[..regs.n]
             .iter()
