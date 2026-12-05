@@ -237,6 +237,7 @@ def evaluate_conformance(
     skipped_exact_gate: bool = False,
     allowed_crc_differences: frozenset[str] = frozenset(),
     stock_modeset_symvers: dict[str, str] | None = None,
+    require_stock_pair_check: bool = False,
 ) -> dict:
     required_from_nvidia = sorted((stock_ms_und | stock_drm_und) & stock_nv_def)
     drm_from_modeset = sorted(stock_drm_und & stock_ms_def)
@@ -337,7 +338,10 @@ def evaluate_conformance(
         "all_stock_modeset_drm_modversions_crcs_match": (not modversions_mismatch) and not unexpected_crc_mismatches,
     }
     internal_checks = {
-        "stock_drm_modeset_nvkmskapi_crcs_match": not stock_pair_crc_mismatches,
+        "stock_drm_modeset_nvkmskapi_crcs_match": (
+            (not stock_pair_crc_mismatches)
+            and (stock_pair_checked or not require_stock_pair_check)
+        ),
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == 8
             and len(missing_rust_defs) == 0
@@ -528,6 +532,7 @@ def main() -> int:
         skipped_exact_gate=skipped_exact_gate,
         allowed_crc_differences=frozenset(args.allow_crc_difference),
         stock_modeset_symvers=stock_modeset_symvers,
+        require_stock_pair_check=bool(args.stock_symvers),
     )
     report["stock_symvers"] = str(stock_symvers_path) if stock_modeset_symvers is not None else None
     passed = report["passed"]

@@ -293,7 +293,7 @@ def evaluate_conformance(
     ]
     # The host's stock UVM may need these even when exact stock CRC checks are skipped.
     check_access_bits = (
-        bool(R620_ACCESS_BITS_SYMBOLS.intersection(required_uvm_iface_syms))
+        bool(R620_ACCESS_BITS_SYMBOLS.intersection(stock_uvm_und))
         or expected_symbol_count >= 79
         or len(missing_access_bits_handlers) < len(R620_ACCESS_BITS_HANDLERS)
     )
