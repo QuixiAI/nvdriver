@@ -975,6 +975,14 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
+    # QEMU VFIO region trace: the stock first open is an MMIO stream; record
+    # every BAR0/BAR2 read/write so the PMU queue posts can be decoded.
+    trace_events = out_dir / "trace-events"
+    trace_file = ROOT / f"reports/vfio-region-{tag}.trace"
+    trace_file.parent.mkdir(parents=True, exist_ok=True)
+    trace_events.write_text("vfio_region_write\nvfio_region_read\n")
+    extra_args += ["-trace", f"events={trace_events},file={trace_file}"]
+
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
