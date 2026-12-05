@@ -674,6 +674,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // offsets. A user that negotiated no version, or a GPU whose objects the
                         // native server builds, keeps the table's R580 size.
                         let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
+                            && r620_translate::is_channel_alloc_class(class)
                             && self.userspace_from_r620_for(file_owner, caller.owner)
                             && self.alloc_parent_is_gsp(top)
                         {

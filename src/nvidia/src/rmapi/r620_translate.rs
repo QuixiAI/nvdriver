@@ -102,6 +102,36 @@ const CHANNEL_620_TAIL_END: usize = SIZE_620_CHANNEL_ALLOC - 4;
 pub const CHANNEL_580_CID: usize = 0x84;
 pub const CHANNEL_620_CID: usize = 0x8c;
 
+/// `true` when `class` is one of the GPFIFO channel classes in `resources` whose parameter
+/// block is `NV_CHANNEL_ALLOC_PARAMS` (368 bytes in R580, 376 bytes in R620).
+pub const fn is_channel_alloc_class(class: u32) -> bool {
+    matches!(
+        class,
+        0x906f
+            | 0xa06f
+            | 0xa16f
+            | 0xb06f
+            | 0xc06f
+            | 0xc36f
+            | 0xc46f
+            | 0xc56f
+            | 0xc86f
+            | 0xc96f
+            | 0xca6f
+    )
+}
+
+/// Copies the `cid` allocated by R580 GSP-RM (`+0x84`) back into the caller's R620
+/// `NV_CHANNEL_ALLOC_PARAMS` buffer (`+0x8c`), leaving all other R620 fields intact.
+#[inline(never)]
+pub fn channel_alloc_580_cid_to_r620(v580_reply: &[u8], r620_out: &mut [u8]) -> Result<(), u32> {
+    if v580_reply.len() < CHANNEL_580_CID + 4 || r620_out.len() < CHANNEL_620_CID + 4 {
+        return Err(status::INVALID_ARGUMENT.0);
+    }
+    wr32(r620_out, CHANNEL_620_CID, rd32(v580_reply, CHANNEL_580_CID));
+    Ok(())
+}
+
 /// Translates an R620 (`620.73.04`) `NV_CHANNEL_ALLOC_PARAMS` (376 bytes) into the R580 layout the
 /// whole kernel-side channel path (`gsp_route::channel`, `ga10x_objects::channel_alloc`) reads.
 ///
@@ -719,6 +749,18 @@ mod tests {
         assert_eq!(rd32(&v580, CHANNEL_580_USERD_HANDLES), 0x4e4d_00a1);
         assert_eq!(rd32(&v580, 0x80), 4);
         assert_eq!(rd32(&v580, 0x90), 0x0000_1234);
+
+        // `cid` returned by R580 GSP-RM at +0x84 maps back to R620 +0x8c without disturbing +0x84.
+        wr32(&mut v580, CHANNEL_580_CID, 0x0000_002a);
+        wr32(&mut r620, CHANNEL_580_CID, 0xdead_beef);
+        wr32(&mut r620, CHANNEL_620_CID, 0);
+        assert_eq!(channel_alloc_580_cid_to_r620(&v580, &mut r620), Ok(()));
+        assert_eq!(rd32(&r620, CHANNEL_620_CID), 0x0000_002a);
+        assert_eq!(rd32(&r620, CHANNEL_580_CID), 0xdead_beef);
+        assert!(is_channel_alloc_class(0xc56f));
+        assert!(is_channel_alloc_class(0xca6f));
+        assert!(!is_channel_alloc_class(0x2080));
+        assert!(!is_channel_alloc_class(0xa06c));
     }
 
     #[test]
