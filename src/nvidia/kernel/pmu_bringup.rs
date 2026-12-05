@@ -5489,6 +5489,10 @@ struct StockVf {
     applied_extra_uv: u32,
     settle: nv_rs_core::gpu::gv100_pmu_stock::Settle,
     ticks: u32,
+    /// The runtime VFE enable has been sent. The INIT replay may skip PERF 2
+    /// on a PCIe VBIOS that rejects it before the PMU reaches its runtime
+    /// state; the tick retries it there, as the stock driver does.
+    vfe_started: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5597,6 +5601,50 @@ fn stock_vf_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
             }
             Err(status) => return Err(status),
         }
+    }
+    Ok(())
+}
+
+/// The stock's runtime VFE re-init: the P-state group subset, PERF 2 enable,
+/// then the monitored equations. The INIT replay may skip PERF 2 on a PCIe
+/// VBIOS that answers NOT_SUPPORTED there; at runtime the same request
+/// succeeds (GPU0 oracle, 2026-12-05) and the class-5 curve becomes valid.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stock_vf_runtime_start(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+    use nv_rs_core::gpu::gv100_pmu_stock as stock;
+    // Exact order of the stock runtime VFE re-init (GPU0 oracle, 2026-12-05):
+    // PERF 0x1b, 0x19, 0x1a; PMGR 0x26..0x29; VOLT 0x12; THERM 6,3;
+    // THERM 0x23; CLK 1,2,4,5,6; PERF 2; PERF 0x0d. All status 0.
+    let mut stage = 0x300u32;
+    for &index in [1usize, 2, 3, 5, 6, 7, 8, 10].iter() {
+        let len = stock::step_request(stock::Step::Group(index), field!(io, power_req_buf))
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        stock_vf_command(io, len, stage)?;
+        stage += 1;
+    }
+    for &step in [stock::START[13], stock::START[14]].iter() {
+        let len = stock::step_request(step, field!(io, power_req_buf))
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        stock_vf_command(io, len, stage)?;
+        stage += 1;
+    }
+    let len = stock::step_request(stock::Step::Group(14), field!(io, power_req_buf))
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    stock_vf_command(io, len, stage)?;
+    stage += 1;
+    for &index in [16usize, 17, 19, 20, 21].iter() {
+        let len = stock::step_request(stock::Step::Group(index), field!(io, power_req_buf))
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        stock_vf_command(io, len, stage)?;
+        stage += 1;
+    }
+    // START[29] is PERF function 2 (VFE enable); START[30] is PERF 0x0d.
+    for &step in [stock::START[29], stock::START[30]].iter() {
+        let len = stock::step_request(step, field!(io, power_req_buf))
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        stock_vf_command(io, len, stage)?;
+        stage += 1;
     }
     Ok(())
 }
@@ -5750,7 +5798,31 @@ fn stock_vf_begin(
         io.parts.notes.note(NOTE_STOCK_VF + 0xee, initial_uv);
     }
     let extra_uv = unsafe { nv_rs_v100_p0_rail_extra_uv() };
-    let change = stock_vf_plan(io, target_khz, extra_uv)?;
+    let change = match stock_vf_plan(io, target_khz, extra_uv) {
+        Ok(change) => change,
+        Err(status) if status == NvStatus::INVALID_ARGUMENT => {
+            // The class-5 curve is not valid yet: the VFE was not enabled at
+            // INIT on this PCIe VBIOS. Keep the boot point and let the
+            // runtime tick replay the stock P-state re-init.
+            io.parts.notes.note(NOTE_STOCK_VF + 0xef, 1);
+            let boot = nv_rs_core::gpu::gv100_pmu_stock::Change {
+                voltage_uv: initial_uv,
+                floor_uv: initial_uv,
+                clocks_khz: [target_khz; 4],
+            };
+            return Ok(StockVf {
+                initial_uv,
+                target_khz,
+                change: boot,
+                applied_khz: target_khz,
+                applied_extra_uv: extra_uv,
+                settle: nv_rs_core::gpu::gv100_pmu_stock::Settle::new(),
+                ticks: 0,
+                vfe_started: false,
+            });
+        }
+        Err(status) => return Err(status),
+    };
     stock_vf_change(io, &change, false)?;
     Ok(StockVf {
         initial_uv,
@@ -5760,6 +5832,7 @@ fn stock_vf_begin(
         applied_extra_uv: extra_uv,
         settle: nv_rs_core::gpu::gv100_pmu_stock::Settle::new(),
         ticks: 0,
+        vfe_started: true,
     })
 }
 
@@ -5781,7 +5854,27 @@ fn stock_vf_tick(io: &mut PmuIo<'_, '_>, state: &mut StockVf) -> Result<(), NvSt
     if !asked && state.ticks % period != 0 {
         return Ok(());
     }
-    let change = stock_vf_plan(io, state.target_khz, extra_uv)?;
+    if !state.vfe_started {
+        match stock_vf_runtime_start(io) {
+            Ok(()) => {
+                state.vfe_started = true;
+                io.parts.notes.note(NOTE_STOCK_VF + 0xf0, 1);
+            }
+            Err(status) => {
+                io.parts.notes.note(NOTE_STOCK_VF + 0xf1, status.0);
+                return Ok(());
+            }
+        }
+    }
+    let change = match stock_vf_plan(io, state.target_khz, extra_uv) {
+        Ok(change) => change,
+        Err(status) if status == NvStatus::INVALID_ARGUMENT => {
+            // The curve can lag the enable by a tick; retry.
+            io.parts.notes.note(NOTE_STOCK_VF + 0xf2, state.ticks);
+            return Ok(());
+        }
+        Err(status) => return Err(status),
+    };
     let settle = unsafe { nv_rs_v100_vf_settle() }.clamp(1, 60);
     if state.settle.follow(&state.change, &change, settle, asked) {
         let lowering = change.clocks_khz[0] < state.change.clocks_khz[0];
