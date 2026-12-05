@@ -186,6 +186,10 @@ static unsigned int gp100_pmu_vid_floor;
 module_param(gp100_pmu_vid_floor, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_vid_floor, "With gp100_pmu_rtos only, the lowest GPIO-VID code (highest voltage, 1.2 V - 6.25 mV x code) the guard allows: 0 = the code at arm minus 3; never below 32 (1.0 V) whatever the value (default: 0)");
 unsigned int nv_rs_gp100_pmu_vid_floor(void) { return gp100_pmu_vid_floor; }
+static unsigned int gp102_events = 3;
+module_param(gp102_events, uint, 0444);
+MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
+unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -1886,10 +1890,18 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
-    /* The signed Pascal runtime (firmware reservation, quarantine, stop on remove)
-     * runs on GP107 and, with the gm200 ACR on the PMU, on GP100. */
-    owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137 ||
-                   ((info->boot0 >> 20) & 0x1ff) == 0x130;
+    /* The signed Pascal runtime (firmware reservation, quarantine, stop on remove) runs on
+     * GP107 and, with the gm200 ACR on the PMU, on GP100. These chips share signed-runtime
+     * retirement; PMU clocks remain GP107-only. */
+    switch ((info->boot0 >> 20) & 0x1ff) {
+    case 0x130:
+    case 0x132:
+    case 0x134:
+    case 0x136:
+    case 0x137:
+        owner->gp107 = true;
+        break;
+    }
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->diagnostic_open_lock);

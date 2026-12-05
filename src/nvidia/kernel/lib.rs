@@ -72,6 +72,8 @@ mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
 mod gp100_gr;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp102_events;
 mod gp107_firmware;
 mod gp107_gr;
 mod gr_bringup;

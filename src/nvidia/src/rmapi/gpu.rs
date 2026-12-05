@@ -8611,11 +8611,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
                         status::OK
-                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 0 | 4) {
-                        // GP100 and GP104 answer a zero TPC mask with NV_OK, as the
-                        // stock selector 0x1f does: CUDA walks every GPC slot of the
+                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 0 | 2 | 4 | 6) {
+                        // GP100, GP102, GP104 and GP106 answer a zero TPC mask with NV_OK, as
+                        // the stock selector 0x1f does: CUDA walks every GPC slot of the
                         // chip and treats INVALID_ARGUMENT past the active count as a
-                        // failed device discovery.
+                        // failed device discovery. (A GTX 1070 discovery queries inactive
+                        // GPCs; original-handler parity there is unverified.)
                         put(params, 0x14, 0);
                         status::OK
                     } else {
@@ -8757,6 +8758,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
+                let gtx_1080_ti = gpu.swept
+                    && gpu.pci_device_id == 0x1b06_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
@@ -8764,6 +8768,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 if p2000_mobile {
                     return kernel_ce::quadro_p2000_mobile_engines(params);
+                }
+                if gtx_1080_ti {
+                    return kernel_ce::gtx_1080_ti_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines(stage, params),

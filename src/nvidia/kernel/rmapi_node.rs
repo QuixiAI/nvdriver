@@ -2407,8 +2407,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
-/// The stall service `MC_SERVICE_INTERRUPTS` (`0x20801702`) runs, for one GPU's live engine
-/// (`gp100_events.rs`, from its IRQ thread).
+/// The stall service `MC_SERVICE_INTERRUPTS` (`0x20801702`) runs, for one GPU ' s live engine
+/// (`gp100_events.rs` / `gp102_events.rs`, from its IRQ thread).
 ///
 /// # Safety
 /// Caller holds the RM API node lock (`nv_rs_rmapi_lock`), as the control does.

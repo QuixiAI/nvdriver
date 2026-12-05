@@ -324,11 +324,11 @@ pub(super) fn start_graphics(
     let pci = aperture.guard.pci_token();
     stage_channel(aperture, scratch, state)?;
     step(pci, 8);
-    state.floorsweeping = Some(
-        graphics
-            .initialize(aperture.guard)
-            .map_err(failed(pci, 8))?,
-    );
+    let (floorsweeping, global_bytes) = graphics
+        .initialize(aperture.guard)
+        .map_err(failed(pci, 8))?;
+    state.floorsweeping = Some(floorsweeping);
+    state.global_bytes = global_bytes as u32;
     step(pci, 9);
     if let Some(rtos) = rtos.as_deref_mut() {
         rtos.arm(aperture).map_err(failed(pci, 9))?;
@@ -345,7 +345,7 @@ pub(super) fn start_graphics(
     let main_bytes = start_falcons(aperture.guard).map_err(failed(pci, 10))?;
     let channel = state.channel.as_ref().ok_or(-5)?;
     verify_context_transfer(aperture, channel, main_bytes, graphics)?;
-    state.context_bytes = main_bytes;
+    state.context_bytes = main_bytes as u32;
     if let Some(rtos) = rtos {
         rtos.graphics_up(aperture.guard)?;
         // gp100_pmu_rtos=3 only: the stage 2 read-only queries.

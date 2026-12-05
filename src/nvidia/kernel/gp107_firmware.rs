@@ -32,26 +32,34 @@ pub(crate) use gm200::{
     rtos::{choose_plan as gp100_choose_plan, plan_choice as gp100_plan_marks},
 };
 
-/// The graphics engine setup of the chip the runtime brings up: GP107 (`gp107_gr`) or GP100
-/// (`gp100_gr`). Both run sw_nonctx and the golden context the same way; they differ in topology,
+/// The graphics engine setup of the chip the runtime brings up: GP107 (`gp107_gr`), the
+/// GP102/GP104/GP106 family, which runs the same setup with the generalized layout, or GP100
+/// (`gp100_gr`). All run sw_nonctx and the golden context the same way; they differ in topology,
 /// context-buffer layout and compute class. Borrowed, so selecting the chip never moves the
 /// firmware handles (a by-value move would be a memcpy call in the kernel object).
 #[derive(Clone, Copy)]
 pub(crate) enum PascalGraphics<'a> {
     Gp107(&'a NonContextInit),
+    /// GP102, GP104 and GP106: GP107's setup with the generalized (maximum) scratch layout.
+    Gp10x(&'a NonContextInit),
     Gp100(&'a gp100_gr::NonContextInit),
 }
 
 impl PascalGraphics<'_> {
-    // Kept out of line so the two chip bodies do not stack up in the callers' frames.
+    // Kept out of line so the chip bodies do not stack up in the callers' frames.
+    /// Returns the floorsweeping and the golden global buffer bytes the topology actually
+    /// allocated (`start_graphics` maps exactly that much of the attribute buffer).
     #[inline(never)]
     fn initialize(
         &self,
         guard: &mut LockedGpuRegisters,
-    ) -> Result<nv_rs_core::rmapi::gpu::GrFloorsweeping, i32> {
+    ) -> Result<(nv_rs_core::rmapi::gpu::GrFloorsweeping, usize), i32> {
         match self {
-            Self::Gp107(graphics) => graphics.initialize(guard),
-            Self::Gp100(graphics) => graphics.initialize(guard),
+            Self::Gp107(graphics) | Self::Gp10x(graphics) => graphics.initialize(guard),
+            // GP100 keeps its own topology reader and its fixed golden allocation.
+            Self::Gp100(graphics) => graphics
+                .initialize(guard)
+                .map(|floorsweeping| (floorsweeping, crate::gp100_gr::GOLDEN_BUFFER_BYTES)),
         }
     }
 
@@ -62,7 +70,9 @@ impl PascalGraphics<'_> {
         buffer_base: u64,
     ) -> Result<(), i32> {
         match self {
-            Self::Gp107(graphics) => graphics.initialize_context(guard, buffer_base),
+            Self::Gp107(graphics) | Self::Gp10x(graphics) => {
+                graphics.initialize_context(guard, buffer_base)
+            }
             Self::Gp100(graphics) => graphics.initialize_context(guard, buffer_base),
         }
     }
@@ -78,6 +88,7 @@ impl PascalGraphics<'_> {
     fn layout(&self) -> ScratchLayout {
         match self {
             Self::Gp107(_) => ScratchLayout::Gp107,
+            Self::Gp10x(_) => ScratchLayout::Gp10x,
             Self::Gp100(_) => ScratchLayout::Gp100,
         }
     }
@@ -85,7 +96,7 @@ impl PascalGraphics<'_> {
     /// The compute class the context self-test binds.
     fn compute_class(&self) -> u32 {
         match self {
-            Self::Gp107(_) => 0xc1c0,
+            Self::Gp107(_) | Self::Gp10x(_) => 0xc1c0,
             Self::Gp100(_) => gp100_gr::COMPUTE_CLASS,
         }
     }
@@ -142,11 +153,7 @@ impl Drop for ImageBuffer {
     }
 }
 
-macro_rules! gp107_file {
-    ($name:literal) => {
-        concat!("nvidia/gp107/", $name, ".bin\0").as_bytes()
-    };
-}
+use nv_rs_core::{gp10x_firmware_file, gpu::legacy_hal::chip::ChipId};
 
 /// GP100's linux-firmware set: the gm200-style ACR (acr/bl, acr/ucode_load, acr/ucode_unload, no
 /// acr/unload_bl), FECS/GPCCS and the GR netlists; no sec2/ (linux-firmware WHENCE).
@@ -304,16 +311,18 @@ impl PreparedFirmware {
 /// and an address space before starting SEC2 and must retain the prepared unload image.
 #[inline(never)]
 pub(crate) unsafe fn prepare(
+    chip: ChipId,
     pci: *mut c_void,
     shadow_address: u64,
     protected_address: u64,
     debug_device: bool,
 ) -> Result<PreparedFirmware, i32> {
-    unsafe { prepare_image(pci, shadow_address, protected_address, debug_device, None) }
+    unsafe { prepare_image(chip, pci, shadow_address, protected_address, debug_device, None) }
 }
 
 #[inline(never)]
 unsafe fn prepare_image(
+    chip: ChipId,
     pci: *mut c_void,
     shadow_address: u64,
     protected_address: u64,
@@ -324,19 +333,19 @@ unsafe fn prepare_image(
         let fecs = Graphics::request(
             pci,
             [
-                gp107_file!("gr/fecs_bl"),
-                gp107_file!("gr/fecs_inst"),
-                gp107_file!("gr/fecs_data"),
-                gp107_file!("gr/fecs_sig"),
+                gp10x_firmware_file!(chip, "gr/fecs_bl"),
+                gp10x_firmware_file!(chip, "gr/fecs_inst"),
+                gp10x_firmware_file!(chip, "gr/fecs_data"),
+                gp10x_firmware_file!(chip, "gr/fecs_sig"),
             ],
         )?;
         let gpccs = Graphics::request(
             pci,
             [
-                gp107_file!("gr/gpccs_bl"),
-                gp107_file!("gr/gpccs_inst"),
-                gp107_file!("gr/gpccs_data"),
-                gp107_file!("gr/gpccs_sig"),
+                gp10x_firmware_file!(chip, "gr/gpccs_bl"),
+                gp10x_firmware_file!(chip, "gr/gpccs_inst"),
+                gp10x_firmware_file!(chip, "gr/gpccs_data"),
+                gp10x_firmware_file!(chip, "gr/gpccs_sig"),
             ],
         )?;
         let (shadow, load_ucode) = if let Some(registers) = pmu {
@@ -351,9 +360,9 @@ unsafe fn prepare_image(
                 request_nvidia_acr(pci)?,
             )
         } else {
-            let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
-            let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
-            let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
+            let descriptor = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "sec2/desc-1"))?;
+            let image = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "sec2/image-1"))?;
+            let signature = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "sec2/sig-1"))?;
             let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize)?;
             let used = gp107_wpr::compose(
                 fecs.borrow(),
@@ -370,10 +379,10 @@ unsafe fn prepare_image(
             if used != REGION_BYTES {
                 return Err(-22);
             }
-            let load = FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?;
+            let load = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/ucode_load"))?;
             (shadow, LoadUcode::Linux(load))
         };
-        let load_boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
+        let load_boot = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/bl"))?;
         let acr = load_ucode.parse(&load_boot)?;
         validate_acr_dma(&acr)?;
         let mut load = ImageBuffer::allocate(acr.image_size())?;
@@ -386,8 +395,8 @@ unsafe fn prepare_image(
         )
         .map_err(|_| -22)?;
 
-        let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload"))?;
-        let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
+        let unload = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/ucode_unload"))?;
+        let unload_boot = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/unload_bl"))?;
         let recovery = AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
         validate_acr_dma(&recovery)?;
         Ok(PreparedFirmware {
@@ -562,8 +571,18 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0xf4, 0),
     (0xf8, 0),
 ];
+const CONTEXT_LIMIT: usize = 0x2c0000; // original + clone of a GP102 main image (0x146500 measured on a GTX 1080 Ti; GP104 0xb8b00)
+/// The golden global buffer offset and the mapped bytes of the generalized layout: what
+/// the derived instance size and leaf count (`GRAPHICS_INSTANCE_BYTES`, `GRAPHICS_LEAVES`)
+/// come from.
+const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
+const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
+const GRAPHICS_INSTANCE_BYTES: usize = nv_rs_core::gpu::gp10x_gr_buffers::instance_bytes(SCRATCH_MAPPED_BYTES, GRAPHICS_VA);
+const GRAPHICS_LEAVES: u64 = (GRAPHICS_INSTANCE_BYTES / PAGE as usize - 5) as u64;
+// The generalized layout must cover exactly these leaves.
+const _: () = assert!(ScratchLayout::Gp10x.leaf_tables() as u64 == GRAPHICS_LEAVES);
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const USERD_CHANNELS: u32 = 4096;
 const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
@@ -577,6 +596,9 @@ const USERD_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScratchLayout {
     Gp107,
+    /// GP102, GP104 and GP106 (#545): the shared context maximum (a GP102 MAIN image plus its
+    /// clone), the GP102 golden buffer and the leaf tables that needs.
+    Gp10x,
     /// MAIN 0x15c600 on a P100 (original + clone 0x2ba000), golden buffer for up to 30 TPCs
     /// (#411's GP102 sizes), five leaf tables (10 MiB of VA).
     Gp100,
@@ -587,6 +609,7 @@ impl ScratchLayout {
     const fn context_limit(&self) -> usize {
         match self {
             Self::Gp107 => 0x100000,
+            Self::Gp10x => CONTEXT_LIMIT,
             Self::Gp100 => 0x2c0000,
         }
     }
@@ -594,15 +617,19 @@ impl ScratchLayout {
     /// Bundle + pagepool + attribute buffer bytes.
     const fn golden_bytes(&self) -> usize {
         match self {
-            Self::Gp107 => GOLDEN_BUFFER_BYTES,
+            Self::Gp107 | Self::Gp10x => GOLDEN_BUFFER_BYTES,
             Self::Gp100 => crate::gp100_gr::GOLDEN_BUFFER_BYTES,
         }
     }
 
-    /// Leaf page tables (2 MiB of VA each) behind the graphics instance.
+    /// Leaf page tables (2 MiB of VA each) behind the graphics instance: the 2 MiB spans the
+    /// mapped bytes cover (`GRAPHICS_VA` is leaf-aligned, as `gp10x_gr_buffers::instance_bytes`
+    /// assumes). GP100 keeps its fixed five (10 MiB of VA).
     const fn leaf_tables(&self) -> usize {
         match self {
-            Self::Gp107 => 2,
+            Self::Gp107 | Self::Gp10x => (self.mapped_bytes() as u64)
+                .div_ceil(nv_rs_core::gpu::gp10x_gr_buffers::LEAF_BYTES as u64)
+                as usize,
             Self::Gp100 => 5,
         }
     }
@@ -958,11 +985,12 @@ fn instance_image(
     const REGION: u64 = 0x200000;
     let offset = virtual_base % REGION;
     let leaves = (offset + bytes as u64).div_ceil(REGION);
+    let first_leaf = virtual_base / REGION % 256;
     if (instance | data | virtual_base) & (PAGE - 1) != 0
         || virtual_base >= 0x20000000
         || bytes == 0
-        || leaves > 5
-        || virtual_base / REGION + leaves > 256
+        || leaves > GRAPHICS_LEAVES
+        || first_leaf + leaves > 256
         || image.len() != (5 + leaves as usize) * PAGE as usize
     {
         return Err(-22);
@@ -974,12 +1002,13 @@ fn instance_image(
     store(image, 0x200, root | (1 << 10) | (1 << 11));
     store(image, 0x208, (1u64 << 49) - 1);
     store(image, 0x210, engine_pointer);
-    for page in 1..=3 {
+    let entries = nv_rs_core::gpu::gp107_userd::directory_entries(virtual_base);
+    for (page, entry) in (1..=3).zip(entries) {
         let next = instance + (page + 1) * PAGE;
-        store(image, (page * PAGE) as usize, (next >> 4) | 2);
+        store(image, (page * PAGE + entry * 8) as usize, (next >> 4) | 2);
     }
     for leaf in 0..leaves {
-        let entry = (virtual_base / REGION + leaf) * 16 + 8;
+        let entry = (first_leaf + leaf) * 16 + 8;
         let next = instance + (5 + leaf) * PAGE;
         store(image, (4 * PAGE + entry) as usize, (next >> 4) | 2);
     }
@@ -1008,7 +1037,69 @@ fn avoid_protected(guard: &mut LockedGpuRegisters, start: u64, end: u64) -> Resu
     guard.write(WPR_INDEX, selector).and(result)
 }
 
-impl PreparedFirmware {}
+impl PreparedFirmware {
+}
+
+struct ScrubIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    error: i32,
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for ScrubIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        self.guard.read(offset).map_err(|error| {
+            self.error = error;
+            nv_rs_abi::NvStatus(0x40)
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        self.guard.write(offset, value).map_err(|error| {
+            self.error = error;
+            nv_rs_abi::NvStatus(0x40)
+        })
+    }
+}
+
+impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
+    fn delay_us(&mut self, microseconds: u32) {
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
+/// Runs the NVDEC scrubber when the VBIOS left the video protected region locked, before the
+/// ACR cycle reads the WPR bounds. Nothing is touched when it is not locked. Unlike Nouveau,
+/// a locked region without the scrubber file is an error: the ACR cycle cannot run under it.
+#[inline(never)]
+pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease, chip: ChipId) -> Result<(), i32> {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let pci = guard.pci_token();
+    let mut io = ScrubIo { guard: &mut guard, error: -5 };
+    let required = scrub::scrub_required(&mut io);
+    if !required.map_err(|_| io.error)? {
+        return Ok(());
+    }
+    drop(guard);
+    let blob = unsafe { FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "nvdec/scrubber"))? };
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let mut io = ScrubIo { guard: &mut guard, error: -5 };
+    let result = scrub::scrub(&mut io, blob.bytes());
+    let (code, error) = match result {
+        Ok(()) => (0, 0),
+        Err(Error::Register(_)) => (1, io.error),
+        Err(Error::Image) => (2, -22),
+        Err(Error::NoEngine) => (3, -19),
+        Err(Error::Timeout) => (4, -110),
+        Err(Error::Mailbox(mailbox)) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0231, mailbox) };
+            (5, -5)
+        }
+        Err(Error::StillLocked) => (6, -5),
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0230, code) };
+    if error == 0 { Ok(()) } else { Err(error) }
+}
+
 
 // Linux v6.8 Nouveau subdev/pmu/{gm200,gp102}.c uses the PMU-specific
 // context trigger and the common Falcon state register without an IRQ gate.
@@ -1060,6 +1151,12 @@ fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
             *lo = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
             guard.write(WPR_INDEX, selector + 1)?;
             *hi = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
+            // Stock RM treats an inverted range as disabled. Normalize it so
+            // the VBIOS and ACR unload can use different disabled bounds.
+            if *hi < *lo {
+                *lo = 0;
+                *hi = 0;
+            }
         }
         Ok(bounds)
     })();
@@ -1157,6 +1254,17 @@ fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> 
 #[inline(never)]
 fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
+    // A P106-100 (GP106) FECS raises its host interrupt during boot (ucode code 0x18 in mailbox 6);
+    // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. A GTX 1070
+    // (GP104) and the GP107 path leave it clear, so this is a no-op there.
+    let pending = guard.read(0x409c18)?;
+    if pending != 0 {
+        let code = guard.read(FECS + 0x818)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0224, code) };
+        guard.write(0x409c20, pending)?;
+        guard.write(FECS + 0x858, u32::MAX)?;
+        guard.write(0x400100, 0x0008_0000)?;
+    }
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
     guard.write(FECS_METHOD_PUSH, 0x21)?;
@@ -1291,7 +1399,7 @@ impl ScratchChannel {
         // FIFO post-load places the USERD array downwards at 64 KiB
         // alignment below the reserved final page of the BAR1 aperture.
         // The current BAR1 table builder owns one 512 MiB directory.
-        // A Tesla P100 exposes a 16 GiB BAR1; NVIDIA's own driver keeps its BAR1 use (the USERD
+        // A Tesla P100 exposes a 16 GiB BAR1; NVIDIA ' s own driver keeps its BAR1 use (the USERD
         // doorbells) in the low 256 MiB there. On GP100 use only the low 512 MiB of a larger
         // aperture; other chips are unchanged.
         if layout == ScratchLayout::Gp100 {
@@ -1312,7 +1420,9 @@ impl ScratchChannel {
         if !aperture_bytes.is_power_of_two() || !(0x400000..=0x20000000).contains(&aperture_bytes) {
             return Err(-95);
         }
-        let userd_bar_va = (aperture_bytes - PAGE - USERD_POOL_BYTES as u64) & !0xffff;
+        let userd_bar_va =
+            nv_rs_core::gpu::gp107_userd::bar1_address(aperture_bytes, USERD_POOL_BYTES as u64)
+                .ok_or(-95)?;
         // CCSR instances with any value set belong to existing hardware state;
         // the probe borrows only an unused slot. No existing queue is reused.
         let mut chid = None;
@@ -1804,6 +1914,7 @@ fn reset_context_switch(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 
 /// Bind and save the inactive context. The caller owns the empty channel and
 /// stops both FIFO and GR before restoring this instance and backing pages.
+
 #[inline(never)]
 fn verify_context_transfer(
     aperture: &mut Aperture<'_>,
@@ -2138,7 +2249,7 @@ pub(crate) fn prepare_runtime_clock(
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
     let board = unsafe { pmu::BoardGroups::from_acpi(pci, &fuses)? };
-    let firmware = unsafe { prepare_image(pci, shadow, protected, debug, Some(registers))? };
+    let firmware = unsafe { prepare_image(ChipId::Gp107, pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
@@ -2329,7 +2440,7 @@ impl PreparedFirmware {
             fb_bytes,
             owner_lease,
             pmu_baseline,
-            graphics.gm200(),
+            graphics.layout(),
         ));
         let cycle = match &*staged {
             Ok(cycle) => unsafe {
@@ -2380,7 +2491,7 @@ impl PreparedFirmware {
 
         let mut aperture_lost = false;
         let result = cycle
-            .resources()
+            .resources(graphics.layout())
             .map_err(Gp107RuntimeError::Clean)
             .and_then(|resources| {
                 let mut control = cycle.clock.as_mut().and_then(|clock| {
@@ -2457,8 +2568,9 @@ impl ActiveAcrCycle {
         fb_bytes: u64,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
-        gm200: bool,
+        layout: ScratchLayout,
     ) -> Result<Self, Gp107ClockRunError> {
+        let gm200 = layout == ScratchLayout::Gp100;
         let with_pmu = pmu_baseline.is_some();
         // GP100 PMU RTOS: a shadow and a protected region and an RTOS surface (`gm200::rtos`).
         let with_rtos = firmware.is_gp100_rtos();
@@ -2498,7 +2610,7 @@ impl ActiveAcrCycle {
             .as_ref()
             .map_or(firmware_end, |allocation| allocation.end);
         let end = scratch
-            .checked_add(Self::layout_of(gm200).scratch_bytes() as u64)
+            .checked_add(layout.scratch_bytes() as u64)
             .ok_or(-22)?;
         if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
             return Err(Gp107ClockRunError::Fatal(-22));
@@ -2622,7 +2734,7 @@ impl ActiveAcrCycle {
             aperture,
             graphics,
             self.scratch,
-            Self::layout_of(self.gm200),
+            graphics.layout(),
             &mut self.state,
             session,
         )
@@ -2656,18 +2768,6 @@ impl ActiveAcrCycle {
             self.sec2_mask,
             &mut self.state,
         )
-    }
-
-    fn layout_of(gm200: bool) -> ScratchLayout {
-        if gm200 {
-            ScratchLayout::Gp100
-        } else {
-            ScratchLayout::Gp107
-        }
-    }
-
-    fn layout(&self) -> ScratchLayout {
-        Self::layout_of(self.gm200)
     }
 
     /// GP100: stage the in-place WPR image, the ACR and its page tables, then bring up graphics
@@ -2752,7 +2852,7 @@ impl ActiveAcrCycle {
         Ok(())
     }
 
-    fn resources(&self) -> Result<Gp107RuntimeResources, i32> {
+    fn resources(&self, layout: ScratchLayout) -> Result<Gp107RuntimeResources, i32> {
         let channel = self.state.channel.as_ref().ok_or(-5)?;
         if self.state.context_bytes == 0 || !self.state.scratch_detached {
             return Err(-5);
@@ -2761,8 +2861,9 @@ impl ActiveAcrCycle {
             vram_limit: self.shadow,
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
-            globals: channel.data + self.layout().golden_offset() as u64,
-            layout: self.layout(),
+            globals: channel.data + layout.golden_offset() as u64,
+            global_bytes: self.state.global_bytes as u64,
+            layout,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
         })
@@ -2848,7 +2949,11 @@ struct AcrState {
     touched_vram: bool,
     graphics_state: Option<u32>,
     channel: Option<ScratchChannel>,
-    context_bytes: usize,
+    /// Bytes of the saved FECS main context image (usize-sized values cost the cycle's frame
+    /// 8 bytes; the image is far below 4 GiB).
+    context_bytes: u32,
+    /// Golden global buffer bytes the topology actually allocated (`initialize`).
+    global_bytes: u32,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
 }
 
@@ -2860,6 +2965,7 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,
     globals: u64,
+    global_bytes: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
     layout: ScratchLayout,
@@ -2876,7 +2982,7 @@ impl Gp107RuntimeResources {
             (
                 va + bundle + pagepool,
                 self.globals + bundle + pagepool,
-                self.layout.golden_bytes() as u64 - bundle - pagepool,
+                self.global_bytes - bundle - pagepool,
             ),
         ]
     }
@@ -2968,7 +3074,9 @@ fn start_graphics(
     channel.configure_mmu(aperture.guard)?;
     channel.bind_userd_bar(aperture, layout)?;
     channel.publish(aperture.guard)?;
-    state.floorsweeping = Some(graphics.initialize(aperture.guard)?);
+    let (floorsweeping, global_bytes) = graphics.initialize(aperture.guard)?;
+    state.floorsweeping = Some(floorsweeping);
+    state.global_bytes = global_bytes as u32;
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?
@@ -2976,7 +3084,7 @@ fn start_graphics(
         verify_graphics_falcons(aperture.guard)?
     };
     verify_context_transfer(aperture, channel, main_bytes, graphics)?;
-    state.context_bytes = main_bytes;
+    state.context_bytes = main_bytes as u32;
     Ok(())
 }
 

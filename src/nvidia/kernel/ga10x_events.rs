@@ -1015,6 +1015,7 @@ pub(crate) fn retry(
         }
     }
     crate::gp100_events::retry(&mut post_now);
+    crate::gp102_events::retry(&mut post_now);
     modeset_n
 }
 

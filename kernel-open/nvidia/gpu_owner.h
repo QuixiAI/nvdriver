@@ -125,6 +125,7 @@ unsigned int nv_rs_gp100_pmu_guard_test(void);
 unsigned int nv_rs_gp100_pmu_guard_test_rail(void);
 unsigned int nv_rs_gp100_pmu_pwm_cap(void);
 unsigned int nv_rs_gp100_pmu_vid_floor(void);
+unsigned int nv_rs_gp102_events(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
 bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args);

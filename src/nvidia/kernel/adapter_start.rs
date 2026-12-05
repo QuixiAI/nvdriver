@@ -2376,12 +2376,19 @@ fn serve_gp107_runtime(
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
+        let gp102 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102;
         if gp100 {
             crate::gp100_events::start(pci);
+        }
+        if gp102 {
+            crate::gp102_events::start(pci);
         }
         let stopped = park_legacy_runtime(pci, clock, hold);
         if gp100 {
             crate::gp100_events::stop(pci);
+        }
+        if gp102 {
+            crate::gp102_events::stop(pci);
         }
         crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
             .map_err(Gp107RuntimeError::Uncertain)
@@ -2479,22 +2486,30 @@ fn try_gp107_signed_runtime(
         };
         return Err(-19);
     }
+    unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
     let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
         return Ok(false);
     }
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
-    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
+    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
         Ok(graphics) => graphics,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let graphics = gp107_firmware::PascalGraphics::Gp107(&graphics);
-    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
+    let graphics = match profile.id {
+        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 => {
+            gp107_firmware::PascalGraphics::Gp107(&graphics)
+        }
+        _ => gp107_firmware::PascalGraphics::Gp10x(&graphics),
+    };
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
+    {
         return Ok(true);
     }
-    let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
+    let firmware = match unsafe { gp107_firmware::prepare(profile.id, pci, shadow, protected, debug) } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
@@ -2845,8 +2860,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         return Err(-95);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime
-        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+    if runtime && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
         && try_gp107_signed_runtime(lease, profile)?
     {
         return Ok(());

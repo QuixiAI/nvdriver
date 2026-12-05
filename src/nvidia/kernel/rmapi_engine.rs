@@ -3336,9 +3336,13 @@ impl LiveEngine {
     }
 
     fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
+        let effective = match mode {
+            ComputePreemptMode::Cilp => ComputePreemptMode::Cta,
+            other => other,
+        };
         write_pramin_word_verified(
             main + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET,
-            mode as u32,
+            effective as u32,
             |reg| self.read_pci_checked(reg),
             |reg, value| self.write_pascal_register(reg, value).is_ok(),
             || self.flush_pascal_bar1().is_ok(),
@@ -3753,7 +3757,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107) {
+        if !matches!(chip, ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107) {
             return Ok(());
         }
         let pmc = self.read_pascal_register(PMC_ENABLE).ok_or(-5)?;
@@ -4497,7 +4501,7 @@ impl Engine for LiveEngine {
             9..=17
                 if matches!(
                     self.arch_mode,
-                    EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp107)
+                    EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)
                 ) =>
             {
                 let words = (0..64).map(|index| {
@@ -4532,7 +4536,7 @@ impl Engine for LiveEngine {
     }
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
-        self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
     }
 
     fn uses_pascal_runtime_ramfc(&self, gpu: u32) -> bool {
@@ -4543,7 +4547,7 @@ impl Engine for LiveEngine {
     fn gp107_cuda_boost(
         &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
     ) -> NvStatus {
-        if !self.uses_gp107_ramfc(gpu) || !self.has_gp107_graphics() {
+        if !self.present(gpu) || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp107) || !self.has_gp107_graphics() {
             return NvStatus::NOT_SUPPORTED;
         }
         NvStatus(unsafe {
@@ -4717,7 +4721,7 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107)) {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
