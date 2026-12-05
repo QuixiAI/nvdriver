@@ -133,6 +133,7 @@ extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 extern bool nv_rs_rmapi_drain_mappers(void *node);
 extern bool nv_rs_rmapi_has_pending_mappers(void *node);
 extern bool nv_rs_rmapi_any_dma_retained(void);
+extern u8 nv_rs_uvm_dma_bits_for_boot0(u32 boot0);
 
 struct nv_rs_gpu_nice_row {
     u32 pid;
@@ -558,6 +559,7 @@ struct nv_rs_rmapi_gpu_node {
     struct pci_dev *pdev;
     u32 gpu_id;
     u32 boot0;
+    u8 dma_bits;
     atomic_t runtime_start_users;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
@@ -826,7 +828,7 @@ static struct cdev nv_rs_compat_gpu_cdev;
 static bool nv_rs_compat_ctl_registered;
 static bool nv_rs_compat_gpu_registered;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+#if defined(NV_RS_CLASS_DEVNODE_CONST_DEV) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
 static char *nv_rs_compat_devnode(const struct device *dev, umode_t *mode)
 #else
 static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
@@ -1913,6 +1915,24 @@ static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
     return live;
 }
 
+unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id)
+{
+    unsigned long flags;
+    unsigned int bits = 47;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            if (nv_rs_rmapi_gpu_nodes[i].dma_bits)
+                bits = nv_rs_rmapi_gpu_nodes[i].dma_bits;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return bits;
+}
+
 /* Raise the device's streaming DMA mask through the PCI adapter's access lock;
  * the leases, their width (`dma_bits`) and the coherent mask stay as they are.
  * The GPU's probe holds a 32-bit lease for its lifetime, so a plain
@@ -1923,18 +1943,22 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
 {
     unsigned long flags;
     struct nv_rs_pci *pci = NULL;
+    unsigned int max_bits = 0;
     int i;
 
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         if (nv_rs_rmapi_gpu_nodes[i].live &&
-            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
-            nv_rs_rmapi_gpu_nodes[i].owner) {
-            pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[i].owner);
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            max_bits = nv_rs_rmapi_gpu_nodes[i].dma_bits;
+            if (nv_rs_rmapi_gpu_nodes[i].owner)
+                pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[i].owner);
             break;
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (max_bits && bits > max_bits)
+        bits = max_bits;
     if (pci) {
         (void)nv_rs_pci_widen_dma(pci, bits);
         nv_rs_pci_put(pci);
@@ -2849,7 +2873,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
@@ -4791,6 +4815,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         node->pdev = pdev;
         node->gpu_id = gpu_id;
         node->boot0 = boot0;
+        node->dma_bits = nv_rs_uvm_dma_bits_for_boot0(boot0);
         atomic_set(&node->idle_pstate_mode, 0);
         atomic64_set(&node->idle_pstate_transitions, 0);
         atomic64_set(&node->idle_pstate_total_secs, 0);
@@ -5254,7 +5279,7 @@ int nv_rs_rmapi_node_init(void)
         if (compat_chardev_major) {
             dev_t ctl_dev = MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR);
             dev_t gpu_dev = MKDEV(NV_RS_COMPAT_MAJOR, 0);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+#if defined(NV_RS_CLASS_CREATE_NO_OWNER) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
             nv_rs_compat_class = class_create("nvidia-rs-compat");
 #else
             nv_rs_compat_class = class_create(THIS_MODULE, "nvidia-rs-compat");

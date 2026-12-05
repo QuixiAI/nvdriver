@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * Clean-room standalone Linux DRM Atomic KMS / GEM / PRIME / Syncobj / Explicit Sync
- * driver for QuixiAI/nvdriver (nvidia_rs_drm.ko).
+ * driver for nvdriver/nvdriver (nvidia_rs_drm.ko).
  *
  * Pairs directly with standalone `nvidia_rs_modeset.ko` (zero stock companion
  * modules required) and implements the complete NVIDIA 580.178.04
@@ -83,12 +83,6 @@
 MODULE_IMPORT_NS("DMA_BUF");
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0) || defined(RHEL_RELEASE_CODE)
 MODULE_IMPORT_NS(DMA_BUF);
-#endif
-
-#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
-typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
-#else
-typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 
 static bool modeset = true;
@@ -2355,6 +2349,18 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 };
 
 /* ---- Planes ---- */
+
+/*
+ * The helper callbacks below receive the atomic state container, which newer
+ * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
+ * from <drm/drm_atomic.h> in compat_probes.mk) and older ones
+ * struct drm_atomic_state.
+ */
+#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
+typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
+#else
+typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
+#endif
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
