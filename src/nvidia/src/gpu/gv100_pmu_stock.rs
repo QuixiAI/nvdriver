@@ -37,7 +37,12 @@ pub const UNIT_PMGR: u8 = 0x18;
 /// Request header bytes: `[1]` unit, `[2]` function, `[4]` status preset.
 pub const HEADER_BYTES: usize = 0x10;
 pub const STATUS_PRESET: u8 = 0x1b;
-/// Largest request of the script (PERF class 0x1c).
+/// The wire request of a BOARDOBJGRP SET is fixed: header plus class at
+/// 0x10. The group itself is read by the PMU from its surface; the larger
+/// `Group::request` value is the driver's buffer/read-back size, not the
+/// message length (stock ring: 0x14-byte elements, `request[4] = 0x1b`).
+pub const GROUP_POST_BYTES: usize = 0x14;
+/// Largest group buffer of the script (PERF class 0x1c read-back).
 pub const REQUEST_MAX: usize = 0x434;
 pub const RAIL_LIST_BYTES: usize = 0xd8;
 pub const INJECT_BYTES: usize = 0xd8;
@@ -47,7 +52,8 @@ pub const LOAD_BYTES: usize = 0x20;
 
 /// One BOARDOBJGRP the original sets: owning unit, class, where the group
 /// starts in the PMU surface, how many bytes of the surface belong to it and
-/// the request length the original uses for it.
+/// the driver's buffer/read-back length for it. The wire post is always
+/// `GROUP_POST_BYTES`; the group data is read from the surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
     pub unit: u8,
@@ -210,7 +216,7 @@ pub fn step_request(step: Step, out: &mut [u8]) -> Option<usize> {
     match step {
         Step::Group(index) => {
             let g = GROUPS.get(index)?;
-            let len = usize::from(g.request);
+            let len = GROUP_POST_BYTES;
             let out = out.get_mut(..len)?;
             if !header(out, g.unit, 0) {
                 return None;
