@@ -1143,6 +1143,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         kernel: true,
                         phys_only: false,
                         userd_cookie: 0,
+                        window: (0, 0, 0),
                     });
                     return status::OK;
                 }
@@ -1189,6 +1190,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel: false,
                     phys_only: false,
                     userd_cookie: 0,
+                    window: (0, 0, 0),
                 });
                 status::OK
             }
@@ -1198,20 +1200,35 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_BASE;
                 };
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
+                let mut window = (0, 0, 0);
                 let (address, userd_cookie) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
+                    let Some(pin) = self
+                        .classes
+                        .memory
+                        .pin_file_mapping(object.gpu, object.backing)
+                    else {
+                        return status::NO_MEMORY;
+                    };
                     let extents = match self
                         .classes
                         .memory
                         .collect_video_range_extents(&object, offset, length)
                     {
                         Ok(extents) => extents,
-                        Err(status) => return status,
+                        Err(status) => {
+                            self.classes.memory.set_file_pin(pin, 0);
+                            return status;
+                        }
                     };
-                    match os.map_video_scatter(object.gpu, extents, descriptor) {
-                        Ok(address) => (address, 0),
+                    let mapped = os.map_video_scatter(object.gpu, extents, descriptor);
+                    self.classes
+                        .memory
+                        .set_file_pin(pin, mapped.map_or(0, |(_, file)| file));
+                    match mapped {
+                        Ok((address, _)) => (address, 0),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -1226,19 +1243,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(values) => values,
                         Err(status) => return status,
                     }
-                } else if phys_only {
-                    match os.kernel_video_phys(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
-                        Err(status) => return status,
-                    }
                 } else if is_kernel {
-                    match os.kernel_map_video(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
+                    let at = match os.take_video_window(object.gpu, phys, length) {
+                        Ok(at) => at,
                         Err(status) => return status,
+                    };
+                    let mapped = if phys_only {
+                        os.kernel_video_phys(object.gpu, at, length)
+                    } else {
+                        os.kernel_map_video(object.gpu, at, length)
+                    };
+                    match mapped {
+                        Ok(address) => {
+                            window = (object.gpu, at, length);
+                            (address, 0)
+                        }
+                        Err(status) => {
+                            os.give_video_window(object.gpu, at, length);
+                            return status;
+                        }
                     }
                 } else {
-                    match os.map_video(object.gpu, phys, length, descriptor) {
-                        Ok(address) => (address, 0),
+                    let Some(pin) = self
+                        .classes
+                        .memory
+                        .pin_file_mapping(object.gpu, object.backing)
+                    else {
+                        return status::NO_MEMORY;
+                    };
+                    let mapped = os.map_video(object.gpu, phys, length, descriptor);
+                    self.classes
+                        .memory
+                        .set_file_pin(pin, mapped.map_or(0, |(_, file)| file));
+                    match mapped {
+                        Ok((address, _)) => (address, 0),
                         Err(status) => return status,
                     }
                 };
@@ -1250,7 +1288,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     // the workload's request 0xc0000 comes back as 0x010d0000).
                     set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
                 }
-                if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
+                let record = memory::Mapping {
                     client,
                     memory: handle,
                     address,
@@ -1258,10 +1296,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel: is_kernel,
                     phys_only,
                     userd_cookie,
-                }) {
+                    window,
+                };
+                if let Err(error) = self.classes.memory.add_mapping(record) {
                     if userd_cookie != 0 {
                         os.unmap_pascal_userd(userd_cookie);
                     }
+                    record.end_kernel_video(os);
                     return error;
                 }
                 status::OK
@@ -1302,6 +1343,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel: is_kernel,
                     phys_only: false,
                     userd_cookie: 0,
+                    window: (0, 0, 0),
                 });
                 status::OK
             }
@@ -1321,6 +1363,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         if mapping.userd_cookie != 0 {
             os.unmap_pascal_userd(mapping.userd_cookie);
+            return status::OK;
+        }
+        // Also when the object is not a memory object (a channel's USERD).
+        if mapping.end_kernel_video(os) {
             return status::OK;
         }
         let is_kernel = caller.is_kernel();
@@ -2202,6 +2248,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::OK;
         };
         if !self.classes.memory.mapping_room() {
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, root, alloc.new, &mut bound);
             return status::INSUFFICIENT_RESOURCES;
         }
         if caller.is_kernel() {
@@ -2228,6 +2282,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 kernel: true,
                 phys_only: false,
                 userd_cookie: 0,
+                window: (0, 0, 0),
             });
             return status::OK;
         }
@@ -2266,6 +2321,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel: false,
             phys_only: false,
             userd_cookie: 0,
+            window: (0, 0, 0),
         });
         status::OK
     }
@@ -3287,6 +3343,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_arg,
                     os_record,
                     order: 0,
+                    failed_poll: 0,
                 };
                 if !self.classes.add_semsurf_waiter(waiter) {
                     return status::NO_MEMORY;
@@ -3877,6 +3934,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.exports.purge_owner(owner);
+        self.classes.memory.unpin_file(owner);
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;
