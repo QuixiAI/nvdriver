@@ -2323,13 +2323,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         effective_vram_limit_mb(pci),
     ) {
         Some(bytes) => bytes,
-        None => return Err(-5),
+        None => {
+            // No NEW obligation exists yet, but a retained HBM baseline from
+            // an earlier session still belongs to this board: attempt its
+            // restore so repeated failed opens cannot leave it dangling.
+            // Tuning and initialization stay refused.
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                if let Some(pending) = lease.gp100_hbm_baseline() {
+                    if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
+                        lease.clear_gp100_hbm_baseline();
+                    }
+                }
+            }
+            return Err(-5);
+        }
     };
     // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
     // (physically probed and clamped to at least 256 MiB); it is deliberately
     // independent of the GP100 admission gate above.
+    // USERD eligibility uses the base pre-promotion computation: the
+    // probed value (or the absent-probe fallback) clamped by the limit.
+    // A small measured probe must NOT be promoted by the RM fallback when
+    // deciding whether USERD BAR1 setup may run.
+    let eligible_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
+        probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024),
+        effective_vram_limit_mb(pci),
+    );
     let userd_eligible =
-        nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), vram_bytes);
+        nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
