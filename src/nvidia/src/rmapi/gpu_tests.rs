@@ -8883,6 +8883,26 @@ fn gp100_name_and_part_number_from_pci_table_and_vbios_sku_gv100_unchanged() {
     assert_eq!(&params[4..8], b"896\0");
 }
 
+/// NVIDIA's 580.178.04 NVLink status on both Tesla P100 PCIe 16 GB cards (0x20803002,
+/// stage3h control log): only `enabledLinks.lenMasks` (+0x08) = 1 is non-zero. The P100
+/// SXM2 (10de:15f9) and GV100 keep the six-link reply.
+#[test]
+fn gp100_pcie_nvlink_status_has_no_enabled_link() {
+    let status_of = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 13_344];
+        assert_eq!(sub.control(0x2080_3002, &mut params), status::OK.0);
+        params
+    };
+    let p100 = status_of(&mut Gp100Subdevice::new());
+    let nonzero: Vec<usize> = (0..p100.len() / 4).filter(|&w| word(&p100, 4 * w) != 0).collect();
+    assert_eq!(nonzero, std::vec![2]);
+    assert_eq!(word(&p100, 8), 1);
+    let sxm2 = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, 0x15f9_10de));
+    assert_eq!(word(&sxm2, 0), 0x3f);
+    let v100 = status_of(&mut Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de));
+    assert_eq!(word(&v100, 0), 0x3f);
+}
+
 /// NVIDIA's 580.178.04 FB info on both Tesla P100 PCIe 16 GB cards (0x20801303, stage3h
 /// control log): L2 cache 4 MiB (index 0x1b) and 32 LTS (index 0x23); the neighbouring
 /// indices of the same requests (bus width, FBP count and mask, LTC count) are unchanged.
