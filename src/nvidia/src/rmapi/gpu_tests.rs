@@ -8894,7 +8894,9 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
         params
     };
     let p100 = status_of(&mut Gp100Subdevice::new());
-    let nonzero: Vec<usize> = (0..p100.len() / 4).filter(|&w| word(&p100, 4 * w) != 0).collect();
+    let nonzero: Vec<usize> = (0..p100.len() / 4)
+        .filter(|&w| word(&p100, 4 * w) != 0)
+        .collect();
     assert_eq!(nonzero, std::vec![2]);
     assert_eq!(word(&p100, 8), 1);
     let sxm2 = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, 0x15f9_10de));
@@ -8928,7 +8930,10 @@ fn gp100_fb_info_l2_size_and_lts_count_match_stock() {
     };
     let indexes = [0x0b, 0x19, 0x1b, 0x1a, 0x22, 0x23];
     let mut gv100 = request(&indexes);
-    assert_eq!(fb_info_v2_with_usable(&bars, 16u64 << 30, 0, &mut gv100), status::OK);
+    assert_eq!(
+        fb_info_v2_with_usable(&bars, 16u64 << 30, 0, &mut gv100),
+        status::OK
+    );
     let values = |p: &[u8]| [0, 1, 2, 3, 4, 5].map(|i| word(p, 8 + 8 * i));
     assert_eq!(values(&gv100), [0x1000, 8, 0x60_0000, 0xff, 0x10, 0x40]);
     let mut p100 = gv100.clone();
@@ -8960,7 +8965,10 @@ fn gp100_gr_caps_v2_match_stock() {
     assert_eq!(gr_caps_v2(&mut gv100), status::OK);
     assert_eq!((gv100[1], gv100[20], gv100[0x28]), (0x2e, 0x04, 1));
     let mut gp104 = [0u8; 48];
-    assert_eq!(gr_caps_v2_for_arch([0x130, 4, 0xa1], &mut gp104), status::OK);
+    assert_eq!(
+        gr_caps_v2_for_arch([0x130, 4, 0xa1], &mut gp104),
+        status::OK
+    );
     assert_eq!(gp104, gv100);
 }
 
