@@ -44,6 +44,9 @@ const GP100_PCE_COUNT: usize = 6;
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
 pub const LCE_COUNT: usize = 9;
+/// GP100 PCIe copy engines `_nv039840rm` may hand out: CE0..CE2
+/// (`gp100_nonstall::Routing::from_ptop` present mask, dcr000's gp100-all).
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 /// BAR0 offsets, in the order the kernel adapter reads them: PCE2LCE_CONFIG(0..9), then
 /// GRCE_CONFIG(0..2).
 pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [

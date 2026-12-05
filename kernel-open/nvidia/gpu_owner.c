@@ -81,6 +81,11 @@ static bool runtime_engines = true;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+
+static unsigned int gp100_events = 3;
+module_param(gp100_events, uint, 0444);
+MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");
+unsigned int nv_rs_gp100_events(void) { return gp100_events; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");

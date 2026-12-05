@@ -16,6 +16,8 @@ mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
 mod pascal_devinit;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_events;
 #[allow(dead_code)]
 mod dma;
 #[allow(dead_code)]

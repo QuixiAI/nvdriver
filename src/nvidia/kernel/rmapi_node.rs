@@ -2184,6 +2184,20 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
+/// The stall service `MC_SERVICE_INTERRUPTS` (`0x20801702`) runs, for one GPU's live engine
+/// (`gp100_events.rs`, from its IRQ thread).
+///
+/// # Safety
+/// Caller holds the RM API node lock (`nv_rs_rmapi_lock`), as the control does.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+    unsafe {
+        if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            engine.service_interrupts();
+        }
+    }
+}
+
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety

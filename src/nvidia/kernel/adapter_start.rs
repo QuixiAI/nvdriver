@@ -2958,6 +2958,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            let gp100_events = profile.id == ChipId::Gp100;
+            if gp100_events {
+                crate::gp100_events::start(pci);
+            }
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
@@ -3004,6 +3008,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     }
                 }
+            }
+            if gp100_events {
+                crate::gp100_events::stop(pci);
             }
             crate::rmapi_node::deactivate_runtime(pci);
             return match restore_err {
