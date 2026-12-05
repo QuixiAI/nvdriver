@@ -3406,6 +3406,46 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Recursively frees `(client, object)` and any locally registered child handles (such as
+    /// imported `0x0071` `UserPages` objects) from `self.server`, `self.classes`, and
+    /// `self.classes.memory`, releasing any orphaned OS backings through `os`.
+    pub fn free_native_subtree(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        object: u32,
+    ) {
+        self.gpu_nice.remove_object(client, object);
+        if self.server.resource_meta(client, object).is_some() {
+            if let Some(owner) = self.server.client_owner(client) {
+                let caller = Caller {
+                    owner,
+                    pid: 0,
+                    admin: true,
+                    gpu_access: u32::MAX,
+                    pinned: false,
+                };
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                let _ = self.server.free(&caller, client, object, &mut bound);
+                return;
+            }
+        }
+        let _ = self.classes.remove_entry(client, object);
+        if let Some(mem) = self.classes.memory.remove(client, object) {
+            if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                self.classes.memory.release_video_scatter(mem.backing);
+                memory::release(&mem, os);
+            }
+        }
+    }
+
     /// Registers an externally allocated VRAM range (e.g. `nvidia_rs_modeset.ko` KMS scanout
     /// buffer) under `(client, device, handle)` as a `duped` `0x0040` (`NV01_MEMORY_LOCAL_USER`)
     /// video memory object so `0x3d05` (`EXPORT_OBJECT_TO_FD`) / `0x3d06` (`IMPORT_OBJECT_FROM_FD`)
