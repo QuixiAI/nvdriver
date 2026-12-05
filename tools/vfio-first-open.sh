@@ -34,7 +34,7 @@ done
 echo "gpu1_used=${used:-?}"
 
 python3 tools/vm/run_vfio_guest.py \
-  --bdf "$BDF" --driver stock --timeout 240 \
+  --bdf "$BDF" --driver stock --timeout 600 --trace-regions \
   --cmd 'echo VFIO_STOCK_FIRST_OPEN; sleep 5'
 rc=$?
 echo "vfio-first-open rc=$rc"
