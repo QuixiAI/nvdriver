@@ -530,7 +530,14 @@ fn map_peer_bar1(
             && (bus + cur) & (PAGE_2M - 1) == 0
             && length - cur >= PAGE_2M
         {
-            let pte = mmu_v2::make_pte_4k_kind(bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH);
+            // Peer BAR1 is PCIe MMIO: use SYSTEM_NON_COHERENT_MEMORY (aperture=3) so SM reads
+            // do not issue coherent snoops that stall/return 0xFFFFFFFF (#522).
+            let pte = mmu_v2::make_pte_sys_non_coherent_4k_kind(
+                bus + cur,
+                p,
+                false,
+                mmu_v2::PTE_KIND_PITCH,
+            );
             match tree.write_pte_2m(base + cur, pte) {
                 HugeMapResult::Mapped => {
                     cur += PAGE_2M;
@@ -546,14 +553,9 @@ fn map_peer_bar1(
                 HugeMapResult::HasSubtable => {}
             }
         }
-        if !tree.map_page_4k_kind(
-            base + cur,
-            bus + cur,
-            false,
-            p,
-            false,
-            mmu_v2::PTE_KIND_PITCH,
-        ) {
+        let pte =
+            mmu_v2::make_pte_sys_non_coherent_4k_kind(bus + cur, p, false, mmu_v2::PTE_KIND_PITCH);
+        if !tree.write_pte_4k(base + cur, pte) {
             if cur > 0 {
                 tree.unmap_range(base, cur);
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };

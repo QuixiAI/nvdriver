@@ -9816,11 +9816,15 @@ pub fn forward_escape_with_gpu(
                 if st == NvStatus::OK || st == NvStatus(0x57) {
                     session.remove_object_tracking(client, object);
                     #[cfg(not(nv_rs_edu_guest))]
-                    ws.legacy_objects
-                        .remove_subtree(client, object, |obj, _cls| {
-                            session.remove_subdevice(client, obj);
-                            unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
-                        });
+                    {
+                        ws.legacy_objects
+                            .remove_subtree(client, object, |obj, _cls| {
+                                session.remove_subdevice(client, obj);
+                                unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
+                            });
+                        // Also drop local RM/modeset registrations that were not tracked in `legacy_objects`.
+                        unsafe { crate::rmapi_node::on_gsp_object_free(client, object) };
+                    }
                 } else if st == NvStatus(0x65) || published {
                     #[cfg(not(nv_rs_edu_guest))]
                     ws.legacy_objects
