@@ -2064,8 +2064,23 @@ pub struct Mapping {
     pub phys_only: bool,
     /// GPU file's unique USERD VMA key; zero for other mappings.
     pub userd_cookie: u64,
-    /// What `take_video_window` gave a kernel mapping, and its length; zero for other mappings.
-    pub window: (u64, u64),
+    /// The GPU, what `take_video_window` gave a kernel mapping, and its length; zero for other mappings.
+    pub window: (u32, u64, u64),
+}
+
+impl Mapping {
+    /// Ends a kernel mapping of video memory and gives back its part of BAR1. False: not such a mapping.
+    pub fn end_kernel_video(&self, os: &mut dyn OsMemory) -> bool {
+        let (gpu, at, length) = self.window;
+        if length == 0 {
+            return false;
+        }
+        if !self.phys_only {
+            os.kernel_unmap_io(self.address);
+        }
+        os.give_video_window(gpu, at, length);
+        true
+    }
 }
 
 /// One dynamic GPU VA mapping created by `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on an
@@ -4559,7 +4574,7 @@ mod tests {
                 kernel: false,
                 phys_only: false,
                 userd_cookie: 0,
-                window: (0, 0),
+                window: (0, 0, 0),
             };
             assert!(table.add_mapping(mapping).is_ok());
             assert_eq!(table.mappings.len(), reserved);
