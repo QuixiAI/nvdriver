@@ -291,6 +291,47 @@ fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     );
 }
 
+/// Admit a measured legacy capacity before applying an administrative limit.
+///
+/// A cold GP100 (CSTATUS not yet established by DEVINIT) must never have the
+/// synthetic 16 GiB fallback published as its framebuffer size, so GP100 is
+/// admitted only with a physical probe of at least 256 MiB. The configured
+/// `vram_limit_mb`/`vram_limit_map` clamp is applied after admission, so a
+/// probed 16 GiB board with a small administrative limit stays admitted and
+/// is clamped, never rejected. Non-GP100 chips keep the historical fallback.
+pub fn legacy_runtime_capacity(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    probed: bool,
+    bytes: u64,
+    limit_mb: u32,
+) -> Option<u64> {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    if chip == ChipId::Gp100 && (!probed || bytes < 256 << 20) {
+        return None;
+    }
+    let raw = if bytes < 256 << 20 { 16 << 30 } else { bytes };
+    Some(clamp_vram_bytes(raw, limit_mb))
+}
+
+#[test]
+fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    assert_eq!(legacy_runtime_capacity(Gp100, false, 16 << 30, 0), None);
+    assert_eq!(legacy_runtime_capacity(Gp100, true, 0, 0), None);
+    assert_eq!(legacy_runtime_capacity(Gp100, true, 128 << 20, 0), None);
+    assert_eq!(
+        legacy_runtime_capacity(Gp100, true, 16 << 30, 128),
+        Some(128 << 20)
+    );
+    for chip in [Gm200, Gp102, Gp106] {
+        assert_eq!(legacy_runtime_capacity(chip, false, 0, 0), Some(16 << 30));
+        assert_eq!(
+            legacy_runtime_capacity(chip, true, 8 << 30, 0),
+            Some(8 << 30)
+        );
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,

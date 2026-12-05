@@ -2306,9 +2306,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let probed_vram_bytes = posted_vram.or_else(|| {
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
     });
-    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
-    let vram_bytes =
-        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
+    // Capacity admission precedes every dependent hardware setup (PCIe and HBM
+    // restore/tune below): a cold GP100 with no physical probe must fail here,
+    // before any obligation is created. The configured vram_limit_mb clamp is
+    // applied after admission, so a probed board with a small administrative
+    // limit stays admitted and is clamped, never rejected.
+    let probed = probed_vram_bytes.is_some();
+    let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
+        profile.id,
+        probed,
+        probed_vram_bytes.unwrap_or(0),
+        effective_vram_limit_mb(pci),
+    ) {
+        Some(bytes) => bytes,
+        None => return Err(-5),
+    };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -2480,7 +2492,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                probed,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
